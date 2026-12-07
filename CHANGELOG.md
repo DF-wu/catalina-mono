@@ -11,6 +11,17 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — Upgrade regression comparison.** Load deferred tool output before and after the
+  upgrade so the test compares equivalent activity data while retaining the full equality check.
+  [CI diagnosis](docs/safari-ime-draft-loss.md#fork-ci-prerequisite-symmetric-upgrade-snapshots) ·
+  [PR #155](https://github.com/DF-wu/catalina-mono/pull/155).
+
+- **Fixed — Safari IME draft loss.** Confirming Zhuyin text with Enter preserves the draft when
+  Safari deletes and reinserts the composition before React renders. Ordinary Enter sending and
+  Shift+Enter line breaks remain unchanged. [Text input](docs/native-surface.md#text-input) ·
+  [Diagnosis and reproduction](docs/safari-ime-draft-loss.md) ·
+  [PR #155](https://github.com/DF-wu/catalina-mono/pull/155).
+
 - **Added — Core speech tools.** Trusted requests can transcribe a local audio file or synthesize
   a reply with independently configured OpenAI-compatible services. The speech CI gate exercises Native
   attachment delivery and checks the examples in both user guides. [User guide](docs/core-speech.md) ·

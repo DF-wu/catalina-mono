@@ -163,6 +163,7 @@ apps/core/tests/e2e/harness/core-process.ts  # observes crashes, fatal errors, o
 apps/core/tests/e2e/harness/index.ts  # preserves cleanup failures after forced termination
 apps/core/tests/e2e/harness/native-session.ts  # disposes clients on setup failure
 apps/core/tests/e2e/harness/previous-release.ts  # verifies predecessor ancestry and falls back to remote release tags
+apps/core/tests/e2e/upgrade.e2e.ts  # hydrates tool activity text on both sides of upgrade comparisons
 apps/core/tests/e2e/harness/responses-protocol.ts  # isolates stored continuation messages from normalization mutation
 apps/core/tests/e2e/harness/scripted-model.ts  # treats synthetic tool-returned image messages as tool data
 apps/core/tests/e2e/mcp.e2e.ts  # asserts structured binary materialization and retained image attachment
@@ -175,7 +176,7 @@ apps/core/tests/surface/bridge/bus-agent-runner-controls.test.ts  # preserves de
 apps/core/tests/surface/bridge/bus-agent-runner-session-queue.test.ts  # fences late steering during failure finalization
 apps/core/tests/tools/orchestrate.test.ts  # real durable publication regression for keyed live-to-ended concurrency
 apps/core/tests/workflow/workflow-subagent-convergence.test.ts  # concurrent, reopened-store and hard-exit receipt regressions; real bus deadlines
-apps/web/src/components/composer-editor.tsx  # preserves caret and selection across Activity editor recreation and exposes literal dictation insertion through the editor handle
+apps/web/src/components/composer-editor.tsx  # preserves caret and selection across Activity editor recreation, exposes literal dictation insertion, and synchronizes Safari IME confirmation updates
 packages/client-protocol/compat/previous-release/actionsPartSchema.schema.json  # removes generated schema absent from verified release build-3c01ce2c29a6-42575569714-1
 packages/client-protocol/compat/previous-release/bootstrap.get.schema.json  # regenerated from verified historical release schemas
 packages/client-protocol/compat/previous-release/bootstrap.schema.json  # regenerated from verified historical release schemas

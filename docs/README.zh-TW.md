@@ -23,6 +23,7 @@
 | --- | --- |
 | [`docker-deployment.md`](./docker-deployment.md) | Docker/Compose、operator token、持久化、UID、安全邊界與診斷 |
 | [`native-surface.md`](./native-surface.md) | Native Web surface：認證、設定、操作與臨時 operator console |
+| [`safari-ime-draft-loss.md`](./safari-ime-draft-loss.md) | Safari 注音確認後草稿消失：根因、原生重現、交易層回歸測試與驗證限制 |
 | [`native-discord-mirror.md`](./native-discord-mirror.md) | 選用的 Native 對話錄製、Discord 子討論串路由與投遞限制 |
 | [`heartbeat.md`](./heartbeat.md) | 主動追蹤：設定、舊 inbox 遷移、支援的通知目的地、實際投遞驗證與排程限制 |
 | [`native-surface-verification.md`](./native-surface-verification.md) | 舊版獨立 native client 的驗證紀錄（歷史文件）；目前的 console 設定見 `native-surface.md` |

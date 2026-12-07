@@ -59,10 +59,10 @@ fs.mkdirSync(out, { recursive: true });
       );
     }
 
+    await replaceDuringConfirmation("我還有點用嗎", "我還有點用嗎");
+    console.log("PASS: replaying confirmation preserves the entire phrase");
     await replaceDuringConfirmation("你", "你");
-    console.log("PASS: confirming the same Zhuyin text preserves the draft");
-    await replaceDuringConfirmation("保留前文，你好", "保留前文，你好");
-    console.log("PASS: confirmation preserves a longer draft");
+    console.log("PASS: replaying confirmation preserves a single character");
     await editor.evaluate(async (element, reactDomUrl) => {
       const { default: ReactDOM } = await import(reactDomUrl);
       const editor = element.editor;
@@ -92,10 +92,6 @@ fs.mkdirSync(out, { recursive: true });
     // Visibility alone does not mean the IndexedDB draft has finished loading.
     editor = page.locator('#chat [data-ui="composer-input"][contenteditable="true"]');
     await editor.waitFor();
-    await replaceDuringConfirmation("我還有點用嗎", "我還有點用嗎");
-    console.log(
-      "PASS: the real chat preserves the full phrase when confirmation returns the same text",
-    );
     await replaceDuringConfirmation("確認前的草稿。", "注音確認後，草稿會保留。");
     // Observe the debounced IndexedDB write instead of assuming a delay or page-hide flush.
     await page.waitForFunction(

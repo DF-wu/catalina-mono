@@ -182,24 +182,25 @@ for Query notifications or IndexedDB writes.
 | Case | Expected result |
 | --- | --- |
 | `你 → "" → 你` before a render | Same text remains |
-| Longer plain draft deleted and reinserted | Whole plain draft remains |
+| `我還有點用嗎` deleted and reinserted in the gallery | Whole phrase remains |
 | Intentional final deletion | Draft remains empty |
 | `你 → "" → 你好` | Changed final text remains |
 | Shift+Enter followed by text | Line break remains |
 | Ordinary Enter outside composition | Gallery draft is submitted |
-| Identical full phrase removed and reinserted in the actual chat | The full phrase remains |
 | Changed final text in the actual chat, then IndexedDB commit and reload | Final draft remains, not the initial setup text |
 
 The longer-text case replaces the entire plain document. It does **not** establish preservation
 of rich nodes surrounding a partial composition range. Japanese/Korean IMEs, iOS Safari, other
 Safari releases, and native IME behavior in other browsers were not verified.
 
-On the baseline editor source, the script failed at the first case: expected `"你"`, actual
-`"\n"` (empty contenteditable), exit 1. With the fix, the original seven cases and the full-phrase
-check passed on a local fixture. The full-phrase replay also passed when the old comparison was
-restored in the full-chat page alone, so it is a coverage check. The gallery replay remains the
-regression that detects the old comparison. The script saves `composer-ime.png` and `chat-ime.png`
-in the supplied evidence directory.
+On the baseline editor source, the first gallery assertion failed with an empty editor. To
+verify the whole-phrase assertion independently, we replayed only `我還有點用嗎` on a fresh
+fixture and confirmed that each page loaded the intended comparison. With the old comparison
+the gallery lost the phrase. With the fix it kept the phrase. The full chat kept it in both
+runs, so the gallery is where this replay catches the regression. The full-chat case checks
+that a changed value persists through IndexedDB and reload. Native first-Enter behavior is
+checked separately using the Safari steps above. The script saves `composer-ime.png` and
+`chat-ime.png` in the supplied evidence directory.
 
 ## Validation and review boundaries
 

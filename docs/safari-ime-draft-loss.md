@@ -123,18 +123,28 @@ node apps/web/tests/composer-ime.browser.cjs \
 ```
 
 Use the synthetic local fixture only. The script signs in with its built-in fixture account,
-not a production account. It loads the real Composer, settles its controlled prop, then dispatches
-two synchronous ProseMirror transactions through the mounted editor:
+not a production account. It loads the real Composer and discovers the React DOM module already
+loaded by the Vite fixture. In the gallery, a setup transaction inside its own `flushSync` commits
+the initial controlled prop. A separate, single `flushSync` callback then contains both ProseMirror updates:
 
 ```js
-editor.view.dispatch(editor.state.tr.delete(1, editor.state.doc.content.size - 1));
-editor.view.dispatch(editor.state.tr.insertText(replacement, 1));
+ReactDOM.flushSync(() => {
+  editor.view.dispatch(editor.state.tr.delete(1, editor.state.doc.content.size - 1));
+  editor.view.dispatch(editor.state.tr.insertText(replacement, 1));
+});
 ```
 
-The assertion runs after two animation frames so React's layout synchronization has a chance to
-overwrite the draft. An assertion immediately after the transactions would miss the defect.
+The gallery assertion runs after `flushSync` returns, when React has committed the updates made inside
+the callback and performed layout synchronization. Flushing each transaction separately would
+remove the race being tested; merely waiting a fixed number of frames would not establish a
+commit boundary. This flush is test-only, not part of the production fix.
+
 This is a **Chromium transaction-boundary regression**, not OS IME emulation and not a Safari
 browser test. The native reproduction above independently establishes the Safari trigger.
+For the full-chat integration case, the final text differs from the initial draft. The test waits
+until the matching IndexedDB draft row contains the final value, then reloads and checks it again.
+This observes the asynchronous persistence boundary instead of assuming React's flush also waits
+for Query notifications or IndexedDB writes.
 
 | Case | Expected result |
 | --- | --- |
@@ -144,7 +154,7 @@ browser test. The native reproduction above independently establishes the Safari
 | `你 → "" → 你好` | Changed final text remains |
 | Shift+Enter followed by text | Line break remains |
 | Ordinary Enter outside composition | Gallery draft is submitted |
-| Same-text replay in the actual chat, then reload | Persisted draft remains |
+| Changed final text in the actual chat, then IndexedDB commit and reload | Final draft remains, not the initial setup text |
 
 The longer-text case replaces the entire plain document. It does **not** establish preservation
 of rich nodes surrounding a partial composition range. Japanese/Korean IMEs, iOS Safari, other
@@ -181,7 +191,9 @@ fixture. The script saves `composer-ime.png` and `chat-ime.png` in the supplied 
 4. [UI Events: composition event order](https://www.w3.org/TR/uievents/#events-compositionevent-event-order)
    provides the composition lifecycle context. Native event ordering must still be verified in
    the browser under test.
-5. [Pinned upstream editor source](https://github.com/stanley2058/lilac-mono/blob/a046919dafbeefa537162929620cf04982bfdf56/apps/web/src/components/composer-editor.tsx)
+5. [React DOM: flushSync](https://react.dev/reference/react-dom/flushSync) documents the explicit
+   synchronous commit boundary used only by the browser regression harness.
+6. [Pinned upstream editor source](https://github.com/stanley2058/lilac-mono/blob/a046919dafbeefa537162929620cf04982bfdf56/apps/web/src/components/composer-editor.tsx)
    contains the same `text !== p.text` notification comparison. This source inspection supports
    proposing the minimal patch upstream; it is **not** a completed reproduction on an upstream
    checkout.

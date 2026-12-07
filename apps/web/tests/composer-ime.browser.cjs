@@ -22,24 +22,36 @@ fs.mkdirSync(out, { recursive: true });
     let editor = page.locator('#composer [data-ui="composer-input"]');
     await editor.waitFor();
 
-    const settle = () =>
-      page.evaluate(
-        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-      );
+    const reactDomUrl = await page.evaluate(
+      () =>
+        performance
+          .getEntriesByType("resource")
+          .find((entry) => new URL(entry.name).pathname.endsWith("/.vite/deps/react-dom.js"))?.name,
+    );
+    assert.ok(reactDomUrl, "Expected the fixture's loaded React DOM module");
 
     async function replaceDuringConfirmation(text, replacement) {
-      await editor.fill(text);
-      // Wait for the controlled prop to settle before reproducing Safari's two transactions.
-      await settle();
-      await editor.evaluate((element, replacement) => {
-        const editor = element.editor;
-        // Safari commits Zhuyin with deleteCompositionText, then insertFromComposition.
-        // Both reach onUpdate before React commits the new text prop. No send key is involved.
-        editor.view.dispatch(editor.state.tr.delete(1, editor.state.doc.content.size - 1));
-        editor.view.dispatch(editor.state.tr.insertText(replacement, 1));
-      }, replacement);
-      // Observe after React's layout effects, not just the synchronous editor transaction.
-      await settle();
+      await editor.evaluate(
+        async (element, { text, replacement, reactDomUrl }) => {
+          // The dev:web fixture uses Vite's optimized React DOM module.
+          const { default: ReactDOM } = await import(reactDomUrl);
+          const editor = element.editor;
+          // Commit the initial controlled prop before replaying the confirmation batch.
+          ReactDOM.flushSync(() => {
+            editor.commands.setContent({
+              type: "doc",
+              content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+            });
+          });
+          // Keep both transactions in ONE batch; flush React and its layout effects before asserting.
+          // No send key or synthetic IME event is involved.
+          ReactDOM.flushSync(() => {
+            editor.view.dispatch(editor.state.tr.delete(1, editor.state.doc.content.size - 1));
+            editor.view.dispatch(editor.state.tr.insertText(replacement, 1));
+          });
+        },
+        { text, replacement, reactDomUrl },
+      );
       assert.equal(
         await editor.innerText(),
         replacement,
@@ -51,11 +63,13 @@ fs.mkdirSync(out, { recursive: true });
     console.log("PASS: confirming the same Zhuyin text preserves the draft");
     await replaceDuringConfirmation("保留前文，你好", "保留前文，你好");
     console.log("PASS: confirmation preserves a longer draft");
-    await editor.evaluate((element) => {
+    await editor.evaluate(async (element, reactDomUrl) => {
+      const { default: ReactDOM } = await import(reactDomUrl);
       const editor = element.editor;
-      editor.view.dispatch(editor.state.tr.delete(1, editor.state.doc.content.size - 1));
-    });
-    await settle();
+      ReactDOM.flushSync(() => {
+        editor.view.dispatch(editor.state.tr.delete(1, editor.state.doc.content.size - 1));
+      });
+    }, reactDomUrl);
     assert.equal(await editor.textContent(), "", "An intentional deletion must stay empty");
     console.log("PASS: an intentional deletion leaves the draft empty");
     await replaceDuringConfirmation("你", "你好");
@@ -77,7 +91,34 @@ fs.mkdirSync(out, { recursive: true });
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     editor = page.locator('#chat [data-ui="composer-input"]');
     await editor.waitFor();
-    await replaceDuringConfirmation("注音確認後，草稿會保留。", "注音確認後，草稿會保留。");
+    await replaceDuringConfirmation("確認前的草稿。", "注音確認後，草稿會保留。");
+    // Observe the debounced IndexedDB write instead of assuming a delay or page-hide flush.
+    await page.waitForFunction(
+      (threadId) =>
+        new Promise((resolve, reject) => {
+          const open = indexedDB.open("lilac-native-v1");
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const db = open.result;
+            const read = db.transaction("drafts", "readonly").objectStore("drafts").getAll();
+            read.onerror = () => {
+              db.close();
+              reject(read.error);
+            };
+            read.onsuccess = () => {
+              db.close();
+              resolve(
+                read.result.some(
+                  (row) =>
+                    JSON.parse(row.key).at(-1) === threadId &&
+                    row.text === "注音確認後，草稿會保留。",
+                ),
+              );
+            };
+          };
+        }),
+      url.searchParams.get("thread"),
+    );
     await page.reload();
     await page.waitForFunction(
       () =>

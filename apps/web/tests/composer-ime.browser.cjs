@@ -19,7 +19,7 @@ fs.mkdirSync(out, { recursive: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     await page.goto(url.origin + "/design-system#composer");
-    let editor = page.locator('#composer [data-ui="composer-input"]');
+    let editor = page.locator('#composer [data-ui="composer-input"][contenteditable="true"]');
     await editor.waitFor();
 
     const reactDomUrl = await page.evaluate(
@@ -89,7 +89,8 @@ fs.mkdirSync(out, { recursive: true });
     await page.getByLabel("Username", { exact: true }).fill("owner");
     await page.getByLabel("Password", { exact: true }).fill("native-fixture-password");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    editor = page.locator('#chat [data-ui="composer-input"]');
+    // Visibility alone does not mean the IndexedDB draft has finished loading.
+    editor = page.locator('#chat [data-ui="composer-input"][contenteditable="true"]');
     await editor.waitFor();
     await replaceDuringConfirmation("確認前的草稿。", "注音確認後，草稿會保留。");
     // Observe the debounced IndexedDB write instead of assuming a delay or page-hide flush.

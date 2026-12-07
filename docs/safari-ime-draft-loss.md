@@ -142,7 +142,9 @@ commit boundary. This flush is test-only, not part of the production fix.
 This is a **Chromium transaction-boundary regression**, not OS IME emulation and not a Safari
 browser test. The native reproduction above independently establishes the Safari trigger.
 For the full-chat integration case, the final text differs from the initial draft. The test waits
-until the matching IndexedDB draft row contains the final value, then reloads and checks it again.
+for an editable composer before dispatching transactions, so it cannot bypass the draft-loading
+guard while the visible editor is disabled. It then waits until the matching IndexedDB draft row
+contains the final value, reloads, and checks it again.
 This observes the asynchronous persistence boundary instead of assuming React's flush also waits
 for Query notifications or IndexedDB writes.
 

@@ -177,6 +177,27 @@ fixture. The script saves `composer-ime.png` and `chat-ime.png` in the supplied 
 - Full CI and reviewer results for the final commit belong in the linked PR. Local environment
   failures do not establish that CI passes, and the browser script is a separate manual check.
 
+## Fork CI prerequisite: symmetric upgrade snapshots
+
+The first final-head CI run and its targeted retry both failed the existing
+`conversations written by the previous release render the same` assertion in
+[`upgrade.e2e.ts`](../apps/core/tests/e2e/upgrade.e2e.ts): post-upgrade activity data contained
+`output: "written before upgrade"`, while the pre-upgrade expected value omitted that field.
+See [the original job](https://github.com/DF-wu/catalina-mono/actions/runs/47828562000/job/146661246456)
+and [the retry](https://github.com/DF-wu/catalina-mono/actions/runs/47828562000/job/146669976717).
+
+The test loaded deferred activity text with `withActivityText` only **after** the upgrade. Its
+before snapshot used only `settled`, which does not fetch omitted activity text. The separate
+test-only correction hydrates the before snapshot with the same existing helper. That helper
+fetches text only for parts marked `omitted`; older releases carrying inline output keep their
+existing behavior. The full equality assertion remains, so missing or changed tool output still
+fails. This harness does not mount the browser composer, and the correction changes no production
+code or stored data. CI on the corrected head must confirm the test passes.
+
+This is independent of the Safari defect and is kept in a separate commit for the fork's required
+CI gate. Exclude this prerequisite and the fork maintenance documents from an upstream composer
+patch unless upstream separately needs and reviews the test correction.
+
 ## References and upstream transfer
 
 1. [React: State as a Snapshot](https://react.dev/learn/state-as-a-snapshot) explains why each

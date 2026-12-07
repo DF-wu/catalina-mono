@@ -163,6 +163,7 @@ apps/core/tests/e2e/harness/core-process.ts  # observes crashes, fatal errors, o
 apps/core/tests/e2e/harness/index.ts  # preserves cleanup failures after forced termination
 apps/core/tests/e2e/harness/native-session.ts  # disposes clients on setup failure
 apps/core/tests/e2e/harness/previous-release.ts  # verifies predecessor ancestry and falls back to remote release tags
+apps/core/tests/e2e/upgrade.e2e.ts  # hydrates tool activity text on both sides of upgrade comparisons
 apps/core/tests/e2e/harness/responses-protocol.ts  # isolates stored continuation messages from normalization mutation
 apps/core/tests/e2e/harness/scripted-model.ts  # treats synthetic tool-returned image messages as tool data
 apps/core/tests/e2e/mcp.e2e.ts  # asserts structured binary materialization and retained image attachment

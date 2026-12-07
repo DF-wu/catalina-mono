@@ -35,6 +35,37 @@ input in the gallery. Native Zhuyin confirmation in the full chat was **not** su
 the full-chat evidence below uses transaction replay and reload. No production deployment was
 performed as part of these local checks.
 
+## Check the version served by the deployment
+
+At 00:53 on December 8, 2026 (Taipei), a fresh request to `catalina.dfder.tw` still loaded
+`composer-editor--WbcOW_L.js`. Its SHA-256 was
+`2586ae579b7722cf9d3343aecf8eb0246572ea14092dd3161fbedaa7f697bf7e`, identical to the file
+extracted from `ghcr.io/df-wu/lilac-mono:catalina-5dc4190`. That bundle still compares against
+the rendered text prop. The public HTML response had `Cache-Control: no-cache` and
+`CF-Cache-Status: DYNAMIC`.
+
+The [image build for the merge of #155](https://github.com/DF-wu/catalina-mono/actions/runs/47847189426)
+published `catalina-25ccb4a`. Its editor bundle is `composer-editor-BXVEax9o.js`, SHA-256
+`481b526a8811b1ce312be23bb9a21eceafd2a5ac6c32ae0700cf6efd45cba57f`. The bundle contains the
+comparison to the preceding editor value. Both `catalina` and `latest` resolved to the merge
+revision `25ccb4ae06abb3c24cbfe5a0e2ad523d05892f16` during the check.
+
+By 01:15 (Taipei), both the homepage and the affected chat path served the new entry
+`main-tiOeB56p.js`. The entry and editor asset matched the fixed image byte-for-byte. A plain
+request and a request with a unique query string both returned the updated homepage. The
+user reported that Safari was working again during this interval. This brackets the change in
+served assets. It does not identify what triggered the rollout or capture the original
+keystroke in the affected chat.
+
+Update the deployment to an image containing #155 using the existing
+[installation and update procedures](installation.md). Check that the origin and a fresh Safari
+tab serve the editor from the installed revision. In Safari's Web Inspector, the Network tab
+shows the loaded `composer-editor-*.js` file. Later builds can have a different file name.
+In a disposable chat, type a complete sentence using the macOS Zhuyin input source. While the
+whole sentence is still underlined, press Enter once. The text should remain in the composer
+and the thread should gain no message. Pressing Enter again should submit the committed text.
+Record these results separately from the image check.
+
 ## Observed sequence and cause
 
 Temporary native instrumentation observed this normalized sequence on the failing confirmation:
@@ -156,6 +187,7 @@ for Query notifications or IndexedDB writes.
 | `你 → "" → 你好` | Changed final text remains |
 | Shift+Enter followed by text | Line break remains |
 | Ordinary Enter outside composition | Gallery draft is submitted |
+| Identical full phrase removed and reinserted in the actual chat | The full phrase remains |
 | Changed final text in the actual chat, then IndexedDB commit and reload | Final draft remains, not the initial setup text |
 
 The longer-text case replaces the entire plain document. It does **not** establish preservation
@@ -163,8 +195,11 @@ of rich nodes surrounding a partial composition range. Japanese/Korean IMEs, iOS
 Safari releases, and native IME behavior in other browsers were not verified.
 
 On the baseline editor source, the script failed at the first case: expected `"你"`, actual
-`"\n"` (empty contenteditable), exit 1. With the fix, all seven cases passed on a fresh local
-fixture. The script saves `composer-ime.png` and `chat-ime.png` in the supplied evidence directory.
+`"\n"` (empty contenteditable), exit 1. With the fix, the original seven cases and the full-phrase
+check passed on a local fixture. The full-phrase replay also passed when the old comparison was
+restored in the full-chat page alone, so it is a coverage check. The gallery replay remains the
+regression that detects the old comparison. The script saves `composer-ime.png` and `chat-ime.png`
+in the supplied evidence directory.
 
 ## Validation and review boundaries
 

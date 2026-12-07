@@ -11,6 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Added — Safari IME deployment verification.** Identify whether a deployment serves the editor
+  fix from #155 and verify that the full chat retains an unchanged phrase after confirmation
+  replay. [Deployment check and reproduction](docs/safari-ime-draft-loss.md#check-the-version-served-by-the-deployment) ·
+  [Fix #155](https://github.com/DF-wu/catalina-mono/pull/155).
+
 - **Fixed — Upgrade regression comparison.** Load deferred tool output before and after the
   upgrade so the test compares equivalent activity data while retaining the full equality check.
   [CI diagnosis](docs/safari-ime-draft-loss.md#fork-ci-prerequisite-symmetric-upgrade-snapshots) ·

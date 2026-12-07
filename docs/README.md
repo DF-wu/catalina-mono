@@ -23,6 +23,7 @@ Language: [`English (primary / canonical)`](../README.md) · [`Traditional Chine
 | --- | --- |
 | [`docker-deployment.md`](./docker-deployment.md) | Docker/Compose, operator tokens, persistence, UID, security boundaries, and diagnostics |
 | [`native-surface.md`](./native-surface.md) | Native Web surface: authentication, configuration, operation, and the temporary operator console |
+| [`safari-ime-draft-loss.md`](./safari-ime-draft-loss.md) | Safari/Zhuyin draft loss: root cause, native reproduction, transaction regression, and verification limits |
 | [`native-discord-mirror.md`](./native-discord-mirror.md) | Optional Native conversation recording, Discord child routing, and delivery limits |
 | [`heartbeat.md`](./heartbeat.md) | Proactive follow-ups: setup, legacy inbox migration, supported destinations, delivery verification, and scheduling limits |
 | [`native-surface-verification.md`](./native-surface-verification.md) | Historical verification record for the former standalone native client; current console setup is in `native-surface.md` |

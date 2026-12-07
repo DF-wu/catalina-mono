@@ -11,6 +11,14 @@ Use [Local setup](#local-setup) and [Clerk](#clerk) to configure access, [Settin
 for runtime settings, and [Persistence and rollback](#persistence-and-rollback) before upgrading.
 The container console is covered under [Temporary operator console](#temporary-operator-console).
 
+## Text input
+
+On desktop, Enter confirms an active IME composition (including macOS Safari Zhuyin) without
+clearing the draft. After composition finishes, Enter sends the message and Shift+Enter adds a line
+break. The composer synchronizes consecutive editor updates even when Safari briefly deletes and
+reinserts the same text during confirmation. See the [Safari IME diagnosis and reproduction](./safari-ime-draft-loss.md)
+for the observed event sequence, regression test, and verification limits.
+
 ## Microphone dictation
 
 In **Settings → Settings → Dictation**, enter an API base URL such as

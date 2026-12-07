@@ -75,6 +75,8 @@ skill 遷移未完成事項。Native 工具送訊息預設排隊投遞，不啟�
 | 領域 | Fork 保留的行為 | 程式碼或驗證 |
 | --- | --- | --- |
 | 不明確的附件拒絕 | 一般 HTTP 400/413/415/422 錯誤不會觸發自動移除媒體的重試；canonical 圖片與檔案維持原樣。Codex 的 PDF 預先相容處理仍獨立保留 | `apps/core/src/surface/bridge/bus-agent-runner.ts`、一般 runner 的媒體保留迴歸測試 |
+| Safari 注音確認 | 確認組字時，即使瀏覽器在 React render 前先刪除再插回相同文字，草稿仍會保留；以連續編輯器值判斷更新，避免讀到舊 props | [根因與重現](./safari-ime-draft-loss.md)、`apps/web/src/components/composer-editor.tsx` |
+| 升級驗證 | 升級前後都先載入延後取得的工具活動文字，再保留完整相等比較 | [CI 診斷](./safari-ime-draft-loss.md#fork-ci-prerequisite-symmetric-upgrade-snapshots)、`apps/core/tests/e2e/upgrade.e2e.ts` |
 | HEIF 模型輸入 | 將驗證過的 HEIC/HEIF 附件轉成有大小上限的 JPEG，供模型與對話摘要使用。已存為資源的原檔仍可透過資源工具取得 | [附件處理](./native-surface.md#heif-attachments)、fork [#126](https://github.com/DF-wu/lilac-mono/pull/126)、`apps/core/src/resource/heif-model-image.ts` |
 | Native 瀏覽器快取 | 由 IndexedDB 交易決定討論串的存取順序，確保多分頁與時間戳相同時仍能按順序淘汰 | `apps/web/src/cache.ts`、`apps/web/tests/cache.test.ts`、fork [#114](https://github.com/DF-wu/lilac-mono/pull/114) |
 | 原始 session 權限 | 為受限的工具呼叫與 surface 操作保留請求發起者的 session | `request-control-authority.ts`、[PR #101 執行階段盤點](./fork-integration-20261111/runtime.md) |

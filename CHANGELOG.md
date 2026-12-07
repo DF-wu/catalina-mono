@@ -13,7 +13,9 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Fixed — Safari IME draft loss.** Confirming Zhuyin text with Enter preserves the draft when
   Safari deletes and reinserts the composition before React renders. Ordinary Enter sending and
-  Shift+Enter line breaks remain unchanged. [Text input](docs/native-surface.md#text-input).
+  Shift+Enter line breaks remain unchanged. [Text input](docs/native-surface.md#text-input) ·
+  [Diagnosis and reproduction](docs/safari-ime-draft-loss.md) ·
+  [PR #155](https://github.com/DF-wu/catalina-mono/pull/155).
 
 - **Added — Core speech tools.** Trusted requests can transcribe a local audio file or synthesize
   a reply with independently configured OpenAI-compatible services. The speech CI gate exercises Native

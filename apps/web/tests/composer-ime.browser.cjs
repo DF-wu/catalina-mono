@@ -59,10 +59,10 @@ fs.mkdirSync(out, { recursive: true });
       );
     }
 
+    await replaceDuringConfirmation("我還有點用嗎", "我還有點用嗎");
+    console.log("PASS: replaying confirmation preserves the entire phrase");
     await replaceDuringConfirmation("你", "你");
-    console.log("PASS: confirming the same Zhuyin text preserves the draft");
-    await replaceDuringConfirmation("保留前文，你好", "保留前文，你好");
-    console.log("PASS: confirmation preserves a longer draft");
+    console.log("PASS: replaying confirmation preserves a single character");
     await editor.evaluate(async (element, reactDomUrl) => {
       const { default: ReactDOM } = await import(reactDomUrl);
       const editor = element.editor;

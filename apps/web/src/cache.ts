@@ -25,15 +25,19 @@ import {
   readyTurnSlotSchema,
   revisionSchema,
   identitySchema,
+  catalogIdentifierSchema,
   type BootstrapReply,
 } from "@stanley2058/lilac-client-protocol";
 
 export const DRAFT_TEXT_LIMIT = 65_536;
 
+export type WithdrawnInput = { text: string; commandArguments?: string };
+
 export type WebDraft = {
   text: string;
   skillIds: string[];
   commandId?: string;
+  withdrawnInput?: WithdrawnInput;
   savedText?: string;
   title?: string;
   modelId?: string;
@@ -111,8 +115,14 @@ const draftRowSchema = z.strictObject({
   key: z.string(),
   scopeKey: z.string(),
   text: z.string().max(DRAFT_TEXT_LIMIT),
-  skillIds: z.array(identitySchema).max(32).default([]),
-  commandId: identitySchema.optional(),
+  skillIds: z.array(catalogIdentifierSchema).max(32).default([]),
+  commandId: catalogIdentifierSchema.optional(),
+  withdrawnInput: z
+    .strictObject({
+      text: z.string().max(DRAFT_TEXT_LIMIT),
+      commandArguments: z.string().max(DRAFT_TEXT_LIMIT).optional(),
+    })
+    .optional(),
   savedText: z.string().max(DRAFT_TEXT_LIMIT).optional(),
   title: z.string().max(512).optional(),
   modelId: identitySchema.optional(),
@@ -124,6 +134,7 @@ const draftRowSchema = z.strictObject({
         name: z.string().max(512),
         type: z.string().max(256),
         size: revisionSchema,
+        separate: z.literal(true).optional(),
         staging: z
           .strictObject({
             threadId: identitySchema,
@@ -135,6 +146,18 @@ const draftRowSchema = z.strictObject({
     )
     .optional(),
   updatedAt: revisionSchema,
+});
+const withdrawalSchema = z.strictObject({
+  threadId: identitySchema,
+  inputId: identitySchema,
+  commandId: identitySchema,
+  historyGeneration: revisionSchema,
+});
+export type QueuedWithdrawal = z.infer<typeof withdrawalSchema>;
+const withdrawalRowSchema = z.strictObject({
+  key: z.string(),
+  scopeKey: z.string(),
+  request: withdrawalSchema,
 });
 function decodeThread(value: unknown): ThreadRow | undefined {
   const parsed = threadRowSchema.safeParse(value);
@@ -160,6 +183,9 @@ function decodeDraftRow(value: unknown): z.infer<typeof draftRowSchema> | undefi
   const parsed = draftRowSchema.safeParse(value);
   return parsed.success ? parsed.data : undefined;
 }
+function decodeWithdrawal(value: unknown): QueuedWithdrawal | undefined {
+  return withdrawalRowSchema.safeParse(value).data?.request;
+}
 function decodeDraft(value: unknown): WebDraft {
   const parsed = draftRowSchema.safeParse(value);
   if (!parsed.success) return { text: "", skillIds: [] };
@@ -167,6 +193,7 @@ function decodeDraft(value: unknown): WebDraft {
     text: parsed.data.text,
     skillIds: parsed.data.skillIds,
     commandId: parsed.data.commandId,
+    ...(parsed.data.withdrawnInput && { withdrawnInput: parsed.data.withdrawnInput }),
     savedText: parsed.data.savedText,
     ...(parsed.data.title === undefined ? {} : { title: parsed.data.title }),
     ...(parsed.data.modelId === undefined ? {} : { modelId: parsed.data.modelId }),
@@ -200,6 +227,12 @@ async function assertCommitted(completion: Promise<boolean>): Promise<void> {
 }
 function threadKey(scope: CacheScope, threadId: string): string {
   return JSON.stringify([cacheScopeKey(scope), threadId]);
+}
+function withdrawalScopeKey(scope: CacheScope): string {
+  return `queued-withdrawal:${cacheScopeKey(scope)}`;
+}
+function withdrawalKey(scope: CacheScope, threadId: string): string {
+  return JSON.stringify([withdrawalScopeKey(scope), threadId]);
 }
 function projectionThreadKey(scope: CacheScope, threadId: string): string {
   return JSON.stringify([cacheProjectionKey(scope), threadId]);
@@ -342,7 +375,8 @@ export class WebNativeCache implements NativeCache {
     this.connection = this.openDatabase();
     return this.connection;
   }
-  private async openDatabase(): Promise<IDBDatabase | undefined> {
+  private async openDatabase(forPurge = false): Promise<IDBDatabase | undefined> {
+    if (!this.factory) return undefined;
     const result = await Result.tryPromise({
       try: () =>
         new Promise<IDBDatabase>((resolve, reject) => {
@@ -359,7 +393,7 @@ export class WebNativeCache implements NativeCache {
             drafts.createIndex("scope", "scopeKey");
           };
           request.onsuccess = () => {
-            if (this.disabled) {
+            if (this.disabled && !forPurge) {
               request.result.close();
               rejectWebCacheRequest(reject, new Error("Cache closed during open"));
               return;
@@ -374,6 +408,7 @@ export class WebNativeCache implements NativeCache {
       catch: () => undefined,
     });
     const db = result.match({ ok: (value) => value, err: () => undefined });
+    if (forPurge) return db;
     if (!db) {
       this.disabled = true;
       return undefined;
@@ -398,23 +433,20 @@ export class WebNativeCache implements NativeCache {
     });
     if ("value" in outcome) return outcome.value;
     this.disabled = true;
-    this.database?.close();
+    // Drafts and pending withdrawals are user state that Core cannot regenerate.
+    await Result.tryPromise({
+      try: async () => {
+        const stores = ["threads", "slots", "snapshots"];
+        const tx = db.transaction(stores, "readwrite");
+        const done = completed(tx);
+        for (const store of stores) tx.objectStore(store).clear();
+        await done;
+      },
+      catch: () => undefined,
+    });
+    db.close();
     this.database = undefined;
     this.connection = undefined;
-    const factory = this.factory;
-    if (factory) {
-      const cleanup = await Result.tryPromise({
-        try: () =>
-          new Promise<void>((resolve) => {
-            const request = factory.deleteDatabase(this.name);
-            request.onsuccess = () => resolve();
-            request.onerror = () => resolve();
-            request.onblocked = () => resolve();
-          }),
-        catch: () => undefined,
-      });
-      cleanup.match({ ok: () => {}, err: () => {} });
-    }
     return undefined;
   }
   async read(scope: CacheScope, threadId: string): Promise<ThreadCheckpoint | undefined> {
@@ -637,7 +669,9 @@ export class WebNativeCache implements NativeCache {
         threads.delete(row.key);
         await deleteIndex(tx.objectStore("slots"), "thread", row.key);
       }
-      tx.objectStore("drafts").delete(key);
+      const drafts = tx.objectStore("drafts");
+      drafts.delete(key);
+      drafts.delete(withdrawalKey(scope, threadId));
       await assertCommitted(done);
     });
     this.drafts.delete(key);
@@ -661,18 +695,32 @@ export class WebNativeCache implements NativeCache {
       this.pendingDrafts.delete(id);
       pending.settled.resolve();
     }
-    await this.attempt(async (db) => {
-      const tx = db.transaction(["threads", "slots", "snapshots", "drafts"], "readwrite");
-      const done = completed(tx);
-      tx.objectStore("snapshots").delete(key);
-      // Also drop rows an older bundle wrote under the scope key before projections were versioned.
-      for (const scopeKey of new Set([key, projectionKey])) {
-        await deleteIndex(tx.objectStore("threads"), "scope", scopeKey);
-        await deleteIndex(tx.objectStore("slots"), "scope", scopeKey);
-      }
-      await deleteIndex(tx.objectStore("drafts"), "scope", key);
-      await assertCommitted(done);
+    const cleanup = this.disabled ? await this.openDatabase(true) : undefined;
+    const db = cleanup ?? (await this.open());
+    if (!db) return;
+    await Result.tryPromise({
+      try: () => this.purgeStoredScope(db, key, projectionKey, withdrawalScopeKey(scope)),
+      catch: () => undefined,
     });
+    cleanup?.close();
+  }
+  private async purgeStoredScope(
+    db: IDBDatabase,
+    key: string,
+    projectionKey: string,
+    withdrawals: string,
+  ): Promise<void> {
+    const tx = db.transaction(["threads", "slots", "snapshots", "drafts"], "readwrite");
+    const done = completed(tx);
+    tx.objectStore("snapshots").delete(key);
+    // Also drop rows an older bundle wrote under the scope key before projections were versioned.
+    for (const scopeKey of new Set([key, projectionKey])) {
+      await deleteIndex(tx.objectStore("threads"), "scope", scopeKey);
+      await deleteIndex(tx.objectStore("slots"), "scope", scopeKey);
+    }
+    await deleteIndex(tx.objectStore("drafts"), "scope", key);
+    await deleteIndex(tx.objectStore("drafts"), "scope", withdrawals);
+    await assertCommitted(done);
   }
   async saveBootstrap(scope: CacheScope, bootstrap: BootstrapReply): Promise<void> {
     if (
@@ -756,6 +804,7 @@ export class WebNativeCache implements NativeCache {
       text: draft.text.slice(0, DRAFT_TEXT_LIMIT),
       skillIds: [...new Set(draft.skillIds)].slice(0, 32),
       commandId: draft.commandId,
+      ...(draft.withdrawnInput && { withdrawnInput: draft.withdrawnInput }),
       savedText: draft.savedText?.slice(0, DRAFT_TEXT_LIMIT),
       ...(draft.title === undefined ? {} : { title: draft.title.slice(0, 512) }),
       ...(draft.modelId === undefined ? {} : { modelId: draft.modelId }),
@@ -873,6 +922,75 @@ export class WebNativeCache implements NativeCache {
     if (epoch !== this.epoch) return { text: "", skillIds: [] };
     if (value !== undefined && !draftIsEmpty(value)) this.drafts.set(key, value);
     return value ? structuredClone(value) : { text: "", skillIds: [] };
+  }
+
+  /** Withdrawal cannot fall back to memory or reset the database on a failed write. */
+  private async withdrawalTransaction<T>(
+    mode: IDBTransactionMode,
+    operation: (store: IDBObjectStore) => Promise<T>,
+  ): Promise<T | undefined> {
+    const db = await this.open();
+    if (!db) return;
+    const result = await Result.tryPromise({
+      try: async () => {
+        const tx = db.transaction("drafts", mode, { durability: "strict" });
+        const done = completed(tx);
+        const value = await operation(tx.objectStore("drafts"));
+        return (await done) ? value : undefined;
+      },
+      catch: () => undefined,
+    });
+    return result.match({ ok: (value) => value, err: () => undefined });
+  }
+
+  async readWithdrawal(scope: CacheScope, threadId: string): Promise<QueuedWithdrawal | null> {
+    const request = await this.withdrawalTransaction("readonly", async (store) => {
+      const row = await idbRequest(store.get(withdrawalKey(scope, threadId)));
+      return decodeWithdrawal(row);
+    });
+    return request ?? null;
+  }
+
+  async beginWithdrawal(scope: CacheScope, request: QueuedWithdrawal, retry = false) {
+    await this.flushDrafts();
+    return this.withdrawalTransaction("readwrite", async (store) => {
+      const key = withdrawalKey(scope, request.threadId);
+      const existing = await idbRequest(store.get(key));
+      const previous = decodeWithdrawal(existing);
+      if (previous) return { kind: "ready", request: previous } as const;
+      const row = await idbRequest(store.get(threadKey(scope, request.threadId)));
+      const draft = decodeDraft(row);
+      if (retry) return { kind: "missing", draft } as const;
+      if (!draftIsEmpty(draft)) return { kind: "draft-exists", draft } as const;
+      store.add({ key, scopeKey: withdrawalScopeKey(scope), request });
+      return { kind: "ready", request } as const;
+    });
+  }
+
+  async finishWithdrawal(scope: CacheScope, request: QueuedWithdrawal, draft?: WebDraft) {
+    const key = threadKey(scope, request.threadId);
+    const pendingKey = withdrawalKey(scope, request.threadId);
+    const scopeKey = cacheScopeKey(scope);
+    const epoch = this.epoch;
+    const outcome = await this.withdrawalTransaction("readwrite", async (store) => {
+      const existing = await idbRequest(store.get(pendingKey));
+      if (decodeWithdrawal(existing)?.commandId !== request.commandId) {
+        const row = await idbRequest(store.get(key));
+        return { kind: "missing", draft: decodeDraft(row) } as const;
+      }
+      if (draft) {
+        const row = await idbRequest(store.get(key));
+        if (!draftIsEmpty(decodeDraft(row))) return "draft-exists" as const;
+        const value = decodeDraftRow({ ...draft, key, scopeKey, updatedAt: Date.now() });
+        if (!value) return;
+        store.put(value);
+      }
+      // Clearing the command and saving the draft must commit together across tabs and reloads.
+      store.delete(pendingKey);
+      return "finished" as const;
+    });
+    if (outcome === "finished" && draft && epoch === this.epoch) this.drafts.set(key, draft);
+    return outcome;
   }
   /** Unsent drafts in the scope by thread, from IndexedDB with newer in-memory edits applied. */
   private async scopeDrafts(scope: CacheScope): Promise<Map<string, WebDraft>> {

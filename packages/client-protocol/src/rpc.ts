@@ -446,6 +446,14 @@ export const nativeContract = {
     removeQueued: procedure
       .input(mutationInput.extend({ inputId: identitySchema }))
       .output(successSchema),
+    withdrawQueued: procedure.input(mutationInput.extend({ inputId: identitySchema })).output(
+      z.strictObject({
+        text: nativeInputSchema.shape.text,
+        skillIds: nativeInputSchema.shape.skillIds,
+        command: nativeInputSchema.shape.command,
+        attachments: z.array(resourceDisplaySchema.omit({ state: true, error: true })).max(32),
+      }),
+    ),
   },
   catalogs: {
     models: procedure

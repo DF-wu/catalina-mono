@@ -1,4 +1,5 @@
 import type { ComposerReplacement } from "./composer-tiptap";
+import type { WithdrawnInput } from "../cache";
 import { ModelSelector } from "./ModelSelector";
 import type { ModelReasoning } from "@stanley2058/lilac-client-protocol";
 import { toast } from "./ui/toast";
@@ -79,6 +80,7 @@ export type ComposerProps = Partial<Pick<ChatCommon, "client" | "scope" | "catal
   skillIds: string[];
   onSkills: (ids: string[]) => void;
   commandId?: string;
+  withdrawnInput?: WithdrawnInput;
   onCommand: (id: string | undefined) => void;
   onText: (text: string) => void;
   attachments: readonly Attachment[];
@@ -89,7 +91,7 @@ export type ComposerProps = Partial<Pick<ChatCommon, "client" | "scope" | "catal
   ) => Attachment[] | undefined;
   attachmentAvailable?: (attachment: Attachment) => boolean;
   attachmentDisabled?: boolean;
-  onRemoveAttachment: (key: string) => void;
+  onRemoveAttachment: (key: string, text?: string) => void;
   onRetryAttachment: (key: string) => void;
   active: boolean;
   canCancel: boolean;
@@ -148,6 +150,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   // changes reach the editor in a layout effect, before paint.
   const editorReady = !!editorValue && editorValue.documentKey === props.documentKey;
   const currentText = editorReady ? editorValue.text : text;
+  const withdrawnInput = currentText === text ? props.withdrawnInput : undefined;
+  const restoredArguments = withdrawnInput?.commandArguments;
   const updatePlainText = useCallback(
     (plainText: string, text: string) =>
       setEditorValue((current) =>
@@ -196,7 +200,13 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       (entry) => plainText.trim() === `/${entry.name}` || plainText.startsWith(`/${entry.name} `),
     ) ?? [];
   const unambiguous = matching.length === 1 ? matching[0] : undefined;
-  const command = commandId ? matching.find((entry) => entry.id === commandId) : unambiguous;
+  const typedCommand = commandId ? matching.find((entry) => entry.id === commandId) : unambiguous;
+  const command =
+    restoredArguments !== undefined
+      ? catalog?.commands.find(
+          (entry) => entry.id === commandId && (entry.kind === "custom" || entry.id === "compact"),
+        )
+      : typedCommand;
   const custom = command?.kind === "custom" ? command : undefined;
   const delivery = inputDeliveryOptions(
     active,
@@ -279,7 +289,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   }
 
   const answer = props.answer;
-  const empty = !currentText.trim() && attachments.length === 0;
+  const empty = !currentText.trim() && attachments.length === 0 && restoredArguments === undefined;
   function submit() {
     if (disabled || props.offline || !editorReady || props.submitting) return;
     if (answer ? empty && !answer.ready : empty) return;
@@ -300,6 +310,13 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       answer.onAdvance();
       return;
     }
+    if (restoredArguments !== undefined && !command) {
+      toast.add({
+        title: "The restored command is unavailable. Edit the draft to send it.",
+        type: "error",
+      });
+      return;
+    }
     if (!commandId && matching.length > 1) {
       toast.add({ title: "Choose the command from the menu to resolve its name.", type: "error" });
       return;
@@ -310,7 +327,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       return;
     }
     const invalidArgument =
-      custom && commandArguments
+      restoredArguments === undefined && custom && commandArguments
         ? validateCommandArguments(commandArguments, plainText.slice(custom.name.length + 2))
         : undefined;
     if (invalidArgument) {
@@ -334,13 +351,27 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     }
     let submittedCommand: { id: string; arguments: string } | undefined;
     if (custom)
-      submittedCommand = { id: custom.id, arguments: plainText.slice(custom.name.length + 2) };
+      submittedCommand = {
+        id: custom.id,
+        arguments: restoredArguments ?? plainText.slice(custom.name.length + 2),
+      };
     if (command?.id === "compact")
-      submittedCommand = { id: "compact", arguments: plainText.slice("/compact".length).trim() };
+      submittedCommand = {
+        id: "compact",
+        arguments: restoredArguments ?? plainText.slice("/compact".length).trim(),
+      };
     dictation.current?.cancel();
+    const hasInlineFiles = attachments.some((attachment) => !attachment.reference?.separate);
+    const hasSeparateFiles = attachments.some((attachment) => attachment.reference?.separate);
     props.onSubmit({
-      text: input.current?.submissionText() ?? text,
-      ...(attachments.length ? { attachmentText: input.current?.draftText() ?? text } : {}),
+      text:
+        withdrawnInput?.text ??
+        (hasSeparateFiles && !hasInlineFiles
+          ? currentText
+          : (input.current?.submissionText() ?? text)),
+      ...(hasInlineFiles && !withdrawnInput
+        ? { attachmentText: input.current?.draftText() ?? text }
+        : {}),
       skillIds,
       mode: delivery.mode === "prompt" ? mode : delivery.mode,
       modelId: delivery.modelId,
@@ -519,6 +550,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     const chosen = catalog?.commands.find((entry) => entry.id === commandId);
     if (
       chosen &&
+      (!props.withdrawnInput || value !== text) &&
       visibleText.trim() !== `/${chosen.name}` &&
       !visibleText.startsWith(`/${chosen.name} `)
     )

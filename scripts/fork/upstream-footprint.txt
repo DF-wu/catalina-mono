@@ -44,6 +44,9 @@ apps/core/src/surface/builtin-surface-protocols.ts  # registers telegramSurfaceP
 apps/core/src/surface/native/conversation-attachments.ts  # reads HEIF uploads that the browser labels as generic binary files
 apps/core/src/surface/native/runtime.ts  # composes the opt-in fork-owned Discord recorder at native ingress and shutdown
 apps/core/src/surface/native/store.ts  # committed display notifications, durable Discord child routing, and PR113 revoked-steer admission and assistant attribution
+apps/core/src/surface/native/rpc-services.ts  # exposes Native queue withdrawal through the authenticated service
+apps/core/src/surface/native/rpc.ts  # binds the authenticated queue-withdrawal RPC
+apps/core/src/surface/native/store.test.ts  # covers queue withdrawal racing preparation and checks its scope and receipt
 apps/core/src/surface/native/push.test.ts  # updates the native schema upgrade regression for durable Discord child routing
 
 apps/core/src/surface/types.ts  # adds "telegram" to the closed SessionRef/MsgRef unions
@@ -177,6 +180,7 @@ apps/core/tests/surface/bridge/bus-agent-runner-session-queue.test.ts  # fences 
 apps/core/tests/tools/orchestrate.test.ts  # real durable publication regression for keyed live-to-ended concurrency
 apps/core/tests/workflow/workflow-subagent-convergence.test.ts  # concurrent, reopened-store and hard-exit receipt regressions; real bus deadlines
 apps/web/src/components/composer-editor.tsx  # preserves caret and selection across Activity editor recreation, exposes literal dictation insertion, and synchronizes Safari IME confirmation updates
+apps/web/src/components/composer-markdown.ts  # restores linked queue attachments in place and preserves source text when removing a separate attachment
 packages/client-protocol/compat/previous-release/actionsPartSchema.schema.json  # removes generated schema absent from verified release build-3c01ce2c29a6-42575569714-1
 packages/client-protocol/compat/previous-release/bootstrap.get.schema.json  # regenerated from verified historical release schemas
 packages/client-protocol/compat/previous-release/bootstrap.schema.json  # regenerated from verified historical release schemas
@@ -233,6 +237,11 @@ apps/remote-runner/src/fsops.rs  # PR119: bounded prefix reads observe growth af
 
 # --- Native browser microphone dictation
 apps/web/src/components/Chat.tsx  # cancels dictation and read-aloud playback on conversation navigation
+apps/web/src/components/QueuedMessage.tsx  # offers Return to draft on eligible Native follow-ups
+apps/web/src/components/chat-draft.tsx  # restores withdrawn input and its uploaded file chips to the composer
+apps/web/src/draft-store.ts  # tracks a withdrawal request across conversation switches
+apps/web/src/types.ts  # exposes the browser draft cache operations for recoverable queue withdrawal
+apps/web/tests/chat-draft.test.ts  # covers draft protection and attachment restoration for withdrawn inputs
 apps/web/src/components/Composer.tsx  # mounts the fork-owned dictation controls and cancels takes before existing submit actions
 apps/web/src/components/Settings.tsx  # mounts fork-owned dictation and speech settings in the account options panel
 apps/web/src/components/composer-tiptap.ts  # appends literal dictation in one bounded undoable transaction without replacing formatted drafts or badges
@@ -294,6 +303,8 @@ packages/agent/agent-runtime-support.ts  # declare the per-model-response usage 
 packages/claude-code-bridge/claude-sdk-call.ts  # capture provider-reported usage from the direct Claude SDK path
 packages/claude-code-bridge/tests/claude-sdk-call.test.ts  # verify the distinction between reported zero and unavailable Claude cache fields
 packages/client-protocol/src/replay.ts  # decode optional Native reply usage in snapshots and live updates
+packages/client-protocol/src/domain.ts  # exposes the authenticated caller's queue-withdrawal eligibility
+packages/client-protocol/src/rpc.ts  # defines the Native queue-withdrawal request and draft payload
 packages/client/src/cache.ts  # isolate replay cache rows that carry optional Native reply usage
 packages/client/src/thread-store.ts  # apply Native reply usage and clear it when a turn is reopened
 packages/client/tests/thread-store.test.ts  # cover replay and reset of Native reply usage

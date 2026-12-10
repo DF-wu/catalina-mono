@@ -11,6 +11,12 @@ const scope: CacheScope = {
   projectionVersion: 1,
 };
 const caches: WebNativeCache[] = [];
+const withdrawal = {
+  threadId: "thread",
+  inputId: "queued",
+  commandId: "withdraw",
+  historyGeneration: 0,
+};
 afterEach(() => {
   for (const cache of caches.splice(0)) cache.close();
 });
@@ -58,6 +64,100 @@ const bootstrap: BootstrapReply = {
 };
 
 describe("WebNativeCache", () => {
+  test("withdrawal survives a lost response and is consumed atomically with the restored draft", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    expect(await first.beginWithdrawal(scope, withdrawal)).toEqual({
+      kind: "ready",
+      request: withdrawal,
+    });
+    first.close();
+
+    const reloaded = cache(factory);
+    expect(await reloaded.readWithdrawal(scope, withdrawal.threadId)).toEqual(withdrawal);
+    expect(
+      await reloaded.readWithdrawal({ ...scope, principalId: "other" }, withdrawal.threadId),
+    ).toBeNull();
+    expect(await reloaded.readWithdrawal(scope, "other-thread")).toBeNull();
+    const restored = {
+      text: "x".repeat(65_536),
+      withdrawnInput: { text: "x".repeat(65_536), commandArguments: "stored" },
+      skillIds: ["example"],
+      attachmentReferences: [
+        {
+          key: "file",
+          resourceId: "resource",
+          name: "notes.txt",
+          type: "text/plain",
+          size: 10,
+          separate: true as const,
+        },
+      ],
+    };
+    const otherTab = cache(factory);
+    await otherTab.saveDraft(scope, withdrawal.threadId, { text: "Keep this draft", skillIds: [] });
+    expect(await reloaded.finishWithdrawal(scope, withdrawal, restored)).toBe("draft-exists");
+    expect(await reloaded.readWithdrawal(scope, withdrawal.threadId)).toEqual(withdrawal);
+    await otherTab.deleteDraft(scope, withdrawal.threadId);
+
+    const remove = IDBObjectStore.prototype.delete;
+    const deleting = spyOn(IDBObjectStore.prototype, "delete").mockImplementation(
+      function (this: IDBObjectStore, key) {
+        const request = remove.call(this, key);
+        if (this.name === "drafts") this.transaction.abort();
+        return request;
+      },
+    );
+    try {
+      expect(await reloaded.finishWithdrawal(scope, withdrawal, restored)).toBeUndefined();
+    } finally {
+      deleting.mockRestore();
+    }
+    expect(await reloaded.readWithdrawal(scope, withdrawal.threadId)).toEqual(withdrawal);
+    expect(await reloaded.readDraft(scope, withdrawal.threadId)).toEqual({
+      text: "",
+      skillIds: [],
+    });
+
+    expect(await reloaded.finishWithdrawal(scope, withdrawal, restored)).toBe("finished");
+    expect(await otherTab.finishWithdrawal(scope, withdrawal, restored)).toMatchObject({
+      kind: "missing",
+      draft: restored,
+    });
+    expect(await otherTab.beginWithdrawal(scope, withdrawal, true)).toMatchObject({
+      kind: "missing",
+      draft: restored,
+    });
+    expect(
+      await otherTab.beginWithdrawal(scope, { ...withdrawal, inputId: "next", commandId: "next" }),
+    ).toMatchObject({
+      kind: "draft-exists",
+      draft: restored,
+    });
+    expect(await otherTab.readWithdrawal(scope, withdrawal.threadId)).toBeNull();
+    reloaded.close();
+    const restarted = cache(factory);
+    expect(await restarted.readDraft(scope, withdrawal.threadId)).toMatchObject(restored);
+    expect(await restarted.readWithdrawal(scope, withdrawal.threadId)).toBeNull();
+    await restarted.deleteDraft(scope, withdrawal.threadId);
+    expect(await restarted.finishWithdrawal(scope, withdrawal, restored)).toMatchObject({
+      kind: "missing",
+      draft: { text: "", skillIds: [] },
+    });
+    expect(await restarted.beginWithdrawal(scope, withdrawal, true)).toMatchObject({
+      kind: "missing",
+      draft: { text: "", skillIds: [] },
+    });
+    expect(await restarted.readDraft(scope, withdrawal.threadId)).toEqual({
+      text: "",
+      skillIds: [],
+    });
+  });
+
+  test("withdrawal cannot start in a memory-only cache", async () => {
+    expect(await cache(null).beginWithdrawal(scope, withdrawal)).toBeUndefined();
+  });
+
   test("checkpoints and deferred coverage survive close and reopen atomically", async () => {
     const factory = new IDBFactory();
     const first = cache(factory);
@@ -285,10 +385,18 @@ test("malformed persisted slot is a cache miss instead of trusted display state"
   expect(await cache(factory).read(scope, "thread")).toBeUndefined();
 });
 
-test("an aborted transaction never exposes its new checkpoint from persistent cache", async () => {
+test("logout purges the affected account after an aborted replay transaction", async () => {
   const factory = new IDBFactory();
   const first = cache(factory);
+  const other = { ...scope, principalId: "other" };
   await first.commit(scope, "thread", patch());
+  expect(await first.beginWithdrawal(scope, withdrawal)).toEqual({
+    kind: "ready",
+    request: withdrawal,
+  });
+  await first.beginWithdrawal(other, withdrawal);
+  await first.saveDraft(scope, "draft:unsent", { text: "Owner draft", skillIds: [] });
+  await first.saveDraft(other, "draft:unsent", { text: "Other draft", skillIds: [] });
   const original = IDBObjectStore.prototype.put;
   const putting = spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
     this: IDBObjectStore,
@@ -301,8 +409,17 @@ test("an aborted transaction never exposes its new checkpoint from persistent ca
   await first.commit(scope, "thread", patch(2));
   putting.mockRestore();
   expect(first.persistent).toBe(false);
-  first.close();
-  expect(await cache(factory).read(scope, "thread")).toBeUndefined();
+  const reloaded = cache(factory);
+  expect(await reloaded.read(scope, "thread")).toBeUndefined();
+  expect(await reloaded.readWithdrawal(scope, withdrawal.threadId)).toEqual(withdrawal);
+  expect(await reloaded.readDraft(scope, "draft:unsent")).toMatchObject({ text: "Owner draft" });
+  await first.purge(scope);
+  const afterLogout = cache(factory);
+  expect(await afterLogout.readWithdrawal(scope, withdrawal.threadId)).toBeNull();
+  expect(await afterLogout.listLocalDrafts(scope)).toEqual([]);
+  expect(await afterLogout.readWithdrawal(other, withdrawal.threadId)).toEqual(withdrawal);
+  expect(await afterLogout.readDraft(other, "draft:unsent")).toMatchObject({ text: "Other draft" });
+  expect(first.persistent).toBe(false);
 });
 
 test("structured composer identities survive cache reload", async () => {

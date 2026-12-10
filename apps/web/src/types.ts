@@ -27,7 +27,16 @@ export type AppProps = {
   /** Clerk deployments add people by their Clerk user ID; local sign-in has no such ID. */
   authProvider?: "local" | "clerk";
   draftCache?: Pick<WebNativeCache, "readDraft" | "saveDraft" | "listLocalDrafts" | "deleteDraft"> &
-    Partial<Pick<WebNativeCache, "flushDrafts" | "listDraftedThreads">>;
+    Partial<
+      Pick<
+        WebNativeCache,
+        | "flushDrafts"
+        | "listDraftedThreads"
+        | "readWithdrawal"
+        | "beginWithdrawal"
+        | "finishWithdrawal"
+      >
+    >;
 };
 export type UploadReference = {
   key: string;
@@ -35,6 +44,7 @@ export type UploadReference = {
   name: string;
   type: string;
   size: number;
+  separate?: true;
   staging?: { threadId: string; historyGeneration: number; expiresAt: number };
 };
 type AttachmentState = {

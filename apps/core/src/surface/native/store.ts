@@ -3470,7 +3470,10 @@ export class NativeStore {
   private cancelFollowupForDraft(
     input: NativeInputRecord,
     uploads: readonly NativeUploadRecord[],
+    thread: NativeThreadRecord,
   ): NativeStoreResult<NativeMutationResult> {
+    if (thread.historyGeneration !== input.historyGeneration || thread.mutationPending)
+      return Result.err(nativeFailure("stale", "Thread history is changing"));
     if (!isWithdrawableFollowup(input))
       return Result.err(nativeFailure("conflict", "This message is no longer queued for editing"));
     if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri))
@@ -3490,8 +3493,6 @@ export class NativeStore {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
         const thread = yield* this.authorizeThread(actorId, request.threadId, true);
-        if (thread.historyGeneration !== request.historyGeneration || thread.mutationPending)
-          return Result.err(nativeFailure("stale", "Thread history is changing"));
         const input = yield* this.getInput(request.inputId);
         if (
           input.threadId !== thread.id ||
@@ -3510,7 +3511,7 @@ export class NativeStore {
           actorId,
           request.commandId,
           { operation: "withdraw-queued", ...request },
-          () => this.cancelFollowupForDraft(input, uploads),
+          () => this.cancelFollowupForDraft(input, uploads, thread),
         );
         return Result.ok({
           text: input.text,

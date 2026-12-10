@@ -371,7 +371,10 @@ for delivery, the action reports that the message left the queue. If a response 
 reopen the conversation and choose **Retry return to draft**. Recovery follows the signed-in
 account and conversation in the same browser profile, including after closing the tab. It depends
 on the browser retaining its site data. Starting a withdrawal requires writable browser draft
-storage. Queued entries can also be removed individually.
+storage. If another tab finishes the same withdrawal, retry opens its saved draft. A completed
+withdrawal can be retried after a rewind while the conversation and files remain accessible.
+Files that would put the message over its text limit appear below the editor. Queued entries
+can also be removed individually.
 Custom commands sent during an active run automatically queue as follow-ups, including when the
 composer was set to steering. They use the selected next-run model and execute at the start of that
 new full turn.

@@ -125,6 +125,7 @@ const draftRowSchema = z.strictObject({
         name: z.string().max(512),
         type: z.string().max(256),
         size: revisionSchema,
+        separate: z.literal(true).optional(),
         staging: z
           .strictObject({
             threadId: identitySchema,
@@ -364,7 +365,8 @@ export class WebNativeCache implements NativeCache {
     this.connection = this.openDatabase();
     return this.connection;
   }
-  private async openDatabase(): Promise<IDBDatabase | undefined> {
+  private async openDatabase(forPurge = false): Promise<IDBDatabase | undefined> {
+    if (!this.factory) return undefined;
     const result = await Result.tryPromise({
       try: () =>
         new Promise<IDBDatabase>((resolve, reject) => {
@@ -381,7 +383,7 @@ export class WebNativeCache implements NativeCache {
             drafts.createIndex("scope", "scopeKey");
           };
           request.onsuccess = () => {
-            if (this.disabled) {
+            if (this.disabled && !forPurge) {
               request.result.close();
               rejectWebCacheRequest(reject, new Error("Cache closed during open"));
               return;
@@ -396,6 +398,7 @@ export class WebNativeCache implements NativeCache {
       catch: () => undefined,
     });
     const db = result.match({ ok: (value) => value, err: () => undefined });
+    if (forPurge) return db;
     if (!db) {
       this.disabled = true;
       return undefined;
@@ -682,19 +685,32 @@ export class WebNativeCache implements NativeCache {
       this.pendingDrafts.delete(id);
       pending.settled.resolve();
     }
-    await this.attempt(async (db) => {
-      const tx = db.transaction(["threads", "slots", "snapshots", "drafts"], "readwrite");
-      const done = completed(tx);
-      tx.objectStore("snapshots").delete(key);
-      // Also drop rows an older bundle wrote under the scope key before projections were versioned.
-      for (const scopeKey of new Set([key, projectionKey])) {
-        await deleteIndex(tx.objectStore("threads"), "scope", scopeKey);
-        await deleteIndex(tx.objectStore("slots"), "scope", scopeKey);
-      }
-      await deleteIndex(tx.objectStore("drafts"), "scope", key);
-      await deleteIndex(tx.objectStore("drafts"), "scope", withdrawalScopeKey(scope));
-      await assertCommitted(done);
+    const cleanup = this.disabled ? await this.openDatabase(true) : undefined;
+    const db = cleanup ?? (await this.open());
+    if (!db) return;
+    await Result.tryPromise({
+      try: () => this.purgeStoredScope(db, key, projectionKey, withdrawalScopeKey(scope)),
+      catch: () => undefined,
     });
+    cleanup?.close();
+  }
+  private async purgeStoredScope(
+    db: IDBDatabase,
+    key: string,
+    projectionKey: string,
+    withdrawals: string,
+  ): Promise<void> {
+    const tx = db.transaction(["threads", "slots", "snapshots", "drafts"], "readwrite");
+    const done = completed(tx);
+    tx.objectStore("snapshots").delete(key);
+    // Also drop rows an older bundle wrote under the scope key before projections were versioned.
+    for (const scopeKey of new Set([key, projectionKey])) {
+      await deleteIndex(tx.objectStore("threads"), "scope", scopeKey);
+      await deleteIndex(tx.objectStore("slots"), "scope", scopeKey);
+    }
+    await deleteIndex(tx.objectStore("drafts"), "scope", key);
+    await deleteIndex(tx.objectStore("drafts"), "scope", withdrawals);
+    await assertCommitted(done);
   }
   async saveBootstrap(scope: CacheScope, bootstrap: BootstrapReply): Promise<void> {
     if (
@@ -931,9 +947,10 @@ export class WebNativeCache implements NativeCache {
       const existing = await idbRequest(store.get(key));
       const previous = decodeWithdrawal(existing);
       if (previous) return { kind: "ready", request: previous } as const;
-      if (retry) return { kind: "missing" } as const;
       const row = await idbRequest(store.get(threadKey(scope, request.threadId)));
-      if (!draftIsEmpty(decodeDraft(row))) return { kind: "draft-exists" } as const;
+      const draft = decodeDraft(row);
+      if (retry) return { kind: "missing", draft } as const;
+      if (!draftIsEmpty(draft)) return { kind: "draft-exists" } as const;
       store.add({ key, scopeKey: withdrawalScopeKey(scope), request });
       return { kind: "ready", request } as const;
     });
@@ -946,7 +963,10 @@ export class WebNativeCache implements NativeCache {
     const epoch = this.epoch;
     const outcome = await this.withdrawalTransaction("readwrite", async (store) => {
       const existing = await idbRequest(store.get(pendingKey));
-      if (decodeWithdrawal(existing)?.commandId !== request.commandId) return "missing" as const;
+      if (decodeWithdrawal(existing)?.commandId !== request.commandId) {
+        const row = await idbRequest(store.get(key));
+        return { kind: "missing", draft: decodeDraft(row) } as const;
+      }
       if (draft) {
         const row = await idbRequest(store.get(key));
         if (!draftIsEmpty(decodeDraft(row))) return "draft-exists" as const;

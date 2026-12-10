@@ -2,7 +2,7 @@ import type { ModelReasoning } from "@stanley2058/lilac-client-protocol";
 import { Result } from "better-result";
 import { safe } from "@orpc/client";
 import { cacheScopeKey } from "@stanley2058/lilac-client";
-import type { QueuedWithdrawal } from "../cache";
+import type { QueuedWithdrawal, WebDraft } from "../cache";
 import { RecentContextProvider } from "./RecentContext";
 import { ReadAloudProvider } from "./ReadAloud";
 import { currentPushDeviceId } from "../push-device";
@@ -823,7 +823,7 @@ export function Chat(props: ChatProps) {
       return;
     }
     if (begun.kind === "missing") {
-      showWithdrawal(null);
+      reconcileWithdrawnDraft(begun.draft, request);
       return;
     }
     if (begun.kind === "draft-exists") {
@@ -854,7 +854,11 @@ export function Chat(props: ChatProps) {
           ].includes(result.error.message)
         ) {
           const finished = await cache.finishWithdrawal(scope, pending);
-          if (finished) showWithdrawal(null);
+          if (typeof finished === "object") {
+            reconcileWithdrawnDraft(finished.draft, pending);
+            return;
+          }
+          if (finished === "finished") showWithdrawal(null);
         }
         setError(result.error.message);
         return;
@@ -866,7 +870,7 @@ export function Chat(props: ChatProps) {
       setError("Clear or send your current draft to finish returning the queued message.");
       return;
     }
-    const restored = queuedComposerDraft(result.data, editor.restoreMessageAttachments);
+    const restored = queuedComposerDraft(result.data, editor);
     const { attachments: _attachments, ...stored } = restored;
     const finished = await cache.finishWithdrawal(scope, pending, stored);
     if (pool.signal.aborted) return;
@@ -878,10 +882,27 @@ export function Chat(props: ChatProps) {
       setError("Clear or send your current draft to finish returning the queued message.");
       return;
     }
+    if (typeof finished === "object") {
+      reconcileWithdrawnDraft(finished.draft, pending);
+      return;
+    }
     showWithdrawal(null);
-    if (finished === "missing") return;
     showDraft(restored, threadId);
     updateView({ focusDraft: pending.commandId });
+  }
+  function reconcileWithdrawnDraft(stored: WebDraft, request: QueuedWithdrawal) {
+    if (pool.signal.aborted) return;
+    if (!hasComposerDraft(getDraft(threadId))) {
+      const draft = {
+        ...stored,
+        attachments: stored.attachmentReferences?.map((reference) => reference.key) ?? [],
+      };
+      if (hasComposerDraft(draft)) {
+        showDraft(draft, threadId);
+        updateView({ focusDraft: request.commandId });
+      }
+    }
+    showWithdrawal(null);
   }
   function submit(
     submission: ComposerSubmission,

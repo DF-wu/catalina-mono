@@ -1111,3 +1111,6 @@ before rolling back, or reopen that conversation after upgrading again to retry.
 the existing withdrawal command and receipt. Draft rows accept the same skill and command
 identifiers as Native input. Older Web builds may skip a draft containing an identifier outside
 their narrower character and length limits.
+When attachment links would exceed the editor or send limit, the draft stores those files with
+an optional `separate: true` field on each attachment reference. Older Web builds may skip those
+drafts. Save or send them from the updated Web client before rolling back.

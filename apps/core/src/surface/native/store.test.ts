@@ -136,6 +136,36 @@ describe("native store authority and admission", () => {
       ),
     ).toBe("conflict");
     expect(store.getInput(second.inputId).unwrap().state).toBe("queued");
+
+    const revision = store.getThreadRecord(thread.id).unwrap().revision;
+    store
+      .beginRewind("alice", {
+        threadId: thread.id,
+        turnId: prepared.turnId!,
+        commandId: "rewind",
+        historyGeneration: 0,
+        revision,
+      })
+      .unwrap();
+    expect(store.getThreadRecord(thread.id).unwrap().historyGeneration).toBe(1);
+    expect(store.withdrawQueuedInput("alice", request).unwrap()).toEqual(restored);
+    store.finishMutation(thread.id, 1).unwrap();
+    expect(store.withdrawQueuedInput("alice", request).unwrap()).toEqual(restored);
+    expect(
+      failureCode(
+        store.withdrawQueuedInput("alice", { ...request, commandId: "new-after-rewind" }),
+      ),
+    ).toBe("stale");
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, inputId: second.inputId })),
+    ).toBe("conflict");
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, historyGeneration: 1 })),
+    ).toBe("stale");
+    expect(failureCode(store.withdrawQueuedInput("owner", request))).toBe("forbidden");
+    expect(store.getInput(first.inputId).unwrap().state).toBe("canceled");
+    expect(store.getInput(second.inputId).unwrap().state).toBe("canceled");
+    expect(store.getThreadRecord(thread.id).unwrap().historyGeneration).toBe(1);
   });
 
   test("owner sees all, starter retains restricted access, shared restricted users only read", () => {

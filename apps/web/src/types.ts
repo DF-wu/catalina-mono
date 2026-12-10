@@ -44,6 +44,7 @@ export type UploadReference = {
   name: string;
   type: string;
   size: number;
+  separate?: true;
   staging?: { threadId: string; historyGeneration: number; expiresAt: number };
 };
 type AttachmentState = {

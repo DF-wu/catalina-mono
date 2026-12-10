@@ -41,7 +41,7 @@ test("a withdrawn draft retains full text, selections, and editable file chips",
       command: { id: "operation", arguments: "" },
       attachments: [attachment],
     },
-    restoreMessageAttachments,
+    { restoreMessageAttachments, resolveComposerAttachments },
   );
   const key = draft.attachments[0]!;
   expect(draft.attachmentReferences).toEqual([
@@ -53,7 +53,7 @@ test("a withdrawn draft retains full text, selections, and editable file chips",
 
   const attachmentOnly = queuedComposerDraft(
     { text: "", skillIds: [], attachments: [attachment] },
-    restoreMessageAttachments,
+    { restoreMessageAttachments, resolveComposerAttachments },
   );
   expect(
     resolveComposerAttachments(
@@ -61,6 +61,17 @@ test("a withdrawn draft retains full text, selections, and editable file chips",
       new Map([[attachmentOnly.attachments[0]!, "paste"]]),
     ).trim(),
   ).toBe("[pasted-text.txt](/api/resources/paste)");
+});
+
+test("a cap-sized Native message holds its file outside the editor's text", () => {
+  const text = "x".repeat(65_536);
+  const attachment = { id: "file", name: "notes.txt", mediaType: "text/plain", size: 12 };
+  const draft = queuedComposerDraft(
+    { text, skillIds: [], attachments: [attachment] },
+    { restoreMessageAttachments, resolveComposerAttachments },
+  );
+  expect(draft.text).toBe(text);
+  expect(draft.attachmentReferences).toMatchObject([{ resourceId: "file", separate: true }]);
 });
 
 describe("local conversation selectors", () => {

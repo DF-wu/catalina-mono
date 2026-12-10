@@ -80,10 +80,17 @@ describe("WebNativeCache", () => {
     ).toBeNull();
     expect(await reloaded.readWithdrawal(scope, "other-thread")).toBeNull();
     const restored = {
-      text: "Edit this queued follow-up",
+      text: "x".repeat(65_536),
       skillIds: ["example"],
       attachmentReferences: [
-        { key: "file", resourceId: "resource", name: "notes.txt", type: "text/plain", size: 10 },
+        {
+          key: "file",
+          resourceId: "resource",
+          name: "notes.txt",
+          type: "text/plain",
+          size: 10,
+          separate: true as const,
+        },
       ],
     };
     const otherTab = cache(factory);
@@ -112,13 +119,27 @@ describe("WebNativeCache", () => {
     });
 
     expect(await reloaded.finishWithdrawal(scope, withdrawal, restored)).toBe("finished");
+    expect(await otherTab.finishWithdrawal(scope, withdrawal, restored)).toMatchObject({
+      kind: "missing",
+      draft: restored,
+    });
+    expect(await otherTab.beginWithdrawal(scope, withdrawal, true)).toMatchObject({
+      kind: "missing",
+      draft: restored,
+    });
     reloaded.close();
     const restarted = cache(factory);
     expect(await restarted.readDraft(scope, withdrawal.threadId)).toMatchObject(restored);
     expect(await restarted.readWithdrawal(scope, withdrawal.threadId)).toBeNull();
     await restarted.deleteDraft(scope, withdrawal.threadId);
-    expect(await restarted.finishWithdrawal(scope, withdrawal, restored)).toBe("missing");
-    expect(await restarted.beginWithdrawal(scope, withdrawal, true)).toEqual({ kind: "missing" });
+    expect(await restarted.finishWithdrawal(scope, withdrawal, restored)).toMatchObject({
+      kind: "missing",
+      draft: { text: "", skillIds: [] },
+    });
+    expect(await restarted.beginWithdrawal(scope, withdrawal, true)).toMatchObject({
+      kind: "missing",
+      draft: { text: "", skillIds: [] },
+    });
     expect(await restarted.readDraft(scope, withdrawal.threadId)).toEqual({
       text: "",
       skillIds: [],
@@ -356,14 +377,18 @@ test("malformed persisted slot is a cache miss instead of trusted display state"
   expect(await cache(factory).read(scope, "thread")).toBeUndefined();
 });
 
-test("an aborted replay transaction clears checkpoints and keeps withdrawal recovery", async () => {
+test("logout purges the affected account after an aborted replay transaction", async () => {
   const factory = new IDBFactory();
   const first = cache(factory);
+  const other = { ...scope, principalId: "other" };
   await first.commit(scope, "thread", patch());
   expect(await first.beginWithdrawal(scope, withdrawal)).toEqual({
     kind: "ready",
     request: withdrawal,
   });
+  await first.beginWithdrawal(other, withdrawal);
+  await first.saveDraft(scope, "draft:unsent", { text: "Owner draft", skillIds: [] });
+  await first.saveDraft(other, "draft:unsent", { text: "Other draft", skillIds: [] });
   const original = IDBObjectStore.prototype.put;
   const putting = spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
     this: IDBObjectStore,
@@ -376,10 +401,17 @@ test("an aborted replay transaction clears checkpoints and keeps withdrawal reco
   await first.commit(scope, "thread", patch(2));
   putting.mockRestore();
   expect(first.persistent).toBe(false);
-  first.close();
   const reloaded = cache(factory);
   expect(await reloaded.read(scope, "thread")).toBeUndefined();
   expect(await reloaded.readWithdrawal(scope, withdrawal.threadId)).toEqual(withdrawal);
+  expect(await reloaded.readDraft(scope, "draft:unsent")).toMatchObject({ text: "Owner draft" });
+  await first.purge(scope);
+  const afterLogout = cache(factory);
+  expect(await afterLogout.readWithdrawal(scope, withdrawal.threadId)).toBeNull();
+  expect(await afterLogout.listLocalDrafts(scope)).toEqual([]);
+  expect(await afterLogout.readWithdrawal(other, withdrawal.threadId)).toEqual(withdrawal);
+  expect(await afterLogout.readDraft(other, "draft:unsent")).toMatchObject({ text: "Other draft" });
+  expect(first.persistent).toBe(false);
 });
 
 test("structured composer identities survive cache reload", async () => {

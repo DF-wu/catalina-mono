@@ -338,9 +338,14 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     if (command?.id === "compact")
       submittedCommand = { id: "compact", arguments: plainText.slice("/compact".length).trim() };
     dictation.current?.cancel();
+    const hasInlineFiles = attachments.some((attachment) => !attachment.reference?.separate);
+    const hasSeparateFiles = attachments.some((attachment) => attachment.reference?.separate);
     props.onSubmit({
-      text: input.current?.submissionText() ?? text,
-      ...(attachments.length ? { attachmentText: input.current?.draftText() ?? text } : {}),
+      text:
+        hasSeparateFiles && !hasInlineFiles
+          ? currentText
+          : (input.current?.submissionText() ?? text),
+      ...(hasInlineFiles ? { attachmentText: input.current?.draftText() ?? text } : {}),
       skillIds,
       mode: delivery.mode === "prompt" ? mode : delivery.mode,
       modelId: delivery.modelId,

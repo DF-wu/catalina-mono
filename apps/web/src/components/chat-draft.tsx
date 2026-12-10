@@ -1,6 +1,6 @@
 import type { NativeRpcOutputs } from "@stanley2058/lilac-client-protocol";
 import { referencedAttachment } from "../attachment-reference";
-import type { restoreMessageAttachments } from "./composer-markdown";
+import { DRAFT_TEXT_LIMIT } from "../cache";
 import { useStore } from "zustand";
 import { useQuery } from "@tanstack/react-query";
 import type { DraftThread } from "../draft-thread";
@@ -32,7 +32,10 @@ export function hasComposerDraft(draft: Draft): boolean {
 
 export function queuedComposerDraft(
   input: NativeRpcOutputs["runs"]["withdrawQueued"],
-  restoreAttachments: typeof restoreMessageAttachments,
+  editor: Pick<
+    typeof import("./composer-markdown"),
+    "restoreMessageAttachments" | "resolveComposerAttachments"
+  >,
 ): Draft {
   const references = input.attachments.map((resource) => ({
     key: crypto.randomUUID(),
@@ -44,12 +47,24 @@ export function queuedComposerDraft(
   const byResource = new Map(
     references.map((reference) => [reference.resourceId, referencedAttachment(reference)]),
   );
+  const text = references.length
+    ? editor.restoreMessageAttachments(input.text, byResource)
+    : input.text;
+  const separate =
+    references.length > 0 &&
+    (text.length > DRAFT_TEXT_LIMIT ||
+      editor.resolveComposerAttachments(
+        text,
+        new Map(references.map((reference) => [reference.key, reference.resourceId])),
+      ).length > DRAFT_TEXT_LIMIT);
   return {
-    text: references.length ? restoreAttachments(input.text, byResource) : input.text,
+    text: separate ? input.text : text,
     skillIds: input.skillIds,
     commandId: input.command?.id,
     attachments: references.map((reference) => reference.key),
-    attachmentReferences: references,
+    attachmentReferences: separate
+      ? references.map((reference) => ({ ...reference, separate: true }))
+      : references,
   };
 }
 /** What the conversation needs from a draft. Typing changes only the text, which the composer reads. */

@@ -181,16 +181,35 @@ const AttachmentContext = createContext<{
 }>({ attachments: emptyAttachments, disabled: false });
 
 function AttachmentElement(props: NodeViewProps) {
+  const key = props.node.attrs.attachmentKey as string;
+  const { attachments } = useContext(AttachmentContext);
+  return (
+    <NodeViewWrapper as="span" className="composer-attachment-node inline">
+      <ComposerFileChip
+        attachment={attachments.find((item) => item.key === key)}
+        fallbackName={props.node.attrs.name as string}
+        onRemove={() => {
+          props.deleteNode();
+          props.editor.commands.focus();
+        }}
+      />
+    </NodeViewWrapper>
+  );
+}
+
+function ComposerFileChip({
+  attachment,
+  fallbackName,
+  onRemove,
+}: {
+  attachment: Attachment | undefined;
+  fallbackName: string;
+  onRemove: () => void;
+}) {
   const workspace = useOptionalWorkspace();
   const context = useContext(AttachmentContext);
-  const metadata = {
-    key: props.node.attrs.attachmentKey as string,
-    name: props.node.attrs.name as string,
-  };
-  const key = metadata.key ?? "";
-  const attachment = context.attachments.find((item) => item.key === key);
   const file = attachment?.file ?? attachment?.reference;
-  const name = file?.name ?? metadata.name;
+  const name = file?.name ?? fallbackName;
   const [preview, setPreview] = useState(false);
   const unavailable = attachment && context.available?.(attachment) === false;
   const state = unavailable ? "missing" : (attachment?.state ?? "missing");
@@ -207,7 +226,7 @@ function AttachmentElement(props: NodeViewProps) {
     resourceId: attachment?.resourceId,
   };
   return (
-    <NodeViewWrapper as="span" className="composer-attachment-node inline">
+    <>
       <FileActions disabled={!ready} target={target} onPreview={() => setPreview(true)}>
         <Tooltip>
           <TooltipTrigger
@@ -248,19 +267,12 @@ function AttachmentElement(props: NodeViewProps) {
               <IconButton
                 label={`Retry ${name}`}
                 disabled={context.disabled}
-                onClick={() => context.retry?.(key)}
+                onClick={() => attachment && context.retry?.(attachment.key)}
               >
                 <RotateCcw />
               </IconButton>
             ) : null}
-            <IconButton
-              label={`Remove ${name}`}
-              disabled={context.disabled}
-              onClick={() => {
-                props.deleteNode();
-                props.editor.commands.focus();
-              }}
-            >
+            <IconButton label={`Remove ${name}`} disabled={context.disabled} onClick={onRemove}>
               <X />
             </IconButton>
           </TooltipTrigger>
@@ -268,7 +280,7 @@ function AttachmentElement(props: NodeViewProps) {
         </Tooltip>
       </FileActions>
       {preview ? <FileTargetPreview target={target} onClose={() => setPreview(false)} /> : null}
-    </NodeViewWrapper>
+    </>
   );
 }
 
@@ -733,6 +745,7 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
     });
     if (transaction.docChanged) editor.view.dispatch(transaction);
     for (const attachment of attachments) {
+      if (attachment.reference?.separate) continue;
       if (!seenAttachments.current.has(attachment.key) && !references.has(attachment.key))
         insertEditorAttachment(editor, attachment);
     }
@@ -812,6 +825,7 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
     }
     editor.commands.focus("end");
   }, [editor, props.documentKey, props.loadingDraft, props.disabled, props.autoFocus]);
+  const separateFiles = attachments.filter((attachment) => attachment.reference?.separate);
   return (
     <AttachmentContext
       value={{
@@ -835,6 +849,21 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
             )
           : null}
         <EditorContent editor={editor} />
+        {separateFiles.length ? (
+          <div className="flex flex-wrap gap-1 px-2 pt-1">
+            {separateFiles.map((attachment) => (
+              <ComposerFileChip
+                key={attachment.key}
+                attachment={attachment}
+                fallbackName="File"
+                onRemove={() => {
+                  props.onRemoveAttachment?.(attachment.key);
+                  editor?.commands.focus();
+                }}
+              />
+            ))}
+          </div>
+        ) : null}
       </CitationEditorContext>
     </AttachmentContext>
   );

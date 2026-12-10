@@ -735,6 +735,22 @@ export function restoreMessageAttachments(
   attachments: ReadonlyMap<string, Attachment>,
   missing: ReadonlyMap<string, string> = new Map(),
 ): string {
+  return restoreAttachmentLinks(text, attachments, missing, true).text;
+}
+
+export function restoreLinkedMessageAttachments(
+  text: string,
+  attachments: ReadonlyMap<string, Attachment>,
+) {
+  return restoreAttachmentLinks(text, attachments, new Map(), false);
+}
+
+function restoreAttachmentLinks(
+  text: string,
+  attachments: ReadonlyMap<string, Attachment>,
+  missing: ReadonlyMap<string, string>,
+  appendUnlinked: boolean,
+) {
   const byUrl = new Map(
     [...attachments].map(([id, attachment]) => [
       `/api/resources/${encodeURIComponent(id)}`,
@@ -780,10 +796,33 @@ export function restoreMessageAttachments(
       children: [{ text: "" }],
     };
   }) as ComposerBlock[];
-  for (const attachment of attachments.values())
-    if (!used.has(attachment.key)) appendAttachment(value, attachment);
+  if (appendUnlinked) {
+    for (const attachment of attachments.values())
+      if (!used.has(attachment.key)) appendAttachment(value, attachment);
+  }
   for (const [url, name] of missingByUrl)
     if (!usedMissing.has(url))
       value.push({ type: PARAGRAPH, children: [{ text: `[Reattach: ${name}]` }] });
-  return writeComposerBlocks(value);
+  return {
+    text: used.size || appendUnlinked ? writeComposerBlocks(value) : text,
+    linkedKeys: used,
+  };
+}
+
+/** Removes just the source ranges linking to this file, including Markdown image syntax. */
+export function removeComposerResourceLinks(text: string, resourceId: string): string {
+  const url = `/api/resources/${encodeURIComponent(resourceId)}`;
+  const ranges: { start: number; end: number }[] = [];
+  function visit(node: Nodes) {
+    if ((node.type === "link" || node.type === "image") && node.url === url) {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start !== undefined && end !== undefined) ranges.push({ start, end });
+      return;
+    }
+    if ("children" in node) for (const child of node.children) visit(child);
+  }
+  visit(parseTree(text, new Set([url])));
+  for (const { start, end } of ranges.reverse()) text = text.slice(0, start) + text.slice(end);
+  return text;
 }

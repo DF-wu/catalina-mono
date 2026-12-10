@@ -180,6 +180,7 @@ apps/core/tests/surface/bridge/bus-agent-runner-session-queue.test.ts  # fences 
 apps/core/tests/tools/orchestrate.test.ts  # real durable publication regression for keyed live-to-ended concurrency
 apps/core/tests/workflow/workflow-subagent-convergence.test.ts  # concurrent, reopened-store and hard-exit receipt regressions; real bus deadlines
 apps/web/src/components/composer-editor.tsx  # preserves caret and selection across Activity editor recreation, exposes literal dictation insertion, and synchronizes Safari IME confirmation updates
+apps/web/src/components/composer-markdown.ts  # restores linked queue attachments in place and preserves source text when removing a separate attachment
 packages/client-protocol/compat/previous-release/actionsPartSchema.schema.json  # removes generated schema absent from verified release build-3c01ce2c29a6-42575569714-1
 packages/client-protocol/compat/previous-release/bootstrap.get.schema.json  # regenerated from verified historical release schemas
 packages/client-protocol/compat/previous-release/bootstrap.schema.json  # regenerated from verified historical release schemas

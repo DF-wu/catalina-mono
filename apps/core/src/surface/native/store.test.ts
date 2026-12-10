@@ -46,6 +46,56 @@ describe("native store codecs", () => {
     });
 });
 describe("native store authority and admission", () => {
+  test("withdrawal denies a revoked published file without changing the follow-up", () => {
+    const { store } = fixture();
+    const source = store.createThread("owner", { commandId: "source" }).unwrap();
+    const thread = store.createThread("alice", { commandId: "destination" }).unwrap();
+    const upload = store
+      .reserveUpload("owner", {
+        threadId: source.id,
+        filename: "notes.txt",
+        mediaType: "text/plain",
+        size: 10,
+      })
+      .unwrap();
+    store
+      .settleUpload(upload.id, {
+        attempt: upload.attempt,
+        historyGeneration: 0,
+        state: "ready",
+        resourceUri: "resource://notes",
+      })
+      .unwrap();
+    store.publishUpload("owner", upload.id).unwrap();
+    const grant = { threadId: source.id, userId: "alice" };
+    store.shareThread("owner", { ...grant, grant: "read" }).unwrap();
+    const run = store.acceptInput("alice", prompt(thread.id, "run")).unwrap();
+    const prepared = store.prepareInput(run.inputId).unwrap()!;
+    store.settleInput(run.inputId, "admitted").unwrap();
+    store.setActiveRun(thread.id, 0, prepared.requestId).unwrap();
+    const followup = store
+      .acceptInput("alice", {
+        ...prompt(thread.id, "follow-up"),
+        mode: "followup",
+        attachmentIds: [upload.id],
+      })
+      .unwrap();
+    const request = {
+      threadId: thread.id,
+      inputId: followup.inputId,
+      commandId: "withdraw",
+      historyGeneration: 0,
+    };
+    store.shareThread("owner", { ...grant, grant: null }).unwrap();
+    expect(failureCode(store.withdrawQueuedInput("alice", request))).toBe("forbidden");
+    expect(store.getInput(followup.inputId).unwrap().state).toBe("queued");
+    store.shareThread("owner", { ...grant, grant: "read" }).unwrap();
+    const result = store.withdrawQueuedInput("alice", request).unwrap();
+    expect(result.attachments[0]?.id).toBe(upload.id);
+    store.shareThread("owner", { ...grant, grant: null }).unwrap();
+    expect(failureCode(store.withdrawQueuedInput("alice", request))).toBe("forbidden");
+  });
+
   test("withdrawing a follow-up and preparing it for delivery are mutually exclusive", () => {
     const { store } = fixture();
     const thread = store.createThread("alice", { commandId: "new" }).unwrap();

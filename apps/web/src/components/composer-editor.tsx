@@ -96,10 +96,12 @@ import {
   type CompletionRange,
 } from "./composer-tiptap";
 import { caretRefreshKey, composerCaretRefresh } from "./composer-caret-refresh";
+import { removeComposerResourceLinks } from "./composer-markdown";
 export {
   composerSubmission,
   remapComposerAttachments,
   resolveComposerAttachments,
+  restoreLinkedMessageAttachments,
   restoreMessageAttachments,
 } from "./composer-markdown";
 const emptyAttachments: readonly Attachment[] = [];
@@ -357,7 +359,7 @@ export type ComposerEditorProps = {
   typeToFocus?: boolean;
   attachments?: readonly Attachment[];
   skills?: readonly ComposerSkill[];
-  onRemoveAttachment?: (key: string) => void;
+  onRemoveAttachment?: (key: string, text?: string) => void;
   onRetryAttachment?: (key: string) => void;
   onPasteAttachments?: (
     attachments: readonly Attachment[],
@@ -857,7 +859,14 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
                 attachment={attachment}
                 fallbackName="File"
                 onRemove={() => {
-                  props.onRemoveAttachment?.(attachment.key);
+                  const text = lastText.current;
+                  const revised = attachment.resourceId
+                    ? removeComposerResourceLinks(text, attachment.resourceId)
+                    : text;
+                  props.onRemoveAttachment?.(
+                    attachment.key,
+                    revised === text ? undefined : revised,
+                  );
                   editor?.commands.focus();
                 }}
               />

@@ -13,8 +13,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Added — Return queued follow-ups to draft.** Native Web can withdraw a pending follow-up
   into its conversation's composer with its uploaded files. An interrupted withdrawal can
-  be retried after reloading the browser or rewinding the conversation. Files that would put
-  the message over its text limit appear below the editor.
+  be retried after reloading the browser or rewinding the conversation. An unchanged draft keeps
+  the original command arguments, with unlinked files displayed below the editor.
   [Native chat](docs/native-surface.md) · [PR #157](https://github.com/DF-wu/catalina-mono/pull/157).
 
 - **Added — Safari IME deployment verification.** Identify whether a deployment serves the editor

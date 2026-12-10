@@ -1,6 +1,6 @@
 import type { NativeRpcOutputs } from "@stanley2058/lilac-client-protocol";
 import { referencedAttachment } from "../attachment-reference";
-import { DRAFT_TEXT_LIMIT } from "../cache";
+import { DRAFT_TEXT_LIMIT, type WithdrawnInput } from "../cache";
 import { useStore } from "zustand";
 import { useQuery } from "@tanstack/react-query";
 import type { DraftThread } from "../draft-thread";
@@ -13,6 +13,7 @@ export type Draft = {
   text: string;
   skillIds: string[];
   commandId?: string;
+  withdrawnInput?: WithdrawnInput;
   attachments: string[];
   attachmentReferences?: readonly UploadReference[];
   savedText?: string;
@@ -34,7 +35,7 @@ export function queuedComposerDraft(
   input: NativeRpcOutputs["runs"]["withdrawQueued"],
   editor: Pick<
     typeof import("./composer-markdown"),
-    "restoreMessageAttachments" | "resolveComposerAttachments"
+    "restoreLinkedMessageAttachments" | "resolveComposerAttachments"
   >,
 ): Draft {
   const references = input.attachments.map((resource) => ({
@@ -47,24 +48,25 @@ export function queuedComposerDraft(
   const byResource = new Map(
     references.map((reference) => [reference.resourceId, referencedAttachment(reference)]),
   );
-  const text = references.length
-    ? editor.restoreMessageAttachments(input.text, byResource)
-    : input.text;
-  const separate =
-    references.length > 0 &&
+  const { text, linkedKeys } = references.length
+    ? editor.restoreLinkedMessageAttachments(input.text, byResource)
+    : { text: input.text, linkedKeys: new Set<string>() };
+  const overflow =
+    linkedKeys.size > 0 &&
     (text.length > DRAFT_TEXT_LIMIT ||
       editor.resolveComposerAttachments(
         text,
         new Map(references.map((reference) => [reference.key, reference.resourceId])),
       ).length > DRAFT_TEXT_LIMIT);
   return {
-    text: separate ? input.text : text,
+    text: overflow ? input.text : text,
     skillIds: input.skillIds,
     commandId: input.command?.id,
+    withdrawnInput: { text: input.text, commandArguments: input.command?.arguments },
     attachments: references.map((reference) => reference.key),
-    attachmentReferences: separate
-      ? references.map((reference) => ({ ...reference, separate: true }))
-      : references,
+    attachmentReferences: references.map((reference) =>
+      overflow || !linkedKeys.has(reference.key) ? { ...reference, separate: true } : reference,
+    ),
   };
 }
 /** What the conversation needs from a draft. Typing changes only the text, which the composer reads. */

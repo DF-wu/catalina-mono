@@ -81,6 +81,7 @@ describe("WebNativeCache", () => {
     expect(await reloaded.readWithdrawal(scope, "other-thread")).toBeNull();
     const restored = {
       text: "x".repeat(65_536),
+      withdrawnInput: { text: "x".repeat(65_536), commandArguments: "stored" },
       skillIds: ["example"],
       attachmentReferences: [
         {
@@ -127,6 +128,13 @@ describe("WebNativeCache", () => {
       kind: "missing",
       draft: restored,
     });
+    expect(
+      await otherTab.beginWithdrawal(scope, { ...withdrawal, inputId: "next", commandId: "next" }),
+    ).toMatchObject({
+      kind: "draft-exists",
+      draft: restored,
+    });
+    expect(await otherTab.readWithdrawal(scope, withdrawal.threadId)).toBeNull();
     reloaded.close();
     const restarted = cache(factory);
     expect(await restarted.readDraft(scope, withdrawal.threadId)).toMatchObject(restored);

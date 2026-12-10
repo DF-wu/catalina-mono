@@ -9,7 +9,8 @@ import {
 } from "../src/components/chat-draft";
 import {
   resolveComposerAttachments,
-  restoreMessageAttachments,
+  restoreLinkedMessageAttachments,
+  removeComposerResourceLinks,
 } from "../src/components/composer-markdown";
 import { newDraftThread } from "../src/draft-thread";
 
@@ -41,7 +42,7 @@ test("a withdrawn draft retains full text, selections, and editable file chips",
       command: { id: "operation", arguments: "" },
       attachments: [attachment],
     },
-    { restoreMessageAttachments, resolveComposerAttachments },
+    { restoreLinkedMessageAttachments, resolveComposerAttachments },
   );
   const key = draft.attachments[0]!;
   expect(draft.attachmentReferences).toEqual([
@@ -53,14 +54,37 @@ test("a withdrawn draft retains full text, selections, and editable file chips",
 
   const attachmentOnly = queuedComposerDraft(
     { text: "", skillIds: [], attachments: [attachment] },
-    { restoreMessageAttachments, resolveComposerAttachments },
+    { restoreLinkedMessageAttachments, resolveComposerAttachments },
   );
-  expect(
-    resolveComposerAttachments(
-      attachmentOnly.text,
-      new Map([[attachmentOnly.attachments[0]!, "paste"]]),
-    ).trim(),
-  ).toBe("[pasted-text.txt](/api/resources/paste)");
+  expect(attachmentOnly.text).toBe("");
+  expect(attachmentOnly.attachmentReferences).toMatchObject([
+    { resourceId: "paste", separate: true },
+  ]);
+});
+
+test("unlinked files stay separate from the command text and stored arguments", () => {
+  const text = "/example visible  ";
+  const draft = queuedComposerDraft(
+    {
+      text,
+      skillIds: [],
+      command: { id: "custom:example", arguments: "original" },
+      attachments: [{ id: "notes", name: "notes.txt", mediaType: "text/plain", size: 12 }],
+    },
+    { restoreLinkedMessageAttachments, resolveComposerAttachments },
+  );
+  expect(draft.text).toBe(text);
+  expect(draft.withdrawnInput).toEqual({ text, commandArguments: "original" });
+  expect(draft.attachmentReferences).toMatchObject([{ resourceId: "notes", separate: true }]);
+  expect(removeComposerResourceLinks(draft.text, "notes")).toBe(text);
+});
+
+test("separate file removal keeps unrelated names, URLs, code and source whitespace", () => {
+  const unrelated =
+    "notes.txt  [notes.txt](/api/resources/other)  `[notes.txt](/api/resources/file)`";
+  const text = `${unrelated}  [notes.txt](/api/resources/file) ![photo](/api/resources/file)\n\n`;
+  expect(removeComposerResourceLinks(text, "file")).toBe(`${unrelated}   \n\n`);
+  expect(removeComposerResourceLinks(text, "missing")).toBe(text);
 });
 
 test("a cap-sized Native message holds its file outside the editor's text", () => {
@@ -68,7 +92,7 @@ test("a cap-sized Native message holds its file outside the editor's text", () =
   const attachment = { id: "file", name: "notes.txt", mediaType: "text/plain", size: 12 };
   const draft = queuedComposerDraft(
     { text, skillIds: [], attachments: [attachment] },
-    { restoreMessageAttachments, resolveComposerAttachments },
+    { restoreLinkedMessageAttachments, resolveComposerAttachments },
   );
   expect(draft.text).toBe(text);
   expect(draft.attachmentReferences).toMatchObject([{ resourceId: "file", separate: true }]);

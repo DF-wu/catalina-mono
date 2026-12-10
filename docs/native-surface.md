@@ -373,8 +373,10 @@ account and conversation in the same browser profile, including after closing th
 on the browser retaining its site data. Starting a withdrawal requires writable browser draft
 storage. If another tab finishes the same withdrawal, retry opens its saved draft. A completed
 withdrawal can be retried after a rewind while the conversation and files remain accessible.
-Files that would put the message over its text limit appear below the editor. Queued entries
-can also be removed individually.
+Files without inline links, or whose chips would exceed the text limit, appear below the editor.
+A restored message keeps its original text and command arguments until you edit the text or
+choose another command. A confirmed denial or missing input clears its retry so you can return
+another queued message. Queued entries can also be removed individually.
 Custom commands sent during an active run automatically queue as follow-ups, including when the
 composer was set to steering. They use the selected next-run model and execute at the start of that
 new full turn.

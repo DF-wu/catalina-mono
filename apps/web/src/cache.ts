@@ -31,10 +31,13 @@ import {
 
 export const DRAFT_TEXT_LIMIT = 65_536;
 
+export type WithdrawnInput = { text: string; commandArguments?: string };
+
 export type WebDraft = {
   text: string;
   skillIds: string[];
   commandId?: string;
+  withdrawnInput?: WithdrawnInput;
   savedText?: string;
   title?: string;
   modelId?: string;
@@ -114,6 +117,12 @@ const draftRowSchema = z.strictObject({
   text: z.string().max(DRAFT_TEXT_LIMIT),
   skillIds: z.array(catalogIdentifierSchema).max(32).default([]),
   commandId: catalogIdentifierSchema.optional(),
+  withdrawnInput: z
+    .strictObject({
+      text: z.string().max(DRAFT_TEXT_LIMIT),
+      commandArguments: z.string().max(DRAFT_TEXT_LIMIT).optional(),
+    })
+    .optional(),
   savedText: z.string().max(DRAFT_TEXT_LIMIT).optional(),
   title: z.string().max(512).optional(),
   modelId: identitySchema.optional(),
@@ -184,6 +193,7 @@ function decodeDraft(value: unknown): WebDraft {
     text: parsed.data.text,
     skillIds: parsed.data.skillIds,
     commandId: parsed.data.commandId,
+    ...(parsed.data.withdrawnInput && { withdrawnInput: parsed.data.withdrawnInput }),
     savedText: parsed.data.savedText,
     ...(parsed.data.title === undefined ? {} : { title: parsed.data.title }),
     ...(parsed.data.modelId === undefined ? {} : { modelId: parsed.data.modelId }),
@@ -794,6 +804,7 @@ export class WebNativeCache implements NativeCache {
       text: draft.text.slice(0, DRAFT_TEXT_LIMIT),
       skillIds: [...new Set(draft.skillIds)].slice(0, 32),
       commandId: draft.commandId,
+      ...(draft.withdrawnInput && { withdrawnInput: draft.withdrawnInput }),
       savedText: draft.savedText?.slice(0, DRAFT_TEXT_LIMIT),
       ...(draft.title === undefined ? {} : { title: draft.title.slice(0, 512) }),
       ...(draft.modelId === undefined ? {} : { modelId: draft.modelId }),
@@ -950,7 +961,7 @@ export class WebNativeCache implements NativeCache {
       const row = await idbRequest(store.get(threadKey(scope, request.threadId)));
       const draft = decodeDraft(row);
       if (retry) return { kind: "missing", draft } as const;
-      if (!draftIsEmpty(draft)) return { kind: "draft-exists" } as const;
+      if (!draftIsEmpty(draft)) return { kind: "draft-exists", draft } as const;
       store.add({ key, scopeKey: withdrawalScopeKey(scope), request });
       return { kind: "ready", request } as const;
     });

@@ -319,8 +319,14 @@ export function Chat(props: ChatProps) {
       props.onLocalChange(threadId, (current) => ({ ...current, draft: value }));
       return;
     }
-    showDraft(value, key);
-    if (draftCache) void attempt(() => draftCache.saveDraft(scope, key, value), setError);
+    const before = getDraft(key);
+    const edited =
+      value.withdrawnInput &&
+      value.withdrawnInput === before.withdrawnInput &&
+      (value.text !== before.text || value.commandId !== before.commandId);
+    const next = edited ? { ...value, withdrawnInput: undefined } : value;
+    showDraft(next, key);
+    if (draftCache) void attempt(() => draftCache.saveDraft(scope, key, next), setError);
   };
   // Answered or closed question drafts are never shown again, so their saved row and cached query go.
   const removeQuestionDraft = (key: string) => {
@@ -827,6 +833,7 @@ export function Chat(props: ChatProps) {
       return;
     }
     if (begun.kind === "draft-exists") {
+      reconcileWithdrawnDraft(begun.draft, request);
       setError("Clear or send your current draft before returning a queued message.");
       return;
     }
@@ -845,13 +852,17 @@ export function Chat(props: ChatProps) {
         ["CONFLICT", "FORBIDDEN", "NOT_FOUND", "INVALID_INPUT"].includes(result.error.code)
       ) {
         // An upload can finish between that conflict and another tab's attempt with this receipt.
-        if (
+        const terminalConflict =
           result.error.code === "CONFLICT" &&
           [
             "This message is no longer queued for editing",
             "Thread history is changing",
             "Message belongs to an older thread history",
-          ].includes(result.error.message)
+          ].includes(result.error.message);
+        if (
+          terminalConflict ||
+          result.error.code === "FORBIDDEN" ||
+          result.error.code === "NOT_FOUND"
         ) {
           const finished = await cache.finishWithdrawal(scope, pending);
           if (typeof finished === "object") {
@@ -1358,10 +1369,17 @@ export function Chat(props: ChatProps) {
       toast.add({ title: "A message can contain at most 32 attachments.", type: "error" });
     },
   );
-  const composerRemoveAttachment = useEventCallback((key: string) => {
+  const composerRemoveAttachment = useEventCallback((key: string, text?: string) => {
     const current = getDraft();
+    // A separate chip removal updates the resource links without changing the command arguments.
+    const withdrawnInput =
+      text !== undefined && current.withdrawnInput
+        ? { ...current.withdrawnInput, text }
+        : current.withdrawnInput;
     const next = {
       ...current,
+      text: text ?? current.text,
+      withdrawnInput,
       attachments: current.attachments.filter((id) => id !== key),
       attachmentReferences: current.attachmentReferences?.filter((item) => item.key !== key),
     };
@@ -1549,6 +1567,7 @@ export function Chat(props: ChatProps) {
           skillIds={draft.skillIds}
           onSkills={composerSkills}
           commandId={draft.commandId}
+          withdrawnInput={draft.withdrawnInput}
           onCommand={composerCommand}
           onText={composerText}
           attachments={attachments}

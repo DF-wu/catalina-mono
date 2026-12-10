@@ -1114,3 +1114,6 @@ their narrower character and length limits.
 When attachment links would exceed the editor or send limit, the draft stores those files with
 an optional `separate: true` field on each attachment reference. Older Web builds may skip those
 drafts. Save or send them from the updated Web client before rolling back.
+Withdrawn drafts may also store `withdrawnInput` with the original message text and structured
+command arguments. Editing the text or choosing a different command clears this optional field.
+Older Web builds may skip drafts with this field.

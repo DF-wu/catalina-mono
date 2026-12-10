@@ -13,7 +13,7 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Added — Return queued follow-ups to draft.** Native Web can withdraw a pending follow-up
   into its conversation's composer with its uploaded files.
-  [Native chat](docs/native-surface.md).
+  [Native chat](docs/native-surface.md) · [PR #157](https://github.com/DF-wu/catalina-mono/pull/157).
 
 - **Added — Safari IME deployment verification.** Identify whether a deployment serves the editor
   fix from #155 and replay the reported full phrase in the composer regression case.

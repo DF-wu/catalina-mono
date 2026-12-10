@@ -1,5 +1,5 @@
 import type { RewindAttempt } from "./rewind-draft";
-import type { NativeRpcInputs } from "@stanley2058/lilac-client-protocol";
+import type { QueuedWithdrawal } from "./cache";
 import { createStore } from "zustand/vanilla";
 import {
   draftThreadTitle,
@@ -9,13 +9,12 @@ import {
 } from "./draft-thread";
 
 type DraftSummary = { id: string; title: string; editable: boolean };
-type Withdrawal = NativeRpcInputs["runs"]["withdrawQueued"] & { running: boolean };
 type DraftState = {
   rewinds: Map<string, RewindAttempt>;
   claimRewind: (threadId: string, target: string, draftKey?: string) => RewindAttempt | undefined;
   setRewind: (threadId: string, owner: symbol, attempt?: RewindAttempt) => void;
-  withdrawals: Map<string, Withdrawal>;
-  setWithdrawal: (threadId: string, attempt?: Withdrawal) => void;
+  withdrawals: Map<string, QueuedWithdrawal>;
+  setWithdrawal: (threadId: string, attempt?: QueuedWithdrawal) => void;
   localDrafts: Map<string, DraftThread>;
   summaries: DraftSummary[];
   ids: string[];

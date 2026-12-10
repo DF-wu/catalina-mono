@@ -366,9 +366,12 @@ Sending while a run is active steers by default; follow-up mode queues a full tu
 arrives after the run stopped reading input becomes a follow-up, so it is still answered. Cancel drops
 queued follow-ups. Use **Return to draft** on your own queued follow-up to edit it in the same
 conversation. Clear or send any current draft first. The action restores the message and its
-files after their uploads finish, then focuses the composer. If Core already prepared the follow-up for delivery,
-the action reports that the message left the queue. Use **Retry return to draft** if the connection
-interrupted the request. Queued entries can also be removed individually.
+files after their uploads finish, then focuses the composer. If Core already prepared the follow-up
+for delivery, the action reports that the message left the queue. If a response is interrupted,
+reopen the conversation and choose **Retry return to draft**. Recovery follows the signed-in
+account and conversation in the same browser profile, including after closing the tab. It depends
+on the browser retaining its site data. Starting a withdrawal requires writable browser draft
+storage. Queued entries can also be removed individually.
 Custom commands sent during an active run automatically queue as follow-ups, including when the
 composer was set to steering. They use the selected next-run model and execute at the start of that
 new full turn.

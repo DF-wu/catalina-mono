@@ -239,6 +239,7 @@ apps/web/src/components/Chat.tsx  # cancels dictation and read-aloud playback on
 apps/web/src/components/QueuedMessage.tsx  # offers Return to draft on eligible Native follow-ups
 apps/web/src/components/chat-draft.tsx  # restores withdrawn input and its uploaded file chips to the composer
 apps/web/src/draft-store.ts  # tracks a withdrawal request across conversation switches
+apps/web/src/types.ts  # exposes the browser draft cache operations for recoverable queue withdrawal
 apps/web/tests/chat-draft.test.ts  # covers draft protection and attachment restoration for withdrawn inputs
 apps/web/src/components/Composer.tsx  # mounts the fork-owned dictation controls and cancels takes before existing submit actions
 apps/web/src/components/Settings.tsx  # mounts fork-owned dictation and speech settings in the account options panel

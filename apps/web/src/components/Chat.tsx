@@ -1,6 +1,8 @@
 import type { ModelReasoning } from "@stanley2058/lilac-client-protocol";
 import { Result } from "better-result";
 import { safe } from "@orpc/client";
+import { cacheScopeKey } from "@stanley2058/lilac-client";
+import type { QueuedWithdrawal } from "../cache";
 import { RecentContextProvider } from "./RecentContext";
 import { ReadAloudProvider } from "./ReadAloud";
 import { currentPushDeviceId } from "../push-device";
@@ -154,7 +156,7 @@ export function Chat(props: ChatProps) {
   } = useWorkspace();
   const { thread, threadId } = props;
   const rewindAttempt = useStore(draftStore, (state) => state.rewinds.get(threadId));
-  const withdrawal = useStore(draftStore, (state) => state.withdrawals.get(threadId));
+  const runningWithdrawal = useStore(draftStore, (state) => state.withdrawals.get(threadId));
   const local = threadId.startsWith("draft:");
   const localThread = useStore(
     draftStore,
@@ -166,6 +168,16 @@ export function Chat(props: ChatProps) {
   );
   const editable = local ? !!localThread : !!thread?.capabilities.edit;
   const queries = useQueryClient();
+  const withdrawalKey = ["queued-withdrawal", cacheScopeKey(scope), threadId] as const;
+  const savedWithdrawal = useQuery({
+    queryKey: withdrawalKey,
+    queryFn: () => draftCache?.readWithdrawal?.(scope, threadId) ?? null,
+    enabled: !local && editable,
+  }).data;
+  function showWithdrawal(request: QueuedWithdrawal | null) {
+    void queries.cancelQueries({ queryKey: withdrawalKey, exact: true });
+    queries.setQueryData(withdrawalKey, request);
+  }
   const identity = useContext(MessageIdentityContext);
   const online = useNativeOnline(client);
   const offline = useConfirmedOffline(online);
@@ -298,13 +310,16 @@ export function Chat(props: ChatProps) {
     local
       ? (draftStore.getState().localDrafts.get(threadId)?.draft ?? emptyDraft)
       : (queries.getQueryData(composerDraftOptions(scope, key, draftCache).queryKey) ?? emptyDraft);
+  const showDraft = (value: Draft, key: string) => {
+    updateComposerDraft(queries, key, value);
+    if (key === threadId) props.onDraft(threadId, value);
+  };
   const commitDraft = (value: Draft, key = draftKey) => {
     if (local) {
       props.onLocalChange(threadId, (current) => ({ ...current, draft: value }));
       return;
     }
-    updateComposerDraft(queries, key, value);
-    if (key === threadId) props.onDraft(threadId, value);
+    showDraft(value, key);
     if (draftCache) void attempt(() => draftCache.saveDraft(scope, key, value), setError);
   };
   // Answered or closed question drafts are never shown again, so their saved row and cached query go.
@@ -511,12 +526,12 @@ export function Chat(props: ChatProps) {
   const regularDraftEmpty =
     draftKey === threadId ? !draft.hasText && !draft.attachments.length : false;
   const autoReply =
-    draftLoaded && !rewindAttempt && !withdrawal?.running
+    draftLoaded && !rewindAttempt && !runningWithdrawal
       ? autoReplyQuestion(answerable, replyChoice, regularDraftEmpty)
       : undefined;
   const chooseReply = (messageId: string, replying: boolean) => {
     const state = draftStore.getState();
-    if (state.rewinds.has(threadId) || state.withdrawals.get(threadId)?.running) return;
+    if (state.rewinds.has(threadId) || state.withdrawals.has(threadId)) return;
     questionReplyStore.getState().choose(threadId, { messageId, replying });
   };
   useEffect(() => {
@@ -762,10 +777,10 @@ export function Chat(props: ChatProps) {
   }
   async function returnToDraft(inputId: string) {
     const state = draftStore.getState();
-    const previous = state.withdrawals.get(threadId);
+    const previous = queries.getQueryData<QueuedWithdrawal | null>(withdrawalKey);
     const rpc = client.rpc;
     const checkpoint = store.checkpoint;
-    if (!rpc || !checkpoint || previous?.running) return;
+    if (!rpc || !checkpoint || state.withdrawals.has(threadId)) return;
     if (previous && previous.inputId !== inputId) {
       setError("Retry the previous return to draft first.");
       return;
@@ -778,55 +793,101 @@ export function Chat(props: ChatProps) {
       setError("Clear or send your current draft before returning a queued message.");
       return;
     }
-    const request = previous
-      ? {
-          threadId,
-          inputId,
-          commandId: previous.commandId,
-          historyGeneration: previous.historyGeneration,
-        }
-      : {
-          threadId,
-          inputId,
-          commandId: crypto.randomUUID(),
-          historyGeneration: checkpoint.historyGeneration,
-        };
+    const request = previous ?? {
+      threadId,
+      inputId,
+      commandId: crypto.randomUUID(),
+      historyGeneration: checkpoint.historyGeneration,
+    };
     setError(undefined);
-    state.setWithdrawal(threadId, { ...request, running: true });
-    const editor = await attempt(loadComposerEditor, setError);
-    if (!editor || pool.signal.aborted) {
-      state.setWithdrawal(threadId, previous);
+    state.setWithdrawal(threadId, request);
+    await withdrawToDraft(request, !!previous, rpc);
+    state.setWithdrawal(threadId);
+  }
+  async function withdrawToDraft(
+    request: QueuedWithdrawal,
+    retry: boolean,
+    rpc: NonNullable<typeof client.rpc>,
+  ) {
+    const cache = draftCache;
+    if (!cache?.readWithdrawal || !cache.beginWithdrawal || !cache.finishWithdrawal) {
+      setError("Browser draft storage is unavailable. Try again when storage is available.");
       return;
     }
-    const result = await safe(rpc.runs.withdrawQueued(request));
+    const editor = await attempt(loadComposerEditor, setError);
+    if (!editor || pool.signal.aborted) return;
+    const begun = await cache.beginWithdrawal(scope, request, retry);
     if (pool.signal.aborted) return;
-    const retry = () => state.setWithdrawal(threadId, { ...request, running: false });
-    const release = () => state.setWithdrawal(threadId);
+    if (!begun) {
+      setError("Browser draft storage is unavailable. Try again when storage is available.");
+      return;
+    }
+    if (begun.kind === "missing") {
+      showWithdrawal(null);
+      return;
+    }
+    if (begun.kind === "draft-exists") {
+      setError("Clear or send your current draft before returning a queued message.");
+      return;
+    }
+    const pending = begun.request;
+    showWithdrawal(pending);
+    if (pending.inputId !== request.inputId) {
+      setError("Retry the previous return to draft first.");
+      return;
+    }
+    const result = await safe(rpc.runs.withdrawQueued(pending));
+    if (pool.signal.aborted) return;
     void refreshQueue();
     if (!result.isSuccess) {
-      if (result.isDefined && result.error.code !== "NOT_READY") {
-        release();
+      if (
+        result.isDefined &&
+        ["CONFLICT", "FORBIDDEN", "NOT_FOUND", "INVALID_INPUT"].includes(result.error.code)
+      ) {
+        // An upload can finish between that conflict and another tab's attempt with this receipt.
+        if (
+          result.error.code === "CONFLICT" &&
+          [
+            "This message is no longer queued for editing",
+            "Thread history is changing",
+            "Message belongs to an older thread history",
+          ].includes(result.error.message)
+        ) {
+          const finished = await cache.finishWithdrawal(scope, pending);
+          if (finished) showWithdrawal(null);
+        }
         setError(result.error.message);
         return;
       }
-      retry();
       setError("Could not confirm the withdrawal. Retry to return the message to draft.");
       return;
     }
     if (hasComposerDraft(getDraft(threadId))) {
-      retry();
       setError("Clear or send your current draft to finish returning the queued message.");
       return;
     }
-    commitDraft(queuedComposerDraft(result.data, editor.restoreMessageAttachments), threadId);
-    release();
-    updateView({ focusDraft: request.commandId });
+    const restored = queuedComposerDraft(result.data, editor.restoreMessageAttachments);
+    const { attachments: _attachments, ...stored } = restored;
+    const finished = await cache.finishWithdrawal(scope, pending, stored);
+    if (pool.signal.aborted) return;
+    if (!finished) {
+      setError("Could not save the draft. Retry to return the queued message.");
+      return;
+    }
+    if (finished === "draft-exists") {
+      setError("Clear or send your current draft to finish returning the queued message.");
+      return;
+    }
+    showWithdrawal(null);
+    if (finished === "missing") return;
+    showDraft(restored, threadId);
+    updateView({ focusDraft: pending.commandId });
   }
   function submit(
     submission: ComposerSubmission,
     questionReply?: ComposerSubmission["questionReply"],
   ) {
-    if (draftStore.getState().withdrawals.get(threadId)?.running) return;
+    if (draftStore.getState().withdrawals.has(threadId)) return;
     if (local) {
       props.onLocalSubmit(threadId, submission);
       return;
@@ -1384,8 +1445,8 @@ export function Chat(props: ChatProps) {
             onReturnToDraft={
               entry.canWithdraw ? () => void returnToDraft(entry.inputId) : undefined
             }
-            returningToDraft={withdrawal?.running && withdrawal.inputId === entry.inputId}
-            queueActionsDisabled={!online || withdrawal?.running}
+            returningToDraft={runningWithdrawal?.inputId === entry.inputId}
+            queueActionsDisabled={!online || !!runningWithdrawal}
             removeLabel="Remove queued message"
             onRemove={() => removeQueued(entry.inputId)}
           />
@@ -1421,12 +1482,12 @@ export function Chat(props: ChatProps) {
           Finish rewind
         </Button>
       ) : null}
-      {withdrawal && !withdrawal.running && online && editable ? (
+      {savedWithdrawal && !runningWithdrawal && online && editable ? (
         <Button
           type="button"
           size="sm"
           variant="secondary"
-          onClick={() => void returnToDraft(withdrawal.inputId)}
+          onClick={() => void returnToDraft(savedWithdrawal.inputId)}
         >
           Retry return to draft
         </Button>
@@ -1478,7 +1539,7 @@ export function Chat(props: ChatProps) {
           onRetryAttachment={composerRetryAttachment}
           active={active}
           canCancel={active || queue.length > 0}
-          disabled={!editable || !draftLoaded || !!rewinding || !!withdrawal?.running}
+          disabled={!editable || !draftLoaded || !!rewinding || !!runningWithdrawal}
           submitting={!!localThread?.creation}
           offline={!online}
           modelId={localThread?.modelId ?? thread?.modelId}
@@ -1546,7 +1607,7 @@ export function Chat(props: ChatProps) {
                   resourceUrl={messageResourceUrl}
                   upload={recoveryUpload}
                   onRewind={setRewindTarget}
-                  rewindDisabled={active || !!rewindAttempt || !!withdrawal?.running}
+                  rewindDisabled={active || !!rewindAttempt || !!runningWithdrawal}
                   rewindRestriction={rewindRestriction}
                   timestamps={thread?.kind === "dm"}
                   outline={outline}

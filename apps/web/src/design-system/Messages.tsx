@@ -201,6 +201,7 @@ export function Messages() {
               text="Then write the release notes"
               state="queued"
               label="Follow-up"
+              onReturnToDraft={noop}
               removeLabel="Remove queued message"
               onRemove={noop}
             />
@@ -210,6 +211,9 @@ export function Messages() {
               }
               state="queued"
               label="Follow-up"
+              onReturnToDraft={noop}
+              returningToDraft
+              queueActionsDisabled
               removeLabel="Remove queued message"
               onRemove={noop}
             />

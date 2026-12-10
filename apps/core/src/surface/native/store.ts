@@ -145,6 +145,18 @@ function admittedInputMode(
   }
 }
 
+function isWithdrawableFollowup(input: NativeInputRecord): boolean {
+  // Preparation assigns a turn before admission. Requeued steers have cleared their run ID.
+  return (
+    input.mode === "followup" &&
+    !!input.runId &&
+    !input.turnId &&
+    !input.questionReply &&
+    input.completedAt === undefined &&
+    (input.state === "queued" || input.state === "uploading")
+  );
+}
+
 function nativeTextParts(text: string): DisplayMessage["parts"] {
   const parts: DisplayMessage["parts"] = [];
   let offset = 0;
@@ -3440,6 +3452,11 @@ export class NativeStore {
               text: input.text.slice(0, 4096),
               mode: input.mode,
               createdAt: input.createdAt,
+              ...(input.authorId === actorId &&
+              input.initiatingUserId === actorId &&
+              isWithdrawableFollowup(input)
+                ? { canWithdraw: true as const }
+                : {}),
             })),
         );
       }, this),
@@ -3448,6 +3465,66 @@ export class NativeStore {
 
   removeQueuedInput(actorId: string, inputId: string): NativeStoreResult<void> {
     return this.removeInput(actorId, inputId);
+  }
+
+  private cancelFollowupForDraft(
+    input: NativeInputRecord,
+    uploads: readonly NativeUploadRecord[],
+  ): NativeStoreResult<NativeMutationResult> {
+    if (!isWithdrawableFollowup(input))
+      return Result.err(nativeFailure("conflict", "This message is no longer queued for editing"));
+    if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri))
+      return Result.err(
+        nativeFailure("conflict", "Wait for the queued message's attachments to finish uploading"),
+      );
+    return this.settleInput(input.id, "canceled").map(() => ({
+      threadId: input.threadId,
+      inputId: input.id,
+    }));
+  }
+
+  withdrawQueuedInput(
+    actorId: string,
+    request: NativeRpcInputs["runs"]["withdrawQueued"],
+  ): NativeStoreResult<NativeRpcOutputs["runs"]["withdrawQueued"]> {
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const thread = yield* this.authorizeThread(actorId, request.threadId, true);
+        if (thread.historyGeneration !== request.historyGeneration || thread.mutationPending)
+          return Result.err(nativeFailure("stale", "Thread history is changing"));
+        const input = yield* this.getInput(request.inputId);
+        if (
+          input.threadId !== thread.id ||
+          input.authorId !== actorId ||
+          input.initiatingUserId !== actorId
+        )
+          return Result.err(
+            nativeFailure("forbidden", "Queued message belongs to another conversation or author"),
+          );
+        if (input.historyGeneration !== request.historyGeneration)
+          return Result.err(nativeFailure("stale", "Message belongs to an older thread history"));
+
+        const uploads = yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)));
+        for (const upload of uploads) yield* this.authorizeThread(actorId, upload.threadId);
+        yield* this.command(
+          actorId,
+          request.commandId,
+          { operation: "withdraw-queued", ...request },
+          () => this.cancelFollowupForDraft(input, uploads),
+        );
+        return Result.ok({
+          text: input.text,
+          skillIds: input.skillIds,
+          command: input.command,
+          attachments: uploads.map((upload) => ({
+            id: upload.id,
+            name: upload.filename,
+            mediaType: upload.mediaType,
+            size: upload.size,
+          })),
+        });
+      }, this),
+    );
   }
 
   beginOutputAttempt(requestId: string): NativeStoreResult<{

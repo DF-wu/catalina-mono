@@ -1,7 +1,67 @@
 import { describe, expect, test } from "bun:test";
 import { shallow } from "zustand/shallow";
-import { localDraftSummary, localThreadSettings } from "../src/components/chat-draft";
+import {
+  emptyDraft,
+  hasComposerDraft,
+  localDraftSummary,
+  localThreadSettings,
+  queuedComposerDraft,
+} from "../src/components/chat-draft";
+import {
+  resolveComposerAttachments,
+  restoreMessageAttachments,
+} from "../src/components/composer-markdown";
 import { newDraftThread } from "../src/draft-thread";
+
+test("a queued message requires an empty composer", () => {
+  expect(hasComposerDraft(emptyDraft)).toBe(false);
+  for (const draft of [
+    { text: "Keep this draft" },
+    { attachments: ["photo"] },
+    { skillIds: ["skill"] },
+    { commandId: "command" },
+    { savedText: "Prior text" },
+  ])
+    expect(hasComposerDraft({ ...emptyDraft, ...draft })).toBe(true);
+});
+
+test("a withdrawn draft retains full text, selections, and editable file chips", () => {
+  const text = "Full queued text ".repeat(300).trim();
+  const attachment = {
+    id: "paste",
+    name: "pasted-text.txt",
+    mediaType: "text/plain",
+    size: 80_000,
+  };
+  const sent = `${text}\n\n[pasted-text.txt](/api/resources/paste)`;
+  const draft = queuedComposerDraft(
+    {
+      text: sent,
+      skillIds: ["example-skill"],
+      command: { id: "operation", arguments: "" },
+      attachments: [attachment],
+    },
+    restoreMessageAttachments,
+  );
+  const key = draft.attachments[0]!;
+  expect(draft.attachmentReferences).toEqual([
+    { key, resourceId: "paste", name: "pasted-text.txt", type: "text/plain", size: 80_000 },
+  ]);
+  expect(draft.skillIds).toEqual(["example-skill"]);
+  expect(draft.commandId).toBe("operation");
+  expect(resolveComposerAttachments(draft.text, new Map([[key, "paste"]]))).toBe(sent);
+
+  const attachmentOnly = queuedComposerDraft(
+    { text: "", skillIds: [], attachments: [attachment] },
+    restoreMessageAttachments,
+  );
+  expect(
+    resolveComposerAttachments(
+      attachmentOnly.text,
+      new Map([[attachmentOnly.attachments[0]!, "paste"]]),
+    ).trim(),
+  ).toBe("[pasted-text.txt](/api/resources/paste)");
+});
 
 describe("local conversation selectors", () => {
   test("typing more text keeps both selections shallow-equal", () => {

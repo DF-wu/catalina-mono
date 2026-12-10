@@ -1,3 +1,6 @@
+import type { NativeRpcOutputs } from "@stanley2058/lilac-client-protocol";
+import { referencedAttachment } from "../attachment-reference";
+import type { restoreMessageAttachments } from "./composer-markdown";
 import { useStore } from "zustand";
 import { useQuery } from "@tanstack/react-query";
 import type { DraftThread } from "../draft-thread";
@@ -16,6 +19,39 @@ export type Draft = {
 };
 
 export const emptyDraft: Draft = { text: "", skillIds: [], attachments: [] };
+
+export function hasComposerDraft(draft: Draft): boolean {
+  return !!(
+    draft.text ||
+    draft.attachments.length ||
+    draft.skillIds.length ||
+    draft.commandId ||
+    draft.savedText
+  );
+}
+
+export function queuedComposerDraft(
+  input: NativeRpcOutputs["runs"]["withdrawQueued"],
+  restoreAttachments: typeof restoreMessageAttachments,
+): Draft {
+  const references = input.attachments.map((resource) => ({
+    key: crypto.randomUUID(),
+    resourceId: resource.id,
+    name: resource.name,
+    type: resource.mediaType,
+    size: resource.size,
+  }));
+  const byResource = new Map(
+    references.map((reference) => [reference.resourceId, referencedAttachment(reference)]),
+  );
+  return {
+    text: references.length ? restoreAttachments(input.text, byResource) : input.text,
+    skillIds: input.skillIds,
+    commandId: input.command?.id,
+    attachments: references.map((reference) => reference.key),
+    attachmentReferences: references,
+  };
+}
 /** What the conversation needs from a draft. Typing changes only the text, which the composer reads. */
 export type DraftSummary = Omit<Draft, "text"> & { hasText: boolean };
 export const summarizeDraft = ({ text, ...draft }: Draft): DraftSummary => ({

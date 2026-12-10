@@ -19,6 +19,12 @@ function fixture(db = new Database(":memory:")) {
     store.upsertUser({ id, providerId: id, displayName: id, role, toolMode }).unwrap();
   return { store, db };
 }
+function failureCode(result: ReturnType<NativeStore["withdrawQueuedInput"]>) {
+  return result.match({
+    ok: () => undefined,
+    err: (error) => ("code" in error ? error.code : undefined),
+  });
+}
 function prompt(threadId: string, commandId: string, text = "Hello", historyGeneration = 0) {
   return {
     threadId,
@@ -40,6 +46,98 @@ describe("native store codecs", () => {
     });
 });
 describe("native store authority and admission", () => {
+  test("withdrawing a follow-up and preparing it for delivery are mutually exclusive", () => {
+    const { store } = fixture();
+    const thread = store.createThread("alice", { commandId: "new" }).unwrap();
+    const other = store.createThread("alice", { commandId: "other" }).unwrap();
+    const run = store.acceptInput("alice", prompt(thread.id, "run")).unwrap();
+    const prepared = store.prepareInput(run.inputId).unwrap()!;
+    store.settleInput(run.inputId, "admitted").unwrap();
+    store.setActiveRun(thread.id, 0, prepared.requestId).unwrap();
+    const followup = { ...prompt(thread.id, "follow-up"), mode: "followup" as const };
+    const upload = store
+      .reserveUpload("alice", {
+        threadId: thread.id,
+        filename: "notes.txt",
+        mediaType: "text/plain",
+        size: 10,
+      })
+      .unwrap();
+    const text = "Full queued text ".repeat(300);
+    const first = store
+      .acceptInput("alice", {
+        ...followup,
+        text,
+        attachmentIds: [upload.id],
+        skillIds: ["example-skill"],
+      })
+      .unwrap();
+    const second = store.acceptInput("alice", { ...followup, commandId: "next" }).unwrap();
+    const steer = store
+      .acceptInput("alice", { ...followup, commandId: "steer", mode: "steer" })
+      .unwrap();
+    const request = {
+      threadId: thread.id,
+      commandId: "withdraw",
+      historyGeneration: 0,
+      inputId: first.inputId,
+    };
+    expect(store.listQueuedInputs("alice", thread.id).unwrap()[0]?.canWithdraw).toBe(true);
+    expect(store.listQueuedInputs("owner", thread.id).unwrap()[0]?.canWithdraw).toBeUndefined();
+    expect(failureCode(store.withdrawQueuedInput("owner", request))).toBe("forbidden");
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, threadId: other.id })),
+    ).toBe("forbidden");
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, historyGeneration: 1 })),
+    ).toBe("stale");
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, inputId: steer.inputId })),
+    ).toBe("conflict");
+    expect(failureCode(store.withdrawQueuedInput("alice", request))).toBe("conflict");
+    store
+      .settleUpload(upload.id, {
+        attempt: upload.attempt,
+        historyGeneration: 0,
+        state: "ready",
+        resourceUri: "resource://notes",
+      })
+      .unwrap();
+
+    const restored = store.withdrawQueuedInput("alice", request).unwrap();
+    expect(restored).toMatchObject({
+      text,
+      skillIds: ["example-skill"],
+      attachments: [{ id: upload.id, name: "notes.txt", mediaType: "text/plain", size: 10 }],
+    });
+    expect(store.withdrawQueuedInput("alice", request).unwrap()).toEqual(restored);
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, commandId: "another-tab" })),
+    ).toBe("conflict");
+    expect(store.prepareInput(first.inputId).unwrap()).toBeNull();
+    expect(store.getThreadRecord(thread.id).unwrap().activeRunId).toBe(prepared.requestId);
+    expect(
+      store
+        .listQueuedInputs("alice", thread.id)
+        .unwrap()
+        .map((item) => item.inputId),
+    ).toEqual([second.inputId, steer.inputId]);
+
+    store.setActiveRun(thread.id, 0).unwrap();
+    store.markInputCompleted(run.inputId).unwrap();
+    expect(store.prepareInput(second.inputId).unwrap()?.turnId).toBeDefined();
+    expect(
+      failureCode(
+        store.withdrawQueuedInput("alice", {
+          ...request,
+          commandId: "after-claim",
+          inputId: second.inputId,
+        }),
+      ),
+    ).toBe("conflict");
+    expect(store.getInput(second.inputId).unwrap().state).toBe("queued");
+  });
+
   test("owner sees all, starter retains restricted access, shared restricted users only read", () => {
     const { store } = fixture();
     const a = store.createThread("alice", { commandId: "new" }).unwrap();

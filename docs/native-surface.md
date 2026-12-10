@@ -364,7 +364,11 @@ change. Favorites do not restrict models available to delegated agents. Subagent
 permission profile, and executing model, including changes after fallback.
 Sending while a run is active steers by default; follow-up mode queues a full turn. A steer that
 arrives after the run stopped reading input becomes a follow-up, so it is still answered. Cancel drops
-queued follow-ups. Users can remove queued entries but cannot reorder or edit them.
+queued follow-ups. Use **Return to draft** on your own queued follow-up to edit it in the same
+conversation. Clear or send any current draft first. The action restores the message and its
+files after their uploads finish, then focuses the composer. If Core already prepared the follow-up for delivery,
+the action reports that the message left the queue. Use **Retry return to draft** if the connection
+interrupted the request. Queued entries can also be removed individually.
 Custom commands sent during an active run automatically queue as follow-ups, including when the
 composer was set to steering. They use the selected next-run model and execute at the start of that
 new full turn.

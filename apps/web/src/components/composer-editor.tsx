@@ -19,6 +19,7 @@ import { ConversationBadge } from "./ConversationReference";
 import { WorkflowRunChip } from "./WorkflowRunChip";
 import { FileIcon } from "./FileIcon";
 import { SkillBadge } from "./SkillBadge";
+import { CodeLanguagePicker } from "./CodeLanguagePicker";
 import { FileActions } from "./FileActions";
 import { FileTargetPreview } from "./FileViewer";
 import type { FileTarget } from "../file-target";
@@ -55,6 +56,7 @@ import type { Attachment } from "../types";
 
 import {
   EditorContent,
+  NodeViewContent,
   NodeViewWrapper,
   ReactNodeViewRenderer,
   useEditor,
@@ -64,8 +66,9 @@ import { type Editor } from "@tiptap/core";
 import { Slice } from "@tiptap/pm/model";
 import type { EditorView } from "@tiptap/pm/view";
 import {
-  composerExtensions,
   appendEditorDictation,
+  composerCodeBlock,
+  composerExtensionsWith,
   attachmentNode,
   referenceNode,
   workflowRunNode,
@@ -77,9 +80,10 @@ import {
   writeComposerDocument,
   composerText,
   composerCompletionPrefix,
-  insertEditorAttachment,
-  pasteEditorAttachment,
+  insertNewEditorAttachments,
   captureEditorPaste,
+  inlinePasteLength,
+  plainTextPasteSlice,
   Placeholder,
   editorAttachmentKeys,
   remapAttachmentSlice,
@@ -93,6 +97,7 @@ import {
   chipWorkflowRunIds,
   insertEditorReference,
   insertLiteralWorkflowRunIds,
+  insertCodeBlockText,
   type CompletionRange,
 } from "./composer-tiptap";
 import { caretRefreshKey, composerCaretRefresh } from "./composer-caret-refresh";
@@ -330,6 +335,39 @@ function SkillElement(props: NodeViewProps) {
     </NodeViewWrapper>
   );
 }
+// Code blocks read only this flag, so attachment updates do not rerender their pickers.
+const EditorDisabledContext = createContext(false);
+
+function CodeBlockElement(props: NodeViewProps) {
+  const disabled = useContext(EditorDisabledContext);
+  const indent = Number(props.node.attrs.indent);
+  return (
+    <NodeViewWrapper
+      className="max-w-full rounded-block bg-muted"
+      style={indent ? { marginLeft: indent * 24 } : undefined}
+    >
+      <div
+        className="flex px-(--ui-inset-block) pt-(--ui-inset-block) whitespace-normal"
+        contentEditable={false}
+      >
+        <CodeLanguagePicker
+          language={(props.node.attrs.language as string | null) ?? null}
+          disabled={disabled}
+          onChange={(language) => props.updateAttributes({ language })}
+          onClose={() => {
+            const position = props.getPos();
+            if (position === undefined) return;
+            props.editor.commands.focus(position + props.node.nodeSize - 1);
+          }}
+        />
+      </div>
+      <pre className="max-w-full px-2 pt-1 pb-2">
+        <NodeViewContent<"code"> as="code" />
+      </pre>
+    </NodeViewWrapper>
+  );
+}
+
 export type ComposerEditorHandle = {
   capturePaste: () => ReturnType<typeof captureEditorPaste>;
   complete: (
@@ -340,13 +378,9 @@ export type ComposerEditorHandle = {
   ) => void;
   submissionText: () => string;
   draftText: () => string;
-  hasMissingAttachments: () => boolean;
   appendDictation: (text: string) => void;
-  pasteAttachment: (
-    file: File,
-    attach: () => Attachment | undefined,
-    remove: (key: string) => void,
-  ) => boolean;
+  inlinePasteLength: (text: string) => number;
+  hasMissingAttachments: () => boolean;
 };
 export type ComposerEditorProps = {
   ref?: Ref<ComposerEditorHandle>;
@@ -485,7 +519,12 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
     immediatelyRender: false,
     shouldRerenderOnTransaction: false,
     extensions: [
-      ...composerExtensions,
+      ...composerExtensionsWith(
+        composerCodeBlock.extend({
+          addNodeView: () =>
+            ReactNodeViewRenderer(CodeBlockElement, { contentDOMElementTag: "span" }),
+        }),
+      ),
       citationNode.extend({
         addNodeView: () =>
           ReactNodeViewRenderer(CitationElement, {
@@ -559,13 +598,14 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
         if (!clipboard) return false;
         const text = clipboard.getData("text/plain");
         const { from, to } = view.state.selection;
+        if (text && insertCodeBlockText(view, text)) return true;
         if (insertLiteralWorkflowRunIds(view, text)) return true;
         if (insertEditorReference(view, from, to, text, location.origin)) return true;
         if (clipboard.getData("text/html")) return false;
         if (!text) return false;
         view.dispatch(
           view.state.tr
-            .replaceSelection(Slice.maxOpen(readComposerDocument(text, view.state.schema).content))
+            .replaceSelection(plainTextPasteSlice(text, view.state.schema))
             .scrollIntoView(),
         );
         return true;
@@ -730,7 +770,6 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
   useEffect(() => {
     if (!editor || props.loadingDraft) return;
     const keys = new Set(attachments.map((attachment) => attachment.key));
-    const references = editorAttachmentKeys(editor.state.doc);
     const transaction = editor.state.tr;
     editor.state.doc.descendants((node, pos) => {
       const key = node.attrs.attachmentKey;
@@ -746,10 +785,18 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
       }
     });
     if (transaction.docChanged) editor.view.dispatch(transaction);
-    for (const attachment of attachments) {
-      if (attachment.reference?.separate) continue;
-      if (!seenAttachments.current.has(attachment.key) && !references.has(attachment.key))
-        insertEditorAttachment(editor, attachment);
+    const rejected = insertNewEditorAttachments(
+      editor,
+      attachments.filter((attachment) => !attachment.reference?.separate),
+      seenAttachments.current,
+    );
+    for (const attachment of rejected) {
+      current.current.onRemoveAttachment?.(attachment.key);
+      const name = (attachment.file ?? attachment.reference).name;
+      toast.add({
+        title: `Couldn't add ${name} because the message is too long.`,
+        type: "error",
+      });
     }
     seenAttachments.current = keys;
     referencedAttachments.current = editorAttachmentKeys(editor.state.doc);
@@ -768,10 +815,8 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
         }
         editor.commands.focus("end");
       },
-      pasteAttachment(file, attach, remove) {
-        if (!editor || current.current.disabled) return false;
-        return pasteEditorAttachment(editor, file, attach, remove);
-      },
+      inlinePasteLength: (text) =>
+        editor ? inlinePasteLength(editor, text) : props.text.length + text.length,
       hasMissingAttachments: () =>
         !!editor &&
         [...editorAttachmentKeys(editor.state.doc)].some(
@@ -850,7 +895,9 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
               props.formattingTarget,
             )
           : null}
-        <EditorContent editor={editor} />
+        <EditorDisabledContext value={props.disabled}>
+          <EditorContent editor={editor} />
+        </EditorDisabledContext>
         {separateFiles.length ? (
           <div className="flex flex-wrap gap-1 px-2 pt-1">
             {separateFiles.map((attachment) => (

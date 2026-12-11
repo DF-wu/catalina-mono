@@ -1,7 +1,8 @@
 import { Result } from "better-result";
 import { createStore } from "zustand/vanilla";
+import { playPcmStream } from "./speech-pcm";
 
-export const speechFormats = ["mp3", "wav", "opus", "aac", "flac"] as const;
+export const speechFormats = ["mp3", "wav", "opus", "aac", "flac", "pcm"] as const;
 export type SpeechFormat = (typeof speechFormats)[number];
 
 export type SpeechConfig = {
@@ -28,7 +29,7 @@ export type SpeechPlayback = { messageId: string } & (
 );
 
 const inputLimit = 4_096;
-const audioTypes: Record<SpeechFormat, string> = {
+const audioTypes: Record<Exclude<SpeechFormat, "pcm">, string> = {
   mp3: "audio/mpeg",
   wav: "audio/wav",
   opus: "audio/ogg",
@@ -108,7 +109,7 @@ async function requestSpeech(
   input: string,
   config: SpeechConfig,
   signal: AbortSignal,
-): Promise<Result<Blob, string>> {
+): Promise<Result<Response, string>> {
   const token = config.token.trim();
   const speed = speechSpeed(config.speed);
   const instructions = config.instructions.trim();
@@ -144,32 +145,62 @@ async function requestSpeech(
         "). Check the API key and service settings.",
     );
 
-  const type = response.value.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
-  const genericType = !type || type === "application/octet-stream";
-  if (!genericType && !type.startsWith("audio/") && type !== "application/ogg")
+  const type = audioContentType(response.value);
+  if (config.format === "pcm") {
+    if (type && type !== "audio/pcm")
+      return Result.err("The speech service did not return PCM audio.");
+    return response;
+  }
+  if (type && !type.startsWith("audio/") && type !== "application/ogg")
     return Result.err("The speech service did not return audio.");
+  return response;
+}
 
+function audioContentType(response: Response) {
+  const type = response.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
+  return type === "application/octet-stream" ? undefined : type;
+}
+
+async function readAudioFile(response: Response, format: Exclude<SpeechFormat, "pcm">) {
   const blob = await Result.tryPromise({
-    try: () => response.value.blob(),
+    try: () => response.blob(),
     catch: () => "The speech service returned unreadable audio.",
   });
   if (blob.isErr()) return blob;
   if (!blob.value.size) return Result.err("The speech service returned empty audio.");
   return Result.ok(
-    genericType ? blob.value.slice(0, blob.value.size, audioTypes[config.format]) : blob.value,
+    audioContentType(response)
+      ? blob.value
+      : blob.value.slice(0, blob.value.size, audioTypes[format]),
   );
 }
+
+type FileAudio = {
+  kind: "file";
+  element: HTMLAudioElement;
+  format: Exclude<SpeechFormat, "pcm">;
+  url?: string;
+};
+type PcmAudio = { kind: "pcm"; context: AudioContext };
 
 type Playback = {
   messageId: string;
   config: SpeechConfig;
   controller: AbortController;
-  audio: HTMLAudioElement;
+  audio: FileAudio | PcmAudio;
   chunks: Generator<string, void>;
-  url?: string;
 };
 
 const playbackError = "Audio could not be played. Check the format supported by your browser.";
+
+function playbackFailure(cause: unknown) {
+  return cause instanceof DOMException && cause.name === "NotAllowedError" ? "blocked" : "failed";
+}
+
+function closePcmContext(context: AudioContext) {
+  context.onstatechange = null;
+  void Result.tryPromise({ try: () => context.close(), catch: () => undefined });
+}
 
 export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fetch(url, init)) {
   const { getState, getInitialState, setState, subscribe } = createStore<
@@ -177,10 +208,10 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
   >(() => undefined);
   let active: Playback | undefined;
 
-  function releaseUrl(current: Playback) {
-    if (!current.url) return;
-    URL.revokeObjectURL(current.url);
-    current.url = undefined;
+  function releaseUrl(audio: FileAudio) {
+    if (!audio.url) return;
+    URL.revokeObjectURL(audio.url);
+    audio.url = undefined;
   }
 
   function release() {
@@ -188,12 +219,14 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
     active = undefined;
     if (!current) return;
     current.controller.abort();
-    current.audio.onended = null;
-    current.audio.onerror = null;
-    current.audio.pause();
-    current.audio.removeAttribute("src");
-    current.audio.load();
-    releaseUrl(current);
+    const { audio } = current;
+    if (audio.kind === "pcm") return closePcmContext(audio.context);
+    audio.element.onended = null;
+    audio.element.onerror = null;
+    audio.element.pause();
+    audio.element.removeAttribute("src");
+    audio.element.load();
+    releaseUrl(audio);
   }
 
   function stop() {
@@ -206,14 +239,13 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
     setState({ messageId, phase: "error", error }, true);
   }
 
-  async function play(current: Playback) {
-    const url = current.url;
+  async function play(current: Playback, audio: FileAudio) {
+    const url = audio.url;
     const played = await Result.tryPromise({
-      try: () => current.audio.play(),
-      catch: (cause) =>
-        cause instanceof DOMException && cause.name === "NotAllowedError" ? "blocked" : "failed",
+      try: () => audio.element.play(),
+      catch: playbackFailure,
     });
-    if (active !== current || current.url !== url) return;
+    if (active !== current || audio.url !== url) return;
     if (played.isErr()) {
       if (played.error === "blocked") {
         setState({ messageId: current.messageId, phase: "ready" }, true);
@@ -225,6 +257,70 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
     setState({ messageId: current.messageId, phase: "playing" }, true);
   }
 
+  function updatePcmPhase(current: Playback, context: AudioContext) {
+    if (active !== current) return;
+    const phase = context.state === "running" ? "playing" : "ready";
+    if (getState()?.phase !== phase) setState({ messageId: current.messageId, phase }, true);
+  }
+
+  async function resumePcm(current: Playback, context: AudioContext) {
+    if (context.state === "running") return;
+    const resumed = await Result.tryPromise({
+      try: () => context.resume(),
+      catch: playbackFailure,
+    });
+    const error = resumed.match({ ok: () => undefined, err: (value) => value });
+    if (active === current && error === "failed") {
+      fail(current.messageId, playbackError);
+    }
+  }
+
+  async function playPcm(current: Playback, context: AudioContext, response: Response) {
+    const { body } = response;
+    if (!body) {
+      fail(current.messageId, "The speech service returned empty audio.");
+      return;
+    }
+    const started = () => {
+      if (active !== current) return;
+      context.onstatechange = () => updatePcmPhase(current, context);
+      updatePcmPhase(current, context);
+    };
+    const played = await playPcmStream(context, body, current.controller.signal, started);
+    if (active !== current) return;
+    context.onstatechange = null;
+    const error = played.match({ ok: () => undefined, err: (value) => value });
+    if (error) {
+      fail(current.messageId, error);
+      return;
+    }
+    await advance(current);
+  }
+
+  async function playFile(current: Playback, audio: FileAudio, response: Response) {
+    const blob = await readAudioFile(response, audio.format);
+    if (active !== current) return;
+    if (blob.isErr()) {
+      fail(current.messageId, blob.error);
+      return;
+    }
+
+    const url = URL.createObjectURL(blob.value);
+    audio.url = url;
+    audio.element.onended = () => {
+      if (active !== current || audio.url !== url) return;
+      audio.element.onended = null;
+      audio.element.onerror = null;
+      releaseUrl(audio);
+      void advance(current);
+    };
+    audio.element.onerror = () => {
+      if (active === current && audio.url === url) fail(current.messageId, playbackError);
+    };
+    audio.element.src = url;
+    await play(current, audio);
+  }
+
   async function advance(current: Playback) {
     const next = current.chunks.next();
     if (next.done) {
@@ -232,54 +328,49 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
       return;
     }
     setState({ messageId: current.messageId, phase: "loading" }, true);
-    const audio = await requestSpeech(
+    const response = await requestSpeech(
       fetchSpeech,
       next.value,
       current.config,
       current.controller.signal,
     );
     if (active !== current) return;
-    if (audio.isErr()) {
-      fail(current.messageId, audio.error);
+    if (response.isErr()) {
+      fail(current.messageId, response.error);
       return;
     }
+    if (current.audio.kind === "pcm") {
+      void playPcm(current, current.audio.context, response.value);
+      return;
+    }
+    await playFile(current, current.audio, response.value);
+  }
 
-    const url = URL.createObjectURL(audio.value);
-    current.url = url;
-    current.audio.onended = () => {
-      if (active !== current || current.url !== url) return;
-      current.audio.onended = null;
-      current.audio.onerror = null;
-      releaseUrl(current);
-      void advance(current);
-    };
-    current.audio.onerror = () => {
-      if (active === current && current.url === url) fail(current.messageId, playbackError);
-    };
-    current.audio.src = url;
-    await play(current);
+  async function toggleActive(current: Playback) {
+    if (getState()?.phase !== "ready") return stop();
+    const { audio } = current;
+    if (audio.kind === "pcm") return resumePcm(current, audio.context);
+    setState({ messageId: current.messageId, phase: "loading" }, true);
+    await play(current, audio);
   }
 
   async function toggle(messageId: string, text: string, config: SpeechConfig) {
-    if (active?.messageId === messageId) {
-      if (getState()?.phase === "ready") {
-        const current = active;
-        setState({ messageId, phase: "loading" }, true);
-        await play(current);
-        return;
-      }
-      stop();
-      return;
-    }
-
+    if (active?.messageId === messageId) return toggleActive(active);
     release();
     const validationError = validateSpeechConfig(config);
     if (validationError) {
       fail(messageId, validationError);
       return;
     }
-    if (typeof Audio === "undefined") {
-      fail(messageId, "This browser does not support audio playback.");
+    const audio = Result.try<FileAudio | PcmAudio, string>({
+      try: () =>
+        config.format === "pcm"
+          ? { kind: "pcm", context: new AudioContext() }
+          : { kind: "file", element: new Audio(), format: config.format },
+      catch: () => "This browser does not support audio playback.",
+    });
+    if (audio.isErr()) {
+      fail(messageId, audio.error);
       return;
     }
 
@@ -287,10 +378,11 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
       messageId,
       config: { ...config, endpoint: resolveSpeechEndpoint(config.endpoint) },
       controller: new AbortController(),
-      audio: new Audio(),
+      audio: audio.value,
       chunks: speechChunks(text),
     };
     active = current;
+    if (current.audio.kind === "pcm") void resumePcm(current, current.audio.context);
     await advance(current);
   }
 

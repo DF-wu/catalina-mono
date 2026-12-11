@@ -11,6 +11,30 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — Native composer upstream sync.** Integrate upstream paste and code blocks with
+  Catalina’s queued-draft attachment restoration, selection handling, dictation, and speech playback.
+  [Native composer](docs/native-surface.md#large-pastes) ·
+  [PR #145](https://github.com/DF-wu/catalina-mono/pull/145).
+
+- **Added — Native PCM speech streaming.** Selecting PCM for read aloud starts playback as the
+  speech service returns audio. [Read aloud settings](docs/native-surface.md#read-aloud) ·
+  [PR #159](https://github.com/DF-wu/catalina-mono/pull/159).
+
+- **Fixed — Native dictation language tags.** Dictation accepts language hints such as `yue` and
+  `zh-TW`. [Dictation settings](docs/native-surface.md#microphone-dictation) ·
+  [PR #158](https://github.com/DF-wu/catalina-mono/pull/158).
+
+- **Added — Return queued follow-ups to draft.** Native Web can withdraw a pending follow-up
+  into its conversation's composer with its uploaded files. An interrupted withdrawal can
+  be retried after reloading the browser or rewinding the conversation. An unchanged draft keeps
+  the original command arguments, with unlinked files displayed below the editor.
+  [Native chat](docs/native-surface.md) · [PR #157](https://github.com/DF-wu/catalina-mono/pull/157).
+
+- **Added — Safari IME deployment verification.** Identify whether a deployment serves the editor
+  fix from #155 and replay the reported full phrase in the composer regression case.
+  [Deployment check and reproduction](docs/safari-ime-draft-loss.md#check-the-version-served-by-the-deployment) ·
+  [PR #156](https://github.com/DF-wu/catalina-mono/pull/156).
+
 - **Fixed — Upgrade regression comparison.** Load deferred tool output before and after the
   upgrade so the test compares equivalent activity data while retaining the full equality check.
   [CI diagnosis](docs/safari-ime-draft-loss.md#fork-ci-prerequisite-symmetric-upgrade-snapshots) ·

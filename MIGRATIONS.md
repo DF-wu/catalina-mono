@@ -1109,3 +1109,19 @@ reject the stored value. Upgrading preserves every existing custom or unassigned
 rewriting storage. Assigning the new shortcut saves it alongside existing bindings. Older web bundles
 reject that additional action and fall back to their defaults; export or retain the saved value before
 rolling back if custom bindings must be restored. No Core configuration, wire, or database change.
+
+## Native queued withdrawal recovery
+
+The browser draft store keeps one pending withdrawal request per installation, signed-in account,
+and conversation. Its rows have a separate key and scope so older clients still read ordinary
+drafts. The IndexedDB version stays at 1. Finish any interrupted withdrawal in the updated client
+before rolling back, or reopen that conversation after upgrading again to retry. Core keeps using
+the existing withdrawal command and receipt. Draft rows accept the same skill and command
+identifiers as Native input. Older Web builds may skip a draft containing an identifier outside
+their narrower character and length limits.
+When attachment links would exceed the editor or send limit, the draft stores those files with
+an optional `separate: true` field on each attachment reference. Older Web builds may skip those
+drafts. Save or send them from the updated Web client before rolling back.
+Withdrawn drafts may also store `withdrawnInput` with the original message text and structured
+command arguments. Editing the text or choosing a different command clears this optional field.
+Older Web builds may skip drafts with this field.

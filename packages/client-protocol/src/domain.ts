@@ -205,6 +205,7 @@ export const queuedInputSchema = nativeInputReceiptSchema.extend({
   text: z.string().max(4096),
   mode: z.enum(["prompt", "steer", "followup"]),
   createdAt: revisionSchema,
+  canWithdraw: z.literal(true).optional(),
 });
 export const uploadStateSchema = z.enum(["pending", "ready", "failed", "canceled"]);
 export const resourceDisplaySchema = z.strictObject({

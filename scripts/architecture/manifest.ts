@@ -3811,6 +3811,7 @@ const ARCHITECTURE_WORKSPACES = ACTIVE_WORKSPACES.map(([root, packageName]) => {
             "decodeBootstrap",
             "decodeDraft",
             "decodeDraftRow",
+            "decodeWithdrawal",
             "localDraftId",
             "decodeStoredBytes",
             "decodeThreadUsage",

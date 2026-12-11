@@ -16,7 +16,21 @@ const message: DisplayMessage = {
   parts: [{ type: "text", text: "Take the riverside path for the quietest walk." }],
 };
 
-function fetchSample(_url: string, { signal }: RequestInit) {
+function pcmSampleResponse() {
+  const sampleRate = 24_000;
+  const sampleCount = sampleRate / 2;
+  const samples = new DataView(new ArrayBuffer(sampleCount * 2));
+  for (let index = 0; index < sampleCount; index++) {
+    const wave = Math.sin((index / sampleRate) * 440 * 2 * Math.PI);
+    const envelope = Math.sin((index / sampleCount) * Math.PI);
+    samples.setInt16(index * 2, wave * envelope * 4_096, true);
+  }
+  return new Response(samples, { headers: { "Content-Type": "audio/pcm" } });
+}
+
+async function fetchSample(_url: string, { body, signal }: RequestInit) {
+  if (typeof body === "string" && JSON.parse(body).response_format === "pcm")
+    return pcmSampleResponse();
   return fetch(tone, { signal });
 }
 

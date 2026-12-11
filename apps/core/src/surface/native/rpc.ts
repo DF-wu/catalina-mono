@@ -297,6 +297,9 @@ export function createNativeRouter(
       removeQueued: secured.runs.removeQueued.handler(async ({ input, context, signal }) =>
         nativeRpcValue(await services.runs.removeQueued(context.principal, input, signal)),
       ),
+      withdrawQueued: secured.runs.withdrawQueued.handler(async ({ input, context, signal }) =>
+        nativeRpcValue(await services.runs.withdrawQueued(context.principal, input, signal)),
+      ),
     },
     catalogs: {
       models: secured.catalogs.models.handler(async ({ input, context }) =>

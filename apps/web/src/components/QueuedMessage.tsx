@@ -1,4 +1,4 @@
-import { RotateCw, X } from "lucide-react";
+import { Pencil, RotateCw, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "cn";
 import { IconButton } from "./ui";
@@ -26,6 +26,9 @@ export function QueuedMessage(props: {
   onRetry?: () => void;
   removeLabel?: string;
   onRemove?: () => void;
+  onReturnToDraft?: () => void;
+  returningToDraft?: boolean;
+  queueActionsDisabled?: boolean;
 }) {
   let status: ReactNode = props.label;
   if (props.state === "sending") status = props.label ? `${props.label} · Sending` : "Sending";
@@ -50,8 +53,24 @@ export function QueuedMessage(props: {
             {props.retryLabel ?? "Retry"}
           </Button>
         ) : null}
+        {props.onReturnToDraft ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            disabled={props.queueActionsDisabled}
+            onClick={props.onReturnToDraft}
+          >
+            <Pencil />
+            {props.returningToDraft ? "Returning to draft…" : "Return to draft"}
+          </Button>
+        ) : null}
         {props.onRemove ? (
-          <IconButton label={props.removeLabel ?? "Remove message"} onClick={props.onRemove}>
+          <IconButton
+            label={props.removeLabel ?? "Remove message"}
+            disabled={props.queueActionsDisabled}
+            onClick={props.onRemove}
+          >
             <X />
           </IconButton>
         ) : null}

@@ -1057,6 +1057,9 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
           return Result.ok(success());
         });
       },
+      withdrawQueued(principal, input) {
+        return store.withdrawQueuedInput(principal.userId, input);
+      },
     },
     catalogs: {
       async models(_principal, input) {

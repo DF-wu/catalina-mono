@@ -686,7 +686,7 @@ test("file input is acknowledged before upload and model admission waits for its
   }
 });
 
-test("two sockets steer the active turn, remove queued input and cancel the remaining followups", async () => {
+test("two sockets steer the active turn, compete to withdraw a follow-up, remove and cancel", async () => {
   const started = Promise.withResolvers<void>();
   let modelCalls = 0;
   const fixture = await createNativeIntegrationFixture({
@@ -714,12 +714,24 @@ test("two sockets steer the active turn, remove queued input and cancel the rema
     expect(steer.turnId).toBe(active.turnId);
     expect(steer.runId).toBe(integrationValue(fixture.store.getInput(active.inputId)).requestId);
     const removed = await first.inputs.submit(nativePrompt(thread.id, "Remove this", "followup"));
+    const withdrawn = await first.inputs.submit(nativePrompt(thread.id, "Edit this", "followup"));
     const dropped = await second.inputs.submit(
       nativePrompt(thread.id, "Drop on cancel", "followup"),
     );
     expect(
       (await first.runs.queue({ threadId: thread.id })).items.map((item) => item.inputId),
-    ).toEqual([removed.inputId, dropped.inputId]);
+    ).toEqual([removed.inputId, withdrawn.inputId, dropped.inputId]);
+    const withdrawal = { threadId: thread.id, historyGeneration: 0, inputId: withdrawn.inputId };
+    const attempts = await Promise.allSettled([
+      first.runs.withdrawQueued({ ...withdrawal, commandId: crypto.randomUUID() }),
+      second.runs.withdrawQueued({ ...withdrawal, commandId: crypto.randomUUID() }),
+    ]);
+    expect(attempts.filter((attempt) => attempt.status === "fulfilled")).toEqual([
+      { status: "fulfilled", value: { text: "Edit this", skillIds: [], attachments: [] } },
+    ]);
+    expect(attempts.filter((attempt) => attempt.status === "rejected")).toEqual([
+      { status: "rejected", reason: expect.objectContaining({ code: "CONFLICT" }) },
+    ]);
     await second.runs.removeQueued({
       threadId: thread.id,
       commandId: crypto.randomUUID(),

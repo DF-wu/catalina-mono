@@ -39,7 +39,8 @@ Enter the URL without credentials, query strings or fragments.
 You can also set three optional transcription parameters. Leave a field empty to use the service
 default. Parameter support depends on your transcription service and model.
 
-- **Language** sets the language spoken in the recording. Enter a two-letter code such as `zh` or `en`.
+- **Language** sends one hint for the language spoken in the recording. Use a tag your service
+  accepts, such as `en`, `yue`, or `zh-TW`. Leave it empty to let the service detect the language.
 - **Transcription prompt** guides spelling and style. For Mandarin dictation, for example, enter
   `請使用繁體中文，產品名稱寫作 Catalina Mono。`
 - **Temperature** sets the sampling temperature from `0` to `1`. Entering `0` explicitly sends zero.
@@ -139,7 +140,7 @@ In **Settings → Settings → Text-to-speech**, enter the details of your OpenA
 | Speech URL | Enter an API base such as `https://tts.example.com/v1`, or a complete URL such as `https://tts.example.com/v1/audio/speech`. Catalina expands exactly `/v1` and `/v1/` to `/v1/audio/speech`. Other paths go to the service as entered. Clear the URL to disable read aloud. |
 | Model and voice | Enter a speech model ID that your service accepts. The voice defaults to `alloy`. Enter any voice ID supported by your model. |
 | API key | Enter the speech service's bearer key if required. |
-| Speed and format | Speech generation speed defaults to 1× and accepts values from 0.25× to 4×. MP3 is the default. Choose WAV, Opus, AAC, or FLAC if supported by both the service and browser. |
+| Speed and format | Speech generation speed defaults to 1× and accepts values from 0.25× to 4×. MP3 is the default. Choose WAV, Opus, AAC, or FLAC if supported by both the service and browser. Choose PCM for streaming from a compatible service. |
 | Instructions | Optionally describe tone, pacing, or pronunciation for models that support speech instructions. Leave this empty for models that reject the field. |
 
 Catalina saves the URL and synthesis options for your account and installation in this browser.
@@ -176,6 +177,11 @@ automatic playback, select **Play generated speech** to start the audio it alrea
 The browser posts JSON with `model`, `input`, `voice`, and `response_format`, adding custom
 `speed` and `instructions` when set. The request shape follows the
 [OpenAI Create Speech API](https://developers.openai.com/api/reference/python/resources/audio/subresources/speech/methods/create).
+
+For PCM, Catalina plays the audio as it arrives using Web Audio. The service must return raw
+mono PCM at 24 kHz with signed 16-bit little-endian samples, using `audio/pcm` or
+`application/octet-stream`. Audio can begin before the response finishes when the service
+streams its output. [OpenAI speech output formats](https://developers.openai.com/api/docs/guides/text-to-speech#supported-output-formats)
 
 The per-message speaker control and speech-oriented text preparation draw on Open WebUI. Catalina
 uses the same browser-to-provider connection pattern as its dictation feature. Open WebUI and
@@ -364,7 +370,19 @@ change. Favorites do not restrict models available to delegated agents. Subagent
 permission profile, and executing model, including changes after fallback.
 Sending while a run is active steers by default; follow-up mode queues a full turn. A steer that
 arrives after the run stopped reading input becomes a follow-up, so it is still answered. Cancel drops
-queued follow-ups. Users can remove queued entries but cannot reorder or edit them.
+queued follow-ups. Use **Return to draft** on your own queued follow-up to edit it in the same
+conversation. Clear or send any current draft first. The action restores the message and its
+files after their uploads finish, then focuses the composer. If Core already prepared the follow-up
+for delivery, the action reports that the message left the queue. If a response is interrupted,
+reopen the conversation and choose **Retry return to draft**. Recovery follows the signed-in
+account and conversation in the same browser profile, including after closing the tab. It depends
+on the browser retaining its site data. Starting a withdrawal requires writable browser draft
+storage. If another tab finishes the same withdrawal, retry opens its saved draft. A completed
+withdrawal can be retried after a rewind while the conversation and files remain accessible.
+Files without inline links, or whose chips would exceed the text limit, appear below the editor.
+A restored message keeps its original text and command arguments until you edit the text or
+choose another command. A confirmed denial or missing input clears its retry so you can return
+another queued message. Queued entries can also be removed individually.
 Custom commands sent during an active run automatically queue as follow-ups, including when the
 composer was set to steering. They use the selected next-run model and execute at the start of that
 new full turn.
@@ -406,7 +424,8 @@ An ordinary paste becomes a text attachment when its UTF-8 size reaches 32 KiB o
 pasting it inline would take the serialized draft over 65,536 characters. The composer
 numbers the filenames when a name is already in use. Use Ctrl+Shift+V (Cmd+Shift+V on
 Apple) to paste plain text inline. The old browser-local paste threshold preference
-no longer affects the composer.
+no longer affects the composer. When editing a returned follow-up, new paste attachments appear
+inline. Restored files displayed below the editor remain there.
 
 ### Reply token usage
 

@@ -140,7 +140,7 @@ In **Settings → Settings → Text-to-speech**, enter the details of your OpenA
 | Speech URL | Enter an API base such as `https://tts.example.com/v1`, or a complete URL such as `https://tts.example.com/v1/audio/speech`. Catalina expands exactly `/v1` and `/v1/` to `/v1/audio/speech`. Other paths go to the service as entered. Clear the URL to disable read aloud. |
 | Model and voice | Enter a speech model ID that your service accepts. The voice defaults to `alloy`. Enter any voice ID supported by your model. |
 | API key | Enter the speech service's bearer key if required. |
-| Speed and format | Speech generation speed defaults to 1× and accepts values from 0.25× to 4×. MP3 is the default. Choose WAV, Opus, AAC, or FLAC if supported by both the service and browser. |
+| Speed and format | Speech generation speed defaults to 1× and accepts values from 0.25× to 4×. MP3 is the default. Choose WAV, Opus, AAC, or FLAC if supported by both the service and browser. Choose PCM for streaming from a compatible service. |
 | Instructions | Optionally describe tone, pacing, or pronunciation for models that support speech instructions. Leave this empty for models that reject the field. |
 
 Catalina saves the URL and synthesis options for your account and installation in this browser.
@@ -177,6 +177,11 @@ automatic playback, select **Play generated speech** to start the audio it alrea
 The browser posts JSON with `model`, `input`, `voice`, and `response_format`, adding custom
 `speed` and `instructions` when set. The request shape follows the
 [OpenAI Create Speech API](https://developers.openai.com/api/reference/python/resources/audio/subresources/speech/methods/create).
+
+For PCM, Catalina plays the audio as it arrives using Web Audio. The service must return raw
+mono PCM at 24 kHz with signed 16-bit little-endian samples, using `audio/pcm` or
+`application/octet-stream`. Audio can begin before the response finishes when the service
+streams its output. [OpenAI speech output formats](https://developers.openai.com/api/docs/guides/text-to-speech#supported-output-formats)
 
 The per-message speaker control and speech-oriented text preparation draw on Open WebUI. Catalina
 uses the same browser-to-provider connection pattern as its dictation feature. Open WebUI and

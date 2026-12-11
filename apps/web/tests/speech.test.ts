@@ -32,7 +32,77 @@ class AudioDouble {
   }
 }
 
+class AudioBufferDouble {
+  readonly samples: Float32Array;
+  readonly duration: number;
+
+  constructor(
+    readonly numberOfChannels: number,
+    length: number,
+    readonly sampleRate: number,
+  ) {
+    this.samples = new Float32Array(length);
+    this.duration = length / sampleRate;
+  }
+
+  getChannelData() {
+    return this.samples;
+  }
+}
+
+class AudioSourceDouble {
+  buffer!: AudioBufferDouble;
+  onended: (() => void) | null = null;
+  startTime = 0;
+
+  constructor(private readonly onStart: () => void) {}
+
+  connect() {}
+  disconnect() {}
+
+  start(time: number) {
+    this.startTime = time;
+    this.onStart();
+  }
+}
+
+class AudioContextDouble {
+  static last: AudioContextDouble;
+  static initialState: AudioContextState = "running";
+  state = AudioContextDouble.initialState;
+  canResume = false;
+  currentTime = 0;
+  destination = {};
+  onstatechange: (() => void) | null = null;
+  onStart: (() => void) | undefined;
+  readonly sources: AudioSourceDouble[] = [];
+  close = mock(async () => {
+    this.state = "closed";
+  });
+
+  async resume() {
+    if (!this.canResume) throw new DOMException("user gesture needed", "NotAllowedError");
+    this.state = "running";
+    this.onstatechange?.();
+  }
+
+  constructor() {
+    AudioContextDouble.last = this;
+  }
+
+  createBuffer(channels: number, length: number, sampleRate: number) {
+    return new AudioBufferDouble(channels, length, sampleRate);
+  }
+
+  createBufferSource() {
+    const source = new AudioSourceDouble(() => this.onStart?.());
+    this.sources.push(source);
+    return source;
+  }
+}
+
 const audioDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Audio");
+const audioContextDescriptor = Object.getOwnPropertyDescriptor(globalThis, "AudioContext");
 let player: ReturnType<typeof createSpeechPlayer>;
 const audioResponse = () =>
   new Response("audio bytes", { headers: { "Content-Type": "audio/mpeg" } });
@@ -43,14 +113,20 @@ function setFetch(implementation: (url: string, init: RequestInit) => Promise<Re
   return fetcher;
 }
 
-function whenPhase(phase: SpeechPlayback["phase"]) {
-  const { promise, resolve } = Promise.withResolvers<SpeechPlayback>();
+function whenPhase(phase: SpeechPlayback["phase"] | undefined) {
+  const { promise, resolve } = Promise.withResolvers<void>();
   const unsubscribe = player.subscribe((state) => {
     if (state?.phase !== phase) return;
     unsubscribe();
-    resolve(state);
+    resolve();
   });
   return promise;
+}
+
+function pcmStream(contentType: string) {
+  const stream = new TransformStream<Uint8Array, Uint8Array>();
+  const response = new Response(stream.readable, { headers: { "Content-Type": contentType } });
+  return { response, writer: stream.writable.getWriter() };
 }
 
 function spokenText(init: RequestInit) {
@@ -62,7 +138,12 @@ const originalFetch = globalThis.fetch;
 beforeEach(() => {
   player = createSpeechPlayer();
   AudioDouble.play = async () => {};
+  AudioContextDouble.initialState = "running";
   Object.defineProperty(globalThis, "Audio", { configurable: true, value: AudioDouble });
+  Object.defineProperty(globalThis, "AudioContext", {
+    configurable: true,
+    value: AudioContextDouble,
+  });
 });
 
 afterEach(() => {
@@ -70,6 +151,9 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   if (audioDescriptor) Object.defineProperty(globalThis, "Audio", audioDescriptor);
   else Reflect.deleteProperty(globalThis, "Audio");
+  if (audioContextDescriptor)
+    Object.defineProperty(globalThis, "AudioContext", audioContextDescriptor);
+  else Reflect.deleteProperty(globalThis, "AudioContext");
   mock.restore();
 });
 
@@ -267,4 +351,104 @@ test.each([
   await player.toggle("reply", "Hello", config);
   expect(player.getState()?.phase).toBe("error");
   expect(player.getState()?.error).toContain("audio");
+});
+
+test("starts PCM playback before EOF and preserves samples split across network chunks", async () => {
+  const { response, writer } = pcmStream("application/octet-stream");
+  const fetcher = setFetch(async () => response);
+  const playing = whenPhase("playing");
+  const toggled = player.toggle("reply", "Stream this", { ...config, format: "pcm" });
+
+  const first = new Uint8Array(4_801);
+  first.set([0x00, 0x40]);
+  await writer.write(first);
+  await playing;
+  await toggled;
+  expect(JSON.parse(String(fetcher.mock.calls[0]?.[1].body)).response_format).toBe("pcm");
+
+  const context = AudioContextDouble.last;
+  const tailScheduled = Promise.withResolvers<void>();
+  context.onStart = () => tailScheduled.resolve();
+  await writer.write(Uint8Array.of(0x80, 0xff, 0x7f));
+  await writer.close();
+  await tailScheduled.promise;
+
+  const samples = context.sources.flatMap(({ buffer }) => Array.from(buffer.samples));
+  expect(samples).toEqual([0.5, ...Array<number>(2_399).fill(0), -1, 32_767 / 32_768]);
+  for (const { buffer } of context.sources) {
+    expect(buffer.numberOfChannels).toBe(1);
+    expect(buffer.sampleRate).toBe(24_000);
+  }
+  for (const [index, source] of context.sources.entries()) {
+    const previous = context.sources[index - 1];
+    if (!previous) continue;
+    expect(source.startTime).toBeCloseTo(previous.startTime + previous.buffer.duration, 6);
+  }
+  expect(player.getState()).toEqual({ messageId: "reply", phase: "playing" });
+  const idle = whenPhase(undefined);
+  for (const source of context.sources) source.onended?.();
+  await idle;
+  expect(context.close).toHaveBeenCalledTimes(1);
+});
+
+test("stopping a playing PCM stream cancels its body and closes its audio context", async () => {
+  const { response, writer } = pcmStream("audio/pcm");
+  const cancelled = writer.closed.then(
+    () => false,
+    () => true,
+  );
+  const fetcher = setFetch(async () => response);
+  const playing = whenPhase("playing");
+  const toggled = player.toggle("reply", "Stop this stream", { ...config, format: "pcm" });
+  await writer.write(new Uint8Array(4_800));
+  await playing;
+  await toggled;
+
+  const context = AudioContextDouble.last;
+  await player.toggle("reply", "", { ...config, format: "pcm" });
+  expect(await cancelled).toBe(true);
+  expect(fetcher.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+  expect(context.close).toHaveBeenCalledTimes(1);
+  expect(player.getState()).toBeUndefined();
+});
+
+test("requests the next PCM text segment after the first segment finishes playing", async () => {
+  const fetcher = setFetch(async () => new Response(Uint8Array.of(0, 0)));
+  const first = "字".repeat(2_201) + "。";
+  const second = "語".repeat(2_100);
+  const playing = whenPhase("playing");
+  await player.toggle("reply", first + second, { ...config, format: "pcm" });
+  await playing;
+
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(spokenText(fetcher.mock.calls[0]![1])).toBe(first);
+  const nextPlaying = whenPhase("playing");
+  AudioContextDouble.last.sources[0]!.onended?.();
+  await nextPlaying;
+
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(spokenText(fetcher.mock.calls[1]![1])).toBe(second);
+});
+
+test("a suspended PCM context can start the received audio on a second click", async () => {
+  AudioContextDouble.initialState = "suspended";
+  const fetcher = setFetch(async () => new Response(Uint8Array.of(0, 0)));
+  const ready = whenPhase("ready");
+  await player.toggle("reply", "Hello", { ...config, format: "pcm" });
+  await ready;
+
+  AudioContextDouble.last.canResume = true;
+  await player.toggle("reply", "", { ...config, format: "pcm" });
+  expect(player.getState()).toEqual({ messageId: "reply", phase: "playing" });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+test("reports an incomplete final PCM sample as an audio error", async () => {
+  setFetch(async () => new Response(Uint8Array.of(0, 0, 1)));
+  const failed = whenPhase("error");
+  await player.toggle("reply", "Hello", { ...config, format: "pcm" });
+  await failed;
+
+  expect(AudioContextDouble.last.close).toHaveBeenCalledTimes(1);
+  expect(player.getState()?.error).toContain("incomplete PCM sample");
 });

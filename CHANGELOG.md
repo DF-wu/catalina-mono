@@ -11,6 +11,10 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Added — Native PCM speech streaming.** Selecting PCM for read aloud starts playback as the
+  speech service returns audio. [Read aloud settings](docs/native-surface.md#read-aloud) ·
+  [PR #159](https://github.com/DF-wu/catalina-mono/pull/159).
+
 - **Fixed — Native dictation language tags.** Dictation accepts language hints such as `yue` and
   `zh-TW`. [Dictation settings](docs/native-surface.md#microphone-dictation) ·
   [PR #158](https://github.com/DF-wu/catalina-mono/pull/158).

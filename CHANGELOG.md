@@ -12,7 +12,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 ## Recent changes
 
 - **Fixed — Native dictation language tags.** Dictation accepts language hints such as `yue` and
-  `zh-TW`. [Dictation settings](docs/native-surface.md#microphone-dictation).
+  `zh-TW`. [Dictation settings](docs/native-surface.md#microphone-dictation) ·
+  [PR #158](https://github.com/DF-wu/catalina-mono/pull/158).
 
 - **Added — Return queued follow-ups to draft.** Native Web can withdraw a pending follow-up
   into its conversation's composer with its uploaded files. An interrupted withdrawal can

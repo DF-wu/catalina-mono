@@ -11,6 +11,7 @@ export type DictationConfig = {
 export type DictationState = "idle" | "requesting" | "recording" | "transcribing";
 export const dictationMaxBytes = 10 * 1024 * 1024;
 const transcriptSchema = z.object({ text: z.string().trim().min(1).max(32_000) });
+const languageTagPattern = /^[a-z]{2,3}(?:-[a-z0-9]{1,8})*$/i;
 
 export function decodeDictationText(value: unknown): Result<string, string> {
   const decoded = transcriptSchema.safeParse(value);
@@ -39,8 +40,8 @@ export function validateDictationEndpoint(value: string, withToken = false): str
 
 export function validateDictationOptions(options: Partial<DictationOptions>): string | undefined {
   const language = options.language?.trim();
-  if (language && !/^[a-z]{2}$/i.test(language))
-    return "Enter a two-letter language code, such as zh or en.";
+  if (language && !languageTagPattern.test(language))
+    return "Enter one language tag, such as en, yue, or zh-TW.";
   const temperature = options.temperature?.trim();
   if (temperature && (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(temperature) || Number(temperature) > 1))
     return "Enter a temperature between 0 and 1.";

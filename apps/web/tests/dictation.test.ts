@@ -202,7 +202,8 @@ test.each([false, true])(
 );
 test.each([
   { language: "中文" },
-  { language: "zh-TW" },
+  { language: "zh-TW,en" },
+  { language: "zh--TW" },
   { temperature: "-0.1" },
   { temperature: "1.1" },
   { temperature: "nope" },
@@ -213,6 +214,26 @@ test.each([
   await h.take.start({ ...config, ...options });
   expect(h.errors).toHaveLength(1);
   expect(microphone).not.toHaveBeenCalled();
+});
+test.each([
+  [" EN ", "en"],
+  ["yue", "yue"],
+  [" zh-TW ", "zh-tw"],
+  ["zh-Hant-TW", "zh-hant-tw"],
+])("uploads one language tag %s as %s", async (language, expected) => {
+  const fetcher = mock(async (_url: string, options: RequestInit) => {
+    expect((options.body as FormData).getAll("language")).toEqual([expected]);
+    return Response.json({ text: "Synthetic speech" });
+  });
+  globalThis.fetch = fetcher as unknown as typeof fetch;
+  const h = harness();
+  await h.take.start({ ...config, language });
+  expect(h.states).toEqual(["requesting", "recording"]);
+  h.take.stop();
+  await h.terminal;
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(h.texts).toEqual(["Synthetic speech"]);
+  expect(h.errors).toEqual([]);
 });
 const durationError = {
   message:
@@ -245,7 +266,12 @@ test("retries the WebM duration error with a mono PCM WAV of the same take", asy
   });
   globalThis.fetch = fetcher as unknown as typeof fetch;
   const h = harness();
-  await h.take.start({ ...config, language: " ZH ", prompt: " 使用繁體中文。 ", temperature: "0" });
+  await h.take.start({
+    ...config,
+    language: " zh-TW ",
+    prompt: " 使用繁體中文。 ",
+    temperature: "0",
+  });
   h.take.stop();
   await h.terminal;
   expect(fetcher).toHaveBeenCalledTimes(2);
@@ -253,7 +279,7 @@ test("retries the WebM duration error with a mono PCM WAV of the same take", asy
   const [first, retry] = fetcher.mock.calls;
   for (const [, request] of fetcher.mock.calls) {
     const form = request.body as FormData;
-    expect(form.get("language")).toBe("zh");
+    expect(form.getAll("language")).toEqual(["zh-tw"]);
     expect(form.get("prompt")).toBe("使用繁體中文。");
     expect(form.get("temperature")).toBe("0");
   }

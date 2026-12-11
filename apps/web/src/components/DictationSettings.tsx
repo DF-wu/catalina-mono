@@ -84,7 +84,7 @@ export function DictationSettings({
             className={languageError ? "text-destructive" : "text-muted-foreground"}
             aria-live="polite"
           >
-            {languageError ?? "Two-letter language code, such as zh or en."}
+            {languageError ?? "Use a language tag such as en, yue, or zh-TW."}
           </p>
         </div>
         <div className="grid min-w-0 content-start gap-2 text-sm">

@@ -39,7 +39,8 @@ Enter the URL without credentials, query strings or fragments.
 You can also set three optional transcription parameters. Leave a field empty to use the service
 default. Parameter support depends on your transcription service and model.
 
-- **Language** sets the language spoken in the recording. Enter a two-letter code such as `zh` or `en`.
+- **Language** sends one hint for the language spoken in the recording. Use a tag your service
+  accepts, such as `en`, `yue`, or `zh-TW`. Leave it empty to let the service detect the language.
 - **Transcription prompt** guides spelling and style. For Mandarin dictation, for example, enter
   `請使用繁體中文，產品名稱寫作 Catalina Mono。`
 - **Temperature** sets the sampling temperature from `0` to `1`. Entering `0` explicitly sends zero.

@@ -47,10 +47,14 @@ Result rules are also inherited upstream capabilities, rather than fork-only fea
 
 The December sync inherits compact composer controls, message-level search jumps, Core voice and
 recording attachments, hourly model catalog refresh, HEIF web previews, and reply-chain image replay.
-Catalina keeps separate Core and browser voice actions and lets touch users pick queue or steer from
-the send menu. See [Core voice](./native-surface.md#core-voice-input),
-[browser dictation](./native-surface.md#microphone-dictation), and
-[conversation controls](./native-surface.md#conversation-behavior).
+Catalina keeps the Core voice control separate from personal browser dictation. A saved dictation
+endpoint, per-URL token, options, and Hold to dictate binding still select the browser service.
+Core voice offers audio-only recording without a configured transcription model. **Send options**
+keeps queue, steer, and interrupt available on touch. **Return to draft** restores a queued
+follow-up's text and files, including inline chips.
+[PR #161](https://github.com/DF-wu/catalina-mono/pull/161) ·
+[Voice choices](./native-surface.md#microphone-dictation) ·
+[Conversation controls](./native-surface.md#conversation-behavior)
 
 PR #92 brings upstream native permanent DMs, background push and device-aware notifications,
 gap-based DM context, and file-based proactive heartbeat into this fork. These are inherited upstream

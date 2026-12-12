@@ -104,6 +104,11 @@ resources, search, semantic output projection and the HTTP/WebSocket gateway. Th
 starter-owned authority and a separate user directory, with `lilac` as its service user. The web app
 uses the shared client and a principal-scoped IndexedDB cache. See [native setup](docs/native-surface.md).
 
+Core voice uses the authenticated Native HTTP gateway for recording bytes and the Native RPC router
+for status and transcript cleanup. `voice.ts` resolves operator-configured models and credentials.
+Recordings sent as attachments use the existing Native resource path. Browser dictation and read
+aloud contact the respective user-configured services directly. [Native voice data flow](docs/native-surface.md#core-voice-input)
+
 Native web and TUI share the deployment transport policy: Auto tries WebSocket and falls back to
 HTTP RPC with SSE subscriptions after a failed upgrade or handshake deadline. Forced WebSocket and
 HTTP+SSE modes are available under Deployment settings. Both reuse the same router and replay

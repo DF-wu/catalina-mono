@@ -40,7 +40,7 @@ GitHub 位置、改名盤點和既有部署的相容性見 [Catalina Mono 改名
 | --- | --- | --- |
 | Telegram surface | DMs、群組、forum topics、串流 HTML 回覆、取消、reaction、command menu、inbound/outbound attachments、workflow cards、同 surface tools，以及納入跨 surface 對話記憶的 Telegram 歷史 | 預設停用；僅 long polling；記憶以每個聊天或 topic 為一個 thread |
 | Native 對話錄製 | 將 Native 使用者訊息、可見的助理文字及已就緒的附件傳到 Discord。詳見[設定與投遞保證](./docs/native-discord-mirror.md) | 預設停用，啟用後才開始盡力投遞。可選擇每段對話一個 Discord 子討論串 |
-| Native 麥克風聽寫 | 瀏覽器錄音後把轉錄文字附加到草稿。詳見[聽寫設定](./docs/native-surface.md#microphone-dictation) | 須手動啟用，並使用瀏覽器可連線且允許 Native 來源的轉錄服務 |
+| Native 瀏覽器聽寫 | 瀏覽器直接將錄音傳給使用者設定的轉錄服務，再把文字附加到草稿。Core 語音與錄音附件另有獨立入口。 [語音輸入方式](./docs/native-surface.md#microphone-dictation) | 瀏覽器聽寫須手動啟用，並使用瀏覽器可連線且允許 Native 來源的轉錄服務 |
 | Native 訊息朗讀 | 用自訂的 OpenAI-compatible 語音服務朗讀對話中的個別訊息。詳見[朗讀設定](./docs/native-surface.md#read-aloud) | 須手動啟用。瀏覽器須能連到服務，服務也須允許 Native 網頁的來源 |
 | Core 語音工具 | Agent 可轉錄錄音，也能將回答合成語音並附在回覆中。ASR 與 TTS 可分別指定服務。[安裝與操作範例](./docs/core-speech.md) | 需安裝 `speech` 外掛，並在受信任的 Core 請求中使用 |
 | OpenAI-compatible 圖像 provider | 將 operator 的 OpenAI-compatible endpoint 以 `providers.openaiCompatible` 提供給上游的 `generate.image` scripts，並在 `image-generation` skill 附上 gateway recipe | 需要 `OPENAI_COMPATIBLE_BASE_URL`；restricted caller 不能執行圖像 script；provider 之間無自動 fallback |

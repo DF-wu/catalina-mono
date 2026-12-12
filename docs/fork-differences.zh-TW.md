@@ -40,9 +40,14 @@ subagent 對話上下文、網頁連線恢復與更新的 Result 規則，也都
 ## 繼承的 Native 聊天與 Heartbeat 更新
 
 十二月同步納入精簡的編輯器控制項、搜尋結果跳至相符訊息、Core 語音輸入與錄音附件、
-每小時更新模型目錄、HEIF 網頁預覽，以及回覆串的圖片重播。Catalina 保留瀏覽器聽寫和
-Core 語音的獨立入口，觸控裝置也可從傳送選單選擇引導或排入佇列。
-詳見 [Core 語音](./native-surface.md#core-voice-input)、[瀏覽器聽寫](./native-surface.md#microphone-dictation)與[對話操作](./native-surface.md#conversation-behavior)。
+每小時更新模型目錄、HEIF 網頁預覽，以及回覆串的圖片重播。Catalina 分別保留 Core 語音與
+瀏覽器聽寫的入口。既有的轉錄網址、各網址的 API 金鑰、轉錄選項與「按住聽寫」快捷鍵
+仍用於瀏覽器端的服務。Core 未設定轉錄模型時，仍可只附加錄音。觸控裝置可從傳送選單
+選擇排入佇列、引導進行中的回覆或中斷執行。「返回草稿」會還原排隊訊息的文字與附件，
+包括內嵌附件標籤。
+[PR #161](https://github.com/DF-wu/catalina-mono/pull/161) ·
+[語音輸入方式](./native-surface.md#microphone-dictation) ·
+[對話操作](./native-surface.md#conversation-behavior)
 
 PR #92 將上游的 native 永久私訊、背景推播與依裝置投遞的通知、依對話間隔切分的私訊上下文，
 以及以檔案維護的主動 heartbeat 整合進本 fork。這些功能屬於繼承的上游能力。

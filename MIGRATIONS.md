@@ -58,16 +58,22 @@ browser caches the selected themes under `lilac-theme-cache-v1`. No stored data 
 
 ### Voice input
 
-Config v3 adds an optional `voice` section. `voice.transcription.model` enables transcription from
-the **Core voice input** control. Cleanup defaults to the `fast` slot. Older builds ignore the
-section with an unknown-key warning. The browser dictation endpoint, per-URL token, options, and
-shortcut keep their existing settings and continue to use the configured browser endpoint.
-Core adds the `voice.status` and `voice.cleanup` procedures and the
-`POST /api/voice/transcriptions` gateway route, so deploy Core and web together. Audio only works without
-transcription. The browser saves the selected mode under `lilac-voice-mode-v1`. Until a user picks
-a mode, the old `lilac-voice-keep-audio-v1` value of `true` selects Text and audio, otherwise Text
-only is the default. Older clients keep using the old preference. Stored audio attachments on a
-model without audio input include `resource.materialize` guidance after their placeholder.
+Core adds the `voice.status` and `voice.cleanup` procedures and the authenticated
+`POST /api/voice/transcriptions` route. Upgrade or roll back Core and its web bundle together.
+The optional v3 `voice` configuration can be removed independently of the browser dictation
+endpoint, per-URL token, options, and shortcut. [Configuration upgrades](docs/core-config-migrations.md#native-voice-configuration)
+
+The browser stores the Core recording mode in site local storage under `lilac-voice-mode-v1`.
+Until there is a new selection, an existing `lilac-voice-keep-audio-v1` value of `true` maps to
+**Text and audio** when transcription is available. The default is **Text only** with transcription,
+or **Audio only** where attachments are available and transcription is off. The old key is left
+in place for builds that read it. Keep browser site data to preserve choices across rollback.
+
+This sync adds no Native SQLite or replay-cache schema version and requires no backfill. Saved
+recordings use the existing Native upload and resource store, so they follow the same backup,
+retention, and access rules as ordinary attachments. A model without audio input receives an
+attachment marker and `resource.materialize` guidance on the new build. Models on older builds
+use their earlier media capability handling. [Native voice and recording](docs/native-surface.md#core-voice-input)
 
 ### Anthropic prompt caching
 
@@ -1058,8 +1064,9 @@ schema when a catalog cache is seeded. Docker builds use these committed bytes a
 models.dev. Refresh the snapshot explicitly with `bun run codegen:model-catalog`, review the JSON
 change, and commit it. `bun run build:model-catalog` remains an alias for that command.
 
-The SQLite catalog cache keeps schema version 1 and its existing daily refresh policy. Existing
-caches and deployments need no data rewrite. Deployments can roll back without migrating the cache.
+The SQLite catalog cache keeps schema version 1. Core checks for updates on catalog reads at most
+hourly after a successful fetch and waits 15 minutes after a failed check before trying again.
+Existing caches need no data rewrite. Rollback can reuse the cache and applies the older cadence.
 
 ## Native client cache projection and receipt correlation
 

@@ -113,7 +113,8 @@ bun.lock  # Catalina Mono private workspace name and grammY dependency
 compose.yaml  # container identity variants, native surface port and optional native Discord webhook forwarding
 docker/direct-entrypoint.sh  # restores configured image identity/home and preserves the direct-launch contract
 docker/verify-image.sh  # verifies the container identity variants
-docs/core-config-migrations.md  # documents fork v2 config keys
+docs/core-config.md  # documents Core voice setup alongside Catalina's browser dictation
+docs/core-config-migrations.md  # documents fork config keys and how browser and Core voice settings upgrade independently
 docs/docker-deployment.md  # documents container identity variants and optional native Discord recording setup
 docs/heartbeat.md  # clarifies that the fork's Telegram surface is not a heartbeat default destination
 docs/installation.md  # distinguishes Catalina Mono releases and documents variant-specific data ownership

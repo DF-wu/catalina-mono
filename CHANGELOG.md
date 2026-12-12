@@ -11,6 +11,19 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — December upstream sync.** Integrate compact Native send controls, Core voice and
+  recording attachments, HEIF previews, reply-chain images, and hourly model catalog updates.
+  Preserve Catalina browser dictation, PCM read aloud, and queued-draft restoration.
+  [Native guide](docs/native-surface.md#microphone-dictation) ·
+  [Core voice setup](docs/core-config.md#native-voice-input) ·
+  [Rollback](MIGRATIONS.md#voice-input) · [Fork differences](docs/fork-differences.md) ·
+  [PR #161](https://github.com/DF-wu/catalina-mono/pull/161).
+
+- **Changed — Native composer upstream sync.** Integrate upstream paste and code blocks with
+  Catalina’s queued-draft attachment restoration, selection handling, dictation, and speech playback.
+  [Native composer](docs/native-surface.md#large-pastes) ·
+  [PR #145](https://github.com/DF-wu/catalina-mono/pull/145).
+
 - **Added — Native PCM speech streaming.** Selecting PCM for read aloud starts playback as the
   speech service returns audio. [Read aloud settings](docs/native-surface.md#read-aloud) ·
   [PR #159](https://github.com/DF-wu/catalina-mono/pull/159).
@@ -40,6 +53,11 @@ When a PR is available, replace the temporary source-commit reference with its P
   Shift+Enter line breaks remain unchanged. [Text input](docs/native-surface.md#text-input) ·
   [Diagnosis and reproduction](docs/safari-ime-draft-loss.md) ·
   [PR #155](https://github.com/DF-wu/catalina-mono/pull/155).
+
+- **Changed — Native large pastes.** Adopt upstream's UTF-8 and draft-size attachment rules,
+  file numbering, and paste-as-plain-text shortcut. Retire the browser-local threshold setting.
+  [Native guide](docs/native-surface.md#large-pastes) ·
+  [PR #145](https://github.com/DF-wu/catalina-mono/pull/145)
 
 - **Added — Core speech tools.** Trusted requests can transcribe a local audio file or synthesize
   a reply with independently configured OpenAI-compatible services. The speech CI gate exercises Native

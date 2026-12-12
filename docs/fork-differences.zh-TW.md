@@ -39,6 +39,16 @@ subagent 對話上下文、網頁連線恢復與更新的 Result 規則，也都
 
 ## 繼承的 Native 聊天與 Heartbeat 更新
 
+十二月同步納入精簡的編輯器控制項、搜尋結果跳至相符訊息、Core 語音輸入與錄音附件、
+每小時更新模型目錄、HEIF 網頁預覽，以及回覆串的圖片重播。Catalina 分別保留 Core 語音與
+瀏覽器聽寫的入口。既有的轉錄網址、各網址的 API 金鑰、轉錄選項與「按住聽寫」快捷鍵
+仍用於瀏覽器端的服務。Core 未設定轉錄模型時，仍可只附加錄音。觸控裝置可從傳送選單
+選擇排入佇列、引導進行中的回覆或中斷執行。「返回草稿」會還原排隊訊息的文字與附件，
+包括內嵌附件標籤。
+[PR #161](https://github.com/DF-wu/catalina-mono/pull/161) ·
+[語音輸入方式](./native-surface.md#microphone-dictation) ·
+[對話操作](./native-surface.md#conversation-behavior)
+
 PR #92 將上游的 native 永久私訊、背景推播與依裝置投遞的通知、依對話間隔切分的私訊上下文，
 以及以檔案維護的主動 heartbeat 整合進本 fork。這些功能屬於繼承的上游能力。
 操作方式見 [native 文件](./native-surface.md) 與 [heartbeat 設定及驗證](./heartbeat.md)。
@@ -77,7 +87,7 @@ skill 遷移未完成事項。Native 工具送訊息預設排隊投遞，不啟�
 | 不明確的附件拒絕 | 一般 HTTP 400/413/415/422 錯誤不會觸發自動移除媒體的重試；canonical 圖片與檔案維持原樣。Codex 的 PDF 預先相容處理仍獨立保留 | `apps/core/src/surface/bridge/bus-agent-runner.ts`、一般 runner 的媒體保留迴歸測試 |
 | Safari 注音確認 | 確認組字時，即使瀏覽器在 React render 前先刪除再插回相同文字，草稿仍會保留；以連續編輯器值判斷更新，避免讀到舊 props | [根因與重現](./safari-ime-draft-loss.md)、`apps/web/src/components/composer-editor.tsx` |
 | 升級驗證 | 升級前後都先載入延後取得的工具活動文字，再保留完整相等比較 | [CI 診斷](./safari-ime-draft-loss.md#fork-ci-prerequisite-symmetric-upgrade-snapshots)、`apps/core/tests/e2e/upgrade.e2e.ts` |
-| HEIF 模型輸入 | 將驗證過的 HEIC/HEIF 附件轉成有大小上限的 JPEG，供模型與對話摘要使用。已存為資源的原檔仍可透過資源工具取得 | [附件處理](./native-surface.md#heif-attachments)、fork [#126](https://github.com/DF-wu/lilac-mono/pull/126)、`apps/core/src/resource/heif-model-image.ts` |
+| HEIF 模型輸入 | Catalina 的 Native 摘要流程會辨識具有 HEIF 檔名的通用二進位上傳，並保留 Discord 摘要中的 HEIF 轉換 | [附件處理](./native-surface.md#heif-attachments)、fork [#126](https://github.com/DF-wu/lilac-mono/pull/126)、`apps/core/src/resource/heif-model-image.ts` |
 | Native 瀏覽器快取 | 由 IndexedDB 交易決定討論串的存取順序，確保多分頁與時間戳相同時仍能按順序淘汰 | `apps/web/src/cache.ts`、`apps/web/tests/cache.test.ts`、fork [#114](https://github.com/DF-wu/lilac-mono/pull/114) |
 | 原始 session 權限 | 為受限的工具呼叫與 surface 操作保留請求發起者的 session | `request-control-authority.ts`、[PR #101 執行階段盤點](./fork-integration-20261111/runtime.md) |
 | Subagent 重試與延後送達的控制指令 | 持久化接受後，重試沿用同一個子執行識別碼。帶 key 的 follow-up 會去除重複投遞，符合條件但錯過目標回合的自動 steer 可改為 follow-up | `workflow-subagent-dispatcher.ts`、`subagent-follow-up.ts`、`orchestrate.ts`、`workflow-subagent-convergence.test.ts` |
@@ -167,7 +177,7 @@ Telegram 是目前最大的 fork-only product delta。已實作的主要路徑�
 | Native 訊息朗讀 | `apps/web/src/speech.ts` 負責語音請求與播放，`components/SpeechSettings.tsx` 顯示帳號設定 | 對話工具列提供朗讀按鈕，Chat 管理播放的起訖，Preferences 依安裝與帳號儲存網址與選項，並把 API 金鑰留在分頁記憶體 |
 | Core 語音工具 | `examples/plugins/speech` 負責兩個 callable、服務設定與打包 | 透過現有 Level 2 外掛載入機制註冊，用 `resource.materialize` 取得輸入附件，以 `attachment.add_files` 送出語音回覆 |
 | Native 對話錄製 | `apps/core/src/surface/native/discord-mirror*.ts` 處理觀察、webhook 投遞、子討論串路由和附件選擇 | Native runtime 啟用 recorder。`NativeStore` 管理已提交的顯示事件與持久化的子討論串保留紀錄 |
-| HEIF 模型輸入 | `apps/core/src/resource/heif-model-image.ts` 負責有限制的轉換 | Resource service、既有訊息與對話摘要的載入流程保留原檔，並準備模型用的圖片 |
+| HEIF 模型輸入 | `apps/core/src/resource/heif-model-image.ts` 負責 Discord 摘要的有界轉換 | `conversation/thread-service.ts` 處理 Discord HEIF 摘要，`surface/native/conversation-attachments.ts` 辨識通用二進位上傳的 HEIF 檔名，交由上游轉換預覽 |
 | Native 瀏覽器快取 | `apps/web/src/cache.ts` 與相關測試 | IndexedDB 寫入交易控制存取順序與淘汰 |
 | Telegram surface | `apps/core/src/surface/telegram/`（adapter、ingress、output、store、protocol，以及拆成 `telegram-request-router.ts`、`telegram-request-router-composition.ts` 與 `telegram-request-router-publish.ts` 的 router；router 使用 `surface/discord/discord-request-router/` 下的共用 helpers 與共用的 `formatSurfaceMetadataLine`，見 [`telegram-feature-parity.zh-TW.md`](./telegram-feature-parity.zh-TW.md)）。`telegram-surface-runtime.ts` 負責啟動時的 adapter 解析、descriptor 初始化與監督、config hot-reload 與 workflow target 授權；`TelegramAdapter` 將初始化與 ingress 啟動分開 | `runtime/create-core-runtime.ts`（啟動時的 adapter 解析、runtime descriptor input、Telegram 初始化與 ingress 順序、config hot-reload 與 workflow target authorizer）、`runtime/compose-builtin-surface-runtimes.ts`（一個 descriptor entry）、`surface/types.ts` 的 closed platform unions、`builtin-surface-protocols.ts`、`bridge/request-ids.ts`、`surface/adapter.ts` 的 attachment-resolver capability、`surface/bridge/` 下 platform-aware 的 composition 與 relay refs、`transcript/transcript-store.ts` 與 legacy snapshot decoders 的 Telegram platform filters，以及 `workflow/` 下的 domain 型別、engine、waits、operation policy、progress projector 與 view、trigger scheduler 與 durable store（Telegram targets、`waitForReply`、progress cards 與 target 重新驗證） |
 | Telegram conversation memory | `apps/core/src/surface/telegram/telegram-conversation-source.ts`（覆蓋 `telegram-surface.db` 的 SQL views、projection decoders、attachment metadata）以及 `telegram-surface-runtime.ts` 裡的 `telegramConversationMemoryInput` / `hydrateTelegramConversationAttachments` | `conversation/thread-store.ts`（第三個 source 分支、`telegram_thread` kind、allowlist 子句）、`thread-service.ts`（surface 標籤與 allowlist 檢查）、summarization worker、其 protocol 與 `thread-worker.ts`、`runtime/create-core-runtime.ts`（掛上 source、hydrate Telegram refs、傳入 worker 路徑，並把 `surface.telegram.botName` 加入 thread store 的 main-agent user names）、`bus-agent-runner.ts`（recall 的 surface 標籤）、`tool-server/tools/conversation-thread.ts`（enum）、`packages/utils/prompt-templates/TOOLS.md`（Telegram `t.me` 連結） |

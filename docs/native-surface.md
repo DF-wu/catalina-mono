@@ -21,12 +21,16 @@ for the observed event sequence, regression test, and verification limits.
 
 ## Microphone dictation
 
+Choose **Start dictation** or **Hold to dictate** to use your own speech-to-text endpoint. Choose
+**Core voice input** for an operator-configured transcription model or to attach a recording.
+Each control keeps its own settings. [Core voice modes](#core-voice-input)
+
 In **Settings → Settings → Dictation**, enter an API base URL such as
 `https://asr.example.com/v1` (with or without a trailing slash), or a complete transcription URL such as
 `https://asr.example.com/v1/audio/transcriptions`. Exactly `/v1` and `/v1/` resolve to
 `/v1/audio/transcriptions` on the same origin when recording starts, including for previously saved URLs.
 All other explicit paths are used unchanged, including custom transcription routes.
-Leave it empty to disable dictation. Choose the
+Leave it empty to disable browser dictation. Choose the
 service's model ID; `whisper-1` is the default and the required compatibility ID for CapsWriter.
 The browser saves the URL, model and transcription options for this Native installation and account.
 If the service requires an API key, enter it in **Service API token**. The browser remembers a
@@ -49,9 +53,9 @@ Click-to-record and Hold to dictate use the same settings, including for a WAV r
 
 The microphone button appears after a URL is configured. Select **Start dictation**, allow microphone
 access, speak, then select **Stop dictation**. Audio is sent directly from your browser to the
-configured service, without a Core proxy. The returned text is appended as an editable paragraph to
-the current draft, preserving existing formatting, attachments, and references. It never sends a
-message automatically. Review the text before sending; Undo can remove the inserted paragraph.
+configured service. The browser appends the returned text as an editable paragraph and preserves the
+draft's formatting, attachments, and references. This path invokes neither Core transcription nor
+transcript cleanup. Review the text before sending. Undo can remove the inserted paragraph.
 **Cancel dictation** discards the take or aborts an in-flight request. Navigation, leaving the chat
 foreground, switching drafts, submitting, read-only state, tab hiding, and unmount also cancel the
 take; late permission grants and responses cannot insert into a different draft. Cancelling an upload
@@ -191,11 +195,12 @@ LibreChat configure their hosted speech providers on the server.
 
 ## HEIF attachments
 
-Core can convert verified HEIC and HEIF image attachments to JPEG for model input and conversation
-summaries. The converter uses the first frame, applies orientation, strips metadata, and limits
-output to 1600 × 1600 pixels and 1 MiB. If conversion fails, Core supplies attachment metadata to
-the model. For stored resource attachments, Core also tells the model how to get the original with
-`resource.materialize`. The Discord summary path reports the conversion failure in its metadata.
+Native Web shows a WebP thumbnail and a JPEG viewer preview for supported HEIC and HEIF uploads.
+Downloads return the original bytes. Core prepares a bounded PNG or JPEG for stored model input and
+Native summaries, including uploads labeled as binary by the browser when their HEIF filename and
+verified content identify the image. On conversion failure the model receives attachment metadata.
+Use `resource.materialize` to retrieve the original resource. Discord conversation summaries retain
+their bounded JPEG conversion for attachments read from Discord.
 
 The Core container image includes ImageMagick. When running Core from source, put ImageMagick 7's
 `magick` on Core's `PATH` and check that `magick -list format` reports HEIC read support.
@@ -353,8 +358,9 @@ offers a Reload button; drafts remain on the device until sent or cleared.
 
 New conversation opens a local draft. Typing or attaching files adds it to the sidebar; the server
 thread is created on the first Send. Draft text survives reloads, while unsent files must be reattached.
-The composer supports basic Markdown formatting through Plate. Enter sends; Shift+Enter continues
-writing. Attachments appear as inline file chips. Drafts restored after reload require missing files
+The composer supports basic Markdown formatting. On desktop, Enter sends and Shift+Enter adds a
+line break. On touch devices, Enter adds a line break and the send button submits the draft.
+Attachments appear as inline file chips. Drafts restored after reload require missing files
 to be reattached or removed before sending. Sidebar rows show the starter and activity time; rename,
 archive and delete replace the timestamp on hover or focus. A completed indicator remains until the
 latest settled turn is visible in the foreground tab. Working and failed runs have separate states.
@@ -363,15 +369,22 @@ Settling or archiving a conversation stops its background jobs without telling t
 it does. Settling is a per-user preference, so it stops jobs only when that person has edit access.
 Moving a conversation back does not restart them.
 
-The thread's model selection applies to new full turns. Active runs retain their selected model.
-With config v3, the picker searches the available provider catalog and configured aliases. Favorites
-belong to the user; reasoning belongs to the thread and resets to the new model's default on a model
-change. Favorites do not restrict models available to delegated agents. Subagent rows show the task,
-permission profile, and executing model, including changes after fallback.
-Sending while a run is active steers by default; follow-up mode queues a full turn. A steer that
-arrives after the run stopped reading input becomes a follow-up, so it is still answered. Cancel drops
-queued follow-ups. Use **Return to draft** on your own queued follow-up to edit it in the same
-conversation. Clear or send any current draft first. The action restores the message and its
+The thread's response model applies to new full turns. Active runs retain their selected model.
+With config v3, **Response model** searches configured aliases and the provider catalog. Open the
+picker to choose a reasoning level for the current model. Favorites belong to the user. Reasoning
+belongs to the thread and resets to the new model's default when the model changes. Favorites
+do not restrict models available to delegated agents. Subagent rows show the task, permission profile,
+and executing model, including changes after fallback.
+
+During an active run, the send button defaults to **Steer**. On desktop, hold Ctrl (Cmd on macOS)
+while clicking send or pressing Enter to queue a full turn. On desktop and touch, open **Send options**
+and choose **Queue follow-up** or **Steer**, then press the send button. The selected mode applies
+until you change it or switch drafts. **Interrupt run** in the menu keeps your unsent draft. With an
+empty draft, the send button itself becomes **Interrupt** when work can be canceled. A steer that
+arrives after the run stopped reading input becomes a follow-up. Interrupting drops queued follow-ups.
+
+Use **Return to draft** on your own queued follow-up to edit it in the same conversation. Clear or
+send any current draft first. The action restores the message and its
 files after their uploads finish, then focuses the composer. If Core already prepared the follow-up
 for delivery, the action reports that the message left the queue. If a response is interrupted,
 reopen the conversation and choose **Retry return to draft**. Recovery follows the signed-in
@@ -417,6 +430,15 @@ Old-message selection and storage retention are separate settings:
 `oldMessageSelectionMaxAgeMs` and `storageRetentionMaxAgeMs`. Both default to `null`, which disables
 them. Replay history has its own bounded retention; an expired replay cursor replaces the visible
 window and leaves older history available for hydration.
+
+### Large pastes
+
+An ordinary paste becomes a text attachment when its UTF-8 size reaches 32 KiB or when
+pasting it inline would take the serialized draft over the separate 65,536-character limit. The
+composer chooses an unused name such as `pasted-text.txt` or `pasted-text-2.txt`. Use Ctrl+Shift+V
+(Cmd+Shift+V on macOS) to paste plain text inline. The draft limit still applies. New paste
+attachments appear inline when editing a returned follow-up. Restored files displayed below the
+editor stay there.
 
 ### Reply token usage
 
@@ -467,6 +489,46 @@ failure instead of a saved page.
 
 The built-in `visualize` skill is native-only. Custom skills can declare a nonempty `surfaces` list;
 invalid lists cause the skill to be skipped. Skills without it remain available across surfaces.
+
+## Core voice input
+
+Select **Core voice input**, allow microphone access, then choose the output while recording.
+The browser remembers the selection for that site. With Core transcription configured, a fresh
+preference starts at **Text only**. Without a transcription model, **Audio only** is available
+where the composer accepts attachments.
+
+| Mode | Finish action | What happens |
+| --- | --- | --- |
+| **Text only** | **Insert transcript** | The browser uploads the WAV to Core for transcription. The returned text goes at the cursor. |
+| **Text and audio** | **Insert transcript and attach recording** | The browser requests transcription and adds the WAV to the draft. An attached WAV stays in the draft if transcription fails. |
+| **Audio only** | **Attach recording** | The WAV goes into the draft through the ordinary attachment path. This mode skips transcription and cleanup. After you send, an audio-capable model can receive the recording when its input rules allow it. Other models can request the resource. |
+
+Adding a recording to an existing conversation starts staging the upload to Core when you attach
+it, before you send the message. In a new local draft, the file stays in the browser until you
+first send and Core creates the conversation.
+
+In the two text modes the browser sends the recording to the signed-in Native session at
+`POST /api/voice/transcriptions`. Core sends the audio to the operator's speech-to-text provider using
+Core's configured credentials. The browser dictation token is used only with the browser's configured
+service. When cleanup is enabled, Core sends the returned transcript as text to the cleanup model,
+which may use another provider. Cleanup is enabled by default when transcription is configured and
+uses the `fast` slot. Select **Skip** during cleanup to insert the raw transcript for that take.
+Cleanup failure also inserts the raw text. [Core configuration and provider setup](core-config.md#native-voice-input)
+
+Core voice records up to 10 minutes of mono WAV at 16 kHz, or the microphone's sample rate if lower.
+The transcription route accepts up to 25 MiB, allows up to 120 seconds for the provider call, and
+returns at most 50,000 characters. Cleanup has a 30-second deadline. A no-speech result discards
+the take, and an oversized take produces an error without a retry. For other failed transcriptions,
+the browser keeps the take while the error is open so you can retry or discard it. Review the draft
+before sending.
+
+Operators can verify each route with a non-sensitive take and a test provider. With the Core
+speech-to-text model blank, check that **Audio only** adds a WAV and uses the ordinary upload path.
+With the model set, check that **Text only** inserts editable text and **Text and audio** adds the
+file as well. Test **Start dictation** separately against the endpoint you configured in the browser.
+Inspect the request destinations in browser developer tools. If Core cannot receive a take, check
+that the reverse proxy permits the transcription request and its body size.
+[Voice upgrade and rollback](../MIGRATIONS.md#voice-input)
 
 ## Permanent direct conversation
 

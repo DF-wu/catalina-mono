@@ -2,6 +2,7 @@ import { NATIVE_JOB_WAKE_COMMAND_PREFIX } from "./store";
 import type { JobService, JobWakeDelivery } from "../../jobs/job-service";
 import type { ModelReasoningEffort } from "@stanley2058/lilac-utils";
 import { NativeQuestions } from "./questions";
+import { listThemes } from "./themes";
 import { reconcileNativeDeferredSends, subscribeNativeDeferredSends } from "./deferred-sends";
 import { NativePush } from "./push";
 import { NativeComputer } from "./computer";
@@ -12,6 +13,7 @@ import type { NativeAttachmentOutput } from "../../tool-server/tools/attachment"
 import type { SessionSafetyMode } from "../session-policy";
 import type { NativeOutputPublisher } from "./output";
 import { createNativeTitleGeneration, type NativeTitleGenerator } from "./title-generation";
+import { createNativeVoice } from "./voice";
 import { NativeSubagents, type SubagentReader } from "./subagents";
 import { NativeWorkflows } from "./workflows";
 import type { DurableWorkflowStore } from "../../workflow/durable-workflow-store";
@@ -34,6 +36,7 @@ import {
 } from "@stanley2058/lilac-event-bus";
 import { discoverSkills, type DiscoveredSkill } from "@stanley2058/lilac-utils/skills";
 import {
+  modelCatalogCache,
   resolveDiscordTokenResult,
   toDurableResolvedModelPlan,
   type CoreConfig,
@@ -183,6 +186,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     access: options.resourceAccess,
     blobs: options.blobs,
     externalFile: (actorId, id) => external.file(actorId, id),
+    reportFatalError: options.reportFatalError,
   });
   const liveFiles = new NativeLiveFileService({
     native: store,
@@ -313,6 +317,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     warn: options.warn,
     reportFatalError: options.reportFatalError,
   });
+  const voice = createNativeVoice({ getConfig: options.getConfig, warn: options.warn });
   const searchStore = new NativeSearchStore({ db: database, store });
   const retiredSummaries = nativeStoreTransaction(database, () => {
     database.run("DROP TABLE IF EXISTS native_thread_summaries");
@@ -351,6 +356,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   const services = createNativeRpcServices({
     ...(options.jobs ? { jobs: options.jobs } : {}),
     titles,
+    voice,
     questions,
     push,
     computer,
@@ -362,6 +368,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     auth,
     installationId: nativeConfig.installationId ?? "operator",
     workingIndicators: () => options.getConfig().surface.workingIndicators,
+    themes: () => listThemes(options.dataDir),
     catalogs,
     config,
     execution,
@@ -397,6 +404,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
       async handle(request, actorId) {
         return (
           (await resources.handle(request, actorId)) ??
+          (await voice.handle(request)) ??
           (await htmlPreviews.handle(request, actorId)) ??
           liveFiles.handle(request, actorId)
         );
@@ -460,6 +468,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   let outputStopping = false;
   let discordMirror: ReturnType<typeof createNativeDiscordMirror> | undefined;
   let unsubscribe: (() => void) | undefined;
+  let stopModelCatalog: (() => void) | undefined;
   const nativeAdapterForContext: NonNullable<CoreToolPluginRuntime["nativeAdapterForContext"]> = (
     context,
   ) => {
@@ -879,6 +888,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
       const operatorAddress = operatorGateway ? yield* operatorGateway.start() : undefined;
       const address = publicAddress ?? operatorAddress ?? { url: nativeConfig.publicUrl };
       unsubscribe = store.subscribeChanges(kick);
+      stopModelCatalog = modelCatalogCache.subscribe(() => catalogs.modelsRefreshed());
       push.start();
       if (operator) operatorTimer = setInterval(tickOperator, 1000);
       return Result.ok(address);
@@ -888,6 +898,8 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   async function stopIngress() {
     await titles.stop();
     stopAgentIdentity();
+    stopModelCatalog?.();
+    stopModelCatalog = undefined;
     unsubscribe?.();
     unsubscribe = undefined;
     clearInterval(operatorTimer);

@@ -76,6 +76,49 @@ its original lines valid, the save writes the whole file in the standard layout 
 values. The form edits Core `configVersion: 3`. For older files the form is read-only and links
 to the YAML tab.
 
+### Native voice input
+
+In **Settings → Core → Web app → Voice input**, set **Speech-to-text model** to enable
+transcription for the **Core voice input** control. This requires `configVersion: 3`. If the model
+is omitted, users can still record in **Audio only** mode where the composer accepts attachments.
+The per-browser endpoint, token, and shortcut are configured separately under Dictation and
+Keybindings. [Native voice modes and operator checks](native-surface.md#core-voice-input)
+
+Core accepts a `models.def` alias or a provider/model ref for speech-to-text. OpenAI, Groq, xAI,
+Google, and Vercel use their own transcription APIs. OpenRouter and OpenAI-compatible servers use
+the multipart `/audio/transcriptions` endpoint. Check that the selected server and model implement
+that endpoint. Core resolves credentials through the provider configuration. The **Language** hint
+accepts two or three lowercase letters. Leave it blank for detection. Models that support
+**Vocabulary hints** receive up to 2,000 characters of transcription context.
+
+This example uses a named local server for transcription and disables the separate cleanup call.
+The server URL is evaluated from Core. For a server that requires an API key, set `apiKeyEnv` to
+the name of the environment variable available to Core.
+
+```yaml
+configVersion: 3
+models:
+  providers:
+    openaiCompatible:
+      local-asr:
+        baseUrl: http://127.0.0.1:8000/v1
+voice:
+  transcription:
+    model: openai-compatible/local-asr/whisper-1
+    language: en
+  cleanup:
+    enabled: false
+```
+
+**Clean up transcripts** (`voice.cleanup.enabled`) defaults to on when transcription is enabled.
+**Cleanup model** (`voice.cleanup.model`) defaults to `fast` and also accepts `main`, a configured
+alias, or a provider/model ref. Core applies the selected text model's options and credentials.
+**Cleanup instructions** adds up to 4,000 characters to the built-in prompt. Turn off cleanup to
+avoid the second model call. The voice fields apply on config reload.
+[Upgrade and rollback](core-config-migrations.md#native-voice-configuration)
+
+### Maintaining settings forms
+
 The form takes types, defaults, and descriptions from the generated schema. Two more pieces decide
 how a field appears:
 

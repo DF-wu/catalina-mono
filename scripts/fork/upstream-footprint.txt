@@ -29,7 +29,6 @@ apps/core/src/conversation/thread-worker.ts  # forwards the telegram source and 
 apps/core/src/custom-commands/manager.ts  # menu alias index and @target-aware command parsing
 apps/core/src/generated/config-schemas/core-config.schema.json  # generated from fork input schemas including Telegram and OpenAI search
 apps/core/src/github/webhook/github-webhook-server.ts  # final publication policy, interrupt replay, and redacted contract error logging
-apps/core/src/resource/service.ts  # leaves HEIF bytes available for model conversion instead of the Bun image preview
 apps/core/src/runtime/compose-builtin-surface-runtimes.ts  # includes the Telegram runtime descriptor entry
 apps/core/src/runtime/create-core-runtime.ts  # constructs and registers the Telegram surface module; collects worker isolate memory and starts the memory sampler
 apps/core/src/runtime/main.ts  # settles Core creation/start Results through the fork-owned startCoreRuntime helper
@@ -62,7 +61,6 @@ apps/core/src/tool-server/tools/web-search/types.ts  # "openai" provider id
 apps/core/src/tool-server/tools/web.ts  # openai environment/policy plumbing; web.extract skips search-only providers
 apps/core/src/tool-server/tools/web/provider-page-extraction.ts  # openai environment and supportsPageExtraction
 apps/core/src/tools/bash-impl.ts  # forwards LILAC_ORIGIN_SESSION_ID to tool processes
-apps/core/src/transcript/stored-message-materialization.ts  # converts verified HEIF resources before model submission
 apps/core/src/transcript/transcript-store.ts  # Telegram platform filters
 apps/core/src/workflow/durable-workflow-store.ts  # Telegram target revalidation
 apps/core/src/workflow/workflow-domain.ts  # Telegram workflow targets
@@ -115,7 +113,8 @@ bun.lock  # Catalina Mono private workspace name and grammY dependency
 compose.yaml  # container identity variants, native surface port and optional native Discord webhook forwarding
 docker/direct-entrypoint.sh  # restores configured image identity/home and preserves the direct-launch contract
 docker/verify-image.sh  # verifies the container identity variants
-docs/core-config-migrations.md  # documents fork v2 config keys
+docs/core-config.md  # documents Core voice setup alongside Catalina's browser dictation
+docs/core-config-migrations.md  # documents fork config keys and how browser and Core voice settings upgrade independently
 docs/docker-deployment.md  # documents container identity variants and optional native Discord recording setup
 docs/heartbeat.md  # clarifies that the fork's Telegram surface is not a heartbeat default destination
 docs/installation.md  # distinguishes Catalina Mono releases and documents variant-specific data ownership
@@ -166,7 +165,6 @@ apps/core/tests/e2e/harness/core-process.ts  # observes crashes, fatal errors, o
 apps/core/tests/e2e/harness/index.ts  # preserves cleanup failures after forced termination
 apps/core/tests/e2e/harness/native-session.ts  # disposes clients on setup failure
 apps/core/tests/e2e/harness/previous-release.ts  # verifies predecessor ancestry and falls back to remote release tags
-apps/core/tests/e2e/upgrade.e2e.ts  # hydrates tool activity text on both sides of upgrade comparisons
 apps/core/tests/e2e/harness/responses-protocol.ts  # isolates stored continuation messages from normalization mutation
 apps/core/tests/e2e/harness/scripted-model.ts  # treats synthetic tool-returned image messages as tool data
 apps/core/tests/e2e/mcp.e2e.ts  # asserts structured binary materialization and retained image attachment
@@ -242,16 +240,14 @@ apps/web/src/components/chat-draft.tsx  # restores withdrawn input and its uploa
 apps/web/src/draft-store.ts  # tracks a withdrawal request across conversation switches
 apps/web/src/types.ts  # exposes the browser draft cache operations for recoverable queue withdrawal
 apps/web/tests/chat-draft.test.ts  # covers draft protection and attachment restoration for withdrawn inputs
-apps/web/src/components/Composer.tsx  # mounts the fork-owned dictation controls and cancels takes before existing submit actions
+apps/web/src/components/Composer.tsx  # preserves browser dictation, queued draft restoration, and touch access to send modes
+apps/web/src/components/ComposerDictation.tsx  # labels the separate Core voice control alongside browser dictation
 apps/web/src/components/Settings.tsx  # mounts fork-owned dictation and speech settings in the account options panel
 apps/web/src/components/composer-tiptap.ts  # appends literal dictation in one bounded undoable transaction without replacing formatted drafts or badges
 apps/web/src/design-system/ComposerSection.tsx  # exercises production dictation settings and controls in the existing composer specimen
-apps/web/src/pasted-file.ts  # builds UTF-8 attachments for long clipboard text in Native
 apps/web/src/preferences.ts  # scopes preferences to installation and principal, remembers dictation keys per URL, and keeps the read-aloud key in memory
-apps/web/tests/composer-editor.test.ts  # verifies that long-paste attachments preserve draft text and selection
 apps/web/tests/composer-tiptap.test.ts  # verifies literal dictation preserves formatted drafts, attachment identity, limits, and undo
-apps/web/tests/pasted-file.test.ts  # verifies paste threshold boundaries and exact UTF-8 attachment bytes
-apps/web/tests/preferences.test.ts  # verifies scoped preferences, paste threshold validation, per-URL dictation keys, and the memory-only read-aloud key
+apps/web/tests/preferences.test.ts  # verifies scoped preferences, per-URL dictation keys, and the memory-only read-aloud key
 
 # --- Native read aloud
 apps/web/src/design-system/Messages.tsx  # includes the production speech settings and read-aloud control specimen

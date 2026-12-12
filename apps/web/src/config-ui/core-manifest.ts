@@ -1111,6 +1111,7 @@ export const coreManifest: Manifest<P> = {
               path: "tools.web.extract.providers",
               label: "Extraction providers",
               help: "Ordered search and extraction providers: `tavily`, `exa`, `firecrawl`, or `openai` (search only). Duplicates are removed; configure credentials in your environment.",
+              ordered: true,
             },
             {
               path: "tools.web.firecrawl.maxConcurrency",
@@ -1259,6 +1260,42 @@ export const coreManifest: Manifest<P> = {
               label: "Clerk OAuth client",
               help: "Clerk OAuth client ID used to enable TUI sign-in.",
               visibleWhen: CLERK,
+            },
+          ],
+        },
+        {
+          title: "Voice input",
+          help: "Choose how Lilac transcribes and cleans up voice recordings.",
+          entries: [
+            {
+              path: "voice.transcription.model",
+              label: "Speech-to-text model",
+              help: "Model that transcribes recordings, such as `groq/whisper-large-v3-turbo`, `openrouter/openai/whisper-large-v3`, or `openai-compatible/<server>/<model>` for a local server. Leave blank for audio only.",
+            },
+            {
+              path: "voice.transcription.language",
+              label: "Language",
+              help: "Two- or three-letter language code, such as `en`. Leave blank to detect the language.",
+            },
+            {
+              path: "voice.transcription.prompt",
+              label: "Vocabulary hints",
+              help: "Names and terms your recordings often mention. Only some models use it.",
+            },
+            {
+              path: "voice.cleanup.enabled",
+              label: "Clean up transcripts",
+              help: "Fixes punctuation, removes filler words, and applies spoken corrections before the text reaches the composer.",
+            },
+            {
+              path: "voice.cleanup.model",
+              label: "Cleanup model",
+              help: "Accepts `main`, `fast`, a model alias, or `provider/model`.",
+            },
+            {
+              path: "voice.cleanup.instructions",
+              label: "Cleanup instructions",
+              help: "Extra rules added to the built-in cleanup instructions.",
             },
           ],
         },

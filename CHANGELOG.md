@@ -13,7 +13,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Changed — Native read aloud.** Long messages start with the first sentence and prefetch
   one segment at a time. PCM playback requests streamed audio, honors each response's sample
-  rate and adapts buffering to late audio. [Read aloud](docs/native-surface.md#read-aloud).
+  rate and adapts buffering to late audio. [Read aloud](docs/native-surface.md#read-aloud) ·
+  [PR #160](https://github.com/DF-wu/catalina-mono/pull/160).
 
 - **Added — Native PCM speech streaming.** Selecting PCM for read aloud starts playback as the
   speech service returns audio. [Read aloud settings](docs/native-surface.md#read-aloud) ·

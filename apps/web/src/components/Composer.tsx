@@ -1015,10 +1015,10 @@ const ComposerSendButton = memo(function ComposerSendButton(props: SendButtonPro
                 value={props.queueOnly ? "followup" : props.mode}
                 onValueChange={(value) => props.onMode(value === "followup" ? "followup" : "steer")}
               >
-                <DropdownMenuRadioItem value="steer" disabled={props.queueOnly}>
+                <DropdownMenuRadioItem value="steer" disabled={props.queueOnly} closeOnClick>
                   Steer
                 </DropdownMenuRadioItem>
-                <DropdownMenuRadioItem value="followup" disabled={props.queueOnly}>
+                <DropdownMenuRadioItem value="followup" disabled={props.queueOnly} closeOnClick>
                   Queue follow-up
                 </DropdownMenuRadioItem>
               </DropdownMenuRadioGroup>

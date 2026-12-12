@@ -316,6 +316,25 @@ test("a failed prefetch is reported only when playback reaches that segment", as
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
+test("rejecting a PCM prefetch cancels its body while the current segment plays", async () => {
+  const cancelled = Promise.withResolvers<void>();
+  const rejected = new Response(new ReadableStream({ cancel: () => cancelled.resolve() }), {
+    headers: { "Content-Type": "audio/mpeg" },
+  });
+  const fetcher = setFetch(async (_, init) =>
+    spokenText(init) === "First." ? new Response(Uint8Array.of(0, 0)) : rejected,
+  );
+  await player.toggle("reply", "First. " + "more ".repeat(60), { ...config, format: "pcm" });
+  await cancelled.promise;
+  expect(fetcher.mock.calls[0]![1].signal?.aborted).toBe(false);
+  expect(player.getState()?.phase).toBe("playing");
+
+  const failed = whenPhase("error");
+  AudioContextDouble.last.sources[0]!.onended?.();
+  await failed;
+  expect(player.getState()?.error).toContain("PCM audio");
+});
+
 test("switching rows cancels prefetch and ignores its late response", async () => {
   const pending = Promise.withResolvers<Response>();
   const fetcher = setFetch(async (_, init) =>

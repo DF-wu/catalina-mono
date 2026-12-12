@@ -123,6 +123,13 @@ function* speechChunks(text: string): Generator<string, void> {
 
 type SpeechFetch = (url: string, init: RequestInit) => Promise<Response>;
 
+function rejectSpeechResponse(response: Response, error: string) {
+  // A failed prefetch shares its abort signal with the segment still playing.
+  const { body } = response;
+  if (body) void Result.tryPromise({ try: () => body.cancel(), catch: () => undefined });
+  return Result.err(error);
+}
+
 async function requestSpeech(
   fetchSpeech: SpeechFetch,
   input: string,
@@ -159,7 +166,8 @@ async function requestSpeech(
   });
   if (response.isErr()) return response;
   if (!response.value.ok)
-    return Result.err(
+    return rejectSpeechResponse(
+      response.value,
       "Speech generation failed (HTTP " +
         response.value.status +
         "). Check the API key and service settings.",
@@ -179,7 +187,7 @@ async function readAudioFile(
 ): Promise<Result<Segment, string>> {
   const type = audioContentType(response);
   if (type && !type.startsWith("audio/") && type !== "application/ogg")
-    return Result.err("The speech service did not return audio.");
+    return rejectSpeechResponse(response, "The speech service did not return audio.");
   const blob = await Result.tryPromise({
     try: () => response.blob(),
     catch: () => "The speech service returned unreadable audio.",
@@ -237,12 +245,14 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
 
     const { body, headers } = response.value;
     if (!body) return Result.err("The speech service returned empty audio.");
-    return pcmSampleRate(headers).map((sampleRate) => ({
-      kind: "pcm" as const,
+    const rate = pcmSampleRate(headers);
+    if (rate.isErr()) return rejectSpeechResponse(response.value, rate.error);
+    return Result.ok({
+      kind: "pcm",
       context: audio.context,
       body,
-      sampleRate,
-    }));
+      sampleRate: rate.value,
+    });
   }
 
   function prefetch(current: Playback) {

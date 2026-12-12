@@ -19,7 +19,7 @@ class AudioDouble {
   static last: AudioDouble;
   static play: () => Promise<void>;
   src = "";
-  onended: (() => void) | null = null;
+  onended: (() => Promise<void> | void) | null = null;
   onerror: (() => void) | null = null;
   pause = mock(() => {});
   load() {}
@@ -244,15 +244,16 @@ test("validates required fields and compatible speed bounds", () => {
   expect(validateSpeechConfig({ ...config, speed: "4" })).toBeUndefined();
 });
 
-test("plays long speech in order and cuts at a recent sentence when possible", async () => {
+test("prefetches the next audio file and plays it only after the current file ends", async () => {
   const fetcher = setFetch(async () => audioResponse());
   const revoke = spyOn(URL, "revokeObjectURL");
   const first = "字".repeat(2_201) + "。";
   const second = "語".repeat(2_100);
   await player.toggle("reply", first + second, config);
-  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(fetcher).toHaveBeenCalledTimes(2);
   expect(spokenText(fetcher.mock.calls[0]![1])).toBe(first);
   const audio = AudioDouble.last;
+  expect(audio.play).toHaveBeenCalledTimes(1);
   const url = audio.src;
   const nextPlaying = whenPhase("playing");
   audio.onended?.();
@@ -265,6 +266,71 @@ test("plays long speech in order and cuts at a recent sentence when possible", a
   audio.onended?.();
   expect(player.getState()).toBeUndefined();
   expect(revoke).toHaveBeenCalledWith(nextUrl);
+});
+
+test("keeps short replies together and starts long replies with the first sentence", async () => {
+  const fetcher = setFetch(async () => audioResponse());
+  const short = "One. Two.";
+  await player.toggle("short", short, config);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(spokenText(fetcher.mock.calls[0]![1])).toBe(short);
+
+  const first = "「這是 3.14 嗎？」";
+  const next = "第二句。".repeat(200);
+  await player.toggle("long", first + next, config);
+  expect(spokenText(fetcher.mock.calls[1]![1])).toBe(first);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  const playing = whenPhase("playing");
+  AudioDouble.last.onended?.();
+  await playing;
+  expect(fetcher).toHaveBeenCalledTimes(4);
+  expect(
+    fetcher.mock.calls
+      .slice(2)
+      .map(([, init]) => spokenText(init))
+      .join(""),
+  ).toBe(next);
+});
+
+test.each(["... Actually, this is a good idea.", "你好!", "「走嗎?」"])(
+  "keeps leading punctuation with the first spoken sentence %s",
+  async (first) => {
+    const fetcher = setFetch(async () => audioResponse());
+    const rest = "下一句。".repeat(80);
+    await player.toggle("reply", first + rest, config);
+    expect(fetcher.mock.calls.map(([, init]) => spokenText(init))).toEqual([first, rest]);
+  },
+);
+
+test("a failed prefetch is reported only when playback reaches that segment", async () => {
+  const fetcher = setFetch(async (_, init) =>
+    spokenText(init) === "First." ? audioResponse() : new Response(null, { status: 429 }),
+  );
+  await player.toggle("reply", "First. " + "more ".repeat(60), config);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(player.getState()?.phase).toBe("playing");
+  const failed = whenPhase("error");
+  AudioDouble.last.onended?.();
+  await failed;
+  expect(player.getState()?.error).toContain("429");
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+test("switching rows cancels prefetch and ignores its late response", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const fetcher = setFetch(async (_, init) =>
+    spokenText(init).startsWith("more") ? pending.promise : audioResponse(),
+  );
+  await player.toggle("old", "First. " + "more ".repeat(60), config);
+  const advancing = AudioDouble.last.onended?.();
+  expect(player.getState()?.phase).toBe("loading");
+  await player.toggle("new", "New", config);
+  expect(fetcher.mock.calls[1]![1].signal?.aborted).toBe(true);
+  pending.resolve(audioResponse());
+  await advancing;
+  expect(player.getState()).toEqual({ messageId: "new", phase: "playing" });
+  expect(AudioDouble.last.play).toHaveBeenCalledTimes(1);
+  expect(fetcher).toHaveBeenCalledTimes(3);
 });
 
 test("keeps astral characters intact when a long uninterrupted input needs a hard split", async () => {
@@ -364,7 +430,10 @@ test("starts PCM playback before EOF and preserves samples split across network 
   await writer.write(first);
   await playing;
   await toggled;
-  expect(JSON.parse(String(fetcher.mock.calls[0]?.[1].body)).response_format).toBe("pcm");
+  expect(JSON.parse(String(fetcher.mock.calls[0]?.[1].body))).toMatchObject({
+    response_format: "pcm",
+    stream_format: "audio",
+  });
 
   const context = AudioContextDouble.last;
   const tailScheduled = Promise.withResolvers<void>();
@@ -412,35 +481,78 @@ test("stopping a playing PCM stream cancels its body and closes its audio contex
   expect(player.getState()).toBeUndefined();
 });
 
-test("requests the next PCM text segment after the first segment finishes playing", async () => {
-  const fetcher = setFetch(async () => new Response(Uint8Array.of(0, 0)));
-  const first = "字".repeat(2_201) + "。";
-  const second = "語".repeat(2_100);
+test("prefetches only one PCM segment and decodes each at its own sample rate", async () => {
+  const first = "你好。";
+  const second = "字".repeat(600) + "。";
+  const third = "語".repeat(300);
+  const fetcher = setFetch(
+    async (_, init) =>
+      new Response(Uint8Array.of(0, 0), {
+        headers: {
+          "Content-Type":
+            spokenText(init) === first ? "audio/pcm;rate=16000" : "audio/pcm;rate=44100",
+        },
+      }),
+  );
   const playing = whenPhase("playing");
-  await player.toggle("reply", first + second, { ...config, format: "pcm" });
+  await player.toggle("reply", first + second + third, { ...config, format: "pcm" });
   await playing;
 
-  expect(fetcher).toHaveBeenCalledTimes(1);
-  expect(spokenText(fetcher.mock.calls[0]![1])).toBe(first);
+  expect(fetcher.mock.calls.map(([, init]) => spokenText(init))).toEqual([first, second]);
+  const { sources } = AudioContextDouble.last;
+  expect(sources).toHaveLength(1);
+  expect(sources[0]!.buffer.sampleRate).toBe(16_000);
   const nextPlaying = whenPhase("playing");
-  AudioContextDouble.last.sources[0]!.onended?.();
+  sources[0]!.onended?.();
   await nextPlaying;
 
-  expect(fetcher).toHaveBeenCalledTimes(2);
-  expect(spokenText(fetcher.mock.calls[1]![1])).toBe(second);
+  expect(sources[1]!.buffer.sampleRate).toBe(44_100);
+  expect(fetcher.mock.calls.map(([, init]) => spokenText(init))).toEqual([first, second, third]);
+});
+
+test("PCM starts with 20 ms and increases bounded restart lead after late audio", async () => {
+  const { response, writer } = pcmStream("audio/pcm;rate=16000");
+  setFetch(async () => response);
+  const playing = whenPhase("playing");
+  await player.toggle("reply", "Hello", { ...config, format: "pcm" });
+  const context = AudioContextDouble.last;
+  await writer.write(new Uint8Array(640));
+  await playing;
+  const [first] = context.sources;
+  expect(first!.buffer.duration).toBeCloseTo(0.02);
+
+  async function deliverBlock(at: number) {
+    const scheduled = Promise.withResolvers<void>();
+    context.onStart = () => scheduled.resolve();
+    context.currentTime = at;
+    await writer.write(new Uint8Array(640));
+    await scheduled.promise;
+    return context.sources.at(-1)!;
+  }
+
+  const steady = await deliverBlock(0.02);
+  expect(steady.startTime).toBeCloseTo(first!.startTime + first!.buffer.duration);
+  const late = await deliverBlock(0.1);
+  expect(late.startTime - 0.1).toBeGreaterThan(first!.startTime);
+  const onTime = await deliverBlock(0.11);
+  expect(onTime.startTime).toBeCloseTo(late.startTime + late.buffer.duration);
+  const stalled = await deliverBlock(2);
+  expect(stalled.startTime - 2).toBeCloseTo(0.15);
+  await writer.close();
 });
 
 test("a suspended PCM context can start the received audio on a second click", async () => {
   AudioContextDouble.initialState = "suspended";
   const fetcher = setFetch(async () => new Response(Uint8Array.of(0, 0)));
   const ready = whenPhase("ready");
-  await player.toggle("reply", "Hello", { ...config, format: "pcm" });
+  await player.toggle("reply", "Hello. " + "more ".repeat(60), { ...config, format: "pcm" });
   await ready;
+  expect(fetcher).toHaveBeenCalledTimes(1);
 
   AudioContextDouble.last.canResume = true;
   await player.toggle("reply", "", { ...config, format: "pcm" });
   expect(player.getState()).toEqual({ messageId: "reply", phase: "playing" });
-  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
 test("reports an incomplete final PCM sample as an audio error", async () => {

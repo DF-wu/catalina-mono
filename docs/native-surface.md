@@ -150,8 +150,10 @@ installations, and changing the speech URL clear the key.
 In a conversation, select **Read aloud** (speaker) in the toolbar beside Copy, Copy link, and
 reactions. Catalina sends readable text from that message to your service and plays the returned
 audio. This works for both user messages and finished assistant replies. Links contribute their
-visible labels, and the reader skips fenced code, tables, and attachments. For long messages,
-Native generates and plays segments in order, with up to 4,096 characters per request. Select
+visible labels, and the reader skips fenced code, tables, and attachments. For messages longer
+than 256 characters, Native requests the first sentence or line separately when possible. It
+groups the remaining sentences and sends at most 4,096 characters per request. During playback,
+it requests up to one segment ahead. Stopping or switching messages cancels both requests. Select
 **Cancel speech generation** while loading or **Stop reading** during playback. Starting a different
 message replaces the current one. Leaving the conversation stops playback. If the browser blocks
 automatic playback, select **Play generated speech** to start the audio it already received.
@@ -178,10 +180,18 @@ The browser posts JSON with `model`, `input`, `voice`, and `response_format`, ad
 `speed` and `instructions` when set. The request shape follows the
 [OpenAI Create Speech API](https://developers.openai.com/api/reference/python/resources/audio/subresources/speech/methods/create).
 
-For PCM, Catalina plays the audio as it arrives using Web Audio. The service must return raw
-mono PCM at 24 kHz with signed 16-bit little-endian samples, using `audio/pcm` or
-`application/octet-stream`. Audio can begin before the response finishes when the service
-streams its output. [OpenAI speech output formats](https://developers.openai.com/api/docs/guides/text-to-speech#supported-output-formats)
+For PCM, Catalina also sends `stream_format: "audio"` and plays raw, signed 16-bit little-endian
+mono samples with Web Audio. Playback starts with 20 ms of audio or the final shorter block.
+If playback runs out of samples, the player adjusts the restart buffer to recent delays, up to
+150 ms. [OpenAI speech output formats](https://developers.openai.com/api/docs/guides/text-to-speech#supported-output-formats)
+
+The player reads each segment's sample rate (8,000–96,000 Hz) from a `rate` or `sample_rate`
+parameter such as `Content-Type: audio/pcm;rate=16000`, or from `X-Sample-Rate`,
+`X-Audio-Sample-Rate` or `X-MOSS-Sample-Rate`. Cross-origin services using custom headers must
+expose them to the browser with `Access-Control-Expose-Headers`. For `audio/pcm`, generic
+`application/octet-stream` or missing content types, the default is 24 kHz. An `audio/l16`
+response must declare both a sample rate and little-endian byte order. The player rejects
+conflicting rates and incompatible channel counts.
 
 The per-message speaker control and speech-oriented text preparation draw on Open WebUI. Catalina
 uses the same browser-to-provider connection pattern as its dictation feature. Open WebUI and

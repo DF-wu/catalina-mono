@@ -1,6 +1,7 @@
 import { Result } from "better-result";
 import { createStore } from "zustand/vanilla";
-import { playPcmStream } from "./speech-pcm";
+import { playPcmStream, type PcmStream } from "./speech-pcm";
+import { pcmSampleRate } from "./speech-pcm-format";
 
 export const speechFormats = ["mp3", "wav", "opus", "aac", "flac", "pcm"] as const;
 export type SpeechFormat = (typeof speechFormats)[number];
@@ -29,6 +30,9 @@ export type SpeechPlayback = { messageId: string } & (
 );
 
 const inputLimit = 4_096;
+const shortMessageLimit = 256;
+const segmentTarget = 768;
+const sentenceBoundary = /(?:[。！？]+[」』”’"）)]*|[.!?]+[」』”’"')]*(?=\s|\p{Script=Han})|\n+)/gu;
 const audioTypes: Record<Exclude<SpeechFormat, "pcm">, string> = {
   mp3: "audio/mpeg",
   wav: "audio/wav",
@@ -78,26 +82,41 @@ function resolveSpeechEndpoint(endpoint: string) {
   return url.href;
 }
 
-function lastBoundary(text: string, pattern: RegExp) {
+function sentenceEnd(text: string, first: boolean) {
+  const start = text.search(/[\p{L}\p{N}]/u);
+  if (start === -1) return 0;
   let end = 0;
-  for (const match of text.matchAll(pattern)) end = match.index + match[0].length;
+  for (const match of text.matchAll(sentenceBoundary)) {
+    if (match.index < start) continue;
+    end = match.index + match[0].length;
+    if (first) break;
+  }
   return end;
+}
+
+function segmentLength(text: string, offset: number) {
+  const remaining = text.length - offset;
+  if (remaining <= shortMessageLimit) return remaining;
+  const window = text.slice(offset, offset + inputLimit);
+  const first = offset === 0 ? sentenceEnd(window, true) : 0;
+  if (first) return first;
+  if (remaining <= segmentTarget) return remaining;
+  const sentence = sentenceEnd(window.slice(0, segmentTarget), false);
+  if (sentence) return sentence;
+  if (remaining <= inputLimit) return remaining;
+  const laterSentence = sentenceEnd(window, false);
+  if (laterSentence) return laterSentence;
+  let word = 0;
+  for (const match of window.matchAll(/\s+/gu)) word = match.index + match[0].length;
+  if (word >= inputLimit / 2) return word;
+  return (text.codePointAt(offset + inputLimit - 1) ?? 0) > 0xffff ? inputLimit - 1 : inputLimit;
 }
 
 function* speechChunks(text: string): Generator<string, void> {
   for (let offset = 0; offset < text.length; ) {
-    const limit = offset + inputLimit;
-    let end = Math.min(limit, text.length);
-    if (limit < text.length) {
-      const window = text.slice(offset, limit);
-      const sentence = lastBoundary(window, /(?:[。！？]+|[.!?]+(?=\s)|\n+)/gu);
-      const word = lastBoundary(window, /\s+/gu);
-      if (sentence >= inputLimit / 2) end = offset + sentence;
-      else if (word >= inputLimit / 2) end = offset + word;
-      else if ((text.codePointAt(limit - 1) ?? 0) > 0xffff) end = limit - 1;
-    }
-    const input = text.slice(offset, end).trim();
-    offset = end;
+    const length = segmentLength(text, offset);
+    const input = text.slice(offset, offset + length).trim();
+    offset += length;
     if (input) yield input;
   }
 }
@@ -131,6 +150,7 @@ async function requestSpeech(
           model: config.model.trim(),
           voice: config.voice.trim(),
           response_format: config.format,
+          stream_format: config.format === "pcm" ? "audio" : undefined,
           speed: speed === 1 ? undefined : speed,
           instructions: instructions || undefined,
         }),
@@ -145,14 +165,6 @@ async function requestSpeech(
         "). Check the API key and service settings.",
     );
 
-  const type = audioContentType(response.value);
-  if (config.format === "pcm") {
-    if (type && type !== "audio/pcm")
-      return Result.err("The speech service did not return PCM audio.");
-    return response;
-  }
-  if (type && !type.startsWith("audio/") && type !== "application/ogg")
-    return Result.err("The speech service did not return audio.");
   return response;
 }
 
@@ -161,18 +173,24 @@ function audioContentType(response: Response) {
   return type === "application/octet-stream" ? undefined : type;
 }
 
-async function readAudioFile(response: Response, format: Exclude<SpeechFormat, "pcm">) {
+async function readAudioFile(
+  response: Response,
+  audio: FileAudio,
+): Promise<Result<Segment, string>> {
+  const type = audioContentType(response);
+  if (type && !type.startsWith("audio/") && type !== "application/ogg")
+    return Result.err("The speech service did not return audio.");
   const blob = await Result.tryPromise({
     try: () => response.blob(),
     catch: () => "The speech service returned unreadable audio.",
   });
   if (blob.isErr()) return blob;
   if (!blob.value.size) return Result.err("The speech service returned empty audio.");
-  return Result.ok(
-    audioContentType(response)
-      ? blob.value
-      : blob.value.slice(0, blob.value.size, audioTypes[format]),
-  );
+  return Result.ok({
+    kind: "file",
+    audio,
+    blob: type ? blob.value : blob.value.slice(0, blob.value.size, audioTypes[audio.format]),
+  });
 }
 
 type FileAudio = {
@@ -183,12 +201,15 @@ type FileAudio = {
 };
 type PcmAudio = { kind: "pcm"; context: AudioContext };
 
+type Segment = { kind: "file"; audio: FileAudio; blob: Blob } | ({ kind: "pcm" } & PcmStream);
+
 type Playback = {
   messageId: string;
   config: SpeechConfig;
   controller: AbortController;
   audio: FileAudio | PcmAudio;
   chunks: Generator<string, void>;
+  pending?: Promise<Result<Segment, string>>;
 };
 
 const playbackError = "Audio could not be played. Check the format supported by your browser.";
@@ -207,6 +228,28 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
     SpeechPlayback | undefined
   >(() => undefined);
   let active: Playback | undefined;
+
+  async function prepare(current: Playback, input: string): Promise<Result<Segment, string>> {
+    const { audio, config, controller } = current;
+    const response = await requestSpeech(fetchSpeech, input, config, controller.signal);
+    if (response.isErr()) return response;
+    if (audio.kind === "file") return readAudioFile(response.value, audio);
+
+    const { body, headers } = response.value;
+    if (!body) return Result.err("The speech service returned empty audio.");
+    return pcmSampleRate(headers).map((sampleRate) => ({
+      kind: "pcm" as const,
+      context: audio.context,
+      body,
+      sampleRate,
+    }));
+  }
+
+  function prefetch(current: Playback) {
+    if (active !== current || current.pending) return;
+    const next = current.chunks.next();
+    if (!next.done) current.pending = prepare(current, next.value);
+  }
 
   function releaseUrl(audio: FileAudio) {
     if (!audio.url) return;
@@ -255,12 +298,14 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
       return;
     }
     setState({ messageId: current.messageId, phase: "playing" }, true);
+    prefetch(current);
   }
 
   function updatePcmPhase(current: Playback, context: AudioContext) {
     if (active !== current) return;
     const phase = context.state === "running" ? "playing" : "ready";
     if (getState()?.phase !== phase) setState({ messageId: current.messageId, phase }, true);
+    if (phase === "playing") prefetch(current);
   }
 
   async function resumePcm(current: Playback, context: AudioContext) {
@@ -275,18 +320,14 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
     }
   }
 
-  async function playPcm(current: Playback, context: AudioContext, response: Response) {
-    const { body } = response;
-    if (!body) {
-      fail(current.messageId, "The speech service returned empty audio.");
-      return;
-    }
+  async function playPcm(current: Playback, segment: PcmStream) {
+    const { context } = segment;
     const started = () => {
       if (active !== current) return;
       context.onstatechange = () => updatePcmPhase(current, context);
       updatePcmPhase(current, context);
     };
-    const played = await playPcmStream(context, body, current.controller.signal, started);
+    const played = await playPcmStream(segment, current.controller.signal, started);
     if (active !== current) return;
     context.onstatechange = null;
     const error = played.match({ ok: () => undefined, err: (value) => value });
@@ -297,22 +338,15 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
     await advance(current);
   }
 
-  async function playFile(current: Playback, audio: FileAudio, response: Response) {
-    const blob = await readAudioFile(response, audio.format);
-    if (active !== current) return;
-    if (blob.isErr()) {
-      fail(current.messageId, blob.error);
-      return;
-    }
-
-    const url = URL.createObjectURL(blob.value);
+  async function playFile(current: Playback, audio: FileAudio, blob: Blob) {
+    const url = URL.createObjectURL(blob);
     audio.url = url;
     audio.element.onended = () => {
       if (active !== current || audio.url !== url) return;
       audio.element.onended = null;
       audio.element.onerror = null;
       releaseUrl(audio);
-      void advance(current);
+      return advance(current);
     };
     audio.element.onerror = () => {
       if (active === current && audio.url === url) fail(current.messageId, playbackError);
@@ -322,28 +356,23 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
   }
 
   async function advance(current: Playback) {
-    const next = current.chunks.next();
-    if (next.done) {
-      stop();
-      return;
-    }
+    prefetch(current);
+    const pending = current.pending;
+    if (!pending) return stop();
+    current.pending = undefined;
     setState({ messageId: current.messageId, phase: "loading" }, true);
-    const response = await requestSpeech(
-      fetchSpeech,
-      next.value,
-      current.config,
-      current.controller.signal,
-    );
+    const response = await pending;
     if (active !== current) return;
     if (response.isErr()) {
       fail(current.messageId, response.error);
       return;
     }
-    if (current.audio.kind === "pcm") {
-      void playPcm(current, current.audio.context, response.value);
+    const segment = response.value;
+    if (segment.kind === "pcm") {
+      void playPcm(current, segment);
       return;
     }
-    await playFile(current, current.audio, response.value);
+    await playFile(current, segment.audio, segment.blob);
   }
 
   async function toggleActive(current: Playback) {
@@ -379,7 +408,7 @@ export function createSpeechPlayer(fetchSpeech: SpeechFetch = (url, init) => fet
       config: { ...config, endpoint: resolveSpeechEndpoint(config.endpoint) },
       controller: new AbortController(),
       audio: audio.value,
-      chunks: speechChunks(text),
+      chunks: speechChunks(text.trim()),
     };
     active = current;
     if (current.audio.kind === "pcm") void resumePcm(current, current.audio.context);

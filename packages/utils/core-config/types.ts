@@ -186,6 +186,19 @@ export type TelemetryConfig = {
   usage: boolean;
 };
 
+export type VoiceConfig = {
+  transcription: {
+    model?: string;
+    language?: string;
+    prompt?: string;
+  };
+  cleanup: {
+    enabled: boolean;
+    model: string;
+    instructions?: string;
+  };
+};
+
 export type UniversalCoreConfig = {
   configVersion: CoreConfigVersion;
 
@@ -235,6 +248,9 @@ export type UniversalCoreConfig = {
     disabled: string[];
     config: Record<string, unknown>;
   };
+
+  /** Earlier config versions support audio attachments only. */
+  voice?: VoiceConfig;
 
   conversation: {
     thread: {

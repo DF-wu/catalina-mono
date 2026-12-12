@@ -191,11 +191,12 @@ LibreChat configure their hosted speech providers on the server.
 
 ## HEIF attachments
 
-Core can convert verified HEIC and HEIF image attachments to JPEG for model input and conversation
-summaries. The converter uses the first frame, applies orientation, strips metadata, and limits
-output to 1600 × 1600 pixels and 1 MiB. If conversion fails, Core supplies attachment metadata to
-the model. For stored resource attachments, Core also tells the model how to get the original with
-`resource.materialize`. The Discord summary path reports the conversion failure in its metadata.
+Native Web shows a WebP thumbnail and a JPEG viewer preview for supported HEIC and HEIF uploads.
+Downloads return the original bytes. Core prepares a bounded PNG or JPEG for stored model input and
+Native summaries, including uploads labeled as binary by the browser when their HEIF filename and
+verified content identify the image. On conversion failure the model receives attachment metadata.
+Use `resource.materialize` to retrieve the original resource. Discord conversation summaries retain
+their bounded JPEG conversion for attachments read from Discord.
 
 The Core container image includes ImageMagick. When running Core from source, put ImageMagick 7's
 `magick` on Core's `PATH` and check that `magick -list format` reports HEIC read support.
@@ -353,8 +354,9 @@ offers a Reload button; drafts remain on the device until sent or cleared.
 
 New conversation opens a local draft. Typing or attaching files adds it to the sidebar; the server
 thread is created on the first Send. Draft text survives reloads, while unsent files must be reattached.
-The composer supports basic Markdown formatting through Plate. Enter sends; Shift+Enter continues
-writing. Attachments appear as inline file chips. Drafts restored after reload require missing files
+The composer supports basic Markdown formatting. On desktop, Enter sends and Shift+Enter adds a
+line break. On touch devices, Enter adds a line break and the send button submits the draft.
+Attachments appear as inline file chips. Drafts restored after reload require missing files
 to be reattached or removed before sending. Sidebar rows show the starter and activity time; rename,
 archive and delete replace the timestamp on hover or focus. A completed indicator remains until the
 latest settled turn is visible in the foreground tab. Working and failed runs have separate states.
@@ -368,9 +370,11 @@ With config v3, the picker searches the available provider catalog and configure
 belong to the user; reasoning belongs to the thread and resets to the new model's default on a model
 change. Favorites do not restrict models available to delegated agents. Subagent rows show the task,
 permission profile, and executing model, including changes after fallback.
-Sending while a run is active steers by default; follow-up mode queues a full turn. A steer that
-arrives after the run stopped reading input becomes a follow-up, so it is still answered. Cancel drops
-queued follow-ups. Use **Return to draft** on your own queued follow-up to edit it in the same
+Sending while a run is active steers by default. Hold Ctrl (Cmd on macOS) when clicking send or pressing
+Enter to queue a full turn. **Send options** also lets you choose **Queue follow-up**, return to
+**Steer**, or interrupt an active run while keeping the draft. With an empty draft, the send button
+becomes **Interrupt**. A steer that arrives after the run stopped reading input becomes a follow-up.
+Interrupting drops queued follow-ups. Use **Return to draft** on your own queued follow-up to edit it in the same
 conversation. Clear or send any current draft first. The action restores the message and its
 files after their uploads finish, then focuses the composer. If Core already prepared the follow-up
 for delivery, the action reports that the message left the queue. If a response is interrupted,
@@ -476,6 +480,32 @@ failure instead of a saved page.
 
 The built-in `visualize` skill is native-only. Custom skills can declare a nonempty `surfaces` list;
 invalid lists cause the skill to be skipped. Skills without it remain available across surfaces.
+
+## Core voice input
+
+Select **Core voice input** and choose a mode while recording. The browser remembers the Core mode.
+The checkmark adds the result to the draft. **Start dictation** and Hold to dictate continue to use
+the service configured in the browser. Core voice uses the service and credentials configured by
+the Core operator. Send the draft when ready.
+
+- **Text only** inserts the transcript at the cursor.
+- **Text and audio** also attaches the WAV file. The file stays in the draft if transcription fails.
+- **Audio only** attaches the WAV file and skips transcription and cleanup. Models with audio
+  input can use the recording directly. Other agents can access it as a resource.
+
+Audio only works wherever the composer accepts attachments. To enable the text modes, set
+`voice.transcription.model` in Settings > Core > Web app. The browser records mono WAV at 16 kHz,
+or at the microphone's rate when that is lower, for up to 10 minutes. For the text modes it posts
+the recording to `/api/voice/transcriptions`. Core accepts uploads up to 25 MB and sends them to the model's
+speech-to-text endpoint. `openai`, `groq`, `xai`, `google`, and `vercel` use their own APIs.
+`openrouter/<model>` and `openai-compatible/<server>/<model>` use the OpenAI
+`/audio/transcriptions` request, which vLLM, LocalAI, llama.cpp server, and whisperfile accept.
+Ollama and LM Studio do not serve it.
+
+By default the `fast` model then fixes punctuation and filler words; set `voice.cleanup.enabled` to
+false to insert the raw transcript. If cleanup fails, the composer inserts the raw text. A recording
+with no speech is discarded, and one over the upload limit shows an error without a retry. After any
+other transcription failure the composer keeps the recording so the user can retry.
 
 ## Permanent direct conversation
 

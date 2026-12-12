@@ -492,6 +492,7 @@ async function checkAttachments(routing: string) {
     resources: transcript,
     access,
     blobs,
+    reportFatalError: (error) => expect.unreachable(error.message),
   });
   cleanup.push(async () => {
     (await resources.stop()).unwrap();

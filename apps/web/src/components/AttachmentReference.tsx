@@ -1,5 +1,6 @@
 import { FileIcon } from "./FileIcon";
 import { useImageFailure } from "../image-retry";
+import { displayImageUrl } from "../http";
 import { FileActions } from "./FileActions";
 import { useState, type ReactNode } from "react";
 import type { MessageResource } from "./message-resources";
@@ -18,7 +19,8 @@ export function AttachmentReference({
   const [open, setOpen] = useState(false);
   const [imageFailed, failImage] = useImageFailure<true>();
   const ready = resource.state === "ready";
-  const image = ready && resource.mediaType.startsWith("image/") && !imageFailed;
+  const kind = attachmentKind(resource.mediaType, resource.name, href);
+  const image = ready && kind === "image" && !imageFailed;
   return (
     <FileActions
       disabled={!ready}
@@ -43,7 +45,7 @@ export function AttachmentReference({
         >
           {image ? (
             <img
-              src={href}
+              src={displayImageUrl(href)}
               alt=""
               loading="lazy"
               decoding="async"
@@ -58,7 +60,7 @@ export function AttachmentReference({
           <ResourcePreview
             name={resource.name}
             href={href}
-            kind={attachmentKind(resource.mediaType, resource.name)}
+            kind={kind}
             target={{
               type: "resource",
               href,

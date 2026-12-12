@@ -6,7 +6,7 @@ import { useStore } from "zustand";
 import { createPanelStore, defaultPanelTabs } from "../panel-store";
 import { FileDownload, RightPanelTabs } from "../components/FileViewer";
 import { FileSource } from "../components/FileSource";
-import { useState } from "react";
+import { useDeferredValue, useEffect, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import logo from "../assets/logo.svg";
 import type { Attachment } from "../types";
@@ -22,8 +22,11 @@ import { Markdown } from "../components/Markdown";
 import { Composer } from "../components/Composer";
 import { DictationSettings } from "../components/DictationSettings";
 import { createPreferences } from "../preferences";
+import { DictationPill, RecordingMeter } from "../components/ComposerDictation";
+import { VOICE_MODE_HINT_MS, type DictationPhase, type VoiceMode } from "../voice-dictation";
 import { noop, Section, Specimen } from "./shared";
 import { editorDemoPaths } from "./SettingsDemos";
+import { MESSAGE_TEXT_LIMIT } from "../pasted-file";
 
 export const galleryPreviewBars = [
   ["Mon", 42],
@@ -74,6 +77,35 @@ export const composerCatalog: DisplayCatalog = {
     },
   ],
 };
+// Each section uses the editor's own Markdown spelling, so the draft serializes back to the same length.
+function maxLengthSection(index: number) {
+  return [
+    `## Section ${index}`,
+    `Plan **day ${index}** with _flexible_ timing, ~~skip~~ the \`rush\`, and ask $agent-browser to check [the notes](https://example.com/notes/${index}).`,
+    `* Pack water\n* Book tickets for **${index}** people\n  * Confirm the _return_ train`,
+    `1. Leave at ${(index % 12) + 1}:00\n2. Lunch near the river`,
+    "> Keep Sunday free.",
+    `\`\`\`ts\nconst day = ${index};\nconsole.log(\`day \${day}\`);\n\`\`\``,
+    `| Item | Cost |\n| --- | --- |\n| Train | ${index * 3} |\n| Lunch | ${index + 12} |`,
+    `https://example.com/weekend/${index}`,
+  ].join("\n\n");
+}
+
+function maxLengthComposerText() {
+  const sections: string[] = [];
+  let length = 0;
+  for (let index = 1; ; index++) {
+    const section = maxLengthSection(index);
+    if (length + section.length + 2 > MESSAGE_TEXT_LIMIT - 200) break;
+    sections.push(section);
+    length += section.length + 2;
+  }
+  const head = `${sections.join("\n\n")}\n\n`;
+  const remaining = MESSAGE_TEXT_LIMIT - head.length;
+  const words = "walk the market then rest by the river ";
+  return `${head}${words.repeat(Math.ceil(remaining / words.length)).slice(0, remaining - 1)}.`;
+}
+
 export function ComposerSpecimen() {
   const [dictationPreferences] = useState(() =>
     createPreferences({ installationId: "design-system", principalId: "dictation-preview" }),
@@ -84,6 +116,8 @@ export function ComposerSpecimen() {
   const [text, setText] = useState(
     "Help me turn these **notes** into a weekend plan with $agent-browser.\n\nCompare [the discussion](/?ref=discord%3Aweekend). Keep Sunday free.\nhttps://example.com/weekend\n\n```bash\nopen https://example.com/weekend\n```",
   );
+  // The preview renders after typing; the composer above still does all of its production work.
+  const previewText = useDeferredValue(text);
   const [skillIds, setSkillIds] = useState(["agent-browser"]);
   const [disabled, setDisabled] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>(() => [
@@ -120,6 +154,9 @@ export function ComposerSpecimen() {
           onClick={() => setText("Review [missing.txt](attachment:missing)")}
         >
           Missing attachment
+        </Button>
+        <Button variant="secondary" onClick={() => setText(maxLengthComposerText())}>
+          Maximum length
         </Button>
       </div>
       <Specimen title="Models">
@@ -185,9 +222,12 @@ export function ComposerSpecimen() {
           onCancel={noop}
         />
       </div>
+      <Specimen title="Voice input">
+        <VoiceInputDemo />
+      </Specimen>
       <Specimen title="Message preview">
         <SkillCatalogContext value={composerCatalog.skills}>
-          <Markdown text={text} preserveLineBreaks />
+          <Markdown text={previewText} preserveLineBreaks />
         </SkillCatalogContext>
       </Specimen>
       <Collapsible>
@@ -197,13 +237,82 @@ export function ComposerSpecimen() {
         </CollapsibleTrigger>
         <CollapsibleContent>
           <pre className="ds-source p-4 bg-surface rounded-md whitespace-pre-wrap wrap-anywhere text-sm">
-            {text}
+            {previewText}
           </pre>
         </CollapsibleContent>
       </Collapsible>
     </Section>
   );
 }
+const voiceInputPhases: { label: string; phase: DictationPhase }[] = [
+  { label: "Starting", phase: { phase: "starting" } },
+  {
+    label: "Recording",
+    phase: { phase: "recording", mode: "text", startedAt: Date.now() - 83_000 },
+  },
+  { label: "Waiting", phase: { phase: "waiting", mode: "text" } },
+  { label: "Transcribing", phase: { phase: "transcribing" } },
+  { label: "Cleaning up", phase: { phase: "cleaning" } },
+  {
+    label: "Retryable error",
+    phase: { phase: "error", message: "Transcription service is unavailable.", retryable: true },
+  },
+  {
+    label: "Final error",
+    phase: {
+      phase: "error",
+      message: "The recording is longer than 10 minutes.",
+      retryable: false,
+    },
+  },
+];
+
+// A slow sine stands in for microphone levels so the meter moves without a recording.
+function demoLevels(listener: (level: number) => void) {
+  const timer = setInterval(() => listener(0.04 + 0.04 * Math.sin(Date.now() / 180)), 80);
+  return () => clearInterval(timer);
+}
+
+function VoiceInputDemo() {
+  const [selection, setSelection] = useState<{ mode: VoiceMode; showMode: boolean }>({
+    mode: "text",
+    showMode: false,
+  });
+  useEffect(() => {
+    if (!selection.showMode) return;
+    const timer = setTimeout(
+      () => setSelection({ ...selection, showMode: false }),
+      VOICE_MODE_HINT_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [selection]);
+  return (
+    <div className="grid gap-2">
+      {voiceInputPhases.map(({ label, phase }) => (
+        <div key={label} className="flex flex-wrap items-center gap-3">
+          <span className="w-32 shrink-0 text-xs text-muted-foreground">{label}</span>
+          <div className="composer-toolbar @container flex min-w-0 flex-1 basis-64 items-center gap-1 py-1">
+            {phase.phase === "recording" ? (
+              <RecordingMeter startedAt={phase.startedAt} subscribe={demoLevels} />
+            ) : null}
+            <DictationPill
+              phase={phase.phase === "recording" ? { ...phase, ...selection } : phase}
+              transcription
+              attachmentDisabled={false}
+              onMode={(mode) => setSelection({ mode, showMode: true })}
+              onStop={noop}
+              onUseAudio={noop}
+              onCancel={noop}
+              onRetry={noop}
+              onSkip={noop}
+            />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function demoFileText(name: string) {
   return name.endsWith(".md")
     ? Array.from<number, string>(

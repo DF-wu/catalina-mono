@@ -102,6 +102,11 @@ import {
 } from "./composer-tiptap";
 import { caretRefreshKey, composerCaretRefresh } from "./composer-caret-refresh";
 import { removeComposerResourceLinks } from "./composer-markdown";
+import { composerDictation, markEditorDictation, type DictationMark } from "./composer-dictation";
+import { isHeicImage } from "../attachment-image";
+import { displayImageUrl } from "../http";
+import { useImageFailure } from "../image-retry";
+import { useImageThumbnail } from "../image-thumbnail";
 export {
   composerSubmission,
   remapComposerAttachments,
@@ -220,7 +225,12 @@ function ComposerFileChip({
   const [preview, setPreview] = useState(false);
   const unavailable = attachment && context.available?.(attachment) === false;
   const state = unavailable ? "missing" : (attachment?.state ?? "missing");
-  const ready = state === "ready" && !!(attachment?.resourceId || attachment?.preview);
+  const [failedThumbnail, failThumbnail] = useImageFailure<string>();
+  const heic = isHeicImage(file?.type, name);
+  const localPreview = attachment?.preview;
+  const ready =
+    state === "ready" &&
+    !!(attachment?.resourceId || (localPreview && (!heic || localPreview !== failedThumbnail)));
   const target: FileTarget = {
     type: "resource",
     href: attachment?.resourceId
@@ -232,6 +242,9 @@ function ComposerFileChip({
     mediaType: file?.type || "application/octet-stream",
     resourceId: attachment?.resourceId,
   };
+  const thumbnail = useImageThumbnail(
+    ready && attachment?.resourceId && heic ? displayImageUrl(target.href) : attachment?.preview,
+  );
   return (
     <>
       <FileActions disabled={!ready} target={target} onPreview={() => setPreview(true)}>
@@ -252,8 +265,12 @@ function ComposerFileChip({
               disabled={!ready}
               onClick={() => setPreview(true)}
             >
-              {attachment?.preview ? (
-                <img src={attachment.preview} alt="" />
+              {thumbnail && thumbnail !== failedThumbnail ? (
+                <img
+                  src={thumbnail}
+                  alt=""
+                  onError={heic ? () => failThumbnail(thumbnail) : undefined}
+                />
               ) : (
                 <FileIcon name={name} mediaType={file?.type} />
               )}
@@ -381,6 +398,7 @@ export type ComposerEditorHandle = {
   appendDictation: (text: string) => void;
   inlinePasteLength: (text: string) => number;
   hasMissingAttachments: () => boolean;
+  markDictation: (label: string) => DictationMark | undefined;
 };
 export type ComposerEditorProps = {
   ref?: Ref<ComposerEditorHandle>;
@@ -533,6 +551,7 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
       }),
       Placeholder.configure({ placeholder: () => current.current.placeholder }),
       composerCaretRefresh,
+      composerDictation,
       attachmentNode.extend({
         addNodeView: () =>
           ReactNodeViewRenderer(AttachmentElement, {
@@ -827,6 +846,8 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
                 current.current.attachmentAvailable?.(attachment) !== false,
             ),
         ),
+      markDictation: (label) =>
+        editor && !editor.isDestroyed ? markEditorDictation(editor, label) : undefined,
       complete(text, length, skill, range) {
         if (!editor) return;
         completeEditor(editor, text, length, skill, range);

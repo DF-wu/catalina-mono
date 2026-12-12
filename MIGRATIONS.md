@@ -56,6 +56,19 @@ A newer web client on an older Core shows only the bundled Lilac theme. Saved th
 their ids (`catppuccin`, `github`, `kumo`, `geist`); an id Core does not serve renders as Lilac. The
 browser caches the selected themes under `lilac-theme-cache-v1`. No stored data needs migrating.
 
+### Voice input
+
+Config v3 adds an optional `voice` section. `voice.transcription.model` enables transcription from
+the **Core voice input** control. Cleanup defaults to the `fast` slot. Older builds ignore the
+section with an unknown-key warning. The browser dictation endpoint, per-URL token, options, and
+shortcut keep their existing settings and continue to use the configured browser endpoint.
+Core adds the `voice.status` and `voice.cleanup` procedures and the
+`POST /api/voice/transcriptions` gateway route, so deploy Core and web together. Audio only works without
+transcription. The browser saves the selected mode under `lilac-voice-mode-v1`. Until a user picks
+a mode, the old `lilac-voice-keep-audio-v1` value of `true` selects Text and audio, otherwise Text
+only is the default. Older clients keep using the old preference. Stored audio attachments on a
+model without audio input include `resource.materialize` guidance after their placeholder.
+
 ### Anthropic prompt caching
 
 Before upgrading, change `anthropic_prompt_cache: true` to `anthropic_prompt_cache: legacy` wherever
@@ -145,7 +158,7 @@ or history is deleted by this change.
 
 The `batch` tool and tool-call expansion API are removed. Ordinary model-issued calls run concurrently
 in received-order groups. Core classifies each call by tool name, ignoring an `mcp__lilac__` prefix:
-`read`, `read_file`, `grep`, `glob`, `fuzzy_search`, and `model_catalog` are read-only; `write`,
+`read`, `read_file`, `read_video`, `grep`, `glob`, `fuzzy_search`, and `model_catalog` are read-only; `write`,
 `write_file`, `edit`, `edit_file`, `patch`, and `apply_patch` are exclusive; every other call, including
 Bash, is side-effecting. Adjacent read-only calls share a group, adjacent side-effecting calls share a
 group, and each exclusive call runs alone. Each group waits for the preceding group to finish. Adjacent

@@ -35,6 +35,7 @@ export function DictationButton({
   documentKey,
   disabled,
   replacement,
+  onBusyChange,
   onText,
 }: {
   ref?: Ref<{ cancel: () => void }>;
@@ -42,6 +43,7 @@ export function DictationButton({
   documentKey?: string;
   disabled: boolean;
   replacement?: object;
+  onBusyChange?: (busy: boolean) => void;
   onText: (text: string) => void;
 }) {
   const endpoint = useStore(preferences, (state) => state.asrEndpoint);
@@ -65,6 +67,7 @@ export function DictationButton({
     currentState.current = next;
     if (next === "idle") keyboardTake.current = false;
     setState(next);
+    onBusyChange?.(next !== "idle");
   });
   const [dictation] = useState(() =>
     createDictation({

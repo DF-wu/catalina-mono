@@ -15,6 +15,9 @@ import { cacheScopeKey, type CacheScope } from "@stanley2058/lilac-client";
 import type { AppProps } from "./types";
 import type { Draft } from "./components/Chat";
 
+/** Core's voice input availability. Saving Core settings invalidates it. */
+export const voiceStatusKey = ["voice-status"] as const;
+
 export function composerDraftOptions(
   scope: CacheScope,
   threadId: string,
@@ -101,6 +104,16 @@ export async function queryNativeRPC<T>(
       message: "Connection unavailable. Please retry when connected.",
     });
   return query(rpc);
+}
+
+/** Every query that reads `catalogs.models` starts its key here, so one refresh reaches them all. */
+export const MODEL_CATALOG_KEY = "model-catalog";
+
+export async function refreshModelCatalog(queries: QueryClient): Promise<void> {
+  const filters = { queryKey: [MODEL_CATALOG_KEY] };
+  // Invalidation alone joins a first load already in flight, which may carry the old catalog.
+  await queries.cancelQueries(filters);
+  await queries.invalidateQueries(filters);
 }
 
 export function participantOptions(client: NativeClient, threadId: string) {

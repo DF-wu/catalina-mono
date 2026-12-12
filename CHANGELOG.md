@@ -11,6 +11,12 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — December upstream sync.** Integrate compact Native send controls, Core voice and
+  recording attachments, HEIF previews, reply-chain images, and hourly model catalog updates.
+  Preserve Catalina browser dictation and queued-draft restoration.
+  [Native guide](docs/native-surface.md) · [Fork differences](docs/fork-differences.md) ·
+  [Upstream pin](https://github.com/stanley2058/lilac-mono/commit/05f4509b755efc52bbd081b44922ce87622cddc2).
+
 - **Changed — Native composer upstream sync.** Integrate upstream paste and code blocks with
   Catalina’s queued-draft attachment restoration, selection handling, dictation, and speech playback.
   [Native composer](docs/native-surface.md#large-pastes) ·

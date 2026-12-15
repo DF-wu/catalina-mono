@@ -735,6 +735,9 @@ uses a managed nonexpiring event topic; projection receipts make replay idempote
 checkpoints record the output frontier they cover, so restart retains the committed prefix and removes
 abandoned output. External tool effects still have the existing at-least-once recovery behavior.
 
+Core reads complete stored messages when it rebuilds transcript links at startup. Messages with more
+than 128 parts need no migration. Clients receive them in pages of at most 128 parts per message.
+
 See [MIGRATIONS.md](../MIGRATIONS.md) before downgrading. Older builds do not understand native refs,
 resource origins or native recovery checkpoint fields. Drain work and keep a consistent backup before
 switching binaries.

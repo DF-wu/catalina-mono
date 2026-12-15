@@ -732,8 +732,17 @@ copying a live database without its WAL can lose accepted work.
 
 Native input receipts and upload readiness are durable before execution admission. Native output
 uses a managed nonexpiring event topic; projection receipts make replay idempotent. Agent-run
-checkpoints record the output frontier they cover, so restart retains the committed prefix and removes
-abandoned output. External tool effects still have the existing at-least-once recovery behavior.
+checkpoints record the output frontier they cover. Recovery keeps the output covered by that frontier
+and removes abandoned output, including discarded text that arrived before retained text. Core
+compacts surviving parts and replays the corrected indexes to connected clients. External tool effects
+still have the existing at-least-once recovery behavior.
+
+Reactions added or removed by users remain current on surviving messages. A replacement text edit
+survives when the checkpoint covers any of the replaced text, without inheriting discarded stream
+fragments or their incomplete flags.
+
+Core coalesces adjacent streamed text into parts of at most 8,192 UTF-16 code units. The terminal and
+reference previews join adjacent text parts verbatim and keep attachment boundaries.
 
 Core reads complete stored messages when it rebuilds transcript links at startup. Messages with more
 than 128 parts need no migration. Clients receive them in pages of at most 128 parts per message.

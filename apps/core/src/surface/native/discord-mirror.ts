@@ -12,12 +12,13 @@ import {
 } from "./discord-mirror-webhook";
 
 type VisiblePart = Extract<DisplayPart, { type: "text" | "data-resource" }>;
+const MAX_TEXT = 65_536;
 type MirroredMessage = {
   threadId: string;
   turnId: string;
   id: string;
   author: string;
-  parts: (VisiblePart | null)[];
+  parts: (VisiblePart | null)[] | null;
   ids: string[];
   fingerprint?: string;
   discordThreadId?: string;
@@ -26,7 +27,7 @@ type MirroredMessage = {
 };
 
 function visiblePart(part: DisplayPart): VisiblePart | null {
-  if (part.type === "text") return { type: "text", text: part.text.slice(0, 65_536) };
+  if (part.type === "text") return part;
   if (part.type === "data-resource" && part.data.state === "ready") return part;
   return null;
 }
@@ -35,6 +36,13 @@ function publicText(text: string): string {
   return text
     .replace(/resource:\/\/[^\s<>\])]+/gi, "[native resource]")
     .replace(/(?:https?:\/\/[^\s/]+)?\/api\/(?:files|resources)\/[^\s<>\])]+/gi, "[native file]");
+}
+
+function sliceTextPrefix(text: string, limit: number): string {
+  if (text.length < limit) return text;
+  const last = text.charCodeAt(limit - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+  return text.slice(0, end);
 }
 
 function chunks(text: string): string[] {
@@ -89,17 +97,16 @@ export function createNativeDiscordMirror(options: {
 
   function enqueue(key: string, message: MirroredMessage) {
     if (abort.signal.aborted) return;
+    const textLength = message.parts?.reduce(
+      (length, part) => length + (part?.type === "text" ? part.text.length : 0),
+      0,
+    );
+    // Once clipping would lose text, render committed snapshots for this tracked copy.
+    if (textLength !== undefined && textLength > MAX_TEXT) message.parts = null;
     if (!pending.has(key) && pending.size >= 128) {
       options.warn("Native Discord mirror backlog full; update dropped");
       return;
     }
-    let remaining = 65_536;
-    message.parts = message.parts.map((part) => {
-      if (part?.type !== "text") return part;
-      const text = part.text.slice(0, remaining);
-      remaining -= text.length;
-      return { type: "text", text };
-    });
     pending.set(key, message);
     message.revision++;
     if (!active) active = Promise.resolve().then(observe);
@@ -180,19 +187,19 @@ export function createNativeDiscordMirror(options: {
       switch (change.kind) {
         case "set-part":
           if (change.partIndex >= 128) continue;
-          entry.parts[change.partIndex] = visiblePart(change.part);
+          if (entry.parts) entry.parts[change.partIndex] = visiblePart(change.part);
           break;
         case "append-text": {
-          const part = entry.parts[change.partIndex];
-          if (part?.type !== "text") continue;
-          entry.parts[change.partIndex] = {
-            type: "text",
-            text: (part.text + change.text).slice(0, 65_536),
-          };
+          if (change.partIndex >= 128) continue;
+          if (entry.parts) {
+            const part = entry.parts[change.partIndex];
+            if (part?.type !== "text") continue;
+            entry.parts[change.partIndex] = { type: "text", text: part.text + change.text };
+          }
           break;
         }
         case "truncate-parts":
-          entry.parts.length = Math.min(entry.parts.length, change.length);
+          if (entry.parts) entry.parts.length = Math.min(entry.parts.length, change.length);
           break;
         case "remove-message":
           entry.parts = [];
@@ -203,6 +210,29 @@ export function createNativeDiscordMirror(options: {
       }
       enqueue(key, entry);
     }
+  }
+
+  function readCommittedParts(entry: MirroredMessage): (VisiblePart | null)[] | undefined {
+    const thread = options.store.getThreadRecord(entry.threadId);
+    if (thread.isErr()) return undefined;
+    if (thread.value.deleted) return [];
+    const message = options.store.readDisplayMessage(
+      thread.value.starterId,
+      entry.threadId,
+      entry.id,
+    );
+    if (message.isErr()) {
+      const error = message.error;
+      return error._tag === "NativeStoreFailure" && error.code === "not-found" ? [] : undefined;
+    }
+    let remaining = MAX_TEXT;
+    return message.value.parts.slice(0, 128).map((part) => {
+      if (part.type !== "text") return visiblePart(part);
+      const text = sliceTextPrefix(part.text, remaining);
+      // Consume the original prefix so a clipped surrogate never frees room for later text.
+      remaining -= Math.min(remaining, part.text.length);
+      return { type: "text", text };
+    });
   }
 
   async function attachments(entry: MirroredMessage, parts: (VisiblePart | null)[]) {
@@ -258,14 +288,16 @@ export function createNativeDiscordMirror(options: {
     const revision = entry.revision;
     const current = () =>
       messages.get(`${entry.threadId}:${entry.id}`) === entry && entry.revision === revision;
-    const parts = entry.parts.slice();
+    const parts = entry.parts?.slice() ?? readCommittedParts(entry);
+    if (!parts) return;
     const fingerprint = JSON.stringify(parts);
     if (entry.fingerprint === fingerprint) return;
     const { files, omitted } = await attachments(entry, parts);
     if (!current()) return;
-    const text = publicText(
-      parts.flatMap((part) => (part?.type === "text" ? [part.text] : [])).join(""),
-    ).slice(0, 65_536);
+    const text = sliceTextPrefix(
+      publicText(parts.flatMap((part) => (part?.type === "text" ? [part.text] : [])).join("")),
+      MAX_TEXT,
+    );
     const body = `${text}${omitted ? "\n[Attachment unavailable or exceeds mirror limits]" : ""}`;
     const content = chunks(body);
     if (files.length && content.length === 0) content.push("[Attachment]");

@@ -42,6 +42,7 @@ import {
 } from "@stanley2058/lilac-utils";
 import { Result, type Result as ResultType } from "better-result";
 import type { NativeOutputProjectionState } from "./output-projection-codec";
+import { reviseSurfaceMessageProjection } from "./output-projection";
 import { configureSqliteConnection } from "../../shared/sqlite";
 import { nativeThreadCapabilities, type NativeThreadGrant } from "./authority";
 import {
@@ -4100,6 +4101,7 @@ export class NativeStore {
     threadId: string,
     messageId: string,
     message: DisplayMessage | null,
+    partUpdate?: "reactions" | "replace-text",
   ): NativeStoreResult<void> {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
@@ -4130,10 +4132,21 @@ export class NativeStore {
           return [];
         });
         const slot = { ...record.value, messages };
-        this.writeRecord(slot.turnId, { ...record, value: slot }, thread.id, slot.position);
-        const changes: LiveUpdate["changes"] = [];
         const index = record.value.messages.findIndex((entry) => entry.id === messageId);
         const previous = record.value.messages[index];
+        const projection = reviseSurfaceMessageProjection(
+          record.projection,
+          previous,
+          message,
+          partUpdate,
+        );
+        this.writeRecord(
+          slot.turnId,
+          { ...record, value: slot, ...(projection ? { projection } : {}) },
+          thread.id,
+          slot.position,
+        );
+        const changes: LiveUpdate["changes"] = [];
         if (
           message &&
           previous &&
@@ -4765,7 +4778,18 @@ function streamExchanges(messages: readonly DisplayMessage[]): DisplayMessage[][
 }
 
 function messageText(message: DisplayMessage) {
-  return message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+  const blocks: string[] = [];
+  let previousWasText = false;
+  for (const part of message.parts) {
+    if (part.type === "text") {
+      if (previousWasText) blocks[blocks.length - 1] += part.text;
+      else blocks.push(part.text);
+      previousWasText = true;
+      continue;
+    }
+    previousWasText = false;
+  }
+  return blocks.join("\n");
 }
 
 function finalAssistantText(messages: readonly DisplayMessage[]) {

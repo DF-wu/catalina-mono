@@ -64,6 +64,7 @@ skill 遷移未完成事項。Native 工具送訊息預設排隊投遞，不啟�
 | 領域 | 差異 | 使用入口 | 限制或注意事項 |
 | --- | --- | --- | --- |
 | Native 回覆用量 | 在助理回覆下顯示模型回報的輸入、輸出、快取用量與時間。網頁設定可依帳號開關顯示 | [回覆用量](./native-surface.md#reply-token-usage) | 舊回合保留原有資料。新增事件與回放欄位需同步更新 Core 和 Native 用戶端 |
+| Native 輸出復原 | 檢查點回滾後會重排保留片段的索引並同步更新回放。保留的訊息沿用目前的表情回應與符合檢查點的文字編輯 | [Native 持久化與回滾](./native-surface.md#persistence-and-rollback)、fork PR [#163](https://github.com/DF-wu/catalina-mono/pull/163) | 已追蹤的 Discord 副本會補上回滾後可見的文字，仍受鏡像長度上限約束 |
 | Native 麥克風聽寫 | 瀏覽器直接呼叫設定的 OpenAI-compatible 轉錄服務，將文字附加到草稿。可指定輸入語言、轉錄提示詞與溫度，也可指派「按住聽寫」快捷鍵。 | [聽寫設定](./native-surface.md#microphone-dictation) | 依裝置上的 Native 安裝與帳號啟用。瀏覽器會為每個轉錄網址分別記住選填的 API 金鑰。需要麥克風權限、可連線的服務與 CORS 許可 |
 | Native 訊息朗讀 | 在對話工具列選取訊息後，由瀏覽器直接呼叫使用者設定的 OpenAI-compatible 語音服務並播放音訊 | [朗讀設定](./native-surface.md#read-aloud) | 依瀏覽器中的安裝與帳號啟用。服務須允許 Native 網頁的來源。選填的 API 金鑰僅存於分頁記憶體 |
 | Core 語音外掛 | `speech.transcribe` 將 Core 可讀取的錄音轉成文字，`speech.synthesize` 產生可附在當前回覆的音檔 | [安裝與操作](./core-speech.md) | 需安裝 Level 2 外掛，並在受信任的請求中使用。Core 須能連到設定的語音服務 |
@@ -130,6 +131,7 @@ Telegram 是目前最大的 fork-only product delta。已實作的主要路徑�
 | GitHub agent-comment marker、safe trigger parsing 與 self-trigger loop prevention | Upstream PR [#13](https://github.com/stanley2058/lilac-mono/pull/13) 於 2026-06-08 merge | 不列入 fork-only GitHub 差異 |
 | GitHub reply permalinks：`In reply to` 連結指向被引用的 issue/PR body 或 comment anchor，並使用設定的 GitHub host（支援 GHES）；agent 回覆與 workflow progress 訊息都適用（[`github-reply-permalinks.md`](./github-reply-permalinks.md)） | Upstream PR [#35](https://github.com/stanley2058/lilac-mono/pull/35) 於 2026-10-05 merge，源自 fork PR [#49](https://github.com/DF-wu/lilac-mono/pull/49) 與 [#78](https://github.com/DF-wu/lilac-mono/pull/78)；已於 [`ca808ccb`](https://github.com/DF-wu/lilac-mono/commit/ca808ccb) sync 回來 | 視為 inherited upstream capability；fork 的六個 permalink 接縫與兩個測試已與 upstream 相同，並已移出 footprint allowlist |
 | GitHub webhook 與 workflow 取消的投遞 UUID | 上游 PR [#36](https://github.com/stanley2058/lilac-mono/pull/36) 於 2026-11-11 合併 | 兩邊都在發布時建立或正規化 UUID。詳見[既有投遞識別碼相容性](../MIGRATIONS.md#uuid-request-delivery-identities) |
+| 啟動時讀取超過 128 個片段的 Native 訊息 | 上游 PR [#40](https://github.com/stanley2058/lilac-mono/pull/40)，也由 fork PR [#162](https://github.com/DF-wu/catalina-mono/pull/162) 提供 | Fork PR [#163](https://github.com/DF-wu/catalina-mono/pull/163) 採用共用的解碼器與 130 個片段的啟動回歸測試。Store 測試檔也驗證 fork 的回滾修正 |
 
 ### 未 merge 即關閉
 

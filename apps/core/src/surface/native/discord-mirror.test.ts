@@ -14,6 +14,9 @@ import { NativeResourceService } from "./resources";
 import { projectNativeOutput } from "./output-projection";
 import { readDiscordMirrorAttachment } from "./discord-mirror-attachment";
 import type { NativeOutputEvent } from "@stanley2058/lilac-event-bus";
+import { NativeThreadStore } from "../../../../../packages/client/src/thread-store";
+import { NativeSurfaceAdapter } from "./adapter";
+import { NativeSurfaceStore } from "./store-surface";
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -760,6 +763,303 @@ test("semantic receipts deduplicate new visible output and retry reset retracts 
   await f.settle();
   expect(f.requests.map((request) => request.method)).toEqual(["POST", "DELETE"]);
 });
+
+function projectedMirrorFixture() {
+  let turnId = "";
+  let requestId = "";
+  const f = fixture(undefined, (store, threadId) => {
+    const input = store
+      .acceptInput("owner", {
+        threadId,
+        commandId: "parent",
+        historyGeneration: 0,
+        text: "Parent",
+        mode: "prompt",
+        attachmentIds: [],
+        skillIds: [],
+      })
+      .unwrap();
+    turnId = input.turnId!;
+    requestId = store.getInput(input.inputId).unwrap().requestId;
+  });
+  const project = (ordinal: number, payload: NativeOutputEvent["payload"]) => {
+    const event: NativeOutputEvent = {
+      eventId: `rollback-${ordinal}`,
+      threadId: f.thread.id,
+      generation: 0,
+      requestId,
+      turnId,
+      attemptId: "attempt",
+      sequence: ordinal,
+      ordinal,
+      occurredAt: Date.now(),
+      payload,
+    };
+    f.store
+      .projectTurn(f.thread.id, 0, event.eventId, turnId, (slot, prior) =>
+        Result.ok(projectNativeOutput(slot, event, prior)),
+      )
+      .unwrap();
+  };
+  const text = (ordinal: number, value: string, incomplete = false) =>
+    project(ordinal, {
+      type: "text",
+      partId: "part",
+      stepId: "step",
+      position: 0,
+      phase: "final_answer",
+      text: value,
+      incomplete,
+    });
+  const reset = (ordinal: number, retainThroughOrdinal: number) =>
+    project(ordinal, { type: "reset", previousAttemptId: "attempt", retainThroughOrdinal });
+  const surface = new NativeSurfaceStore(f.db, f.store);
+  surface.initialize().unwrap();
+  const adapter = new NativeSurfaceAdapter({
+    store: f.store,
+    surface,
+    shouldTriggerRun: () => false,
+    kick: () => {},
+    streamingMode: () => "paragraph",
+  }).forRequest({ principalId: "owner", sourceThreadId: f.thread.id });
+  const client = new NativeThreadStore();
+  const replay = () =>
+    client.replay(f.store.sync("owner", f.thread.id, client.checkpoint).unwrap());
+  const reply = () => {
+    const snapshot = f.store.sync("owner", f.thread.id).unwrap();
+    const slot =
+      snapshot.kind === "window"
+        ? snapshot.slots.find((item) => item.slotId === turnId)
+        : undefined;
+    expect(client.get(turnId)).toEqual(slot);
+    return slot?.kind === "ready"
+      ? slot.messages.find((item) => item.role === "assistant")
+      : undefined;
+  };
+  const messageRef = () => {
+    replay();
+    return { platform: "native" as const, channelId: f.thread.id, messageId: reply()!.id };
+  };
+  const body = (request: (typeof f.requests)[number] | undefined) =>
+    String(request?.payload.content ?? "")
+      .split("\n")
+      .slice(1)
+      .join("\n");
+  return { ...f, text, reset, surface, adapter, replay, reply, messageRef, body };
+}
+
+test("checkpoint rollback corrects mirrored text and retracts the discarded overflow", async () => {
+  const f = projectedMirrorFixture();
+  f.text(3, "x".repeat(8_192));
+  f.text(2, "!");
+  await f.settle();
+  expect(f.requests).toHaveLength(6);
+  expect(f.requests.at(-1)?.payload.content).toMatch(/x!$/);
+
+  f.reset(4, 2);
+  await f.settle();
+  const correction = f.requests.slice(6);
+  expect(correction.map((request) => request.method)).toEqual([
+    "PATCH",
+    "DELETE",
+    "DELETE",
+    "DELETE",
+    "DELETE",
+    "DELETE",
+  ]);
+  expect(correction[0]?.payload.content).toMatch(/\n!$/);
+
+  f.text(5, " again");
+  await f.settle();
+  expect(f.requests.at(-1)?.method).toBe("PATCH");
+  expect(f.requests.at(-1)?.payload.content).toMatch(/\n! again$/);
+});
+
+test.each([true, false])(
+  "rollback tracks text across reaction refresh (active=%s)",
+  async (active) => {
+    const f = projectedMirrorFixture();
+    f.text(1, "keep ");
+    const { messageId } = f.messageRef();
+    const react = (emoji: string, enabled: boolean) =>
+      f.surface.setReaction("owner", f.thread.id, messageId, emoji, enabled).unwrap();
+    react("👍", true);
+    f.text(3, "STALE");
+    react(active ? "❤️" : "👍", active);
+    f.text(2, "tail");
+    await f.settle();
+    f.replay();
+
+    const checkReply = (emojis: string[]) => {
+      f.replay();
+      const message = f.reply();
+      expect(
+        message?.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""),
+      ).toBe("keep tail");
+      const reactions = message?.parts.find((part) => part.type === "data-reactions");
+      expect(reactions?.data.items.map((item) => item.emoji)).toEqual(emojis);
+    };
+    f.reset(4, 2);
+    await f.settle();
+    checkReply(active ? ["❤️", "👍"] : []);
+    expect(f.body(f.requests.at(-1))).toBe("keep tail");
+
+    react("🎉", true);
+    await f.settle();
+    const delivered = f.requests.length;
+    f.reset(5, 2);
+    await f.settle();
+    checkReply(active ? ["❤️", "🎉", "👍"] : ["🎉"]);
+    expect(f.requests).toHaveLength(delivered);
+
+    f.reset(6, 0);
+    await f.settle();
+    f.replay();
+    expect(f.reply()).toBeUndefined();
+    expect(f.requests.at(-1)?.method).toBe("DELETE");
+  },
+);
+
+test.each([5, 8_192])(
+  "rollback retains an adapter edit across out-of-order %i-character text",
+  async (length) => {
+    const f = projectedMirrorFixture();
+    f.text(3, "x".repeat(length), true);
+    f.text(2, "keep");
+    const ref = f.messageRef();
+    await f.settle();
+    (await f.adapter.editMsg(ref, { text: "edited" })).unwrap();
+    await f.settle();
+    expect(f.body(f.requests.findLast((request) => request.method !== "DELETE"))).toBe("edited");
+    const requests = f.requests.length;
+
+    f.reset(4, 2);
+    f.replay();
+    await f.settle();
+    expect(f.reply()?.parts).toEqual([{ type: "text", text: "edited" }]);
+    expect(f.reply()?.metadata?.incomplete).toBeFalsy();
+    expect(f.requests).toHaveLength(requests);
+
+    f.text(5, " again", true);
+    f.replay();
+    await f.settle();
+    expect(f.reply()?.parts).toEqual([{ type: "text", text: "edited again" }]);
+    expect(f.body(f.requests.at(-1))).toBe("edited again");
+    f.reset(6, 2);
+    f.replay();
+    await f.settle();
+    expect(f.reply()?.parts).toEqual([{ type: "text", text: "edited" }]);
+    expect(f.reply()?.metadata?.incomplete).toBeFalsy();
+    expect(f.body(f.requests.at(-1))).toBe("edited");
+
+    f.reset(7, 1);
+    f.replay();
+    await f.settle();
+    expect(f.reply()).toBeUndefined();
+    expect(f.requests.at(-1)?.method).toBe("DELETE");
+  },
+);
+
+test("editing a complete prefix and incomplete suffix clears the stale incomplete flag", async () => {
+  const f = projectedMirrorFixture();
+  f.text(1, "prefix");
+  f.text(3, "suffix", true);
+  (await f.adapter.editMsg(f.messageRef(), { text: "edited" })).unwrap();
+  f.reset(4, 1);
+  f.replay();
+  expect(f.reply()?.parts).toEqual([{ type: "text", text: "edited" }]);
+  expect(f.reply()?.metadata?.incomplete).toBeFalsy();
+});
+
+test.each([
+  [8_191, 65_536],
+  [5, 65_540],
+])(
+  "rollback refills the bounded mirror after %i abandoned and %i retained characters",
+  async (abandoned, retained) => {
+    const f = projectedMirrorFixture();
+    f.text(3, "x".repeat(abandoned));
+    f.text(2, "y".repeat(retained));
+    const ref = f.messageRef();
+    const { messageId } = ref;
+    await f.settle();
+    expect(f.requests.map(f.body).join("").length).toBe(65_536);
+
+    f.surface.setReaction("owner", f.thread.id, messageId, "👍", true).unwrap();
+    const before = f.requests.length;
+    f.reset(4, 2);
+    await f.settle();
+    const corrected = f.requests.slice(before).map(f.body).join("");
+    expect(corrected.length).toBe(65_536);
+    expect(/^y+$/.test(corrected)).toBe(true);
+    const stored = f.store.readDisplayMessage("owner", f.thread.id, messageId).unwrap();
+    expect(
+      stored.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("").length,
+    ).toBe(retained);
+    expect(stored.parts.some((part) => part.type === "data-reactions")).toBe(true);
+    f.replay();
+    expect(f.reply()?.parts).toEqual(stored.parts);
+
+    (await f.adapter.editMsg(ref, { text: "edited within the mirror limit" })).unwrap();
+    await f.settle();
+    f.replay();
+    expect(f.reply()?.parts.map((part) => part.type)).toEqual(["text", "data-reactions"]);
+    expect(f.body(f.requests.findLast((request) => request.method === "PATCH"))).toBe(
+      "edited within the mirror limit",
+    );
+  },
+);
+
+test.each(["", "z"])(
+  "rollback clips a whole emoji at the mirror text limit with suffix %j",
+  async (suffix) => {
+    const f = projectedMirrorFixture();
+    const prefix = "a".repeat(65_535);
+    const retained = `${prefix}💡${suffix}`;
+    f.text(3, "x");
+    f.text(2, retained);
+    const { messageId } = f.messageRef();
+    await f.settle();
+
+    const before = f.requests.length;
+    f.reset(4, 2);
+    await f.settle();
+    const stored = f.store.readDisplayMessage("owner", f.thread.id, messageId).unwrap();
+    expect(stored.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")).toBe(
+      retained,
+    );
+    const bodies = f.requests
+      .slice(before)
+      .filter((request) => request.method !== "DELETE")
+      .map(f.body);
+    expect(bodies.map((body) => body.isWellFormed())).not.toContain(false);
+    const delivered = bodies.join("");
+    expect(delivered.length).toBe(prefix.length);
+    expect(delivered).toBe(prefix);
+  },
+);
+
+test.each([65_534, 65_535])(
+  "the mirror clips at the text limit across part boundaries after %i ASCII units",
+  async (length) => {
+    const f = projectedMirrorFixture();
+    const prefix = "a".repeat(length);
+    f.post({
+      id: "split-emoji",
+      role: "assistant",
+      parts: [
+        { type: "text", text: `${prefix}\uD83D` },
+        { type: "text", text: "\uDCA1z" },
+      ],
+    });
+    await f.settle();
+    const bodies = f.requests.map(f.body);
+    expect(bodies.map((body) => body.isWellFormed())).not.toContain(false);
+    const expected = length === 65_534 ? `${prefix}💡` : prefix;
+    expect(bodies.join("").length).toBe(expected.length);
+    expect(bodies.join("")).toBe(expected);
+  },
+);
 
 test("duplicates, edits, chunk shrink and retry retractions use existing webhook messages", async () => {
   const f = fixture();

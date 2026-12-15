@@ -1,6 +1,6 @@
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { useStore } from "zustand";
-import { Mic, Square, X } from "lucide-react";
+import { Square, X } from "lucide-react";
 import {
   createDictation,
   dictationSupport,
@@ -29,6 +29,8 @@ const statusText: Record<DictationState, string> = {
   transcribing: "Transcribing…",
 };
 
+export type BrowserDictationHandle = { start: () => void; cancel: () => void };
+
 export function DictationButton({
   ref,
   preferences,
@@ -38,7 +40,7 @@ export function DictationButton({
   onBusyChange,
   onText,
 }: {
-  ref?: Ref<{ cancel: () => void }>;
+  ref?: Ref<BrowserDictationHandle>;
   preferences: ReturnType<typeof createPreferences>;
   documentKey?: string;
   disabled: boolean;
@@ -76,7 +78,16 @@ export function DictationButton({
       error: (title) => toast.add({ title, type: "error" }),
     }),
   );
-  useImperativeHandle(ref, () => ({ cancel: dictation.cancel }), [dictation]);
+  const start = useEventCallback(() => {
+    if (disabled || !endpoint || held.current || currentState.current !== "idle") return;
+    const unavailable = settingsError ?? dictationSupport();
+    if (unavailable) {
+      toast.add({ title: unavailable, type: "error" });
+      return;
+    }
+    void dictation.start({ endpoint, model, token, ...options });
+  });
+  useImperativeHandle(ref, () => ({ start, cancel: dictation.cancel }), [dictation, start]);
   useLayoutEffect(
     () => () => dictation.cancel(),
     [dictation, preferences, documentKey, disabled, replacement, endpoint, model, token, options],
@@ -209,15 +220,16 @@ export function DictationButton({
     settingsError,
   ]);
   if (!endpoint) return null;
-  const unavailable = settingsError ?? dictationSupport();
   const recording = state === "recording";
-  const busy = state !== "idle";
-  const label = recording ? "Stop dictation" : "Start dictation";
   return (
     <span ref={controls} className="contents">
-      {busy ? (
+      {state !== "idle" ? (
         <>
-          <span role="status" className="truncate text-xs text-muted-foreground">
+          <span
+            role="status"
+            aria-label="Browser dictation"
+            className="min-w-0 truncate text-xs text-muted-foreground"
+          >
             {statusText[state]}
           </span>
           <IconButton
@@ -227,26 +239,13 @@ export function DictationButton({
           >
             <X />
           </IconButton>
+          {recording ? (
+            <IconButton label="Stop dictation" className="rounded-full" onClick={dictation.stop}>
+              <Square className="text-destructive" />
+            </IconButton>
+          ) : null}
         </>
       ) : null}
-      <IconButton
-        label={label}
-        shortcut="holdToDictate"
-        tooltip={unavailable ?? label}
-        className="rounded-full"
-        disabled={disabled || !!unavailable || (busy && !recording)}
-        aria-pressed={recording}
-        onClick={() => {
-          if (held.current) return;
-          if (recording) {
-            dictation.stop();
-            return;
-          }
-          void dictation.start({ endpoint, model, token, ...options });
-        }}
-      >
-        {recording ? <Square className="text-destructive" /> : <Mic />}
-      </IconButton>
     </span>
   );
 }

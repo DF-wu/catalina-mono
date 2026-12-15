@@ -21,9 +21,9 @@ for the observed event sequence, regression test, and verification limits.
 
 ## Microphone dictation
 
-Choose **Start dictation** or **Hold to dictate** to use your own speech-to-text endpoint. Choose
-**Core voice input** for an operator-configured transcription model or to attach a recording.
-Each control keeps its own settings. [Core voice modes](#core-voice-input)
+The composer microphone starts Core voice. To use your own speech-to-text endpoint, choose
+**More → Browser dictation** or use **Hold to dictate**.
+[Core voice modes](#core-voice-input)
 
 In **Settings → Settings → Dictation**, enter an API base URL such as
 `https://asr.example.com/v1` (with or without a trailing slash), or a complete transcription URL such as
@@ -49,10 +49,10 @@ default. Parameter support depends on your transcription service and model.
   `請使用繁體中文，產品名稱寫作 Catalina Mono。`
 - **Temperature** sets the sampling temperature from `0` to `1`. Entering `0` explicitly sends zero.
 
-Click-to-record and Hold to dictate use the same settings, including for a WAV retry.
+The menu action and Hold to dictate use the same settings, including for a WAV retry.
 
-The microphone button appears after a URL is configured. Select **Start dictation**, allow microphone
-access, speak, then select **Stop dictation**. Audio is sent directly from your browser to the
+After configuring a URL, open **More → Browser dictation**, allow microphone access, speak, then
+select **Stop dictation**. Audio is sent directly from your browser to the
 configured service. The browser appends the returned text as an editable paragraph and preserves the
 draft's formatting, attachments, and references. This path invokes neither Core transcription nor
 transcript cleanup. Review the text before sending. Undo can remove the inserted paragraph.
@@ -77,9 +77,9 @@ the main key while holding Cmd does not stop recording, release Cmd to stop and 
 The result is appended
 to the current editable draft and is never sent automatically. Safe bindings work with the composer
 focused or with normal chat focus; editing shortcuts keep their existing priority. Settings, menus,
-shortcut recording, and assistant selection overlays block dictation shortcuts. The microphone
-button keeps its click-to-start / click-to-stop behavior and shows the assigned shortcut in its tooltip.
-Releasing keys does not stop a take started by clicking the microphone.
+shortcut recording, and assistant selection overlays block dictation shortcuts. An active browser
+take shows **Stop dictation** while recording and **Cancel dictation** until it ends. Releasing the
+shortcut does not stop a take started from **More**. Only one voice take can run at a time.
 
 Release before microphone permission resolves discards the take, including any late stream.
 Escape, window focus loss, hiding/leaving the page, opening an overlay, changing the binding or ASR
@@ -492,9 +492,11 @@ invalid lists cause the skill to be skipped. Skills without it remain available 
 
 ## Core voice input
 
-Select **Core voice input**, allow microphone access, then choose the output while recording.
-The browser remembers the selection for that site. With Core transcription configured, a fresh
-preference starts at **Text only**. Without a transcription model, **Audio only** is available
+Tap **Voice input** to record, then select the checkmark to add the result to the draft. Select
+**Cancel voice input** to discard the take. Right-click the microphone or checkmark, touch and hold
+either button, or focus it and press Shift+F10 to change the output. The icons show the current mode
+and the browser remembers the selection for that site. A fresh preference starts at **Text only**
+when Core transcription is configured. Without a transcription model, **Audio only** is available
 where the composer accepts attachments.
 
 | Mode | Finish action | What happens |
@@ -525,7 +527,7 @@ before sending.
 Operators can verify each route with a non-sensitive take and a test provider. With the Core
 speech-to-text model blank, check that **Audio only** adds a WAV and uses the ordinary upload path.
 With the model set, check that **Text only** inserts editable text and **Text and audio** adds the
-file as well. Test **Start dictation** separately against the endpoint you configured in the browser.
+file as well. Test **More → Browser dictation** against the endpoint you configured in the browser.
 Inspect the request destinations in browser developer tools. If Core cannot receive a take, check
 that the reverse proxy permits the transcription request and its body size.
 [Voice upgrade and rollback](../MIGRATIONS.md#voice-input)

@@ -103,7 +103,7 @@ fields are ignored.
 ### Native voice configuration
 
 Voice transcription is opt-in in v3. Existing configurations can omit `voice` and continue to use
-browser dictation and audio-only recording. To enable transcription for the **Core voice input**
+browser dictation and audio-only recording. To enable transcription for the composer's **Voice input**
 control, add `voice.transcription.model` and review the cleanup model before saving. A configured
 browser endpoint or the optional speech plugin does not supply Core's transcription credentials.
 [Voice configuration and sample](core-config.md#native-voice-input)

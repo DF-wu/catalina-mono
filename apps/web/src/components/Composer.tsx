@@ -30,8 +30,10 @@ import {
   ArrowUp,
   ChevronDown,
   CircleAlert,
+  Ellipsis,
   Forward,
   ListPlus,
+  Mic,
   Paperclip,
   Plus,
   Square,
@@ -65,7 +67,7 @@ import { isMacKeyboard } from "../keybindings";
 import { IconButton, VirtualList, attempt } from "./ui";
 import type { ComposerEditorHandle } from "./composer-editor";
 import { ComposerDictation, RecordingSignal } from "./ComposerDictation";
-import { cleanupTranscript, createDictation } from "../voice-dictation";
+import { cleanupTranscript, createDictation, isRecordingPhase } from "../voice-dictation";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -75,7 +77,7 @@ import {
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 import { Popover, PopoverTrigger, PopoverContent } from "./ui/popover";
-import { DictationButton } from "./DictationButton";
+import { DictationButton, type BrowserDictationHandle } from "./DictationButton";
 import type { createPreferences } from "../preferences";
 
 // The compiler cannot memoize a component that contains `import()`.
@@ -156,7 +158,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       ? `Steer ${agent.displayName}, or queue a follow-up…`
       : `Message ${agent.displayName}…`);
   const input = useRef<ComposerEditorHandle>(null);
-  const browserDictation = useRef<{ cancel: () => void }>(null);
+  const browserDictation = useRef<BrowserDictationHandle>(null);
   const [browserDictating, setBrowserDictating] = useState(false);
   const [mode, setMode] = useState<"steer" | "followup">("steer");
   const fileInput = useRef<HTMLInputElement>(null);
@@ -230,8 +232,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     })),
   );
   const dictating = useStore(dictation.store, (state) => state.phase !== "idle");
-  const [dictated, setDictated] = useState(false);
-  if (dictating && !dictated) setDictated(true);
+  const recording = useStore(dictation.store, isRecordingPhase);
   // A transcript belongs to the draft it was recorded for; leaving that draft discards it.
   useLayoutEffect(
     () => () => dictation.dispose(),
@@ -346,6 +347,13 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     !!props.loadingDraft ||
     !editorReady;
   const browserPreferences = props.dictationPreferences ?? workspace?.preferences;
+  const browserDictationConfigured = useSyncExternalStore(
+    useCallback(
+      (listener) => browserPreferences?.subscribe(listener) ?? (() => {}),
+      [browserPreferences],
+    ),
+    () => !!browserPreferences?.getState().asrEndpoint,
+  );
   function submit(followup = false) {
     if (disabled || props.offline || !editorReady || props.submitting) return;
     if (dictating) {
@@ -799,35 +807,42 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               event.target.value = "";
             }}
           />
-          {narrow ? (
+          {narrow || browserDictationConfigured ? (
             <DropdownMenu>
               <DropdownMenuTrigger
-                render={
-                  <IconButton
-                    label="Attach and format"
-                    tooltip="More"
-                    className="rounded-full"
-                    disabled={disabled}
-                  />
-                }
+                render={<IconButton label="More" className="rounded-full" disabled={disabled} />}
               >
-                <Plus />
+                {narrow ? <Plus /> : <Ellipsis />}
               </DropdownMenuTrigger>
               <DropdownMenuContent side="top" className="w-auto min-w-44">
-                <DropdownMenuItem
-                  disabled={disabled || props.attachmentDisabled}
-                  onClick={() => fileInput.current?.click()}
-                >
-                  <Paperclip />
-                  Attach files
-                </DropdownMenuItem>
-                <DropdownMenuItem disabled={disabled} onClick={toggleFormatting}>
-                  <ALargeSmall />
-                  {formatting ? "Hide formatting" : "Show formatting"}
-                </DropdownMenuItem>
+                {narrow ? (
+                  <>
+                    <DropdownMenuItem
+                      disabled={disabled || props.attachmentDisabled}
+                      onClick={() => fileInput.current?.click()}
+                    >
+                      <Paperclip />
+                      Attach files
+                    </DropdownMenuItem>
+                    <DropdownMenuItem disabled={disabled} onClick={toggleFormatting}>
+                      <ALargeSmall />
+                      {formatting ? "Hide formatting" : "Show formatting"}
+                    </DropdownMenuItem>
+                  </>
+                ) : null}
+                {browserDictationConfigured ? (
+                  <DropdownMenuItem
+                    disabled={dictationDisabled || dictating || browserDictating}
+                    onClick={() => browserDictation.current?.start()}
+                  >
+                    <Mic />
+                    Browser dictation
+                  </DropdownMenuItem>
+                ) : null}
               </DropdownMenuContent>
             </DropdownMenu>
-          ) : (
+          ) : null}
+          {!narrow ? (
             <>
               <IconButton
                 label="Attach files"
@@ -850,7 +865,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               </IconButton>
               <span ref={setFormattingSlot} className="composer-formatting-slot contents" />
             </>
-          )}
+          ) : null}
           <ModelSelector
             client={client}
             reasoning={props.reasoning}
@@ -860,38 +875,39 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             onChange={props.onModelChange}
           />
           <span className="toolbar-spacer flex-1" />
-          {browserPreferences && !dictating ? (
+          {browserPreferences ? (
             <DictationButton
               ref={browserDictation}
               preferences={browserPreferences}
               documentKey={props.documentKey}
               replacement={props.replacement}
-              disabled={dictationDisabled}
+              disabled={dictationDisabled || dictating}
               onBusyChange={setBrowserDictating}
               onText={(value) => input.current?.appendDictation(value)}
             />
           ) : null}
           {hasDraft ? <RecordingSignal dictation={dictation} /> : null}
-          {/* The mic sits beside send; while dictating, its pill takes both places. */}
+          {/* While recording, finish takes the place of send. */}
           <ComposerDictation
             client={client}
             dictation={dictation}
             disabled={dictationDisabled || browserDictating || !!props.offline}
             attachmentDisabled={props.attachmentDisabled}
           />
-          {dictating ? null : (
+          {recording ? null : (
             <ComposerSendButton
               active={active}
               answer={answer}
               empty={empty}
-              canCancel={props.canCancel}
+              canCancel={props.canCancel && !dictating}
               queueOnly={queueOnly}
               mode={mode}
               onMode={setMode}
-              blocked={disabled || !!props.offline || !editorReady || !!props.submitting}
+              blocked={
+                disabled || !!props.offline || !editorReady || !!props.submitting || dictating
+              }
               onSubmit={submit}
               onInterrupt={props.onCancel}
-              returning={dictated}
             />
           )}
         </footer>
@@ -976,8 +992,6 @@ type SendButtonProps = {
   blocked: boolean;
   onSubmit: (followup: boolean) => void;
   onInterrupt: () => void;
-  /** The button is reappearing after voice input. */
-  returning: boolean;
 };
 
 /** Send, steer, queue, or interrupt: one button whose action follows the run and the draft. */
@@ -994,7 +1008,6 @@ const ComposerSendButton = memo(function ComposerSendButton(props: SendButtonPro
         label="Interrupt"
         variant="destructive"
         className="rounded-full"
-        data-dictation-return={props.returning ? "send" : undefined}
         onClick={props.onInterrupt}
       >
         {sendIcon("interrupt")}
@@ -1049,7 +1062,6 @@ const ComposerSendButton = memo(function ComposerSendButton(props: SendButtonPro
         }
         variant="default"
         className="rounded-full"
-        data-dictation-return={props.returning ? "send" : undefined}
         disabled={props.blocked || !ready}
         onClick={(event) => props.onSubmit(isQueueModifier(event))}
       >

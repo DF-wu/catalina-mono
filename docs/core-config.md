@@ -79,7 +79,7 @@ to the YAML tab.
 ### Native voice input
 
 In **Settings → Core → Web app → Voice input**, set **Speech-to-text model** to enable
-transcription for the **Core voice input** control. This requires `configVersion: 3`. If the model
+transcription for the composer's **Voice input** control. This requires `configVersion: 3`. If the model
 is omitted, users can still record in **Audio only** mode where the composer accepts attachments.
 The per-browser endpoint, token, and shortcut are configured separately under Dictation and
 Keybindings. [Native voice modes and operator checks](native-surface.md#core-voice-input)

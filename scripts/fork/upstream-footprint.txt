@@ -240,8 +240,7 @@ apps/web/src/components/chat-draft.tsx  # restores withdrawn input and its uploa
 apps/web/src/draft-store.ts  # tracks a withdrawal request across conversation switches
 apps/web/src/types.ts  # exposes the browser draft cache operations for recoverable queue withdrawal
 apps/web/tests/chat-draft.test.ts  # covers draft protection and attachment restoration for withdrawn inputs
-apps/web/src/components/Composer.tsx  # preserves browser dictation, queued draft restoration, and touch access to send modes
-apps/web/src/components/ComposerDictation.tsx  # labels the separate Core voice control alongside browser dictation
+apps/web/src/components/Composer.tsx  # integrates browser dictation through More and preserves queued drafts and touch send modes
 apps/web/src/components/Settings.tsx  # mounts fork-owned dictation and speech settings in the account options panel
 apps/web/src/components/composer-tiptap.ts  # appends literal dictation in one bounded undoable transaction without replacing formatted drafts or badges
 apps/web/src/design-system/ComposerSection.tsx  # exercises production dictation settings and controls in the existing composer specimen

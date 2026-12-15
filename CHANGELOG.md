@@ -13,7 +13,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Changed — December upstream sync.** Integrate compact Native send controls, Core voice and
   recording attachments, HEIF previews, reply-chain images, and hourly model catalog updates.
-  Preserve Catalina browser dictation, PCM read aloud, and queued-draft restoration.
+  Use the upstream microphone and output menu. Keep browser dictation in More and on its shortcut,
+  alongside PCM read aloud and queued-draft restoration.
   [Native guide](docs/native-surface.md#microphone-dictation) ·
   [Core voice setup](docs/core-config.md#native-voice-input) ·
   [Rollback](MIGRATIONS.md#voice-input) · [Fork differences](docs/fork-differences.md) ·

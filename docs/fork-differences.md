@@ -47,9 +47,10 @@ Result rules are also inherited upstream capabilities, rather than fork-only fea
 
 The December sync inherits compact composer controls, message-level search jumps, Core voice and
 recording attachments, hourly model catalog refresh, HEIF web previews, and reply-chain image replay.
-Catalina keeps the Core voice control separate from personal browser dictation. A saved dictation
-endpoint, per-URL token, options, and Hold to dictate binding still select the browser service.
-Core voice offers audio-only recording without a configured transcription model. **Send options**
+The primary microphone uses upstream Core voice, with a context menu for recording output.
+**More → Browser dictation** and **Hold to dictate** use the saved personal endpoint, per-URL
+token, and options. Core voice offers audio-only recording without a configured transcription model.
+**Send options**
 keeps queue, steer, and interrupt available on touch. **Return to draft** restores a queued
 follow-up's text and files, including inline chips.
 [PR #161](https://github.com/DF-wu/catalina-mono/pull/161) ·

@@ -1010,6 +1010,57 @@ test.each([
   },
 );
 
+test.each(["", "z"])(
+  "rollback clips a whole emoji at the mirror text limit with suffix %j",
+  async (suffix) => {
+    const f = projectedMirrorFixture();
+    const prefix = "a".repeat(65_535);
+    const retained = `${prefix}💡${suffix}`;
+    f.text(3, "x");
+    f.text(2, retained);
+    const { messageId } = f.messageRef();
+    await f.settle();
+
+    const before = f.requests.length;
+    f.reset(4, 2);
+    await f.settle();
+    const stored = f.store.readDisplayMessage("owner", f.thread.id, messageId).unwrap();
+    expect(stored.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")).toBe(
+      retained,
+    );
+    const bodies = f.requests
+      .slice(before)
+      .filter((request) => request.method !== "DELETE")
+      .map(f.body);
+    expect(bodies.map((body) => body.isWellFormed())).not.toContain(false);
+    const delivered = bodies.join("");
+    expect(delivered.length).toBe(prefix.length);
+    expect(delivered).toBe(prefix);
+  },
+);
+
+test.each([65_534, 65_535])(
+  "the mirror clips at the text limit across part boundaries after %i ASCII units",
+  async (length) => {
+    const f = projectedMirrorFixture();
+    const prefix = "a".repeat(length);
+    f.post({
+      id: "split-emoji",
+      role: "assistant",
+      parts: [
+        { type: "text", text: `${prefix}\uD83D` },
+        { type: "text", text: "\uDCA1z" },
+      ],
+    });
+    await f.settle();
+    const bodies = f.requests.map(f.body);
+    expect(bodies.map((body) => body.isWellFormed())).not.toContain(false);
+    const expected = length === 65_534 ? `${prefix}💡` : prefix;
+    expect(bodies.join("").length).toBe(expected.length);
+    expect(bodies.join("")).toBe(expected);
+  },
+);
+
 test("duplicates, edits, chunk shrink and retry retractions use existing webhook messages", async () => {
   const f = fixture();
   const message: DisplayMessage = {

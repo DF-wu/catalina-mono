@@ -151,6 +151,8 @@ arrives.
 
 After a tracked message exceeds the mirror text budget, later delivery reads the committed message
 to fill the same budget. When a rollback shortens earlier text, retained text can fill that space.
+The 65,536-unit UTF-16 limit applies to the combined text. If the next code point would cross that
+limit, the prefix ends before it.
 
 Ordering is **serialized mutation order**, not a reconstructed linear transcript: when an older message
 grows after a later message has been posted, its new chunk appears below that later message. Stable

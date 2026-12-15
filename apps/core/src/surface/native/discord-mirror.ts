@@ -38,6 +38,13 @@ function publicText(text: string): string {
     .replace(/(?:https?:\/\/[^\s/]+)?\/api\/(?:files|resources)\/[^\s<>\])]+/gi, "[native file]");
 }
 
+function sliceTextPrefix(text: string, limit: number): string {
+  if (text.length < limit) return text;
+  const last = text.charCodeAt(limit - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+  return text.slice(0, end);
+}
+
 function chunks(text: string): string[] {
   const result: string[] = [];
   let offset = 0;
@@ -221,8 +228,9 @@ export function createNativeDiscordMirror(options: {
     let remaining = MAX_TEXT;
     return message.value.parts.slice(0, 128).map((part) => {
       if (part.type !== "text") return visiblePart(part);
-      const text = part.text.slice(0, remaining);
-      remaining -= text.length;
+      const text = sliceTextPrefix(part.text, remaining);
+      // Consume the original prefix so a clipped surrogate never frees room for later text.
+      remaining -= Math.min(remaining, part.text.length);
       return { type: "text", text };
     });
   }
@@ -286,9 +294,10 @@ export function createNativeDiscordMirror(options: {
     if (entry.fingerprint === fingerprint) return;
     const { files, omitted } = await attachments(entry, parts);
     if (!current()) return;
-    const text = publicText(
-      parts.flatMap((part) => (part?.type === "text" ? [part.text] : [])).join(""),
-    ).slice(0, MAX_TEXT);
+    const text = sliceTextPrefix(
+      publicText(parts.flatMap((part) => (part?.type === "text" ? [part.text] : [])).join("")),
+      MAX_TEXT,
+    );
     const body = `${text}${omitted ? "\n[Attachment unavailable or exceeds mirror limits]" : ""}`;
     const content = chunks(body);
     if (files.length && content.length === 0) content.push("[Attachment]");

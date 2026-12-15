@@ -14,7 +14,7 @@ When a PR is available, replace the temporary source-commit reference with its P
 - **Fixed — Native startup with long replies.** Core can rebuild transcript links for stored
   replies with more than 128 parts while keeping client replay pages bounded.
   [Persistence and rollback](docs/native-surface.md#persistence-and-rollback) ·
-  [Native codec](apps/core/src/surface/native/codec.ts).
+  [PR #162](https://github.com/DF-wu/catalina-mono/pull/162).
 
 - **Changed — Native read aloud.** Long messages start with the first sentence and prefetch
   one segment at a time. PCM playback requests streamed audio, honors each response's sample

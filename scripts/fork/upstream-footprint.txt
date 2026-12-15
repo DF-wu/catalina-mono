@@ -40,13 +40,12 @@ apps/core/src/surface/bridge/request-composition/attachments.ts  # resolves Tele
 apps/core/src/surface/bridge/request-ids.ts  # telegram:<session>:<message> request-id form
 apps/core/src/surface/bridge/subscribe-from-bus.ts  # platform-generic relay refs
 apps/core/src/surface/builtin-surface-protocols.ts  # registers telegramSurfaceProtocol in the closed catalog
-apps/core/src/surface/native/codec.ts  # validates full stored messages during startup without applying the replay page limit
 apps/core/src/surface/native/conversation-attachments.ts  # reads HEIF uploads that the browser labels as generic binary files
 apps/core/src/surface/native/runtime.ts  # composes the opt-in fork-owned Discord recorder at native ingress and shutdown
 apps/core/src/surface/native/store.ts  # committed display notifications, durable Discord child routing, and PR113 revoked-steer admission and assistant attribution
 apps/core/src/surface/native/rpc-services.ts  # exposes Native queue withdrawal through the authenticated service
 apps/core/src/surface/native/rpc.ts  # binds the authenticated queue-withdrawal RPC
-apps/core/src/surface/native/store-review.test.ts  # verifies startup can read a linked 130-part reply after reopening the Native store
+apps/core/src/surface/native/store-review.test.ts  # verifies persisted and replayed checkpoint rollback across the text chunk boundary
 apps/core/src/surface/native/store.test.ts  # covers queue withdrawal racing preparation and checks its scope and receipt
 apps/core/src/surface/native/push.test.ts  # updates the native schema upgrade regression for durable Discord child routing
 
@@ -283,7 +282,8 @@ apps/web/src/design-system/Layout.tsx  # uses the production Catalina Mono wordm
 apps/web/src/styles.css  # removes the flower mark styles and aligns the sign-in heading
 
 # --- Native reply token usage
-apps/core/src/surface/native/output-projection.ts  # project and replay Native reply usage on terminal output
+apps/core/src/surface/native/output-projection.ts  # projects Native reply usage and compacts surviving parts after out-of-order checkpoint rollback
+apps/core/src/surface/native/output-projection.test.ts  # verifies compaction preserves interleaved non-text display parts
 apps/core/src/surface/native/output.ts  # publish optional Native reply usage in terminal output
 apps/core/src/surface/native/store-client.test.ts  # cover persisted and replayed Native reply usage
 apps/core/tests/surface/bridge/bus-agent-runner-recovery.test.ts  # verify terminal usage while preserving Native silent replies

@@ -11,6 +11,13 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — Native streaming sync.** Adopt upstream's bounded text coalescing and shared stored
+  message decoder. Recovery removes discarded out-of-order text from SQLite, replay, and tracked
+  Discord copies. The terminal and reference previews join adjacent chunks verbatim.
+  [Persistence and rollback](docs/native-surface.md#persistence-and-rollback) ·
+  [Downgrade requirements](MIGRATIONS.md#native-output-recovery-frontier) ·
+  [PR #163](https://github.com/DF-wu/catalina-mono/pull/163).
+
 - **Fixed — Native startup with long replies.** Core can rebuild transcript links for stored
   replies with more than 128 parts while keeping client replay pages bounded.
   [Persistence and rollback](docs/native-surface.md#persistence-and-rollback) ·

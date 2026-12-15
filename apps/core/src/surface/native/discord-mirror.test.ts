@@ -761,6 +761,77 @@ test("semantic receipts deduplicate new visible output and retry reset retracts 
   expect(f.requests.map((request) => request.method)).toEqual(["POST", "DELETE"]);
 });
 
+test("checkpoint rollback corrects mirrored text and retracts the discarded overflow", async () => {
+  let turnId = "";
+  let requestId = "";
+  const f = fixture(undefined, (store, threadId) => {
+    const input = store
+      .acceptInput("owner", {
+        threadId,
+        commandId: "parent",
+        historyGeneration: 0,
+        text: "Parent",
+        mode: "prompt",
+        attachmentIds: [],
+        skillIds: [],
+      })
+      .unwrap();
+    turnId = input.turnId!;
+    requestId = store.getInput(input.inputId).unwrap().requestId;
+  });
+  const project = (ordinal: number, payload: NativeOutputEvent["payload"]) => {
+    const event: NativeOutputEvent = {
+      eventId: `rollback-${ordinal}`,
+      threadId: f.thread.id,
+      generation: 0,
+      requestId,
+      turnId,
+      attemptId: "attempt",
+      sequence: ordinal,
+      ordinal,
+      occurredAt: Date.now(),
+      payload,
+    };
+    f.store
+      .projectTurn(f.thread.id, 0, event.eventId, turnId, (slot, prior) =>
+        Result.ok(projectNativeOutput(slot, event, prior)),
+      )
+      .unwrap();
+  };
+  const text = {
+    type: "text",
+    partId: "part",
+    stepId: "step",
+    position: 0,
+    phase: "final_answer",
+    text: "x".repeat(8_192),
+    incomplete: false,
+  } as const;
+  project(3, text);
+  project(2, { ...text, text: "!" });
+  await f.settle();
+  expect(f.requests).toHaveLength(6);
+  expect(f.requests.at(-1)?.payload.content).toMatch(/x!$/);
+
+  project(4, { type: "reset", previousAttemptId: "attempt", retainThroughOrdinal: 2 });
+  await f.settle();
+  const correction = f.requests.slice(6);
+  expect(correction.map((request) => request.method)).toEqual([
+    "PATCH",
+    "DELETE",
+    "DELETE",
+    "DELETE",
+    "DELETE",
+    "DELETE",
+  ]);
+  expect(correction[0]?.payload.content).toMatch(/\n!$/);
+
+  project(5, { ...text, text: " again" });
+  await f.settle();
+  expect(f.requests.at(-1)?.method).toBe("PATCH");
+  expect(f.requests.at(-1)?.payload.content).toMatch(/\n! again$/);
+});
+
 test("duplicates, edits, chunk shrink and retry retractions use existing webhook messages", async () => {
   const f = fixture();
   const message: DisplayMessage = {

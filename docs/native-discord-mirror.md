@@ -143,9 +143,11 @@ One process-local sender serializes requests across conversations. Pending edits
 coalesce. Each Discord chunk identifies `native:<thread-id>`, the human/assistant author, native message
 ID and part number. Text chunks stay below Discord's 2,000-character limit without splitting a UTF-16
 surrogate pair. Edits update known webhook messages, shrinking content removes surplus chunks, and
-native removals/retry resets retract known chunks. State is rechecked after attachment reads and rate
-limit waits to avoid posting a superseded snapshot. A request already accepted by Discord can briefly
-show stale content until the queued edit/delete arrives.
+native removals/retry resets retract known chunks. When a checkpoint rollback keeps part of a reply,
+its tracked Discord copy is edited to match the retained text and surplus chunks are removed. State
+is rechecked after attachment reads and rate limit waits to avoid posting a superseded snapshot. A
+request already accepted by Discord can briefly show stale content until the queued edit/delete
+arrives.
 
 Ordering is **serialized mutation order**, not a reconstructed linear transcript: when an older message
 grows after a later message has been posted, its new chunk appears below that later message. Stable

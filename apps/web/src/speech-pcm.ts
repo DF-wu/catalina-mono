@@ -1,12 +1,19 @@
 import { Result } from "better-result";
 
-const sampleRate = 24_000;
 const bytesPerSample = 2;
-const blockBytes = (sampleRate / 20) * bytesPerSample;
-const maxScheduledBlocks = 8;
+const blockDuration = 0.02;
+const maxScheduledBlocks = 20;
+const initialLead = 0.02;
+const maxLead = 0.15;
 
-async function* readBlocks(reader: ReadableStreamDefaultReader<Uint8Array>) {
-  const block = new Uint8Array(blockBytes);
+export type PcmStream = {
+  context: AudioContext;
+  body: ReadableStream<Uint8Array>;
+  sampleRate: number;
+};
+
+async function* readBlocks(reader: ReadableStreamDefaultReader<Uint8Array>, sampleRate: number) {
+  const block = new Uint8Array(Math.round(sampleRate * blockDuration) * bytesPerSample);
   let size = 0;
   for (;;) {
     const { value, done } = await reader.read();
@@ -24,7 +31,7 @@ async function* readBlocks(reader: ReadableStreamDefaultReader<Uint8Array>) {
   if (size) yield block.subarray(0, size);
 }
 
-function decodeBlock(context: AudioContext, block: Uint8Array) {
+function decodeBlock(context: AudioContext, block: Uint8Array, sampleRate: number) {
   const samples = new DataView(block.buffer, block.byteOffset, block.byteLength);
   const buffer = context.createBuffer(1, block.byteLength / bytesPerSample, sampleRate);
   const channel = buffer.getChannelData(0);
@@ -35,14 +42,24 @@ function decodeBlock(context: AudioContext, block: Uint8Array) {
 }
 
 export async function playPcmStream(
-  context: AudioContext,
-  body: ReadableStream<Uint8Array>,
+  { context, body, sampleRate }: PcmStream,
   signal: AbortSignal,
   started: () => void,
 ): Promise<Result<void, string>> {
   const reader = body.getReader();
   const scheduled = new Map<() => void, Promise<void>>();
   let endTime: number | undefined;
+  let lead = initialLead;
+
+  function nextStart(now: number) {
+    if (endTime === undefined) return now + lead;
+    // Never insert a gap into continuous audio. Grow the restart buffer only on
+    // underrun, and let steady playback bring it back down for the next restart.
+    const lateBy = now - endTime;
+    const change = lateBy < 0 ? -blockDuration * 0.05 : Math.max(initialLead, lateBy);
+    lead = Math.min(maxLead, Math.max(initialLead, lead + change));
+    return lateBy < 0 ? endTime : now + lead;
+  }
 
   function cancel() {
     void Result.tryPromise({ try: () => reader.cancel(), catch: () => undefined });
@@ -50,13 +67,13 @@ export async function playPcmStream(
   }
 
   async function playBlocks() {
-    for await (const block of readBlocks(reader)) {
+    for await (const block of readBlocks(reader, sampleRate)) {
       if (signal.aborted) return Result.ok();
       if (block.byteLength % bytesPerSample)
         return Result.err("The speech service returned an incomplete PCM sample.");
 
       const source = context.createBufferSource();
-      const buffer = decodeBlock(context, block);
+      const buffer = decodeBlock(context, block, sampleRate);
       source.buffer = buffer;
       source.connect(context.destination);
       const { promise, resolve } = Promise.withResolvers<void>();
@@ -69,8 +86,7 @@ export async function playPcmStream(
       scheduled.set(finish, promise);
       source.onended = finish;
 
-      const now = context.currentTime;
-      const startTime = endTime !== undefined && endTime > now ? endTime : now + 0.02;
+      const startTime = nextStart(context.currentTime);
       source.start(startTime);
       const firstBlock = endTime === undefined;
       endTime = startTime + buffer.duration;

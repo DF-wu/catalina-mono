@@ -11,6 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — Native read aloud.** Long messages start with the first sentence and prefetch
+  one segment at a time. PCM playback requests streamed audio, honors each response's sample
+  rate and adapts buffering to late audio. [Read aloud](docs/native-surface.md#read-aloud) ·
+  [PR #160](https://github.com/DF-wu/catalina-mono/pull/160).
+
 - **Changed — December upstream sync.** Integrate compact Native send controls, Core voice and
   recording attachments, HEIF previews, reply-chain images, and hourly model catalog updates.
   Use the upstream microphone and output menu. Keep browser dictation in More and on its shortcut,

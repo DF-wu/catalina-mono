@@ -52,10 +52,12 @@ export function hydrateNativeConversationAttachments(
           : upload.mediaType;
       if (upload.size > remainingBytes || !canInlineConversationAttachment(mediaType, upload.size))
         continue;
+      const isImage = mediaType.startsWith("image/");
       const readResult = await dependencies.resources
         .scopedAccess(thread.starterId)
         .open(upload.resourceUri, {
-          expected: "any",
+          expected: isImage ? "image" : "any",
+          modelImage: isImage,
           maxBytes: Math.min(25 * 1024 * 1024, remainingBytes),
         });
       const read = readResult.match({ ok: (value) => value, err: () => null });
@@ -64,6 +66,7 @@ export function hydrateNativeConversationAttachments(
       const data = dataResult.match({ ok: (value) => value, err: () => null });
       if (!data) continue;
       remainingBytes -= data.byteLength;
+      if (isImage) attachment.mimeType = read.classification.mediaType;
       attachment.data = data;
     }
     return Result.ok({ ref, attachments });

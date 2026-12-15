@@ -3292,14 +3292,14 @@ describe("conversation thread store", () => {
     }
   });
 
-  async function buildNativeImageSummary(data: Uint8Array, mimeType: string) {
+  async function buildDiscordImageSummary(data: Uint8Array, mimeType: string) {
     const [message] = await buildThreadSummaryModelMessages({
       previous: "(none)",
       promptContextSection: null,
       omittedMessages: 0,
       messages: [
         {
-          surface: "native",
+          surface: "discord",
           channelId: "t1",
           messageId: "m1",
           ordinal: 0,
@@ -3326,7 +3326,7 @@ describe("conversation thread store", () => {
   }
 
   it("keeps a corrupt HEIC attachment as metadata in the summary", async () => {
-    const part = await buildNativeImageSummary(new Uint8Array([1, 2, 3]), "image/heic");
+    const part = await buildDiscordImageSummary(new Uint8Array([1, 2, 3]), "image/heic");
     expect(part).toMatchObject({
       type: "text",
       text: expect.stringContaining("HEIF attachment could not be converted"),
@@ -3337,7 +3337,7 @@ describe("conversation thread store", () => {
     "converts HEIC summary attachments regardless of their MIME label",
     async () => {
       for (const mime of ["image/heif", "image/jpeg", "application/octet-stream"]) {
-        const part = await buildNativeImageSummary(heicBytes, mime);
+        const part = await buildDiscordImageSummary(heicBytes, mime);
         expect(part).toMatchObject({
           type: "file",
           mediaType: "image/jpeg",

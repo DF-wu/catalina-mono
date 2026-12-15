@@ -980,8 +980,10 @@ export async function buildThreadSummaryModelMessages(input: {
     }
     const message = input.messages[index]!;
     content.push({ type: "text", text: formatMessageForSummary(message) });
+    const discord = message.surface === undefined || message.surface === "discord";
     for (const original of message.attachments) {
-      const detected = original.data && (await classifyResourcePrefix({ prefix: original.data }));
+      const detected =
+        discord && original.data && (await classifyResourcePrefix({ prefix: original.data }));
       const attachment =
         detected && isHeifMediaType(detected.mediaType)
           ? { ...original, mimeType: detected.mediaType }
@@ -1026,7 +1028,7 @@ export async function buildThreadSummaryModelMessages(input: {
       const position = content.length;
       await appendDiscordAttachmentsToUserContent(content, [attachment], attachmentState);
       const part = content[position];
-      if (part?.type !== "file" || !(part.data instanceof Uint8Array)) continue;
+      if (!discord || part?.type !== "file" || !(part.data instanceof Uint8Array)) continue;
       const downloaded = !attachment.data && (await classifyResourcePrefix({ prefix: part.data }));
       const heifMime =
         downloaded && isHeifMediaType(downloaded.mediaType) ? downloaded.mediaType : part.mediaType;

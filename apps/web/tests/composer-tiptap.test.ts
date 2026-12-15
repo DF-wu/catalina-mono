@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import { Editor } from "@tiptap/core";
-import { EditorState, TextSelection, AllSelection } from "@tiptap/pm/state";
+import { EditorState, TextSelection, AllSelection, type Transaction } from "@tiptap/pm/state";
 import { history, undo } from "@tiptap/pm/history";
 import { Fragment, Slice } from "@tiptap/pm/model";
 import {
@@ -26,11 +26,22 @@ import {
   chipWorkflowRunIds,
   insertEditorReference,
   insertLiteralWorkflowRunIds,
+  insertNewEditorAttachments,
+  insertCodeBlockText,
+  inlinePasteLength,
+  composerDocumentBlocks,
 } from "../src/components/composer-tiptap";
-import { readComposerBlocks, writeComposerBlocks } from "../src/components/composer-markdown";
+import type { Attachment } from "../src/types";
+import {
+  composerBlocksText,
+  readComposerBlocks,
+  writeComposerBlocks,
+} from "../src/components/composer-markdown";
 import {
   serializeCitation,
   collectCitations,
+  CITATION_INPUT_LIMIT,
+  expandAssistantCitations,
   type AssistantCitation,
 } from "@stanley2058/lilac-client-protocol";
 
@@ -118,6 +129,46 @@ it("rejects a citation that would exceed the encoded draft limit without changin
   const before = writeComposerDocument(editor.state.doc);
   expect(insertEditorCitation(editor, citation)).toBeUndefined();
   expect(writeComposerDocument(editor.state.doc)).toBe(before);
+  editor.destroy();
+});
+
+function attachment(key: string): Attachment {
+  return {
+    key,
+    file: new File(["contents"], `${key}.txt`),
+    reservation: Promise.resolve(undefined),
+    progress: 0,
+    state: "reserving",
+  };
+}
+
+it("returns new attachments whose chip would push a cited draft past the citation limit", () => {
+  const cited = `${serializeCitation(citation)} `;
+  const room = CITATION_INPUT_LIMIT - expandAssistantCitations(cited).length;
+  const editor = headlessEditor(`${cited}${"x".repeat(room - 8)}`);
+  // An unmounted editor keeps extension plugins on the extension manager, so register the citation filter.
+  for (const plugin of editor.extensionManager.plugins)
+    if (plugin.spec.filterTransaction) editor.registerPlugin(plugin);
+  const before = writeComposerDocument(editor.state.doc);
+  const added = attachment("added");
+  const rejected = insertNewEditorAttachments(
+    editor,
+    [attachment("seen"), added],
+    new Set(["seen"]),
+  );
+  expect(rejected).toEqual([added]);
+  expect(writeComposerDocument(editor.state.doc)).toBe(before);
+  editor.destroy();
+});
+
+it("inserts each new attachment chip once and skips attachments already in the draft", () => {
+  const editor = headlessEditor(`${serializeCitation(citation)} note`);
+  const added = attachment("added");
+  expect(insertNewEditorAttachments(editor, [added], new Set())).toEqual([]);
+  expect([...editorAttachmentKeys(editor.state.doc)]).toEqual(["added"]);
+  const draft = writeComposerDocument(editor.state.doc);
+  expect(insertNewEditorAttachments(editor, [added], new Set())).toEqual([]);
+  expect(writeComposerDocument(editor.state.doc)).toBe(draft);
   editor.destroy();
 });
 
@@ -488,4 +539,120 @@ it("leaves Ctrl+Alt+digit to the thread shortcuts", () => {
   expect(editor.state.doc.firstChild?.type.name).toBe("paragraph");
   expect(press("7", "&", { shiftKey: true })).toBe(true);
   expect(editor.state.doc.firstChild?.type.name).toBe("orderedList");
+});
+
+function pressShiftEnter(editor: Editor) {
+  const event = { key: "Enter", keyCode: 13, shiftKey: true, ctrlKey: false, altKey: false };
+  return editor.extensionManager.plugins.some((plugin) =>
+    plugin.props.handleKeyDown?.call(plugin, editor.view, event as KeyboardEvent),
+  );
+}
+
+it("opens a code block when Shift+Enter follows a fence line", () => {
+  const editor = headlessEditor("");
+  // Typed rather than seeded: a seeded fence already parses as a code block.
+  editor.view.dispatch(editor.state.tr.insertText("```ts", 1));
+  expect(pressShiftEnter(editor)).toBe(true);
+  const block = editor.state.doc.lastChild!;
+  expect(block.type.name).toBe("codeBlock");
+  expect(block.attrs.language).toBe("ts");
+  expect(block.textContent).toBe("");
+  editor.view.dispatch(editor.state.tr.insertText("let a = 1;"));
+  expect(writeComposerDocument(editor.state.doc)).toBe("```ts\nlet a = 1;\n```");
+  editor.destroy();
+});
+
+it("keeps fence text beside chips when Shift+Enter splits the line", () => {
+  const editor = headlessEditor("");
+  editor.commands.insertContent([
+    { type: "composer_reference", attrs: { url: "/?ref=discord%3A1" } },
+    { type: "text", text: "```" },
+  ]);
+  expect(pressShiftEnter(editor)).toBe(true);
+  expect(editor.state.doc.firstChild?.type.name).toBe("paragraph");
+  expect(editor.state.doc.firstChild?.child(0).type.name).toBe("composer_reference");
+  editor.destroy();
+});
+
+it("pastes fences into a code block as literal text", () => {
+  const editor = headlessEditor("````md\nbefore\n````");
+  editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+  const pasted = "\r\n```js\r\nconst a = `x`;\r```";
+  const expected = writeComposerDocument(
+    editor.state.tr.insertText(pasted.replace(/\r\n?/g, "\n")).doc,
+  );
+  expect(inlinePasteLength(editor, pasted)).toBe(expected.length);
+  expect(insertCodeBlockText(editor.view, pasted)).toBe(true);
+  expect(editor.state.doc.childCount).toBe(1);
+  expect(editor.state.doc.firstChild?.textContent).toBe("before\n```js\nconst a = `x`;\n```");
+  expect(writeComposerDocument(editor.state.doc)).toBe(
+    "````md\nbefore\n```js\nconst a = `x`;\n```\n````",
+  );
+  editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
+  expect(insertCodeBlockText(editor.view, "```")).toBe(false);
+  editor.destroy();
+});
+
+it("writes an edited draft the same as writing all of its blocks at once", () => {
+  const draft = [
+    "## Plan",
+    "Ask $agent-browser to read [the notes](https://example.com/notes), [the plan], and www.example.com.",
+    "[the plan]: https://example.com/plan",
+    "* one\n* two\n  * nested",
+    "between",
+    "* three",
+    "- dash",
+    "> * quoted first",
+    "1. first\n2. second",
+    "> quote\n> * quoted item",
+    "```ts\nconst day = 1;\n```",
+    "| Item | Cost |\n| --- | --- |\n| Train | 3 |",
+    "[file.txt](attachment:file)",
+    "trailing&#x20;&#x20;",
+    "",
+  ].join("\n\n");
+  let state = EditorState.create({ schema: composerSchema, doc: readComposerDocument(draft) });
+  const edits = [
+    (tr: Transaction) => tr.insertText("x", 3),
+    (tr: Transaction) => tr.insertText(" [a](https://a.test)", tr.doc.child(1).nodeSize),
+    (tr: Transaction) => tr.split(tr.doc.child(0).nodeSize + 4),
+    (tr: Transaction) => tr.delete(1, 4),
+    (tr: Transaction) => {
+      // Removing the paragraph between two lists makes them adjacent.
+      let range: [number, number] | undefined;
+      tr.doc.forEach((node, offset) => {
+        if (node.textContent === "between") range = [offset, offset + node.nodeSize];
+      });
+      return tr.delete(...range!);
+    },
+    (tr: Transaction) => tr.insertText("|", tr.doc.content.size - 1),
+    (tr: Transaction) => {
+      // A quote that opens with a list writes a different bullet after a list than after a paragraph.
+      let quote = 0;
+      tr.doc.forEach((node, offset) => {
+        if (node.textContent === "quoted first") quote = offset;
+      });
+      return tr.insert(
+        quote,
+        composerSchema.nodes.paragraph!.create(null, composerSchema.text("gap")),
+      );
+    },
+  ];
+  for (const edit of edits) {
+    state = state.apply(edit(state.tr));
+    const blocks = composerDocumentBlocks(state.doc);
+    for (const references of [true, false])
+      expect(writeComposerDocument(state.doc, references)).toBe(
+        writeComposerBlocks(blocks, references),
+      );
+    expect(composerText(state.doc)).toBe(composerBlocksText(blocks));
+  }
+});
+
+it("keeps an attachment key that contains the syntax marker", () => {
+  const doc = readComposerDocument("[file](attachment:\uE0000\uE000) https://a.test\n\n\uE000");
+  const blocks = composerDocumentBlocks(doc);
+  expect(writeComposerDocument(doc)).toContain("[file](attachment:\uE0000\uE000)");
+  expect(writeComposerDocument(doc)).toBe(writeComposerBlocks(blocks));
+  expect(writeComposerBlocks(blocks.slice(0, 1))).toContain("[file](attachment:\uE0000\uE000)");
 });

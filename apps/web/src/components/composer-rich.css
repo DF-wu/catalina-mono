@@ -32,14 +32,6 @@
   border-inline-start: calc(var(--ui-space-unit) * 1) solid var(--ui-muted-foreground);
   color: var(--ui-muted-foreground);
 }
-.composer-editor pre {
-  background: var(--ui-muted);
-  border-radius: var(--ui-radius-sm);
-}
-.composer-editor pre {
-  padding: calc(var(--ui-space-unit) * 2);
-  max-width: 100%;
-}
 .composer-editor pre,
 .composer-editor pre *,
 .composer-editor code {
@@ -64,6 +56,10 @@
   height: 0;
   color: var(--ui-muted-foreground);
   pointer-events: none;
+}
+/* A dictation widget is a decoration, so the document still counts as empty. */
+.composer-editor p.is-editor-empty:first-child:has(.composer-dictation)::before {
+  content: none;
 }
 
 .completion-popover[data-slot="popover-content"] {
@@ -114,5 +110,20 @@
 }
 .composer-attachment-chip[data-state="failed"],
 .composer-attachment-chip[data-state="missing"] {
+  color: var(--ui-danger);
+}
+
+/* Keep the insertion point without reflowing the draft around recording status. */
+[data-has-draft="true"] .composer-dictation {
+  display: none;
+}
+.composer-dictation {
+  display: inline-block;
+  margin-inline: 0.15em;
+  white-space: nowrap;
+  user-select: none;
+  pointer-events: none;
+}
+.composer-dictation[data-state="error"] {
   color: var(--ui-danger);
 }

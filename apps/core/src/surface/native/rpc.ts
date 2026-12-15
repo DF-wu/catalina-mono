@@ -152,6 +152,11 @@ export function createNativeRouter(
         nativeRpcValue(await services.references.read(context.principal, input)),
       ),
     },
+    appearance: {
+      themes: secured.appearance.themes.handler(async ({ input, context, signal }) =>
+        nativeRpcValue(await services.appearance.themes(context.principal, input, signal)),
+      ),
+    },
     links: {
       preview: secured.links.preview.handler(async ({ input, context, signal }) =>
         nativeRpcValue(await services.links.preview(context.principal, input, signal)),
@@ -322,6 +327,14 @@ export function createNativeRouter(
       ),
       resolve: secured.files.resolve.handler(async ({ input, context, signal }) =>
         nativeRpcValue(await services.files.resolve(context.principal, input, signal)),
+      ),
+    },
+    voice: {
+      status: secured.voice.status.handler(async ({ input, context, signal }) =>
+        nativeRpcValue(await services.voice.status(context.principal, input, signal)),
+      ),
+      cleanup: secured.voice.cleanup.handler(async ({ input, context, signal }) =>
+        nativeRpcValue(await services.voice.cleanup(context.principal, input, signal)),
       ),
     },
     resources: {

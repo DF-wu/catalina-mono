@@ -1,4 +1,5 @@
 import "./styles.css";
+import { ThemeSync } from "./theme-sync";
 import { CopySessionIdMenuItem } from "./components/CopySessionIdMenuItem";
 import { SkeletonRows } from "./components/ui/skeleton";
 import { DirectThreadCard, DirectThreadTitle } from "./components/DirectThreadCard";
@@ -39,6 +40,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import {
+  refreshModelCatalog,
   updateComposerDraft,
   profileOptions,
   searchOptions,
@@ -65,7 +67,12 @@ import {
   MoreHorizontal,
   Palette,
 } from "lucide-react";
-import type { DisplayCatalog, NativeThread, SkillChoice } from "@stanley2058/lilac-client-protocol";
+import type {
+  DisplayCatalog,
+  NativeThread,
+  SearchHit,
+  SkillChoice,
+} from "@stanley2058/lilac-client-protocol";
 import type { AppProps, ComposerSubmission } from "./types";
 import { resolveAttachmentIds } from "./uploads";
 import { readyUploadReference, referencedAttachment } from "./attachment-reference";
@@ -86,7 +93,13 @@ import { ExternalSidebar, ExternalSkeleton } from "./components/ExternalSidebar"
 import { ViewSwitcher, type OtherView } from "./components/ViewSwitcher";
 import { WorkflowSidebar } from "./components/WorkflowSidebar";
 import { focusWorkflowCard } from "./workflow-board-store";
-import { openThreadAtWorkflowCard, type WorkflowCardLocation } from "./message-target-store";
+import {
+  clearMessageTarget,
+  messageTargetStore,
+  openThreadAtMessage,
+  openThreadAtWorkflowCard,
+  type MessageLocation,
+} from "./message-target-store";
 import { ExternalMenuItems } from "./components/ExternalActions";
 import { SidebarQueue } from "./components/SidebarQueue";
 import { SidebarThread } from "./components/SidebarThread";
@@ -380,7 +393,6 @@ function Workspace(props: AppProps) {
     },
     [],
   );
-  const readTurns = useRef(new Map<string, string>());
   // Metadata comes from the shared store, so a conversation found only in a sidebar page still has it.
   const selected = useStore(threadMetadata, (state) =>
     selectedId ? state.threads.get(selectedId) : undefined,
@@ -390,6 +402,11 @@ function Workspace(props: AppProps) {
   activeRef.current = active;
   const selectedRef = useRef(selectedId);
   selectedRef.current = selectedId;
+  // A jump for a thread left before it loaded would otherwise fire on the next ordinary visit.
+  useEffect(() => {
+    const target = messageTargetStore.getState().target;
+    if (target && target.threadId !== selectedId) clearMessageTarget();
+  }, [selectedId]);
   const archivedRef = useRef(archived);
   archivedRef.current = archived;
 
@@ -522,6 +539,7 @@ function Workspace(props: AppProps) {
             queries.setQueryData(["profile"], event.bootstrap.viewer);
             void queries.invalidateQueries({ queryKey: ["participants"] });
             void queries.invalidateQueries({ queryKey: ["users"] });
+            void refreshModelCatalog(queries);
             threadListRequest.current = { loading: false };
             setLoadingThreads(false);
             setThreadListError(false);
@@ -547,11 +565,11 @@ function Workspace(props: AppProps) {
               pending.current = patchPendingInputs(pending.current, event.threadId, null);
               setPendingInputs(pending.current);
             }
-            readTurns.current.delete(event.threadId);
             if (activeRef.current && selectedRef.current === event.threadId) createThread();
             return;
           case "catalog":
             setCatalog(client.catalogs.get(props.scope));
+            void refreshModelCatalog(queries);
             return;
           case "connection":
             return;
@@ -919,6 +937,15 @@ function Workspace(props: AppProps) {
   const selectExternal = useEventCallback((id: string) => {
     changeView({ view: "others", otherThread: id, ref: undefined, message: undefined });
   });
+  const selectSearchHit = useEventCallback((hit: SearchHit) => {
+    if (hit.surface !== "native") {
+      selectExternal(hit.threadId);
+      return;
+    }
+    if (hit.messageId && hit.position !== undefined)
+      openThreadAtMessage(hit.threadId, { position: hit.position, messageId: hit.messageId });
+    select(hit.threadId);
+  });
   const openSettings = useEventCallback(() => changeView({ settings: "account" }));
   const openDesign = useEventCallback(
     () =>
@@ -966,7 +993,7 @@ function Workspace(props: AppProps) {
   const showView = useEventCallback((view?: OtherView) =>
     changeView({ view, otherThread: undefined }),
   );
-  const openWorkflowThread = useEventCallback((threadId: string, source?: WorkflowCardLocation) => {
+  const openWorkflowThread = useEventCallback((threadId: string, source?: MessageLocation) => {
     blurForThreadNavigation();
     if (source) openThreadAtWorkflowCard(threadId, source);
     if (threadId === directThread?.id) {
@@ -1045,6 +1072,7 @@ function Workspace(props: AppProps) {
     !external && !workflowsView && !reference ? (selected ?? selectedMetadata.data) : undefined;
   return (
     <MessageIdentityContext.Provider value={identities}>
+      <ThemeSync client={client} />
       <WorkingIndicatorsContext value={workingIndicators}>
         <SkillCatalogContext value={catalog?.skills ?? noSkills}>
           <FileViewerProvider threadId={selectedId}>
@@ -1125,7 +1153,7 @@ function Workspace(props: AppProps) {
                       label="Sidebar width"
                       onWidthChange={panels.getState().resizeSidebar}
                     >
-                      <aside className="sidebar flex flex-col bg-sidebar text-sidebar-foreground p-3 pt-0 min-h-0 h-full">
+                      <aside className="sidebar flex flex-col bg-(--ui-sidebar-fill) text-sidebar-foreground p-3 pt-0 min-h-0 h-full">
                         <header className="sidebar-header flex items-center gap-2 h-[var(--ui-header-height)] shrink-0 pl-[calc(var(--ui-control-compact)+var(--ui-space-unit)*3)] mb-3 [&_.brand]:leading-none">
                           <Wordmark />
                         </header>
@@ -1168,12 +1196,7 @@ function Workspace(props: AppProps) {
                                     title={hit.title}
                                     excerpt={hit.excerpt}
                                     query={searchQuery}
-                                    onSelect={() => {
-                                      if (hit.surface === "native") select(hit.threadId);
-                                      else {
-                                        selectExternal(hit.threadId);
-                                      }
-                                    }}
+                                    onSelect={() => selectSearchHit(hit)}
                                   />
                                 )}
                               />
@@ -1363,7 +1386,6 @@ function Workspace(props: AppProps) {
                                   autoFocus={active && !settings && !search.ref && !search.message}
                                   catalog={catalog}
                                   onError={setError}
-                                  readTurns={readTurns.current}
                                   draft={drafts.current.get(selectedId)}
                                   onDraft={(id, value) => drafts.current.set(id, value)}
                                   pending={pendingInputs.get(selectedId) ?? []}

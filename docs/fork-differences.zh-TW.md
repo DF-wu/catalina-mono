@@ -64,7 +64,7 @@ skill 遷移未完成事項。Native 工具送訊息預設排隊投遞，不啟�
 | 領域 | 差異 | 使用入口 | 限制或注意事項 |
 | --- | --- | --- | --- |
 | Native 回覆用量 | 在助理回覆下顯示模型回報的輸入、輸出、快取用量與時間。網頁設定可依帳號開關顯示 | [回覆用量](./native-surface.md#reply-token-usage) | 舊回合保留原有資料。新增事件與回放欄位需同步更新 Core 和 Native 用戶端 |
-| Native 輸出復原 | 若事件以不同順序抵達，檢查點回滾後會移除廢棄的片段、重排保留片段的索引，並同步更新回放 | [Native 持久化與回滾](./native-surface.md#persistence-and-rollback)、fork PR [#163](https://github.com/DF-wu/catalina-mono/pull/163) | 已追蹤的 Discord 副本會透過既有回放更新同步修正 |
+| Native 輸出復原 | 檢查點回滾後會重排保留片段的索引並同步更新回放。保留的訊息沿用目前的表情回應與符合檢查點的文字編輯 | [Native 持久化與回滾](./native-surface.md#persistence-and-rollback)、fork PR [#163](https://github.com/DF-wu/catalina-mono/pull/163) | 已追蹤的 Discord 副本會補上回滾後可見的文字，仍受鏡像長度上限約束 |
 | Native 麥克風聽寫 | 瀏覽器直接呼叫設定的 OpenAI-compatible 轉錄服務，將文字附加到草稿。可指定輸入語言、轉錄提示詞與溫度，也可指派「按住聽寫」快捷鍵。 | [聽寫設定](./native-surface.md#microphone-dictation) | 依裝置上的 Native 安裝與帳號啟用。瀏覽器會為每個轉錄網址分別記住選填的 API 金鑰。需要麥克風權限、可連線的服務與 CORS 許可 |
 | Native 訊息朗讀 | 在對話工具列選取訊息後，由瀏覽器直接呼叫使用者設定的 OpenAI-compatible 語音服務並播放音訊 | [朗讀設定](./native-surface.md#read-aloud) | 依瀏覽器中的安裝與帳號啟用。服務須允許 Native 網頁的來源。選填的 API 金鑰僅存於分頁記憶體 |
 | Core 語音外掛 | `speech.transcribe` 將 Core 可讀取的錄音轉成文字，`speech.synthesize` 產生可附在當前回覆的音檔 | [安裝與操作](./core-speech.md) | 需安裝 Level 2 外掛，並在受信任的請求中使用。Core 須能連到設定的語音服務 |

@@ -737,6 +737,10 @@ and removes abandoned output, including discarded text that arrived before retai
 compacts surviving parts and replays the corrected indexes to connected clients. External tool effects
 still have the existing at-least-once recovery behavior.
 
+Reactions added or removed by users remain current on surviving messages. A replacement text edit
+survives when the checkpoint covers any of the replaced text, without inheriting discarded stream
+fragments or their incomplete flags.
+
 Core coalesces adjacent streamed text into parts of at most 8,192 UTF-16 code units. The terminal and
 reference previews join adjacent text parts verbatim and keep attachment boundaries.
 

@@ -42,6 +42,7 @@ import {
 } from "@stanley2058/lilac-utils";
 import { Result, type Result as ResultType } from "better-result";
 import type { NativeOutputProjectionState } from "./output-projection-codec";
+import { reviseSurfaceMessageProjection } from "./output-projection";
 import { configureSqliteConnection } from "../../shared/sqlite";
 import { nativeThreadCapabilities, type NativeThreadGrant } from "./authority";
 import {
@@ -4100,6 +4101,7 @@ export class NativeStore {
     threadId: string,
     messageId: string,
     message: DisplayMessage | null,
+    partUpdate?: "reactions" | "replace-text",
   ): NativeStoreResult<void> {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
@@ -4132,7 +4134,12 @@ export class NativeStore {
         const slot = { ...record.value, messages };
         const index = record.value.messages.findIndex((entry) => entry.id === messageId);
         const previous = record.value.messages[index];
-        const projection = clearEditedTextSegments(record.projection, messageId, previous, message);
+        const projection = reviseSurfaceMessageProjection(
+          record.projection,
+          previous,
+          message,
+          partUpdate,
+        );
         this.writeRecord(
           slot.turnId,
           { ...record, value: slot, ...(projection ? { projection } : {}) },
@@ -4768,37 +4775,6 @@ function streamExchanges(messages: readonly DisplayMessage[]): DisplayMessage[][
     else exchanges.at(-1)?.push(message);
   }
   return exchanges;
-}
-
-function clearEditedTextSegments(
-  projection: NativeOutputProjectionState | undefined,
-  messageId: string,
-  previous: DisplayMessage | undefined,
-  next: DisplayMessage | null,
-): NativeOutputProjectionState | undefined {
-  if (!projection || !previous || !next) return projection;
-  return {
-    ...projection,
-    messages: projection.messages.map((entry) => {
-      if (entry.messageId !== messageId) return entry;
-      return {
-        ...entry,
-        parts: entry.parts.map((part) => {
-          if (part.kind !== "text" || !part.segments) return part;
-          const prevPart = previous.parts[part.partIndex];
-          const nextPart = next.parts[part.partIndex];
-          if (
-            prevPart?.type === "text" &&
-            nextPart?.type === "text" &&
-            prevPart.text === nextPart.text
-          )
-            return part;
-          const { segments: _segments, ...withoutSegments } = part;
-          return withoutSegments;
-        }),
-      };
-    }),
-  };
 }
 
 function messageText(message: DisplayMessage) {

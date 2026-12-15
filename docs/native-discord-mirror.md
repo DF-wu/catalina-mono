@@ -149,6 +149,9 @@ is rechecked after attachment reads and rate limit waits to avoid posting a supe
 request already accepted by Discord can briefly show stale content until the queued edit/delete
 arrives.
 
+After a tracked message exceeds the mirror text budget, later delivery reads the committed message
+to fill the same budget. When a rollback shortens earlier text, retained text can fill that space.
+
 Ordering is **serialized mutation order**, not a reconstructed linear transcript: when an older message
 grows after a later message has been posted, its new chunk appears below that later message. Stable
 source/message/part headers identify the logical grouping. The sender does not delete and rebuild the

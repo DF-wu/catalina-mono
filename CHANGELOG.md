@@ -13,7 +13,9 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Changed — Native streaming sync.** Adopt upstream's bounded text coalescing and shared stored
   message decoder. Recovery removes discarded out-of-order text from SQLite, replay, and tracked
-  Discord copies. The terminal and reference previews join adjacent chunks verbatim.
+  Discord copies. Recovery also preserves reactions and replacement edits on surviving messages
+  and refills tracked Discord copies when a rollback exposes text beyond the old mirror cutoff.
+  The terminal and reference previews join adjacent chunks verbatim.
   [Persistence and rollback](docs/native-surface.md#persistence-and-rollback) ·
   [Downgrade requirements](MIGRATIONS.md#native-output-recovery-frontier) ·
   [PR #163](https://github.com/DF-wu/catalina-mono/pull/163).

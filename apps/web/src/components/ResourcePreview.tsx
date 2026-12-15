@@ -1,5 +1,7 @@
 import { useEventCallback } from "../use-event-callback";
 import { useImageFailure } from "../image-retry";
+import { fullImageUrl } from "../attachment-image";
+import { displayImageUrl } from "../http";
 import { FileIcon } from "./FileIcon";
 import { FileActions } from "./FileActions";
 import type { FileTarget } from "../file-target";
@@ -44,10 +46,10 @@ import "./resource-preview.css";
 
 type ResourceData = Extract<DisplayPart, { type: "data-resource" }>["data"];
 export type AttachmentKind = "image" | "video" | "audio" | "text" | "pdf";
-export function attachmentKind(mediaType: string, name = ""): AttachmentKind {
+export function attachmentKind(mediaType: string, name = "", href = ""): AttachmentKind {
   const genericType = mediaType === "" || mediaType === "application/octet-stream";
   if (mediaType === "application/pdf" || (genericType && /\.pdf$/iu.test(name))) return "pdf";
-  if (mediaType.startsWith("image/")) return "image";
+  if (fullImageUrl(href, mediaType, name) !== undefined) return "image";
   if (mediaType.startsWith("video/")) return "video";
   if (mediaType.startsWith("audio/")) return "audio";
   return "text";
@@ -62,7 +64,7 @@ export function ReadyAttachment({ data, href }: { data: ResourceData; href: stri
   const [imageFailed, failImage] = useImageFailure<true>();
   const failed = data.state === "failed" || !!imageFailed;
   const [preview, setPreview] = useState(false);
-  const kind = attachmentKind(data.mediaType, data.name);
+  const kind = attachmentKind(data.mediaType, data.name, href);
   return (
     <FileActions
       target={{
@@ -78,7 +80,7 @@ export function ReadyAttachment({ data, href }: { data: ResourceData; href: stri
         className={
           kind === "image"
             ? "attachment-image-card"
-            : "attachment-card flex flex-col flex-nowrap items-stretch p-0 border-0 w-fit max-w-full overflow-hidden bg-surface text-card-foreground rounded-lg"
+            : "attachment-card flex flex-col flex-nowrap items-stretch p-0 border-0 w-fit max-w-full overflow-hidden bg-surface text-card-foreground rounded-[var(--ui-radius-card)]"
         }
         state={failed ? "error" : "done"}
       >
@@ -100,7 +102,7 @@ export function ReadyAttachment({ data, href }: { data: ResourceData; href: stri
               </span>
             ) : (
               <img
-                src={href}
+                src={displayImageUrl(href)}
                 alt={data.name}
                 loading="lazy"
                 decoding="async"
@@ -130,7 +132,7 @@ export function ReadyAttachment({ data, href }: { data: ResourceData; href: stri
           />
         ) : null}
         {kind !== "image" ? (
-          <div className="attachment-file-row flex w-full min-w-0 items-center gap-2 p-2">
+          <div className="attachment-file-row flex w-full min-w-0 items-center gap-2 p-(--ui-inset-card)">
             <Button
               variant="ghost"
               className="attachment-open flex-auto overflow-hidden h-auto min-w-0 justify-start text-left whitespace-normal"
@@ -284,6 +286,7 @@ function TextAttachmentPreview({
 }
 
 export function AttachmentPreviewBody({
+  mediaType,
   line,
   endLine,
   actions,
@@ -293,6 +296,7 @@ export function AttachmentPreviewBody({
   text,
   fill = false,
 }: {
+  mediaType?: string;
   name: string;
   href: string;
   kind: AttachmentKind;
@@ -565,7 +569,7 @@ export function AttachmentPreviewBody({
           {kind === "image" ? (
             <img
               ref={previewImage}
-              src={href}
+              src={fullImageUrl(href, mediaType, name) ?? href}
               alt={name}
               draggable={false}
               onLoad={() => {
@@ -778,6 +782,7 @@ export function ResourcePreview({
             ) : null
           }
           key={href}
+          mediaType={target?.type === "resource" ? target.mediaType : undefined}
           name={name}
           href={href}
           kind={kind}

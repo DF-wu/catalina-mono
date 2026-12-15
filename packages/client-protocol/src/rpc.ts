@@ -1,4 +1,6 @@
 import { modelReasoningSchema, modelCatalogPageSchema } from "./domain";
+import { themeCatalogSchema } from "./appearance.ts";
+import { voiceCleanupInputSchema, voiceCleanupReplySchema, voiceStatusSchema } from "./voice.ts";
 import { nativeQuestionSchema } from "./questions.ts";
 import { conversationReferenceSchema } from "./references.ts";
 import {
@@ -454,6 +456,14 @@ export const nativeContract = {
         attachments: z.array(resourceDisplaySchema.omit({ state: true, error: true })).max(32),
       }),
     ),
+  },
+  appearance: {
+    /** Installed color themes and styles, read from the built-in and DATA_DIR theme directories. */
+    themes: procedure.input(z.strictObject({})).output(themeCatalogSchema),
+  },
+  voice: {
+    status: procedure.input(z.strictObject({})).output(voiceStatusSchema),
+    cleanup: procedure.input(voiceCleanupInputSchema).output(voiceCleanupReplySchema),
   },
   catalogs: {
     models: procedure

@@ -18,7 +18,6 @@ import { Panic, Result, type Result as ResultType } from "better-result";
 
 import {
   createResourceId,
-  RESOURCE_IMAGE_INLINE_MAX_BYTES,
   type ResourceImagePreview,
   DEFAULT_RESOURCE_LIMITS,
   formatResourceUri,
@@ -61,7 +60,6 @@ import { adaptToolResultToHost } from "../tools/tool-result-adapters";
 import { captureError } from "../shared/error-capture";
 
 import { ResourceImagePreviews } from "./image-preview";
-import { isHeifMediaType } from "./heif-model-image";
 
 export type VerifiedResourceRead = {
   readonly imagePreview?: ResourceImagePreview;
@@ -74,6 +72,7 @@ export type VerifiedResourceRead = {
 
 export type ResourceOpenOptions = {
   readonly modelImage?: boolean;
+  readonly supportsStaticGif?: boolean;
   readonly maxBytes: number;
   readonly expected?: "text" | "image" | "pdf" | "any";
   readonly signal?: AbortSignal;
@@ -471,19 +470,23 @@ export class CoreResourceService implements ResourceRegistry, ResourceAccess {
     });
     if (openedDecision.kind === "error") return Result.err(openedDecision.error);
     const classified = await this.#classifyOpened(openedDecision.value, options);
-    const decision = classified.match<
-      { kind: "read"; read: VerifiedResourceRead } | { kind: "error"; error: ResourceAccessError }
-    >({ ok: (read) => ({ kind: "read", read }), err: (error) => ({ kind: "error", error }) });
-    if (decision.kind === "error") return Result.err(decision.error);
-    if (
-      options.modelImage &&
-      decision.read.classification.kind === "image" &&
-      !isHeifMediaType(decision.read.classification.mediaType) &&
-      decision.read.blob.byteLength > RESOURCE_IMAGE_INLINE_MAX_BYTES
-    ) {
-      return this.#imagePreviews.open(decision.read, record);
-    }
-    return Result.ok(decision.read);
+    if (classified.isErr()) return Result.err(classified.error);
+    if (!options.modelImage || classified.value.classification.kind !== "image") return classified;
+    const image = await this.#imagePreviews.open(
+      classified.value,
+      record,
+      options.supportsStaticGif,
+    );
+    if (image.isErr()) return Result.err(image.error);
+    const tooLarge = reportedSizeFailure({
+      uri,
+      reportedBytes: image.value.blob.byteLength,
+      maxBytes: options.maxBytes,
+      resourceMaxBytes: this.#limits.maxBytes,
+    });
+    if (!tooLarge) return image;
+    await cancelVerifiedResourceRead(image.value);
+    return Result.err(tooLarge);
   }
 
   async materialize(
@@ -1437,10 +1440,23 @@ export class CoreResourceService implements ResourceRegistry, ResourceAccess {
           controller.error(error);
           return;
         }
-        const next =
-          index < replay.length
-            ? { done: false as const, value: replay[index++]! }
-            : await prefix.reader.read();
+        const pulled: ResultType<
+          Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>,
+          ResourceCapturedFailure
+        > = index < replay.length
+          ? Result.ok({ done: false, value: replay[index++]! })
+          : await Result.tryPromise({
+              try: () => prefix.reader.read(),
+              catch: captureResourceFailure,
+            });
+        if (pulled.isErr()) {
+          // Validation found nothing wrong. Settling it lets completion report the blob's own
+          // terminal error instead of waiting forever after the stream fails.
+          settle(Result.ok(undefined));
+          controller.error(pulled.error.cause);
+          return;
+        }
+        const next = pulled.value;
         if (next.done) {
           const validation = validator?.finish() ?? Result.ok(undefined);
           const validationDecision = validation.match<

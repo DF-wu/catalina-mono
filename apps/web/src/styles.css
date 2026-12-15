@@ -195,10 +195,6 @@
     resize: vertical;
   }
 
-  .queue-mode svg {
-    width: var(--ui-text-sm);
-  }
-
   .completion-popover .virtual-list {
     height: 100%;
   }
@@ -509,9 +505,6 @@
       --ui-sidebar-width: 15rem;
     }
 
-    .queue-mode svg {
-      display: none;
-    }
     .completion-description {
       display: none;
     }
@@ -602,8 +595,7 @@
     0 0 0 1px color-mix(in srgb, var(--ui-primary) 40%, var(--ui-border)),
     var(--ui-shadow-lg);
 }
-.composer-toolbar > .icon-button[data-button-variant="ghost"],
-.composer-toolbar .queue-mode {
+.composer-toolbar > .icon-button[data-button-variant="ghost"] {
   color: color-mix(in srgb, var(--ui-foreground) 80%, transparent);
 }
 .composer-toolbar > .icon-button[data-button-variant="ghost"]:hover {
@@ -613,7 +605,7 @@
   width: calc(var(--ui-space-unit) * 9);
   height: calc(var(--ui-space-unit) * 9);
 }
-.composer-toolbar > .icon-button svg {
+.composer-toolbar > .icon-button svg:not([class*="size-"]) {
   width: calc(var(--ui-space-unit) * 5);
   height: calc(var(--ui-space-unit) * 5);
 }
@@ -775,13 +767,13 @@
   background:
     radial-gradient(
       120% 48rem at 50% -16rem,
-      color-mix(in srgb, var(--ui-primary) 12%, transparent),
+      color-mix(in srgb, var(--ui-primary) var(--ui-accent-wash), transparent),
       transparent 70%
     ),
     var(--ui-background);
 }
 .sidebar {
-  box-shadow: inset -1px 0 0 color-mix(in srgb, var(--ui-border) 70%, transparent);
+  box-shadow: var(--ui-sidebar-edge);
 }
 
 .sidebar-tabs .icon-button[data-button-variant="ghost"] {
@@ -796,17 +788,59 @@
   height: calc(var(--ui-space-unit) * 5);
 }
 
-
 .sidebar-tabs .sidebar-new[data-button-variant="ghost"] {
   color: var(--ui-primary);
 }
-
-
 
 .sidebar-search-row .search-box input {
   background: color-mix(in srgb, var(--ui-sidebar-foreground) 6%, transparent);
   border: 0;
   border-radius: var(--ui-radius-lg);
+}
+/* A long status truncates instead of pushing cancel and send out of place. The model gives way first. */
+.composer-toolbar:has(> [data-phase][data-expanded]) > [data-slot="popover-trigger"] {
+  min-width: calc(var(--ui-space-unit) * 18);
+  flex-shrink: 99;
+}
+/* A phone has no room for both the model and the status. */
+@container (width < 24rem) {
+  .composer-toolbar:has(> [data-phase][data-expanded]) > [data-slot="popover-trigger"] {
+    display: none;
+  }
+}
+/* The status grows out of the cancel button, which keeps its place at the right end. */
+.composer-toolbar > [data-ui="composer-dictation-pill"][data-expanded] {
+  animation: composer-dictation-expand calc(var(--ui-motion-duration) * 2) ease-out;
+}
+.composer-toolbar > [data-dictation-return] {
+  animation: composer-dictation-return calc(var(--ui-motion-duration) * 2) ease-out;
+}
+:root[data-animation] .composer-toolbar > [data-ui="composer-dictation-pill"][data-expanded],
+:root[data-animation] .composer-toolbar > [data-dictation-return] {
+  animation-duration: calc(var(--ui-motion-duration) * 2) !important;
+}
+/* Dims only when the microphone is slow, such as during a permission prompt. */
+.composer-toolbar > .icon-button[data-starting] {
+  animation: composer-dictation-wait var(--ui-motion-duration) ease-out
+    calc(var(--ui-motion-duration) * 3) forwards;
+}
+@keyframes composer-dictation-wait {
+  to {
+    opacity: 0.5;
+  }
+}
+@keyframes composer-dictation-expand {
+  from {
+    clip-path: inset(0 0 0 calc(100% - var(--ui-space-unit) * 9) round 9999px);
+  }
+  to {
+    clip-path: inset(0 round 9999px);
+  }
+}
+@keyframes composer-dictation-return {
+  from {
+    opacity: 0;
+  }
 }
 /* Accent is reserved for what can act now: a disabled send stays neutral. */
 .composer-toolbar > .icon-button[data-button-variant="default"]:disabled {

@@ -33,10 +33,12 @@ import type { NativeConfigService } from "./config-service";
 import { NativeStoreFailure, nativeFailure } from "./errors";
 import type { NativeExecution } from "./execution";
 import type { NativeResourceService } from "./resources";
+import type { ThemeEntry } from "@stanley2058/lilac-client-protocol";
 import type { NativeRpcServices } from "./rpc";
 import type { NativeExternalThreads } from "./search-external";
 import type { NativeStore } from "./store";
 import type { NativeTitleGeneration } from "./title-generation";
+import type { NativeVoice } from "./voice";
 import type { NativeSearchStore } from "./store-search";
 import type { NativeSurfaceStore } from "./store-surface";
 
@@ -53,10 +55,12 @@ export type NativeRpcServiceOptions = {
   auth: NativeAuthenticator;
   installationId: string;
   workingIndicators?: () => readonly string[];
+  themes?: () => Promise<ThemeEntry[]>;
   catalogs: Pick<NativeCatalogService, "get" | "subscribe"> &
     Partial<Pick<NativeCatalogService, "selection" | "models">>;
   config: Pick<NativeConfigService, "read" | "save" | "reloadMcp" | "mcpStatus" | "authorizeMcp">;
   titles?: Pick<NativeTitleGeneration, "regenerate">;
+  voice?: Pick<NativeVoice, "status" | "cleanup">;
   execution: Pick<
     NativeExecution,
     "kick" | "cancel" | "rewind" | "deleteThread" | "validateCommand" | "context"
@@ -95,6 +99,7 @@ function summarySignature(thread: NativeThread): string {
     thread.id,
     thread.title,
     thread.modelId,
+    thread.reasoning,
     thread.archived,
     thread.capabilities,
     thread.starterDisplayName,
@@ -710,6 +715,11 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
         );
       },
     },
+    appearance: {
+      async themes() {
+        return Result.ok({ themes: options.themes ? await options.themes() : [] });
+      },
+    },
     links: {
       async preview(_principal, input, signal) {
         return Result.ok(await resolveLinkPreview(input.url, signal));
@@ -1086,6 +1096,16 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
           ? options.files.resolve(principal.userId, input.threadId, input.path, signal)
           : Result.err(nativeFailure("not-found", "File browsing is unavailable")),
     },
+    voice: {
+      status() {
+        return Result.ok(options.voice?.status() ?? { transcription: false, cleanup: false });
+      },
+      async cleanup(_principal, input, signal) {
+        if (!options.voice)
+          return Result.err(nativeFailure("invalid", "Transcript cleanup is off"));
+        return (await options.voice.cleanup(input.text, signal)).map((text) => ({ text }));
+      },
+    },
     resources: {
       reserve(principal, input) {
         return resources
@@ -1179,6 +1199,8 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
             items: rows.slice(0, limit).map((row) => ({
               threadId: row.threadId,
               turnId: row.turnId,
+              messageId: row.messageId,
+              position: row.turnPosition,
               title: row.title,
               excerpt: row.text.slice(0, 2048),
               surface: "native" as const,

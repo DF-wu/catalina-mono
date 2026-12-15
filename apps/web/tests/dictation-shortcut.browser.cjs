@@ -154,6 +154,7 @@ async function test(name, run) {
     await page.keyboard.up("Alt");
     await page.keyboard.up("Control");
   };
+  const coreMic = page.getByRole("button", { name: /^Voice input:/ });
   await test("settings defaults unassigned, rejects existing conflict, assigns tested example", async () => {
     await settings();
     await page.getByRole("tab", { name: "Keybindings", exact: true }).click();
@@ -173,20 +174,23 @@ async function test(name, run) {
     await page.getByRole("tab", { name: "Settings", exact: true }).click();
     await page.getByLabel("Transcription URL", { exact: true }).fill(origin + "/fixture-asr");
     await close();
+    assert.equal(await coreMic.count(), 1);
     assert.equal(
-      await page
-        .getByRole("button", { name: "Start dictation", exact: true })
-        .getAttribute("aria-keyshortcuts"),
-      "Control+Alt+M",
+      await page.getByRole("button", { name: "Start dictation", exact: true }).count(),
+      0,
     );
   });
-  await test("held chord, repeat and click during keyboard take, release -> one upload, editable draft, no send", async () => {
+  await test("held chord, repeat, exclusive microphone and release -> one upload, editable draft, no send", async () => {
     await editor.fill("Keep this draft.");
     await down();
     await data();
     const before = await count();
     await page.keyboard.down("m");
-    await page.getByRole("button", { name: "Stop dictation", exact: true }).click();
+    assert.equal(await coreMic.isDisabled(), true);
+    assert.equal(
+      await page.getByRole("button", { name: "Stop dictation", exact: true }).isEnabled(),
+      true,
+    );
     assert.equal((await count()).starts, before.starts);
     assert.equal(uploads.length, 0);
     await page.screenshot({ path: out + "/held-recording.png" });
@@ -205,8 +209,9 @@ async function test(name, run) {
     assert.equal(await page.getByText("No messages yet", { exact: true }).count(), 1);
     await page.screenshot({ path: out + "/editable-result.png" });
   });
-  await test("normal click take ignores matching chord and unrelated keyup, click stop uploads once", async () => {
-    await page.getByRole("button", { name: "Start dictation", exact: true }).click();
+  await test("menu take ignores matching chord and unrelated keyup, click stop uploads once", async () => {
+    await page.locator(".composer").getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Browser dictation", exact: true }).click();
     await page.getByRole("status").filter({ hasText: "Recording…" }).waitFor();
     await data();
     await page.keyboard.press("Control+Alt+m");

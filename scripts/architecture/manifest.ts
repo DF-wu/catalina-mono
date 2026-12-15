@@ -893,6 +893,16 @@ const CORE_TOOL_SERVER_BOUNDARY_DECODERS = [
     identity: { module: "src/tool-server/tools/attachment.ts", exportName },
     category: "plugin" as const,
   })),
+  ...[
+    "decodeThemeManifest",
+    "decodeThemeVariantFile",
+    "decodeThemeStyleFile",
+    "decodeThemeVariant",
+    "decodeThemeDirectoryName",
+  ].map((exportName) => ({
+    identity: { module: "src/surface/native/themes.ts", exportName },
+    category: "plugin" as const,
+  })),
   {
     identity: {
       module: "src/tool-server/tools/programmatic-workflow.ts",
@@ -2046,6 +2056,7 @@ const INTEGRATED_BOUNDARY_DECODERS = new Map<string, readonly BoundaryDecoder[]>
       ...[
         ["decodeCodexRequestBody", "request"],
         ["decodeCodexResponsesRequestBody", "request"],
+        ["normalizeCodexInputItem", "request"],
         ["normalizeCodexResponsesRequestRecordResult", "request"],
         ["codexReasoningSummaryKey", "projection"],
         ["normalizeCodexCompactionItemId", "projection"],
@@ -3731,6 +3742,14 @@ const ARCHITECTURE_WORKSPACES = ACTIVE_WORKSPACES.map(([root, packageName]) => {
               category: "persistence" as const,
             },
             {
+              identity: { module: "src/theme/theme.ts", exportName: "decodeStyleSelection" },
+              category: "persistence" as const,
+            },
+            {
+              identity: { module: "src/theme/theme.ts", exportName: "decodeThemeCache" },
+              category: "persistence" as const,
+            },
+            {
               identity: {
                 module: "src/components/composer-document.ts",
                 exportName: "projectComposerNode",
@@ -3819,7 +3838,12 @@ const ARCHITECTURE_WORKSPACES = ACTIVE_WORKSPACES.map(([root, packageName]) => {
           ]
         : []),
       ...(root === "apps/web"
-        ? ["decodeWebBootstrap", "decodeWebAuthInfo", "decodeWebUploadError"].map((exportName) => ({
+        ? [
+            "decodeWebBootstrap",
+            "decodeWebAuthInfo",
+            "decodeWebUploadError",
+            "decodeWebVoiceTranscription",
+          ].map((exportName) => ({
             identity: { module: "src/http.ts", exportName },
             category: "wire" as const,
           }))
@@ -4544,11 +4568,13 @@ const ARCHITECTURE_WORKSPACES = ACTIVE_WORKSPACES.map(([root, packageName]) => {
             "decodeWebBootstrap",
             "decodeWebAuthInfo",
             "decodeWebUploadError",
+            "decodeWebVoiceTranscription",
             "responseStatus",
             "request",
             "bootstrapResult",
             "uploadResult",
             "logoutHttp",
+            "transcribeVoice",
           ].map((exportName) => ({ module: "src/http.ts", exportName }))
         : []),
       ...(WAVE_3_OPERATIONAL_RESULT_APIS.get(root) ?? []),

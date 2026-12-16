@@ -40,6 +40,7 @@ apps/core/src/surface/bridge/request-composition/attachments.ts  # resolves Tele
 apps/core/src/surface/bridge/request-ids.ts  # telegram:<session>:<message> request-id form
 apps/core/src/surface/bridge/request-delivery/coordinator.ts  # filters the existing prepared publication retry pass for Native steers
 apps/core/src/surface/bridge/request-delivery/durable-request-bus.ts  # retries prepared Native steers from their stored envelopes during runtime maintenance
+apps/core/src/surface/bridge/request-delivery/sqlite-store.ts  # preserves terminal delivery evidence while a Native steer remains unresolved
 apps/core/src/surface/bridge/subscribe-from-bus.ts  # platform-generic relay refs
 apps/core/src/surface/builtin-surface-protocols.ts  # registers telegramSurfaceProtocol in the closed catalog
 apps/core/src/surface/native/adapter.ts  # identifies text replacement edits for checkpoint provenance

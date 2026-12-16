@@ -1,4 +1,5 @@
 import { projectAssistantTextHistory } from "../bridge/request-composition/normalization";
+import type { NativeDeliveryState } from "../bridge/request-delivery";
 import type { JobService } from "../../jobs/job-service";
 import type { ModelMessage } from "ai";
 import { isDeepStrictEqual } from "node:util";
@@ -55,12 +56,7 @@ export function createNativeExecution(options: {
   getOldMessageSelectionMaxAgeMs?: () => number | undefined;
   getDmContextGapMs?: () => number;
   now?: () => number;
-  deliveryState?: (
-    deliveryId: string,
-  ) => ResultType<
-    "missing" | "prepared" | "owned" | "completed" | "failed" | "cancelled" | "abandoned",
-    Error
-  >;
+  deliveryState?: (deliveryId: string) => ResultType<NativeDeliveryState, Error>;
   jobs?: Pick<JobService, "stopSession" | "stopSessionJobsSince">;
 }) {
   const { store } = options;
@@ -661,32 +657,38 @@ export function createNativeExecution(options: {
         pending.filter((input) => input.state === "queued").length,
         pending.filter((input) => input.state === "admitted").length,
       );
+      let earlierPreparedSteer = false;
       for (const listed of pending) {
         const thread = yield* store.getThreadRecord(threadId);
         if (thread.mutationPending || thread.deleted) return Result.ok(undefined);
         let candidate = listed;
         if (listed.state === "admitted" && options.deliveryState) {
           const state = yield* options.deliveryState(listed.deliveryId);
-          if (state === "owned" || state === "prepared") continue;
-          const requeued =
-            state === "abandoned" ? yield* store.requeueMissedSteer(listed.id, "any") : null;
+          if (state === "owned") continue;
+          if (state === "prepared") {
+            earlierPreparedSteer ||= listed.mode === "steer";
+            continue;
+          }
+          const staleSteer = listed.mode === "steer" && listed.runId !== thread.activeRunId;
+          const missed = state === "abandoned" || (state === "missing" && staleSteer);
+          const requeued = missed ? yield* store.requeueMissedSteer(listed.id, "any") : null;
           if (requeued) candidate = requeued;
-          // A steer that can no longer be requeued, such as after a rewind, ends as target-ended.
-          if (!requeued && state === "abandoned" && listed.mode === "steer") {
+          if (!requeued && missed && listed.mode === "steer") {
             yield* store.settleInput(listed.id, "target-ended");
             continue;
           }
-          if (!requeued && state !== "missing") {
+          if (state === "pruned" && listed.mode === "steer") {
+            if (staleSteer) yield* store.settleInput(listed.id, "target-ended");
+            continue;
+          }
+          if (!requeued && state !== "missing" && state !== "pruned") {
             yield* completeInput(listed, state === "abandoned" ? "failed" : state);
             continue;
           }
-          if (state === "missing" && listed.mode === "steer") {
-            // A missing row may be a pruned terminal delivery. Even the original ID could replay.
-            if (listed.runId !== thread.activeRunId)
-              yield* store.settleInput(listed.id, "target-ended");
-            continue;
-          }
         }
+        // Let the prepared publication reconcile before a later full turn can overtake it.
+        if (candidate.mode !== "steer" && earlierPreparedSteer && !thread.activeRunId)
+          return Result.ok(undefined);
         if (
           candidate.mode !== "steer" &&
           thread.activeRunId &&

@@ -8,6 +8,7 @@ import {
 import { Result } from "better-result";
 
 import type { RequestDeliveryCoordinator } from "./coordinator";
+import type { SqliteRequestDeliveryStore } from "./sqlite-store";
 import {
   collectCoreRequestInputHandles,
   corePreparedRequestEnvelopeSchema,
@@ -22,6 +23,41 @@ type CoreRequestDeliveryCoordinator = RequestDeliveryCoordinator<
   CoreAcceptedRequestWork,
   CoreRequestOutputMetadata
 >;
+
+export type NativeDeliveryState =
+  | "missing"
+  | "pruned"
+  | "prepared"
+  | "owned"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "abandoned";
+
+export function nativeDeliveryState(
+  store: SqliteRequestDeliveryStore<
+    CorePreparedRequestEnvelope,
+    CoreAcceptedRequestWork,
+    CoreRequestOutputMetadata
+  >,
+  deliveryId: string,
+) {
+  return store
+    .load(deliveryId)
+    .map((record): NativeDeliveryState => {
+      if (record.state === "prepared") return "prepared";
+      if (record.state !== "terminal") return "owned";
+      const kind = record.outcome.kind;
+      if (kind === "completed" || kind === "cancelled" || kind === "abandoned") return kind;
+      return "failed";
+    })
+    .tryRecover((error) => {
+      if (error._tag !== "RequestDeliveryNotFound") return Result.err(error);
+      return store
+        .hasReceipt(deliveryId)
+        .map((published): NativeDeliveryState => (published ? "pruned" : "missing"));
+    });
+}
 
 export function recoverPreparedNativeSteers(
   coordinator: CoreRequestDeliveryCoordinator,

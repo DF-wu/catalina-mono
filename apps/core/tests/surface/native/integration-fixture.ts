@@ -32,6 +32,7 @@ import {
   coreRequestDeliveryCodecs,
   createCoreRequestDeliveryAdmission,
   createDurableCoreRequestBus,
+  nativeDeliveryState,
   type RequestDeliveryPublisher,
   type CorePreparedRequestEnvelope,
 } from "../../../src/surface/bridge/request-delivery";
@@ -381,22 +382,7 @@ export async function createNativeIntegrationFixture(
       conversationThreads: () => undefined,
       runner: () => runner,
       workflows: subagentWorkflows,
-      deliveryState: (id) =>
-        deliveryStore
-          .load(id)
-          .map((record) => {
-            if (record.state === "prepared") return "prepared" as const;
-            if (record.state !== "terminal") return "owned" as const;
-            if (record.outcome.kind === "completed") return "completed" as const;
-            if (record.outcome.kind === "cancelled") return "cancelled" as const;
-            if (record.outcome.kind === "abandoned") return "abandoned" as const;
-            return "failed" as const;
-          })
-          .tryRecover((error) =>
-            error._tag === "RequestDeliveryNotFound"
-              ? Result.ok("missing" as const)
-              : Result.err(error),
-          ),
+      deliveryState: (id) => nativeDeliveryState(deliveryStore, id),
       operatorTokenSha256: options.operatorTokenSha256,
       ...(options.mcpOAuth ? { mcpOAuth: options.mcpOAuth } : {}),
       ...(options.mcpOAuthCallback ? { mcpOAuthCallback: options.mcpOAuthCallback } : {}),

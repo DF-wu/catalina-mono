@@ -356,9 +356,13 @@ controls. The button is available in Native Web.
 If another tab claims or withdraws the entry first, Core reports a conflict and Web refreshes the
 queue. If the run has already changed, the entry follows its normal queue. After acceptance, a
 confirmed unread steer can return to its original queue position while the entry and permissions
-remain valid. Core retries prepared steer publications during request-delivery maintenance using
-the stored payload and delivery ID. A missing delivery record can also mean a completed delivery
-was pruned, so Core leaves an admitted steer with no record alone and settles it when its target ends.
+remain valid. Maintenance retries a steer that failed before durable preparation under its
+original delivery ID while its target is active. After the target ends, a steer with no
+publication or delivery record can return to its queue position. For prepared steers,
+maintenance retries the stored publication and later full turns wait for earlier prepared
+steers to reconcile.
+Core retains terminal records and publication receipts while the Native steer is unresolved.
+A remaining receipt identifies a pruned delivery and prevents replay.
 The runner records unread outcomes when it can verify the input was never applied, including
 when a clean shutdown leaves a newly accepted steer before projection. After an abrupt stop,
 an accepted steer with an ended target and no durable unread evidence is never sent again.

@@ -1077,16 +1077,18 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
 
   deleteEligibleTombstones(input?: {
     readonly limit?: number;
+    readonly retainDeliveryIds?: readonly string[];
   }): ResultType<number, RequestDeliveryStoreError> {
     return transaction(
       this.#database,
       "delete-tombstones",
       (): ResultType<number, RequestDeliveryStoreError> => {
         const ids = this.#database
-          .query<{ request_delivery_id: string }, [number]>(
+          .query<{ request_delivery_id: string }, [string, number]>(
             `SELECT request_delivery_id FROM request_delivery_records AS record
            WHERE state = 'terminal'
              AND input_cleanup_json = '[]'
+             AND request_delivery_id NOT IN (SELECT value FROM json_each(?))
              AND (
                transport_commit_required = 0 OR (
                  transport_committed_at IS NOT NULL AND publication_stream_id IS NOT NULL
@@ -1098,7 +1100,10 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
              )
            ORDER BY terminal_at, request_delivery_id LIMIT ?`,
           )
-          .all(Math.max(1, Math.min(1_000, input?.limit ?? 100)));
+          .all(
+            JSON.stringify(input?.retainDeliveryIds ?? []),
+            Math.max(1, Math.min(1_000, input?.limit ?? 100)),
+          );
         for (const row of ids) {
           this.#database.run("DELETE FROM request_delivery_records WHERE request_delivery_id = ?", [
             row.request_delivery_id,
@@ -1127,6 +1132,7 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
 
   deleteExpiredReceipts(input: {
     readonly publishedBefore: number;
+    readonly retainDeliveryIds?: readonly string[];
   }): ResultType<number, RequestDeliveryStoreError> {
     return transaction(
       this.#database,
@@ -1137,9 +1143,10 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
             `DELETE FROM request_delivery_receipts WHERE request_delivery_id IN (
                SELECT request_delivery_id FROM request_delivery_receipts
                WHERE published_at < ?
+                 AND request_delivery_id NOT IN (SELECT value FROM json_each(?))
                ORDER BY published_at, request_delivery_id LIMIT ?
              )`,
-            [input.publishedBefore, 1_000],
+            [input.publishedBefore, JSON.stringify(input.retainDeliveryIds ?? []), 1_000],
           ).changes,
         ),
     );

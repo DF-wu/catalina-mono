@@ -624,6 +624,7 @@ export class RequestDeliveryCoordinator<
   async maintain(input?: {
     readonly now?: number;
     readonly limit?: number;
+    readonly readRetainedDeliveryIds?: () => readonly string[] | undefined;
   }): Promise<ResultType<RequestDeliveryMaintenanceSummary, RequestDeliveryStoreError>> {
     const now = input?.now ?? this.#now();
     const limit = input?.limit;
@@ -660,19 +661,32 @@ export class RequestDeliveryCoordinator<
       outputObjectsDeleted += 1;
     }
 
-    return this.#store.deleteEligibleTombstones({ limit }).andThen((tombstonesDeleted) =>
-      this.#store
-        .deleteExpiredReceipts({
-          publishedBefore: now - REQUEST_DELIVERY_RECEIPT_RETENTION_MS,
-        })
-        .map((receiptsDeleted) => ({
-          inputObjectsDeleted,
-          outputObjectsDeleted,
-          tombstonesDeleted,
-          receiptsDeleted,
-          failures,
-        })),
-    );
+    // Read after asynchronous cleanup so newly admitted Native steers are included.
+    const retainDeliveryIds = input?.readRetainedDeliveryIds?.();
+    if (input?.readRetainedDeliveryIds && !retainDeliveryIds)
+      return Result.ok({
+        inputObjectsDeleted,
+        outputObjectsDeleted,
+        tombstonesDeleted: 0,
+        receiptsDeleted: 0,
+        failures,
+      });
+    return this.#store
+      .deleteEligibleTombstones({ limit, retainDeliveryIds })
+      .andThen((tombstonesDeleted) =>
+        this.#store
+          .deleteExpiredReceipts({
+            publishedBefore: now - REQUEST_DELIVERY_RECEIPT_RETENTION_MS,
+            retainDeliveryIds,
+          })
+          .map((receiptsDeleted) => ({
+            inputObjectsDeleted,
+            outputObjectsDeleted,
+            tombstonesDeleted,
+            receiptsDeleted,
+            failures,
+          })),
+      );
   }
 
   async #handlePrepared(

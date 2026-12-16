@@ -1,4 +1,5 @@
 import { NATIVE_JOB_WAKE_COMMAND_PREFIX } from "./store";
+import type { NativeDeliveryState } from "../bridge/request-delivery";
 import type { JobService, JobWakeDelivery } from "../../jobs/job-service";
 import type { ModelReasoningEffort } from "@stanley2058/lilac-utils";
 import { NativeQuestions } from "./questions";
@@ -121,12 +122,7 @@ export type NativeRuntimeOptions = {
   workflows: DurableWorkflowStore;
   externalOutputs?: ExternalOutputs;
   externalHistory?: ExternalHistory;
-  deliveryState: (
-    id: string,
-  ) => ResultType<
-    "missing" | "prepared" | "owned" | "completed" | "failed" | "cancelled" | "abandoned",
-    Error
-  >;
+  deliveryState: (id: string) => ResultType<NativeDeliveryState, Error>;
   reportFatalError: (error: Error) => void;
   warn: (message: string, error: Error) => void;
   publishableKey?: string;
@@ -549,7 +545,11 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   function flushSurfaceSends(threadId?: string) {
     return Result.gen(function* () {
       yield* reconcileNativeDeferredSends(store, (id) =>
-        options.deliveryState(id).map((state) => (state === "prepared" ? "owned" : state)),
+        options.deliveryState(id).map((state) => {
+          if (state === "prepared") return "owned";
+          if (state === "pruned") return "missing";
+          return state;
+        }),
       );
       const delivered = yield* store.deliverSurfaceSends(threadId);
       for (const requestId of delivered.requestIds) yield* linkProjectedMessages(requestId);
@@ -958,7 +958,13 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
       yield* resources.reconcileReferences();
       yield* surface.pruneDeleted();
       yield* store.pruneReplay();
-
+      const pending = yield* store.listPendingInputs();
+      const threads = new Set(
+        pending
+          .filter((input) => input.mode === "steer" && input.state === "admitted")
+          .map((input) => input.threadId),
+      );
+      yield* Result.all(await Promise.all([...threads].map((id) => execution.kick(id))));
       return Result.ok(undefined);
     });
   }

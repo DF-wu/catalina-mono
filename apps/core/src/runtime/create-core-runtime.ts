@@ -87,6 +87,7 @@ import { toReplyChainMessage } from "../surface/bridge/request-composition/reply
 import {
   createCoreRequestDelivery,
   createDurableCoreRequestBus,
+  nativeDeliveryState,
   recoverPreparedNativeSteers,
   createLilacBusRequestDeliveryPublisher,
   createRequestDeliveryPostCommitObserver,
@@ -1319,6 +1320,20 @@ export async function createCoreRuntime(
   let requestDeliveryMaintenanceTimer: ReturnType<typeof setInterval> | null = null;
   let requestDeliveryMaintenanceOperation: Promise<void> | null = null;
 
+  function readRetainedNativeDeliveries(): readonly string[] | undefined {
+    if (!nativeInstallation) return nativeEnabled ? undefined : [];
+    return nativeInstallation.store.listPendingInputs().match({
+      ok: (inputs) =>
+        inputs
+          .filter((input) => input.mode === "steer" && input.state === "admitted")
+          .map((input) => input.deliveryId),
+      err: (error) => {
+        logger.warn("Native steer delivery cleanup deferred", formatTaggedErrorForLog(error));
+        return undefined;
+      },
+    });
+  }
+
   function runDetachedRequestDeliveryMaintenance(): void {
     if (requestDeliveryMaintenanceOperation) return;
     const cycle = Promise.resolve().then(async () => {
@@ -1352,7 +1367,9 @@ export async function createCoreRuntime(
         maintainedTranscriptBlobs,
         maintainedWorkflowArtifacts,
       ] = await Promise.all([
-        requestDeliveryCoordinator.maintain(),
+        requestDeliveryCoordinator.maintain({
+          readRetainedDeliveryIds: readRetainedNativeDeliveries,
+        }),
         activeBlobStore ? activeBlobStore.maintain() : Promise.resolve(null),
         resourceService?.maintain({ limit: 64 }) ?? Promise.resolve(null),
         activeBlobStore && transcriptStore
@@ -1839,7 +1856,9 @@ export async function createCoreRuntime(
               ),
             };
           }
-          const initialRequestDeliveryMaintenance = await requestDeliveryCoordinator.maintain();
+          const initialRequestDeliveryMaintenance = await requestDeliveryCoordinator.maintain({
+            readRetainedDeliveryIds: readRetainedNativeDeliveries,
+          });
           if (initialRequestDeliveryMaintenance.isErr()) {
             return {
               kind: "result",
@@ -2007,22 +2026,7 @@ export async function createCoreRuntime(
                   requestDeliveryStore!
                     .listOutputsForRequest(requestId)
                     .mapError(() => nativeFailure("sqlite", "Attachment history is unavailable")),
-                deliveryState: (id) =>
-                  requestDeliveryStore!
-                    .load(id)
-                    .map((record) => {
-                      if (record.state === "prepared") return "prepared" as const;
-                      if (record.state !== "terminal") return "owned" as const;
-                      const kind = record.outcome.kind;
-                      if (kind === "completed" || kind === "cancelled" || kind === "abandoned")
-                        return kind;
-                      return "failed" as const;
-                    })
-                    .tryRecover((error) =>
-                      error._tag === "RequestDeliveryNotFound"
-                        ? Result.ok("missing" as const)
-                        : Result.err(error),
-                    ),
+                deliveryState: (id) => nativeDeliveryState(requestDeliveryStore!, id),
                 reportFatalError,
                 warn: (message, error) => logger.warn(message, { error: error.message }),
                 publishableKey: env.native.clerkPublishableKey,

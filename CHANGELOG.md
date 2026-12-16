@@ -11,6 +11,12 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — fork roadmap.** Compare the December 16 Catalina and Lilac main snapshots, document
+  the remaining differences, and record the scope and merge SHA of each accepted upstream PR.
+  [Fork differences](docs/fork-differences.md) · [繁體中文](docs/fork-differences.zh-TW.md) ·
+  [Catalina baseline](https://github.com/DF-wu/catalina-mono/commit/bf5014d6253e3f5626bcd3975b64036128dbbea0) ·
+  [Lilac baseline](https://github.com/stanley2058/lilac-mono/commit/c59da0ee362b4896f37f2b65333917327237fda0).
+
 - **Removed — Native browser dictation.** The composer microphone uses Core voice. Retired browser
   transcription settings and shortcuts are ignored on load. Saved active shortcuts keep strict validation.
   [Voice input](docs/native-surface.md#core-voice-input) · [Upgrade behavior](MIGRATIONS.md#voice-input) ·

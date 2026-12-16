@@ -43,19 +43,7 @@ See the [project naming and repository rename guide](./docs/catalina-mono.md) fo
 
 ## Fork Differences
 
-See the [fork maintenance inventory](./docs/fork-differences.md) for retained features and fixes, upstream contributions, and the current upstream baseline.
-
-| Area                            | Difference provided by this fork                                                                                                                       | Important limitations                                                                             |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| Telegram surface                | DMs, groups, forum topics, streaming HTML replies, cancellation, reactions, command menu, inbound/outbound attachments, workflow cards, same-surface tools, and Telegram history in cross-surface conversation memory | Disabled by default; long polling only; memory indexes one thread per chat or topic |
-| Native conversation recording  | Records native human messages and visible assistant text/ready attachments to an owner-provisioned Discord webhook; see [setup and guarantees](./docs/native-discord-mirror.md) | Optional `LILAC_NATIVE_DISCORD_WEBHOOK_URL`; `LILAC_NATIVE_DISCORD_ROUTING=threaded` opts into durable child routing; disabled by default, best effort, no historical backfill |
-| Native voice input | Use the composer microphone to insert a transcript, attach a recording, or do both. [Voice modes](./docs/native-surface.md#core-voice-input) | Text modes require Core speech-to-text configuration. Audio only is available where the composer accepts attachments |
-| Native read aloud | Plays individual conversation messages through a user-configured OpenAI-compatible speech service. See [speech setup](./docs/native-surface.md#read-aloud) | Opt-in. The browser must be able to reach the service, and the service must permit the Native origin |
-| Core speech tools | Agents can transcribe a recording and synthesize a spoken reply through independently configured ASR and TTS services. [Plugin setup and examples](./docs/core-speech.md) | Requires installing the `speech` plugin and a trusted Core request |
-| OpenAI-compatible image provider | Exposes the operator's OpenAI-compatible endpoint to upstream's `generate.image` scripts as `providers.openaiCompatible`, with a gateway recipe in the `image-generation` skill | Requires `OPENAI_COMPATIBLE_BASE_URL`; restricted callers cannot run image scripts; no automatic fallback between providers |
-| OpenAI `web.search` provider    | `openai` in `tools.web.extract.providers` runs `web.search` through the OpenAI Responses `web_search` tool and returns the answer's cited sources | Core config v2 and v3. `web.extract` skips it. Date filters are model guidance |
-| Custom media plugin             | Deployable Level 2 image/video plugin example demonstrating strict configuration and file-safety handling                                              | The plugin is trusted in-process code; restricted callers currently cannot use external callables |
-| Operations and delivery         | Upstream checks every 6 hours, GHCR publishes verified `catalina`/`claudia` tags, and CI enforces the upstream-footprint allowlist                     | Automatic merges still require manual handling when conflicts occur                               |
+Catalina adds Telegram, Native queued-draft restoration, reply usage, read aloud and Discord recording. It also carries provider extensions and its own image delivery. See the [fork roadmap](./docs/fork-differences.md) for the pinned comparison, retained fixes, and upstream PR history.
 
 ## Architecture Overview
 
@@ -325,8 +313,7 @@ See [`AGENTS.md`](./AGENTS.md) for each workspace's build, test, and typecheck c
 
 - Report new fork features, deployment workflows, Telegram issues, OpenAI `web.search` issues, or OpenAI-compatible image provider issues in [Catalina Mono’s issue tracker](https://github.com/DF-wu/catalina-mono/issues).
 - For an issue reproducible without fork modifications, first confirm the upstream state, then report it to [`stanley2058/lilac-mono`](https://github.com/stanley2058/lilac-mono/issues).
-- Features historically contributed by this fork and accepted upstream are no longer listed as current differences. See [`docs/fork-differences.md`](./docs/fork-differences.md#accepted-upstream-contributions) for the list.
-- Fork behavior lives in fork-owned modules; upstream files are touched only at thin seams. `bun run fork:footprint` checks every modified upstream file against [`scripts/fork/upstream-footprint.txt`](./scripts/fork/upstream-footprint.txt), and [`docs/fork-differences.md`](./docs/fork-differences.md#fork-code-layout) maps each feature to its modules and seams.
+- The [fork roadmap](./docs/fork-differences.md#accepted-upstream-contributions) records accepted PRs and any remaining Catalina patches. [Code ownership and footprint](./docs/fork-differences.md#fork-code-layout) locate fork-owned modules and changes to upstream paths.
 
 ## Documentation
 

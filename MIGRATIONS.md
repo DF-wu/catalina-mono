@@ -60,8 +60,12 @@ browser caches the selected themes under `lilac-theme-cache-v1`. No stored data 
 
 Core adds the `voice.status` and `voice.cleanup` procedures and the authenticated
 `POST /api/voice/transcriptions` route. Upgrade or roll back Core and its web bundle together.
-The optional v3 `voice` configuration can be removed independently of the browser dictation
-endpoint, per-URL token, options, and shortcut. [Configuration upgrades](docs/core-config-migrations.md#native-voice-configuration)
+See [configuration upgrades](docs/core-config-migrations.md#native-voice-configuration).
+
+The retired browser dictation endpoint, model, options and per-URL tokens are ignored. This upgrade
+leaves those site-storage entries in place. Version-1 keybindings ignore the retired hold-to-dictate
+field and load the other saved bindings. The next shortcut edit saves the active bindings. Configure
+Core speech-to-text separately to enable text modes.
 
 The browser stores the Core recording mode in site local storage under `lilac-voice-mode-v1`.
 Until there is a new selection, an existing `lilac-voice-keep-audio-v1` value of `true` maps to
@@ -315,11 +319,6 @@ events that include the added field. Update Core and native clients together. Re
 window after upgrade. Drafts and other account-scoped preferences keep their existing keys. Web stores
 the display preference under `lilac-show-token-usage-v1` for the current installation and account in
 this browser. Missing, invalid, or unavailable storage defaults to showing usage.
-
-Earlier Native Web builds held dictation API keys in tab memory. After upgrading, enter your
-key once per transcription URL in this browser. Older builds ignore the saved keys on rollback.
-To remove a key before downgrading, clear the token field for that URL in the updated client.
-[Dictation setup](docs/native-surface.md#microphone-dictation)
 
 Native schema migrations run automatically. The current schema is 8:
 
@@ -1123,16 +1122,6 @@ and tool exchanges.
 
 Drain active runs before downgrading. Older strict checkpoint readers may reject the new field
 and resume from accepted input instead of the repaired checkpoint.
-
-## Native hold-to-dictate shortcut
-
-Browser keybindings keep storage version 1 and the same installation/principal scope. The strict
-bindings object now accepts `holdToDictate`, defaulting only that field to `null` when absent. All
-previous actions remain required; unknown actions, malformed chords, and duplicate assignments still
-reject the stored value. Upgrading preserves every existing custom or unassigned binding without
-rewriting storage. Assigning the new shortcut saves it alongside existing bindings. Older web bundles
-reject that additional action and fall back to their defaults; export or retain the saved value before
-rolling back if custom bindings must be restored. No Core configuration, wire, or database change.
 
 ## Native queued withdrawal recovery
 

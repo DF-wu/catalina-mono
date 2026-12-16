@@ -102,16 +102,14 @@ fields are ignored.
 
 ### Native voice configuration
 
-Voice transcription is opt-in in v3. Existing configurations can omit `voice` and continue to use
-browser dictation and audio-only recording. To enable transcription for the composer's **Voice input**
-control, add `voice.transcription.model` and review the cleanup model before saving. A configured
-browser endpoint or the optional speech plugin does not supply Core's transcription credentials.
+Voice transcription is opt-in in v3. Existing configurations can omit the voice section and
+continue to use audio-only recording. To enable transcription for the composer's **Voice input**
+control, add `voice.transcription.model` and review the cleanup model before saving.
 [Voice configuration and sample](core-config.md#native-voice-input)
 
 The current v1 and v2 parsers, and earlier v3 parsers without `voice`, issue an unknown-key
 warning and ignore this section. Remove `voice` when restoring an older configuration to avoid the
-warning. Deploy the matching Core and web versions together and verify both paths using the Native
-guide. [Voice upgrade and rollback](../MIGRATIONS.md#voice-input)
+warning. Deploy the matching Core and web versions together and verify voice input using the Native guide. [Voice upgrade and rollback](../MIGRATIONS.md#voice-input)
 
 ### Model catalog and option rules
 

@@ -116,12 +116,12 @@ bun.lock  # Catalina Mono private workspace name and grammY dependency
 compose.yaml  # container identity variants, native surface port and optional native Discord webhook forwarding
 docker/direct-entrypoint.sh  # restores configured image identity/home and preserves the direct-launch contract
 docker/verify-image.sh  # verifies the container identity variants
-docs/core-config.md  # documents Core voice setup alongside Catalina's browser dictation
-docs/core-config-migrations.md  # documents fork config keys and how browser and Core voice settings upgrade independently
+docs/core-config.md  # documents configuration fields retained by the fork
+docs/core-config-migrations.md  # documents configuration upgrades for fork features
 docs/docker-deployment.md  # documents container identity variants and optional native Discord recording setup
 docs/heartbeat.md  # clarifies that the fork's Telegram surface is not a heartbeat default destination
 docs/installation.md  # distinguishes Catalina Mono releases and documents variant-specific data ownership
-docs/native-surface.md  # documents fork-only Discord recording, browser dictation, and read-aloud setup and behavior
+docs/native-surface.md  # documents fork-only Discord recording and read-aloud setup and behavior
 package.json  # Catalina Mono private workspace name and fork lint, format, typecheck and footprint commands
 packages/agent/adapters/ai-sdk/adapter.ts  # executes parsed local tool calls on nonstandard finish reasons
 packages/agent/auto-compaction.ts  # applies the existing current-input boundary in compaction preflight; selection policy is owned by this upstream module
@@ -180,7 +180,7 @@ apps/core/tests/surface/bridge/bus-agent-runner-controls.test.ts  # preserves de
 apps/core/tests/surface/bridge/bus-agent-runner-session-queue.test.ts  # fences late steering during failure finalization
 apps/core/tests/tools/orchestrate.test.ts  # real durable publication regression for keyed live-to-ended concurrency
 apps/core/tests/workflow/workflow-subagent-convergence.test.ts  # concurrent, reopened-store and hard-exit receipt regressions; real bus deadlines
-apps/web/src/components/composer-editor.tsx  # preserves caret and selection across Activity editor recreation, exposes literal dictation insertion, and synchronizes Safari IME confirmation updates
+apps/web/src/components/composer-editor.tsx  # restores withdrawn attachments, preserves selection across Activity recreation, and synchronizes Safari IME confirmation updates
 apps/web/src/components/composer-markdown.ts  # restores linked queue attachments in place and preserves source text when removing a separate attachment
 packages/client-protocol/compat/previous-release/actionsPartSchema.schema.json  # removes generated schema absent from verified release build-3c01ce2c29a6-42575569714-1
 packages/client-protocol/compat/previous-release/bootstrap.get.schema.json  # regenerated from verified historical release schemas
@@ -236,20 +236,18 @@ packages/fs/tests/read-byte-prefix.test.ts  # PR119: rejects growth between whol
 packages/fs/src/node-host.ts  # PR119: reads a bounded prefix from the opened handle without capping at stale metadata size
 apps/remote-runner/src/fsops.rs  # PR119: bounded prefix reads observe growth after opened-handle metadata
 
-# --- Native browser microphone dictation
-apps/web/src/components/Chat.tsx  # cancels dictation and read-aloud playback on conversation navigation
+# --- Native queued drafts and web settings
+apps/web/src/components/Chat.tsx  # integrates queued-draft restoration and scopes voice and read-aloud controls to the foreground conversation
 apps/web/src/components/QueuedMessage.tsx  # offers Return to draft on eligible Native follow-ups
 apps/web/src/components/chat-draft.tsx  # restores withdrawn input and its uploaded file chips to the composer
 apps/web/src/draft-store.ts  # tracks a withdrawal request across conversation switches
 apps/web/src/types.ts  # exposes the browser draft cache operations for recoverable queue withdrawal
 apps/web/tests/chat-draft.test.ts  # covers draft protection and attachment restoration for withdrawn inputs
-apps/web/src/components/Composer.tsx  # integrates browser dictation through More and preserves queued drafts and touch send modes
-apps/web/src/components/Settings.tsx  # mounts fork-owned dictation and speech settings in the account options panel
-apps/web/src/components/composer-tiptap.ts  # appends literal dictation in one bounded undoable transaction without replacing formatted drafts or badges
-apps/web/src/design-system/ComposerSection.tsx  # exercises production dictation settings and controls in the existing composer specimen
-apps/web/src/preferences.ts  # scopes preferences to installation and principal, remembers dictation keys per URL, and keeps the read-aloud key in memory
-apps/web/tests/composer-tiptap.test.ts  # verifies literal dictation preserves formatted drafts, attachment identity, limits, and undo
-apps/web/tests/preferences.test.ts  # verifies scoped preferences, per-URL dictation keys, and the memory-only read-aloud key
+apps/web/src/components/Composer.tsx  # preserves queued drafts, separate attachments, voice draft boundaries, and touch send modes
+apps/web/src/components/Settings.tsx  # mounts read-aloud and token usage settings
+apps/web/src/design-system/ComposerSection.tsx  # exercises attachment staging and removal in the composer specimen
+apps/web/src/preferences.ts  # scopes playback and token usage preferences to installation and principal and keeps the read-aloud key in memory
+apps/web/tests/preferences.test.ts  # verifies scoped preferences and the memory-only read-aloud key
 
 # --- Native read aloud
 apps/web/src/design-system/Messages.tsx  # includes the production speech settings and read-aloud control specimen
@@ -265,12 +263,10 @@ apps/web/src/config-ui/core-manifest.ts  # retains fork configuration in the YAM
 apps/core/tests/conversation/thread-embedding.test.ts  # verifies named endpoint document/query embeddings survive the tool-image wrapper and config replacement
 packages/utils/tests/openai-compatible-servers.test.ts  # verifies wrapped provider methods and upstream snapshot client caching
 
-# --- Native hold-to-dictate shortcut
-apps/web/src/keybindings.ts  # adds the unassigned action and strictly reads older v1 bindings without resetting user choices
-apps/web/src/shortcuts.tsx  # leaves hold-to-dictate dispatch to the eligible composer without swallowing unavailable chords
-apps/web/src/components/KeybindingsSettings.tsx  # describes press/release behavior in the existing shortcut recorder
-apps/web/tests/keybindings.test.ts  # covers saved-binding compatibility, strict validation, and modifier-first release
-apps/web/src/design-system/Controls.tsx  # renders the production shortcut settings including hold-to-dictate in the gallery
+# --- Native saved shortcut compatibility and gallery
+apps/web/src/keybindings.ts  # ignores the retired dictation field in saved v1 bindings
+apps/web/tests/keybindings.test.ts  # verifies compatibility with saved v1 bindings from the fork
+apps/web/src/design-system/Controls.tsx  # renders production keyboard shortcut settings in the gallery
 
 # --- Catalina Mono branding
 apps/web/index.html  # Catalina Mono browser title

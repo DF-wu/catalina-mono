@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import {
   ariaBinding,
   bindingConflict,
-  bindingReleased,
   browserConflict,
   createKeybindings,
   decodeKeybindings,
@@ -125,41 +124,18 @@ test("bindings persist independently for each installation and user; failures ke
   }
 });
 
-test("version-1 shortcuts without dictation retain custom and unbound actions", () => {
-  const { holdToDictate: _, ...older } = defaultKeybindings;
+test("retired dictation bindings are ignored without resetting saved shortcuts", () => {
   const custom = { code: "KeyQ", mod: true, alt: true, shift: true };
-  const bindings = { ...older, settings: null, sidebar: custom };
-  const decoded = decodeKeybindings(JSON.stringify({ version: 1, bindings }));
-  expect(decoded).toEqual({ ...bindings, holdToDictate: null });
-  expect(defaultKeybindings.holdToDictate).toBeNull();
-  const assigned = { ...decoded, holdToDictate: { ...custom, code: "KeyM" } };
-  expect(decodeKeybindings(JSON.stringify({ version: 1, bindings: assigned }))).toEqual(assigned);
-  for (const invalid of [
-    { ...bindings, holdToDictate: custom },
-    { ...bindings, unknown: null },
-    { ...bindings, holdToDictate: { ...custom, extra: true } },
-    { ...bindings, holdToDictate: { ...custom, code: "Escape" } },
-    { ...bindings, holdToDictate: false },
-    { ...bindings, settings: undefined },
-  ])
-    expect(decodeKeybindings(JSON.stringify({ version: 1, bindings: invalid }))).toBe(
-      defaultKeybindings,
-    );
-});
-
-test("held chords end on the main key or a required modifier independently of keyup flags", () => {
-  const chord = { code: "KeyM", mod: true, alt: true, shift: false };
-  for (const mac of [true, false]) {
-    expect(bindingReleased("KeyM", chord, mac)).toBe(true);
-    expect(bindingReleased("AltLeft", chord, mac)).toBe(true);
-    expect(bindingReleased("AltRight", chord, mac)).toBe(true);
-    expect(bindingReleased(mac ? "MetaLeft" : "ControlLeft", chord, mac)).toBe(true);
-    expect(bindingReleased(mac ? "MetaRight" : "ControlRight", chord, mac)).toBe(true);
-    expect(bindingReleased(mac ? "ControlLeft" : "MetaLeft", chord, mac)).toBe(false);
-    expect(bindingReleased("ShiftLeft", chord, mac)).toBe(false);
-    expect(bindingReleased("KeyN", chord, mac)).toBe(false);
+  const bindings = { ...defaultKeybindings, settings: null, sidebar: custom };
+  for (const holdToDictate of [custom, null, false]) {
+    const raw = JSON.stringify({ version: 1, bindings: { ...bindings, holdToDictate } });
+    expect(decodeKeybindings(raw)).toEqual(bindings);
   }
-  expect(bindingReleased("ShiftRight", { ...chord, shift: true })).toBe(true);
+  const unknown = JSON.stringify({
+    version: 1,
+    bindings: { ...bindings, holdToDictate: custom, unknown: null },
+  });
+  expect(decodeKeybindings(unknown)).toBe(defaultKeybindings);
 });
 
 test("held thread slots survive live reordering without selecting removed threads", () => {

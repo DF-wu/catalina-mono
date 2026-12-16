@@ -30,10 +30,8 @@ import {
   ArrowUp,
   ChevronDown,
   CircleAlert,
-  Ellipsis,
   Forward,
   ListPlus,
-  Mic,
   Paperclip,
   Plus,
   Square,
@@ -77,8 +75,6 @@ import {
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 import { Popover, PopoverTrigger, PopoverContent } from "./ui/popover";
-import { DictationButton, type BrowserDictationHandle } from "./DictationButton";
-import type { createPreferences } from "../preferences";
 
 // The compiler cannot memoize a component that contains `import()`.
 const loadComposerEditor = () => import("./composer-editor");
@@ -102,7 +98,6 @@ import { inputDeliveryOptions } from "../input-mode";
 export type ComposerProps = Partial<Pick<ChatCommon, "client" | "scope" | "catalog">> & {
   text: string;
   documentKey?: string;
-  dictationPreferences?: ReturnType<typeof createPreferences>;
   dictationDisabled?: boolean;
   replacement?: ComposerReplacement;
   onReplacementApplied?: () => void;
@@ -158,8 +153,6 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       ? `Steer ${agent.displayName}, or queue a follow-up…`
       : `Message ${agent.displayName}…`);
   const input = useRef<ComposerEditorHandle>(null);
-  const browserDictation = useRef<BrowserDictationHandle>(null);
-  const [browserDictating, setBrowserDictating] = useState(false);
   const [mode, setMode] = useState<"steer" | "followup">("steer");
   const fileInput = useRef<HTMLInputElement>(null);
   const pasteAsText = useRef(false);
@@ -346,14 +339,6 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     !!props.submitting ||
     !!props.loadingDraft ||
     !editorReady;
-  const browserPreferences = props.dictationPreferences ?? workspace?.preferences;
-  const browserDictationConfigured = useSyncExternalStore(
-    useCallback(
-      (listener) => browserPreferences?.subscribe(listener) ?? (() => {}),
-      [browserPreferences],
-    ),
-    () => !!browserPreferences?.getState().asrEndpoint,
-  );
   function submit(followup = false) {
     if (disabled || props.offline || !editorReady || props.submitting) return;
     if (dictating) {
@@ -377,7 +362,6 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       return;
     }
     if (answer) {
-      browserDictation.current?.cancel();
       answer.onAdvance();
       return;
     }
@@ -407,14 +391,12 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       return;
     }
     if (command?.kind === "builtin" && command.id === "cancel") {
-      browserDictation.current?.cancel();
       props.onCancel();
       onText("");
       setCommandId(undefined);
       return;
     }
     if (command?.kind === "builtin" && command.id === "model") {
-      browserDictation.current?.cancel();
       document.getElementById("composer-model")?.focus();
       onText("");
       setCommandId(undefined);
@@ -431,7 +413,6 @@ export const Composer = memo(function Composer(props: ComposerProps) {
         id: "compact",
         arguments: restoredArguments ?? plainText.slice("/compact".length).trim(),
       };
-    browserDictation.current?.cancel();
     const hasInlineFiles = attachments.some((attachment) => !attachment.reference?.separate);
     const hasSeparateFiles = attachments.some((attachment) => attachment.reference?.separate);
     const requested = followup ? "followup" : mode;
@@ -807,42 +788,35 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               event.target.value = "";
             }}
           />
-          {narrow || browserDictationConfigured ? (
+          {narrow ? (
             <DropdownMenu>
               <DropdownMenuTrigger
-                render={<IconButton label="More" className="rounded-full" disabled={disabled} />}
+                render={
+                  <IconButton
+                    label="Attach and format"
+                    tooltip="More"
+                    className="rounded-full"
+                    disabled={disabled}
+                  />
+                }
               >
-                {narrow ? <Plus /> : <Ellipsis />}
+                <Plus />
               </DropdownMenuTrigger>
               <DropdownMenuContent side="top" className="w-auto min-w-44">
-                {narrow ? (
-                  <>
-                    <DropdownMenuItem
-                      disabled={disabled || props.attachmentDisabled}
-                      onClick={() => fileInput.current?.click()}
-                    >
-                      <Paperclip />
-                      Attach files
-                    </DropdownMenuItem>
-                    <DropdownMenuItem disabled={disabled} onClick={toggleFormatting}>
-                      <ALargeSmall />
-                      {formatting ? "Hide formatting" : "Show formatting"}
-                    </DropdownMenuItem>
-                  </>
-                ) : null}
-                {browserDictationConfigured ? (
-                  <DropdownMenuItem
-                    disabled={dictationDisabled || dictating || browserDictating}
-                    onClick={() => browserDictation.current?.start()}
-                  >
-                    <Mic />
-                    Browser dictation
-                  </DropdownMenuItem>
-                ) : null}
+                <DropdownMenuItem
+                  disabled={disabled || props.attachmentDisabled}
+                  onClick={() => fileInput.current?.click()}
+                >
+                  <Paperclip />
+                  Attach files
+                </DropdownMenuItem>
+                <DropdownMenuItem disabled={disabled} onClick={toggleFormatting}>
+                  <ALargeSmall />
+                  {formatting ? "Hide formatting" : "Show formatting"}
+                </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-          ) : null}
-          {!narrow ? (
+          ) : (
             <>
               <IconButton
                 label="Attach files"
@@ -865,7 +839,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               </IconButton>
               <span ref={setFormattingSlot} className="composer-formatting-slot contents" />
             </>
-          ) : null}
+          )}
           <ModelSelector
             client={client}
             reasoning={props.reasoning}
@@ -875,23 +849,12 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             onChange={props.onModelChange}
           />
           <span className="toolbar-spacer flex-1" />
-          {browserPreferences ? (
-            <DictationButton
-              ref={browserDictation}
-              preferences={browserPreferences}
-              documentKey={props.documentKey}
-              replacement={props.replacement}
-              disabled={dictationDisabled || dictating}
-              onBusyChange={setBrowserDictating}
-              onText={(value) => input.current?.appendDictation(value)}
-            />
-          ) : null}
           {hasDraft ? <RecordingSignal dictation={dictation} /> : null}
           {/* While recording, finish takes the place of send. */}
           <ComposerDictation
             client={client}
             dictation={dictation}
-            disabled={dictationDisabled || browserDictating || !!props.offline}
+            disabled={dictationDisabled || !!props.offline}
             attachmentDisabled={props.attachmentDisabled}
           />
           {recording ? null : (

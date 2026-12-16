@@ -47,14 +47,11 @@ Result rules are also inherited upstream capabilities, rather than fork-only fea
 
 The December sync inherits compact composer controls, message-level search jumps, Core voice and
 recording attachments, hourly model catalog refresh, HEIF web previews, and reply-chain image replay.
-The primary microphone uses upstream Core voice, with a context menu for recording output.
-**More → Browser dictation** and **Hold to dictate** use the saved personal endpoint, per-URL
-token, and options. Core voice offers audio-only recording without a configured transcription model.
-**Send options**
-keeps queue, steer, and interrupt available on touch. **Return to draft** restores a queued
+The microphone uses Core voice, with a context menu for recording output. With no transcription
+model configured, the composer can still attach an audio-only recording. **Send options** keeps queue, steer, and interrupt available on touch. **Return to draft** restores a queued
 follow-up's text and files, including inline chips.
 [PR #161](https://github.com/DF-wu/catalina-mono/pull/161) ·
-[Voice choices](./native-surface.md#microphone-dictation) ·
+[Voice input](./native-surface.md#core-voice-input) ·
 [Conversation controls](./native-surface.md#conversation-behavior)
 
 PR #92 brings upstream native permanent DMs, background push and device-aware notifications,
@@ -73,7 +70,6 @@ notification-only. Deploy Core and web together and review [migration and rollba
 | --- | --- | --- | --- |
 | Native reply token usage | Shows reported model input, output, prompt cache usage, and timing per assistant reply, with an account-scoped display preference in Web | [Reply token usage](./native-surface.md#reply-token-usage) | Existing replies retain their original records. Deploy Core and native clients together for the optional event and replay fields |
 | Native output recovery | Compacts surviving display parts and updates replay after checkpoint rollback. Preserves current reactions and text edits when their source message survives | [Native persistence and rollback](./native-surface.md#persistence-and-rollback), fork PR [#163](https://github.com/DF-wu/catalina-mono/pull/163) | Tracked Discord copies recover newly visible text within the mirror budget |
-| Native microphone dictation | Dictate into the current draft with an OpenAI-compatible transcription service. Set the input language, prompt and temperature, and optionally assign a Hold to dictate shortcut. | [Native dictation setup](./native-surface.md#microphone-dictation) | Opt-in per installation and account on this device. The browser remembers an optional API key for each transcription URL. Requires browser microphone support, a reachable service, and service CORS permission |
 | Native read aloud | The conversation toolbar generates speech from the selected message through a user-configured OpenAI-compatible endpoint and plays the returned audio in the browser | [Speech setup](./native-surface.md#read-aloud) | Opt-in per installation and account on the device. The service must permit the Native browser origin. The optional key stays in tab memory |
 | Core speech plugin | `speech.transcribe` converts a Core-readable recording to text. `speech.synthesize` writes an audio file that the agent can attach to the current reply | [Operator guide](./core-speech.md) | Opt-in external Level 2 plugin for trusted requests. Core needs network access to each configured provider |
 | Native conversation recording | Copies committed Native human messages and visible assistant text or ready attachments to an owner-configured Discord webhook. Threaded mode routes each Native conversation to its own Discord child thread | [Recording setup and guarantees](./native-discord-mirror.md), fork PRs [#96](https://github.com/DF-wu/lilac-mono/pull/96) and [#103](https://github.com/DF-wu/lilac-mono/pull/103) | Disabled by default. Delivery is best effort and starts with new messages |
@@ -184,7 +180,6 @@ Prefer fork-owned modules and small shared entry points for registration and com
 
 | Feature | Fork-owned modules | Upstream seams |
 | --- | --- | --- |
-| Native microphone dictation | `apps/web/src/dictation.ts`, `components/DictationButton.tsx`, `components/DictationSettings.tsx`, `tests/dictation.test.ts`, and `tests/dictation-shortcut.browser.cjs` | `keybindings.ts` / `shortcuts.tsx` (customizable held shortcut and compatible v1 preferences), `components/Chat.tsx` (foreground cancellation), `Composer.tsx` (controls and submit cancellation), `Settings.tsx` (settings entry), `composer-editor.tsx` and `composer-tiptap.ts` (literal draft insertion), `preferences.ts` (scoped transcription settings and per-URL API keys), the composer design-system specimen and editor/preferences tests, Native documentation, and the architecture decoder registration |
 | Native read aloud | `apps/web/src/speech.ts` owns the speech request and playback. `components/SpeechSettings.tsx` renders account controls | The conversation toolbar exposes the speaker action, Chat owns playback lifetime, and Preferences scopes the URL and options with a tab-only key |
 | Core speech tools | `examples/plugins/speech` owns both callables, their provider configuration, and the built bundle | Uses the existing external Level 2 plugin loader, `resource.materialize` for input attachments and `attachment.add_files` for reply delivery |
 | Native conversation recording | `apps/core/src/surface/native/discord-mirror*.ts` owns observation, webhook delivery, child-thread routing, and attachment selection | Native runtime installs the recorder. `NativeStore` owns committed display events and durable child reservations |

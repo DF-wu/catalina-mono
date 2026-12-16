@@ -66,7 +66,6 @@ import { type Editor } from "@tiptap/core";
 import { Slice } from "@tiptap/pm/model";
 import type { EditorView } from "@tiptap/pm/view";
 import {
-  appendEditorDictation,
   composerCodeBlock,
   composerExtensionsWith,
   attachmentNode,
@@ -395,7 +394,6 @@ export type ComposerEditorHandle = {
   ) => void;
   submissionText: () => string;
   draftText: () => string;
-  appendDictation: (text: string) => void;
   inlinePasteLength: (text: string) => number;
   hasMissingAttachments: () => boolean;
   markDictation: (label: string) => DictationMark | undefined;
@@ -826,14 +824,6 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
       capturePaste: () => (editor ? captureEditorPaste(editor) : { cancel() {}, insert() {} }),
       submissionText: () => (editor ? writeComposerDocument(editor.state.doc, false) : props.text),
       draftText: () => (editor ? writeComposerDocument(editor.state.doc) : props.text),
-      appendDictation(text) {
-        if (!editor || current.current.disabled) return;
-        if (!appendEditorDictation(editor, text)) {
-          toast.add({ title: "Draft is too long. Shorten it before dictating.", type: "error" });
-          return;
-        }
-        editor.commands.focus("end");
-      },
       inlinePasteLength: (text) =>
         editor ? inlinePasteLength(editor, text) : props.text.length + text.length,
       hasMissingAttachments: () =>

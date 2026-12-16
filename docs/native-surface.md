@@ -19,122 +19,6 @@ break. The composer synchronizes consecutive editor updates even when Safari bri
 reinserts the same text during confirmation. See the [Safari IME diagnosis and reproduction](./safari-ime-draft-loss.md)
 for the observed event sequence, regression test, and verification limits.
 
-## Microphone dictation
-
-The composer microphone starts Core voice. To use your own speech-to-text endpoint, choose
-**More → Browser dictation** or use **Hold to dictate**.
-[Core voice modes](#core-voice-input)
-
-In **Settings → Settings → Dictation**, enter an API base URL such as
-`https://asr.example.com/v1` (with or without a trailing slash), or a complete transcription URL such as
-`https://asr.example.com/v1/audio/transcriptions`. Exactly `/v1` and `/v1/` resolve to
-`/v1/audio/transcriptions` on the same origin when recording starts, including for previously saved URLs.
-All other explicit paths are used unchanged, including custom transcription routes.
-Leave it empty to disable browser dictation. Choose the
-service's model ID; `whisper-1` is the default and the required compatibility ID for CapsWriter.
-The browser saves the URL, model and transcription options for this Native installation and account.
-If the service requires an API key, enter it in **Service API token**. The browser remembers a
-separate key for each transcription URL and sends it directly to that service as a bearer token.
-Reloading the page, reopening the browser or returning to a previously configured URL restores its
-key. Signing out clears the active key. Signing back in with the same account restores the saved
-key for its selected URL. To delete a saved key, select its URL and clear **Service API token**.
-Enter the URL without credentials, query strings or fragments.
-
-You can also set three optional transcription parameters. Leave a field empty to use the service
-default. Parameter support depends on your transcription service and model.
-
-- **Language** sends one hint for the language spoken in the recording. Use a tag your service
-  accepts, such as `en`, `yue`, or `zh-TW`. Leave it empty to let the service detect the language.
-- **Transcription prompt** guides spelling and style. For Mandarin dictation, for example, enter
-  `請使用繁體中文，產品名稱寫作 Catalina Mono。`
-- **Temperature** sets the sampling temperature from `0` to `1`. Entering `0` explicitly sends zero.
-
-The menu action and Hold to dictate use the same settings, including for a WAV retry.
-
-After configuring a URL, open **More → Browser dictation**, allow microphone access, speak, then
-select **Stop dictation**. Audio is sent directly from your browser to the
-configured service. The browser appends the returned text as an editable paragraph and preserves the
-draft's formatting, attachments, and references. This path invokes neither Core transcription nor
-transcript cleanup. Review the text before sending. Undo can remove the inserted paragraph.
-**Cancel dictation** discards the take or aborts an in-flight request. Navigation, leaving the chat
-foreground, switching drafts, submitting, read-only state, tab hiding, and unmount also cancel the
-take; late permission grants and responses cannot insert into a different draft. Cancelling an upload
-cannot guarantee cancellation of work already admitted by the service.
-
-### Hold to dictate
-
-In **Settings → Keybindings** (keyboard shortcuts), select **Hold to dictate**, press your chosen chord, and
-save it. It starts **Unassigned**; configuring ASR alone never enables a microphone shortcut.
-Existing custom and unassigned shortcuts are preserved. For example, `Ctrl+Alt+M` on non-Mac keyboards
-is unused by Lilac's default bindings and was tested with the synthetic browser fixture.
-This is an example, not a default. On macOS, choose a chord your browser and OS pass through;
-check [Apple's Mac keyboard shortcuts](https://support.apple.com/en-us/102650) for system conflicts.
-The settings recorder reports existing shortcut conflicts and browser/editing warnings.
-
-With an editable chat open and dictation configured, hold the assigned chord while speaking.
-Release the main key **or any required modifier** to stop and transcribe once. On macOS, if releasing
-the main key while holding Cmd does not stop recording, release Cmd to stop and transcribe.
-The result is appended
-to the current editable draft and is never sent automatically. Safe bindings work with the composer
-focused or with normal chat focus; editing shortcuts keep their existing priority. Settings, menus,
-shortcut recording, and assistant selection overlays block dictation shortcuts. An active browser
-take shows **Stop dictation** while recording and **Cancel dictation** until it ends. Releasing the
-shortcut does not stop a take started from **More**. Only one voice take can run at a time.
-
-Release before microphone permission resolves discards the take, including any late stream.
-Escape, window focus loss, hiding/leaving the page, opening an overlay, changing the binding or ASR
-settings, switching drafts, and losing edit authority cancel a keyboard take rather than uploading it.
-If key release is lost, focus loss or page hiding cancels it; the existing two-minute recording limit
-still applies. Cancellation during an upload cannot retract audio already received by the service.
-
-### Browser and service setup
-
-- Open Native in a secure context (HTTPS, or browser-trusted localhost) and allow microphone access.
-  Native prefers MP4 and falls back to WebM when the browser supports it. If New API returns HTTP
-  500 with `count_token_failed` because it cannot read a WebM recording's duration, Native converts
-  that take to a 16 kHz mono PCM WAV in the browser and retries once at the same transcription URL.
-  The service must accept WAV for this retry. You do not need to record again.
-- The URL must be reachable **from the browser's device**, not just from Core or a container.
-  A loopback URL refers to that device. HTTPS Native pages may block HTTP ASR as mixed content.
-  Browser Local Network Access policies may require permission for a local/private service. Use a
-  browser-reachable HTTPS endpoint where required; changing CORS alone does not bypass these rules.
-- Allow the exact Native page origin (scheme, host, port) on the service. In
-  [CapsWriter's OpenAI-compatible API](https://github.com/DF-wu/CapsWriter-Offline-Container/blob/5b9d8a6f5eaba56f6e68b1b58c515ba4ff8856c9/docs/en/openai-api.md),
-  the operator sets `CAPSWRITER_HTTP_API_CORS_ORIGINS` to the Native origin, for example
-  `https://chat.example.com`. An empty allowlist rejects browser requests. Keep model `whisper-1`;
-  CapsWriter selects the actual recognizer separately. This feature does not change service settings.
-- If using a personal token, allow `Authorization` in the service's OPTIONS preflight response.
-  Saving and sending a token require HTTPS unless the parsed hostname is exactly `localhost`,
-  `127.0.0.1`, or `[::1]`.
-  Other HTTP destinations are rejected before microphone permission when a token is present.
-  Without a token, HTTP remains available when the browser permits it, but remote HTTP can expose
-  audio as well as transcription results. Use HTTPS for private speech sent over the network;
-  CORS permission does not encrypt traffic.
-  Native omits cookies, Core headers, and referrers and rejects redirects. Enter the final endpoint,
-  not a URL that redirects. Use a token intended for your service and browser usage. Scripts running
-  on the Native page's origin can read its local storage. Provider support for browser CORS is required.
-
-Each take stops after two minutes. Takes larger than 10 MiB are discarded, and transcription times
-out after 30 seconds. Responses must contain a non-empty JSON `text` string of at most 32,000
-characters. Insertion also respects the existing 65,536-character draft limit. Native sends one
-request for a completed take and keeps audio in memory until sent or discarded. The configured
-service owns its own retention policy. On failure the typed draft stays intact.
-
-For microphone errors, check browser site permissions and device availability. For network errors,
-check the final URL, mixed-content/Local Network Access policy, and the service's CORS response in
-browser developer tools. HTTP 401/403 usually means token or origin permission; 413 means service
-upload limits; 429/503 means service capacity or availability. Try a shorter take after a timeout.
-Malformed or empty responses require a compatible JSON transcription endpoint. Do not share tokens,
-audio, or transcripts when reporting an issue.
-
-The request uses platform `MediaRecorder` and multipart `FormData` (`file`, `model`,
-`response_format=json`), leaving Content-Type and its multipart boundary to the browser, following the
-[OpenAI transcription contract](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create/).
-The stop-to-transcribe lifecycle and MIME negotiation were informed by
-[Open WebUI's recorder](https://github.com/open-webui/open-webui/blob/0666e59d26a4d056e0bacee41742486badd71cf8/src/lib/components/chat/MessageInput/VoiceRecording.svelte)
-and [LibreChat's STT hook](https://github.com/LibreChat-AI/LibreChat/blob/4700c44eb77c142b4f9f8b87476924f22890eb39/client/src/hooks/Input/useSpeechToTextExternal.ts).
-Lilac deliberately uses a direct browser CORS request instead of their server relay architecture.
-
 ## Read aloud
 
 In **Settings → Settings → Text-to-speech**, enter the details of your OpenAI-compatible speech service.
@@ -197,8 +81,7 @@ expose them to the browser with `Access-Control-Expose-Headers`. For `audio/pcm`
 response must declare both a sample rate and little-endian byte order. The player rejects
 conflicting rates and incompatible channel counts.
 
-The per-message speaker control and speech-oriented text preparation draw on Open WebUI. Catalina
-uses the same browser-to-provider connection pattern as its dictation feature. Open WebUI and
+The per-message speaker control and speech-oriented text preparation draw on Open WebUI. Open WebUI and
 LibreChat configure their hosted speech providers on the server.
 [Open WebUI TTS guide](https://docs.openwebui.com/features/chat-conversations/audio/text-to-speech/openai-tts-integration/) ·
 [LibreChat speech configuration](https://www.librechat.ai/docs/configuration/librechat_yaml/object_structure/speech).
@@ -521,8 +404,7 @@ first send and Core creates the conversation.
 
 In the two text modes the browser sends the recording to the signed-in Native session at
 `POST /api/voice/transcriptions`. Core sends the audio to the operator's speech-to-text provider using
-Core's configured credentials. The browser dictation token is used only with the browser's configured
-service. When cleanup is enabled, Core sends the returned transcript as text to the cleanup model,
+Core's configured credentials. When cleanup is enabled, Core sends the returned transcript as text to the cleanup model,
 which may use another provider. Cleanup is enabled by default when transcription is configured and
 uses the `fast` slot. Select **Skip** during cleanup to insert the raw transcript for that take.
 Cleanup failure also inserts the raw text. [Core configuration and provider setup](core-config.md#native-voice-input)
@@ -537,8 +419,7 @@ before sending.
 Operators can verify each route with a non-sensitive take and a test provider. With the Core
 speech-to-text model blank, check that **Audio only** adds a WAV and uses the ordinary upload path.
 With the model set, check that **Text only** inserts editable text and **Text and audio** adds the
-file as well. Test **More → Browser dictation** against the endpoint you configured in the browser.
-Inspect the request destinations in browser developer tools. If Core cannot receive a take, check
+file as well. Inspect the request destinations in browser developer tools. If Core cannot receive a take, check
 that the reverse proxy permits the transcription request and its body size.
 [Voice upgrade and rollback](../MIGRATIONS.md#voice-input)
 

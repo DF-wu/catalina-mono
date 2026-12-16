@@ -106,8 +106,8 @@ uses the shared client and a principal-scoped IndexedDB cache. See [native setup
 
 Core voice uses the authenticated Native HTTP gateway for recording bytes and the Native RPC router
 for status and transcript cleanup. `voice.ts` resolves operator-configured models and credentials.
-Recordings sent as attachments use the existing Native resource path. Browser dictation and read
-aloud contact the respective user-configured services directly. [Native voice data flow](docs/native-surface.md#core-voice-input)
+Recordings sent as attachments use the existing Native resource path. Native read aloud contacts
+its user-configured speech service directly. [Native voice data flow](docs/native-surface.md#core-voice-input)
 
 Native web and TUI share the deployment transport policy: Auto tries WebSocket and falls back to
 HTTP RPC with SSE subscriptions after a failed upgrade or handshake deadline. Forced WebSocket and
@@ -308,7 +308,7 @@ The plugin enables the tool on native and Discord runs, outside heartbeat sessio
 
 Level 2 is Core's Elysia tool service in `apps/core/src/tool-server`, consumed by `apps/tool-bridge/client.ts` and commonly reached by an agent through Level 1 Bash. The same Core plugin manager owns Level 1 and Level 2 registration. Built-ins are composed from `apps/core/src/plugins/builtin`; external plugins are trusted process code discovered under `${DATA_DIR}/plugins` through `packages/plugin-runtime`.
 
-The fork's optional `speech` plugin in `examples/plugins/speech` owns the `speech.transcribe` and `speech.synthesize` callables and their independent OpenAI-compatible services. Core's existing resource and attachment tools own request-scoped file materialization and delivery. Native Web owns its browser dictation and playback settings. [Core speech operator guide](docs/core-speech.md)
+The fork's optional `speech` plugin in `examples/plugins/speech` owns the `speech.transcribe` and `speech.synthesize` callables and their independent OpenAI-compatible services. Core's existing resource and attachment tools own request-scoped file materialization and delivery. Native Web owns its read-aloud settings. [Core speech operator guide](docs/core-speech.md)
 
 The plugin manager retains each generation while Level 1 toolsets or Level 2 calls hold it. Reload
 publishes a new generation and retires the old one; destruction waits for its final holder to release.

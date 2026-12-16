@@ -4,14 +4,17 @@ Recorded 2026-11-29 on fork base `c29dbf520977c49e5a1adfd9affc1f0bf06f426d`.
 This follow-up reuses the recorder and direct ASR upload shipped in PRs #124 and #134.
 It adds no service, dependency, transport, or send path.
 
+Browser dictation has been retired. The commands and source links below refer to the earlier
+implementation. [Current voice input](native-surface.md#core-voice-input)
+
 ## Source contracts
 
-- [Native dictation setup and behavior](native-surface.md#hold-to-dictate).
-- [Shortcut schema, validation, platform conventions and release matching](../apps/web/src/keybindings.ts).
-- [Existing application shortcut guards](../apps/web/src/shortcuts.tsx) and
-  [composer recorder ownership and lifecycle](../apps/web/src/components/DictationButton.tsx).
-- [Recorder, cancellation, MP4 preference and WebM fallback](../apps/web/src/dictation.ts).
-- [Version-1 storage compatibility and rollback](../MIGRATIONS.md#native-hold-to-dictate-shortcut).
+- [Native dictation setup and behavior](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/docs/native-surface.md#hold-to-dictate).
+- [Shortcut schema, validation, platform conventions and release matching](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/apps/web/src/keybindings.ts).
+- [Existing application shortcut guards](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/apps/web/src/shortcuts.tsx) and
+  [composer recorder ownership and lifecycle](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/apps/web/src/components/DictationButton.tsx).
+- [Recorder, cancellation, MP4 preference and WebM fallback](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/apps/web/src/dictation.ts).
+- [Version-1 storage compatibility and rollback](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/MIGRATIONS.md#native-hold-to-dictate-shortcut).
 - [Architecture policy](../scripts/architecture/README.md) and
   [upstream seam registrations](../scripts/fork/upstream-footprint.txt).
 

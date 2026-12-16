@@ -20,7 +20,6 @@ export const shortcutActions = [
   "settings",
   "sidebar",
   "rightPanel",
-  "holdToDictate",
   ...threadActions,
 ] as const;
 export type ShortcutAction = (typeof shortcutActions)[number];
@@ -43,24 +42,14 @@ const storedSchema = z
   .object({
     version: z.literal(1),
     bindings: z
-      .object({
-        newThread: bindingSchema.nullable(),
-        settings: bindingSchema.nullable(),
-        sidebar: bindingSchema.nullable(),
-        rightPanel: bindingSchema.nullable(),
-        holdToDictate: bindingSchema.nullable().default(null),
-        thread1: bindingSchema.nullable(),
-        thread2: bindingSchema.nullable(),
-        thread3: bindingSchema.nullable(),
-        thread4: bindingSchema.nullable(),
-        thread5: bindingSchema.nullable(),
-        thread6: bindingSchema.nullable(),
-        thread7: bindingSchema.nullable(),
-        thread8: bindingSchema.nullable(),
-        thread9: bindingSchema.nullable(),
-        thread10: bindingSchema.nullable(),
+      .looseObject({
+        holdToDictate: z
+          .unknown()
+          .transform(() => null)
+          .optional(),
       })
-      .strict(),
+      .transform(({ holdToDictate: _, ...bindings }) => bindings)
+      .pipe(z.record(z.enum(shortcutActions), bindingSchema.nullable())),
   })
   .strict();
 const binding = (code: string, alt = false, shift = false): Keybinding => ({
@@ -74,7 +63,6 @@ export const defaultKeybindings: Keybindings = {
   settings: binding("Comma", false, true),
   sidebar: binding("Backslash"),
   rightPanel: binding("Backslash", false, true),
-  holdToDictate: null,
   thread1: binding("Digit1", true),
   thread2: binding("Digit2", true),
   thread3: binding("Digit3", true),
@@ -91,7 +79,6 @@ export const shortcutLabels: Record<ShortcutAction, string> = {
   settings: "Open settings",
   sidebar: "Toggle left sidebar",
   rightPanel: "Toggle right panel",
-  holdToDictate: "Hold to dictate",
   thread1: "Conversation 1",
   thread2: "Conversation 2",
   thread3: "Conversation 3",
@@ -204,14 +191,6 @@ export function recordedBinding(event: KeyEvent, mac = isMacKeyboard()): Keybind
     shift: event.shiftKey,
   });
   return parsed.success ? parsed.data : undefined;
-}
-export function bindingReleased(code: string, value: Keybinding, mac = isMacKeyboard()) {
-  return (
-    code === value.code ||
-    (value.mod && (mac ? /^Meta(Left|Right)$/ : /^Control(Left|Right)$/).test(code)) ||
-    (value.alt && /^Alt(Left|Right)$/.test(code)) ||
-    (value.shift && /^Shift(Left|Right)$/.test(code))
-  );
 }
 export function editingConflict(value: Keybinding | null) {
   if (!value) return false;

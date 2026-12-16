@@ -42,13 +42,11 @@ const storedSchema = z
   .object({
     version: z.literal(1),
     bindings: z
-      .looseObject({
-        holdToDictate: z
-          .unknown()
-          .transform(() => null)
-          .optional(),
+      .record(z.enum([...shortcutActions, "holdToDictate"]), z.unknown())
+      .transform((bindings): Record<ShortcutAction, unknown> => {
+        Reflect.deleteProperty(bindings, "holdToDictate");
+        return bindings;
       })
-      .transform(({ holdToDictate: _, ...bindings }) => bindings)
       .pipe(z.record(z.enum(shortcutActions), bindingSchema.nullable())),
   })
   .strict();

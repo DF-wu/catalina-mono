@@ -12,7 +12,7 @@ When a PR is available, replace the temporary source-commit reference with its P
 ## Recent changes
 
 - **Removed — Native browser dictation.** The composer microphone uses Core voice. Retired browser
-  transcription settings and shortcuts are ignored on load.
+  transcription settings and shortcuts are ignored on load. Saved active shortcuts keep strict validation.
   [Voice input](docs/native-surface.md#core-voice-input) · [Upgrade behavior](MIGRATIONS.md#voice-input) ·
   [PR #164](https://github.com/DF-wu/catalina-mono/pull/164).
 

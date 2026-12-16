@@ -64,8 +64,8 @@ See [configuration upgrades](docs/core-config-migrations.md#native-voice-configu
 
 The retired browser dictation endpoint, model, options and per-URL tokens are ignored. This upgrade
 leaves those site-storage entries in place. Version-1 keybindings ignore the retired hold-to-dictate
-field and load the other saved bindings. The next shortcut edit saves the active bindings. Configure
-Core speech-to-text separately to enable text modes.
+field. Any other unknown field or invalid active binding makes the decoder use defaults. The next
+shortcut edit saves the active bindings. Configure Core speech-to-text separately to enable text modes.
 
 The browser stores the Core recording mode in site local storage under `lilac-voice-mode-v1`.
 Until there is a new selection, an existing `lilac-voice-keep-audio-v1` value of `true` maps to

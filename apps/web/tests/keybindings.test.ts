@@ -138,6 +138,14 @@ test("retired dictation bindings are ignored without resetting saved shortcuts",
   expect(decodeKeybindings(unknown)).toBe(defaultKeybindings);
 });
 
+test("an own __proto__ field in saved bindings is rejected", () => {
+  const raw = JSON.stringify({
+    version: 1,
+    bindings: { ...defaultKeybindings, settings: null, holdToDictate: null, ["__proto__"]: null },
+  });
+  expect(decodeKeybindings(raw)).toBe(defaultKeybindings);
+});
+
 test("held thread slots survive live reordering without selecting removed threads", () => {
   const original = Array.from({ length: 12 }, (_, index) => `thread-${index}`);
   const held = original.slice(0, 10);

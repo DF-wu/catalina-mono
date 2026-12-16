@@ -369,6 +369,33 @@ commit atomically. Question-store initialization retains old Discord calls/token
 mode to those rows. For current notification, question, DM, and reference behavior, see the native
 operating guide instead of inferring behavior from the schema that first introduced a feature.
 
+### Native queue Send Now
+
+Deploy Core and the Web bundle together and reload open tabs. Send Now uses Native protocol
+version 1 and the existing stored input records, so this feature requires no data migration.
+Existing queue callers can continue sending `runs.queue({ threadId })` and receive the same
+response shape. Updated Web requests `includeSendNow: true` and uses `runs.sendQueuedNow`.
+Core builds that predate Send Now reject the new queue parameter under the strict request codec.
+Web falls back to the ordinary queue read on that validation error, with Send Now unavailable.
+[Native queue RPCs](docs/native-surface.md#send-now-rpc)
+
+Before downgrading to a Core build without Send Now, pause Native input and let the current Core
+settle active runs and reconcile queued steers. Stop Core and verify that a consistent copy of
+`native-surface.db` has zero unfinished steers. Use a read-only SQLite connection and check
+the count:
+
+```sql
+SELECT COUNT(*) FROM native_records
+WHERE kind = 'input'
+  AND json_extract(data_json, '$.value.mode') = 'steer'
+  AND json_extract(data_json, '$.value.completedAt') IS NULL
+  AND json_extract(data_json, '$.value.state') IN ('uploading', 'queued', 'admitted');
+```
+
+If the count is nonzero, restart the Send Now-capable Core and reconcile these inputs before
+downgrading. Older Core can mark an unconsumed Send Now claim as target-ended and remove it
+from the actionable queue.
+
 ### Native schema 4: deferred surface sends
 
 A default native send returns a queued acknowledgment without a visible message reference. Groups

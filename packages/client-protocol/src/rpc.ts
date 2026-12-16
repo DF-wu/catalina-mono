@@ -443,8 +443,17 @@ export const nativeContract = {
       .input(mutationInput.extend({ runId: runIdentitySchema.optional() }))
       .output(successSchema),
     queue: procedure
-      .input(threadIdInput)
+      .input(threadIdInput.extend({ includeSendNow: z.literal(true).optional() }))
       .output(z.strictObject({ items: z.array(queuedInputSchema).max(128) })),
+    sendQueuedNow: procedure
+      .input(
+        threadIdInput.extend({
+          historyGeneration: mutationInput.shape.historyGeneration,
+          runId: runIdentitySchema,
+          inputId: identitySchema,
+        }),
+      )
+      .output(successSchema),
     removeQueued: procedure
       .input(mutationInput.extend({ inputId: identitySchema }))
       .output(successSchema),

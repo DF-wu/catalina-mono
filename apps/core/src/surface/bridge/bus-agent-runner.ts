@@ -923,6 +923,7 @@ export type NativeRunnerLifecycle = {
   compacted?(requestId: string, messages: readonly ModelMessage[]): void;
   waiting?(request: Pick<NativeRunnerRequest, "requestId" | "raw">, waiting: boolean): void;
   rejected?(requestDeliveryId: string): Promise<ResultType<void, Error>>;
+  unread?(requestDeliveryId: string): ResultType<void, Error>;
   validate(request: NativeRunnerRequest): ResultType<
     {
       readonly safetyMode: SessionSafetyMode;
@@ -1846,6 +1847,9 @@ export async function startBusAgentRunner(params: {
       error: BusAgentRunnerDeliveryError,
     ): Promise<ResultType<void, BusAgentRunnerDeliveryError>> => {
       if (!acceptedRecord) return Result.err(error);
+      const { work } = acceptedRecord;
+      if (work.requestClient === "native" && work.data.queue === "steer")
+        return abandonUnreadNativeSteer(work.requestDeliveryId, "control-projection-failed");
       const resumed = await resumeAcceptedDelivery(acceptedRecord);
       return resumed.match<() => ResultType<void, BusAgentRunnerDeliveryError>>({
         ok: () => () => Result.ok(undefined),
@@ -2184,7 +2188,13 @@ export async function startBusAgentRunner(params: {
                 outcome,
                 transportCommitRequired: true,
               });
-              const terminalError = terminalized.match({
+              const settled = terminalized.andThen(() =>
+                kind === "abandoned" && entry.requestClient === "native" && entry.queue === "steer"
+                  ? (params.nativeExecution?.unread?.(entry.requestDeliveryId!) ??
+                    Result.ok(undefined))
+                  : Result.ok(undefined),
+              );
+              const terminalError = settled.match({
                 ok: () => null,
                 err: (error) => error,
               });
@@ -2283,6 +2293,10 @@ export async function startBusAgentRunner(params: {
               return;
             }
 
+            if (draining && entry.requestClient === "native" && entry.queue === "steer") {
+              await terminalizeProjectedDelivery("abandoned", "control-drained-before-admission");
+              return;
+            }
             if (draining) {
               // Accepted durable work stays non-terminal so the next start recovers it.
               logger.debug(
@@ -7948,9 +7962,21 @@ export async function startBusAgentRunner(params: {
           workflowRequest: workflowHint !== null,
         })
       ) {
-        case "requeue":
-          requeueUnconsumedControls(state, unconsumedControls);
+        case "requeue": {
+          // Native owns follow-up order and admission. Report its unread steers through settlement.
+          const nativeSteers = unconsumedControls.filter(
+            (entry) => entry.requestClient === "native" && entry.queue === "steer",
+          );
+          if (nativeSteers.length > 0) {
+            await abandonUnconsumedControls(state, nativeSteers);
+            releaseControlOwners(nativeSteers);
+          }
+          requeueUnconsumedControls(
+            state,
+            unconsumedControls.filter((entry) => !nativeSteers.includes(entry)),
+          );
           break;
+        }
         case "abandon":
           await abandonUnconsumedControls(state, unconsumedControls);
           releaseControlOwners(unconsumedControls);
@@ -8147,16 +8173,42 @@ export async function startBusAgentRunner(params: {
       requestDeliveryId,
       outcome: { kind: "cancelled", code: "native-admission-rejected" },
       transportCommitRequired: true,
+      acceptExistingTerminal: true,
     });
     const rejection = await Result.gen(async function* () {
-      yield* terminalized;
-      if (params.nativeExecution?.rejected)
+      const { record } = yield* terminalized;
+      if (
+        record.outcome.kind === "cancelled" &&
+        record.outcome.code === "native-admission-rejected" &&
+        params.nativeExecution?.rejected
+      )
         yield* Result.await(params.nativeExecution.rejected(requestDeliveryId));
       return Result.ok(undefined);
     });
     return rejection.mapError(
       (error) => new BusAgentRunnerIntakeFailed({ cause: error, message: cause.message }),
     );
+  }
+
+  async function abandonUnreadNativeSteer(
+    requestDeliveryId: string,
+    code: string,
+  ): Promise<ResultType<void, BusAgentRunnerDeliveryError>> {
+    if (!params.requestDelivery) return Result.ok(undefined);
+    const terminalized = await params.requestDelivery.terminalize({
+      requestDeliveryId,
+      outcome: { kind: "abandoned", code },
+      transportCommitRequired: true,
+    });
+    return terminalized
+      .andThen(() => params.nativeExecution?.unread?.(requestDeliveryId) ?? Result.ok(undefined))
+      .mapError(
+        (cause) =>
+          new BusAgentRunnerIntakeFailed({
+            cause,
+            message: "Unread Native steer could not return to its queue",
+          }),
+      );
   }
 
   /** Ends accepted work whose stored messages cannot be loaded so the session queue can continue. */

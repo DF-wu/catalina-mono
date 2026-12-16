@@ -1,4 +1,5 @@
 import { NATIVE_JOB_WAKE_COMMAND_PREFIX } from "./store";
+import type { NativeDeliveryState } from "../bridge/request-delivery";
 import type { JobService, JobWakeDelivery } from "../../jobs/job-service";
 import type { ModelReasoningEffort } from "@stanley2058/lilac-utils";
 import { NativeQuestions } from "./questions";
@@ -121,9 +122,8 @@ export type NativeRuntimeOptions = {
   workflows: DurableWorkflowStore;
   externalOutputs?: ExternalOutputs;
   externalHistory?: ExternalHistory;
-  deliveryState: (
-    id: string,
-  ) => ResultType<"missing" | "owned" | "completed" | "failed" | "cancelled" | "abandoned", Error>;
+  deliveryState: (id: string) => ResultType<NativeDeliveryState, Error>;
+  abandonPublishedSteer?: (id: string) => Promise<ResultType<void, Error>>;
   reportFatalError: (error: Error) => void;
   warn: (message: string, error: Error) => void;
   publishableKey?: string;
@@ -208,6 +208,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     customCommands: options.customCommands,
     validateSkill: (id) => skills.some((skill) => skill.name === id),
     deliveryState: options.deliveryState,
+    abandonPublishedSteer: options.abandonPublishedSteer,
     getDmContextGapMs: () => deployment().dmContextGapMs,
     getOldMessageSelectionMaxAgeMs: () => deployment().oldMessageSelectionMaxAgeMs ?? undefined,
   });
@@ -545,7 +546,13 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
 
   function flushSurfaceSends(threadId?: string) {
     return Result.gen(function* () {
-      yield* reconcileNativeDeferredSends(store, options.deliveryState);
+      yield* reconcileNativeDeferredSends(store, (id) =>
+        options.deliveryState(id).map((state) => {
+          if (state === "prepared") return "owned";
+          if (state === "pruned") return "missing";
+          return state;
+        }),
+      );
       const delivered = yield* store.deliverSurfaceSends(threadId);
       for (const requestId of delivered.requestIds) yield* linkProjectedMessages(requestId);
       for (const id of delivered.notifications) push.posted(id);
@@ -896,6 +903,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   }
 
   async function stopIngress() {
+    execution.stopAccepting();
     await titles.stop();
     stopAgentIdentity();
     stopModelCatalog?.();
@@ -907,9 +915,10 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     await operatorGateway?.stop();
     await gateway.stop();
     await push.stop();
-    const uploads = await resources.stop();
-    const publications = await execution.drainPublications();
-    nativeRuntimeResultToHost(Result.all([uploads, publications]));
+    nativeRuntimeResultToHost(await resources.stop());
+  }
+  async function stopPublications() {
+    nativeRuntimeResultToHost(await execution.drainPublications());
   }
   async function stopOutput() {
     outputStopping = true;
@@ -953,7 +962,18 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
       yield* resources.reconcileReferences();
       yield* surface.pruneDeleted();
       yield* store.pruneReplay();
-
+      return Result.ok(undefined);
+    });
+  }
+  async function retrySteers() {
+    return Result.gen(async function* () {
+      const pending = yield* store.listPendingInputs();
+      const threads = new Set(
+        pending
+          .filter((input) => input.mode === "steer" && input.state === "admitted")
+          .map((input) => input.threadId),
+      );
+      yield* Result.all(await Promise.all([...threads].map((id) => execution.kick(id))));
       return Result.ok(undefined);
     });
   }
@@ -1025,10 +1045,12 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     startOutput,
     startIngress,
     stopIngress,
+    stopPublications,
     stopOutput,
     recover,
     recoverOperator,
     maintain,
+    retrySteers,
     updateCatalog,
   });
 }

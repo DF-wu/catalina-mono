@@ -4,7 +4,11 @@ import { SqliteJobStore } from "../jobs/job-store";
 import { nativeThreadId } from "../surface/native/native-protocol";
 import { ConversationThreadSearchPool } from "../conversation/thread-search-pool";
 import { nativeFailure } from "../surface/native/errors";
-import { openNativeInstallation, type NativeInstallation } from "../surface/native/installation";
+import {
+  openNativeInstallation,
+  readRetainedNativeSteerDeliveryIds,
+  type NativeInstallation,
+} from "../surface/native/installation";
 import {
   createNativeRuntime,
   nativeRuntimeResultToHost,
@@ -86,7 +90,10 @@ import {
 import { toReplyChainMessage } from "../surface/bridge/request-composition/reply-chain";
 import {
   createCoreRequestDelivery,
+  abandonPublishedNativeSteer,
   createDurableCoreRequestBus,
+  nativeDeliveryState,
+  recoverPreparedNativeSteers,
   createLilacBusRequestDeliveryPublisher,
   createRequestDeliveryPostCommitObserver,
   type CoreRequestOutputMetadata,
@@ -1317,10 +1324,47 @@ export async function createCoreRuntime(
   let lastCoreConfigValidationError: string | null = null;
   let requestDeliveryMaintenanceTimer: ReturnType<typeof setInterval> | null = null;
   let requestDeliveryMaintenanceOperation: Promise<void> | null = null;
+  let retryingNativeSteers = false;
+
+  function readRetainedNativeDeliveries(): readonly string[] | undefined {
+    if (nativeEnabled && !nativeInstallation) return undefined;
+    return readRetainedNativeSteerDeliveryIds(env.dataDir, nativeInstallation?.store).match({
+      ok: (ids) => ids,
+      err: (error) => {
+        logger.warn("Native steer delivery cleanup deferred", formatTaggedErrorForLog(error));
+        return undefined;
+      },
+    });
+  }
+
+  async function retryNativeSteers(runtime: NativeRuntime): Promise<void> {
+    const recovered = await recoverPreparedNativeSteers(
+      requestDeliveryCoordinator,
+      createLilacBusRequestDeliveryPublisher(bus),
+      () => started,
+    );
+    recovered.match({
+      err: (error) =>
+        logger.warn("Native steer publication retry deferred", formatTaggedErrorForLog(error)),
+      ok: ({ failures }) => {
+        if (failures[0])
+          logger.warn("Native steer publication retry deferred", {
+            error: failures[0].message,
+          });
+      },
+    });
+    if (!started) return;
+    const retried = await runtime.retrySteers();
+    retried.match({
+      ok: () => undefined,
+      err: (error) => logger.warn("Native steer retry deferred", { error: error.message }),
+    });
+  }
 
   function runDetachedRequestDeliveryMaintenance(): void {
-    if (requestDeliveryMaintenanceOperation) return;
+    if (!started || requestDeliveryMaintenanceOperation) return;
     const cycle = Promise.resolve().then(async () => {
+      if (!started) return;
       const activeBlobStore = blobStore;
       const nativeMaintenance = await nativeRuntime?.maintain();
       nativeMaintenance?.match({
@@ -1328,6 +1372,14 @@ export async function createCoreRuntime(
         err: (error) =>
           logger.warn("Native surface maintenance deferred", { error: error.message }),
       });
+      if (!started) return;
+      if (nativeRuntime) {
+        retryingNativeSteers = true;
+        await retryNativeSteers(nativeRuntime).finally(() => {
+          retryingNativeSteers = false;
+        });
+      }
+      if (!started) return;
       const [
         maintained,
         maintainedBlobs,
@@ -1335,7 +1387,9 @@ export async function createCoreRuntime(
         maintainedTranscriptBlobs,
         maintainedWorkflowArtifacts,
       ] = await Promise.all([
-        requestDeliveryCoordinator.maintain(),
+        requestDeliveryCoordinator.maintain({
+          readRetainedDeliveryIds: readRetainedNativeDeliveries,
+        }),
         activeBlobStore ? activeBlobStore.maintain() : Promise.resolve(null),
         resourceService?.maintain({ limit: 64 }) ?? Promise.resolve(null),
         activeBlobStore && transcriptStore
@@ -1822,7 +1876,9 @@ export async function createCoreRuntime(
               ),
             };
           }
-          const initialRequestDeliveryMaintenance = await requestDeliveryCoordinator.maintain();
+          const initialRequestDeliveryMaintenance = await requestDeliveryCoordinator.maintain({
+            readRetainedDeliveryIds: readRetainedNativeDeliveries,
+          });
           if (initialRequestDeliveryMaintenance.isErr()) {
             return {
               kind: "result",
@@ -1990,21 +2046,9 @@ export async function createCoreRuntime(
                   requestDeliveryStore!
                     .listOutputsForRequest(requestId)
                     .mapError(() => nativeFailure("sqlite", "Attachment history is unavailable")),
-                deliveryState: (id) =>
-                  requestDeliveryStore!
-                    .load(id)
-                    .map((record) => {
-                      if (record.state !== "terminal") return "owned" as const;
-                      const kind = record.outcome.kind;
-                      if (kind === "completed" || kind === "cancelled" || kind === "abandoned")
-                        return kind;
-                      return "failed" as const;
-                    })
-                    .tryRecover((error) =>
-                      error._tag === "RequestDeliveryNotFound"
-                        ? Result.ok("missing" as const)
-                        : Result.err(error),
-                    ),
+                deliveryState: (id) => nativeDeliveryState(requestDeliveryStore!, id),
+                abandonPublishedSteer: (id) =>
+                  abandonPublishedNativeSteer(requestDeliveryCoordinator, id),
                 reportFatalError,
                 warn: (message, error) => logger.warn(message, { error: error.message }),
                 publishableKey: env.native.clerkPublishableKey,
@@ -3292,12 +3336,14 @@ export async function createCoreRuntime(
             clearInterval(requestDeliveryMaintenanceTimer);
             requestDeliveryMaintenanceTimer = null;
           }
-          const gracefulMaintenanceOperation = requestDeliveryMaintenanceOperation;
+          // Join an in-flight steer publication during full cleanup, after the agent drain.
+          const gracefulMaintenanceOperation = retryingNativeSteers
+            ? null
+            : requestDeliveryMaintenanceOperation;
           await safe(
             "graceful.requestDeliveryMaintenance.stop",
             gracefulMaintenanceOperation ? () => gracefulMaintenanceOperation : undefined,
           );
-          requestDeliveryMaintenanceOperation = null;
 
           const gracefulHeartbeat = stopHeartbeat;
           await cleanup.runOutcome(
@@ -3332,6 +3378,10 @@ export async function createCoreRuntime(
     const registry = surfaceRuntimeRegistry;
     if (stopPass === "full") {
       // Stop in reverse order (best-effort).
+      await safe(
+        "native.publications.stop",
+        () => nativeRuntime?.stopPublications() ?? Promise.resolve(),
+      );
       await safe(
         "agentRunner.stop",
         () =>

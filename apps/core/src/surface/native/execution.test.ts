@@ -771,6 +771,75 @@ describe("native execution admission", () => {
     return f.execution.runnerLifecycle.settled(request, "completed");
   }
 
+  test("a promoted follow-up that misses its run before publication keeps its queue position", async () => {
+    const f = fixture();
+    try {
+      f.submit("first");
+      value(await f.execution.kick(f.thread.id));
+      const first = f.request();
+      const earlier = f.submit("earlier", "followup");
+      const selected = f.submit("selected", "followup");
+      const later = f.submit("later", "followup");
+      value(
+        f.store.sendQueuedNow("owner", {
+          threadId: f.thread.id,
+          historyGeneration: 0,
+          runId: first.requestId,
+          inputId: selected.inputId,
+        }),
+      );
+      value(await finishFirstRun(f, first));
+      expect(value(f.store.getInput(selected.inputId))).toMatchObject({
+        mode: "followup",
+        state: "queued",
+      });
+      expect(value(f.store.listPendingInputs(f.thread.id)).map((item) => item.id)).toEqual([
+        earlier.inputId,
+        selected.inputId,
+        later.inputId,
+      ]);
+      expect(
+        f.published.map((item) => parseNativeRequestMetadata(item.data.raw)?.inputId),
+      ).not.toContain(selected.inputId);
+    } finally {
+      f.close();
+    }
+  });
+
+  test.each(["prepared", "owned", "completed", "missing"] as const)(
+    "stale steer validation only requeues a known unread %s delivery",
+    async (state) => {
+      let selectedDeliveryId: string | undefined;
+      const f = fixture(undefined, false, (id) =>
+        Result.ok(id === selectedDeliveryId ? state : "owned"),
+      );
+      try {
+        f.submit("first");
+        value(await f.execution.kick(f.thread.id));
+        const first = f.request();
+        const selected = f.submit("selected", "followup");
+        value(
+          f.store.sendQueuedNow("owner", {
+            threadId: f.thread.id,
+            historyGeneration: 0,
+            runId: first.requestId,
+            inputId: selected.inputId,
+          }),
+        );
+        value(await f.execution.kick(f.thread.id));
+        const steer = f.request();
+        selectedDeliveryId = steer.requestDeliveryId;
+        value(f.store.setActiveRun(f.thread.id, 0, undefined));
+        expect(f.execution.runnerLifecycle.validate(steer).isErr()).toBe(true);
+        expect(value(f.store.getInput(selected.inputId)).mode).toBe(
+          state === "prepared" ? "followup" : "steer",
+        );
+      } finally {
+        f.close();
+      }
+    },
+  );
+
   function expectFollowUpTurn(f: ReturnType<typeof fixture>, inputId: string, text: string) {
     const input = value(f.store.getInput(inputId));
     expect(input.mode).toBe("followup");

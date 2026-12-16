@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, unlink } from "node:fs/promises";
-import { resolve } from "node:path";
+import { link, mkdtempDisposable, open, unlink } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import type {
   ServerToolCallOptions,
   ServerToolFailure,
@@ -10,23 +10,62 @@ import type {
 import { Result } from "better-result";
 import { z } from "zod";
 import { audioFiles, audioUpload, matchesSpeechFormat, speechFormats } from "./audio-formats";
-import { requestSpeech, type SpeechConfig, type SpeechService } from "./provider";
+import { transcribeWithCore, type SpeechRuntime } from "./core-asr";
+import { requestFishSpeech } from "./fish";
+import {
+  fishVoices,
+  requestSpeech,
+  speechVoice,
+  type SpeechConfig,
+  type SpeechService,
+} from "./provider";
+import { decodeSpeechEvents } from "./speech-events";
 
 export const transcribeInput = z.strictObject({
   path: z.string().min(1).describe("File path on the Core host"),
-  language: z.string().trim().min(1).optional().describe("Language hint, e.g. zh"),
+  language: z.string().trim().min(1).max(64).optional().describe("Language hint, e.g. zh"),
   prompt: z
     .string()
     .trim()
     .min(1)
+    .max(2000)
     .optional()
     .describe("Transcription hint sent to the ASR provider"),
 });
-export const synthesizeInput = z.strictObject({
-  text: z.string().trim().min(1).max(4096),
-  voice: z.string().trim().min(1).optional().describe("Override the configured voice"),
-  format: z.enum(speechFormats).optional().describe("Output encoding (default: mp3)"),
-});
+const speechText = z.string().trim().min(1).max(4096);
+export const synthesizeInput = z
+  .strictObject({
+    text: speechText.optional().describe("Text to speak, alias for input"),
+    input: z
+      .string()
+      .max(4096)
+      .refine((value) => value.trim().length > 0, "Supply nonblank speech input.")
+      .optional()
+      .describe("Text to speak verbatim. Use --stdin for JSON input."),
+    voice: speechVoice.optional().describe("Voice name or custom voice ID object"),
+    format: z.enum(speechFormats).optional().describe("Alias for response_format"),
+    response_format: z.enum(speechFormats).optional().describe("Output encoding (default: mp3)"),
+    model: z.string().trim().min(1).optional().describe("Must match the configured model"),
+    instructions: speechText.optional(),
+    speed: z.number().min(0.25).max(4).optional(),
+    stream_format: z.enum(["audio", "sse"]).optional(),
+    authorize_external: z
+      .boolean()
+      .optional()
+      .describe("Confirm authorization to send this text to Fish"),
+    confirm_free_terms: z.boolean().optional().describe("Confirm the current Fish free terms"),
+  })
+  .refine(({ input, text }) => !!(input ?? text) && !(input && text && input.trim() !== text), {
+    message: "Supply input or text. If both are supplied, they must match.",
+    path: ["input"],
+  })
+  .refine(
+    ({ response_format, format }) => !response_format || !format || response_format === format,
+    {
+      message: "response_format and format must match when both are supplied.",
+      path: ["response_format"],
+    },
+  );
 
 const maxInputBytes = 25 * 1024 * 1024;
 const transcript = z.object({ text: z.string() });
@@ -104,7 +143,7 @@ async function readAudio(path: string, signal?: AbortSignal): Promise<ServerTool
 
 export function transcribe(
   input: z.infer<typeof transcribeInput>,
-  service: SpeechService,
+  service: SpeechService | SpeechRuntime,
   options?: ServerToolCallOptions,
 ): Promise<ServerToolResult<{ text: string }>> {
   return Result.gen(async function* () {
@@ -122,6 +161,8 @@ export function transcribe(
         ),
       );
     const file = yield* Result.await(readAudio(resolve(cwd, input.path), options?.signal));
+    if (!("baseUrl" in service))
+      return await transcribeWithCore(service, file, input, options?.signal);
     const form = new FormData();
     form.set("file", file);
     form.set("model", service.model);
@@ -148,24 +189,30 @@ async function writeAudio(
   signal?: AbortSignal,
 ): Promise<ServerToolResult<void>> {
   if (signal?.aborted) return Result.err(cancelled);
-  const opened = await Result.tryPromise({
-    try: () => open(path, "wx", 0o600),
-    catch: () => writeFailed,
-  });
-  if (opened.isErr()) return Result.err(opened.error);
-  // Only unlink a path after this call has acquired it exclusively.
+  let published = false;
   const written = await Result.tryPromise({
     try: async () => {
-      await using file = opened.value;
-      await file.writeFile(bytes, { signal });
+      await using directory = await mkdtempDisposable(join(dirname(path), ".speech-"));
+      const staged = join(directory.path, "audio");
+      await writeStagedAudio(staged, bytes, signal);
+      if (signal?.aborted) return;
+      // Publish the complete file atomically and require the destination to be new.
+      await link(staged, path);
+      published = true;
     },
     catch: () => writeFailed,
   });
-  const error = written.match({ err: (cause) => cause, ok: () => undefined });
-  if (!error && !signal?.aborted) return Result.ok(undefined);
+  if (written.isOk() && !signal?.aborted) return Result.ok(undefined);
+  const failure = signal?.aborted ? cancelled : writeFailed;
+  if (!published) return Result.err(failure);
   const removed = await Result.tryPromise({ try: () => unlink(path), catch: () => writeFailed });
   if (removed.isErr()) return Result.err(removed.error);
-  return Result.err(signal?.aborted ? cancelled : writeFailed);
+  return Result.err(failure);
+}
+
+async function writeStagedAudio(path: string, bytes: Uint8Array, signal?: AbortSignal) {
+  await using file = await open(path, "wx", 0o600);
+  await file.writeFile(bytes, { signal });
 }
 
 export function synthesize(
@@ -175,14 +222,20 @@ export function synthesize(
 ): Promise<ServerToolResult<{ path: string; mimeType: string; bytes: number }>> {
   return Result.gen(async function* () {
     const cwd = yield* requestDirectory(options);
-    const format = input.format ?? "mp3";
-    const body = JSON.stringify({
-      model: service.model,
-      input: input.text,
-      voice: input.voice ?? service.voice,
-      response_format: format,
-    });
-    const response = yield* Result.await(requestSpeech(service, "speech", body, options?.signal));
+    const text = input.input ?? input.text;
+    if (!text?.trim())
+      return Result.err(failure("usage", "speech_text_required", "Supply input or text."));
+    if (input.model !== undefined && input.model !== service.model)
+      return Result.err(
+        failure("usage", "speech_model_mismatch", "Use the configured speech synthesis model."),
+      );
+    const requestedFormat = input.response_format ?? input.format;
+    const format = requestedFormat ?? "mp3";
+    const response = yield* Result.await(
+      "provider" in service
+        ? synthesizeWithFish(input, text, requestedFormat, service, options)
+        : synthesizeWithEndpoint(input, text, format, service, options?.signal),
+    );
     if (!matchesSpeechFormat(response.bytes, response.contentType, format))
       return Result.err(
         failure(
@@ -196,4 +249,75 @@ export function synthesize(
     yield* Result.await(writeAudio(path, response.bytes, options?.signal));
     return Result.ok({ path, mimeType: file.mime, bytes: response.bytes.byteLength });
   });
+}
+
+type SynthesisInput = z.infer<typeof synthesizeInput>;
+type SynthesisService = NonNullable<SpeechConfig["tts"]>;
+type SpeechFormat = (typeof speechFormats)[number];
+
+async function synthesizeWithFish(
+  input: SynthesisInput,
+  text: string,
+  format: SpeechFormat | undefined,
+  service: Extract<SynthesisService, { provider: "fish" }>,
+  options?: ServerToolCallOptions,
+) {
+  const context = options?.context;
+  const primaryRequest =
+    context?.serverOwnedRequest === true &&
+    context.controlPolicy?.kind === "primary" &&
+    context.subagentProfile === undefined;
+  if (context?.safetyMode !== "trusted" || !(context.operator === true || primaryRequest))
+    return Result.err(
+      failure(
+        "denied",
+        "speech_fish_authorization",
+        "Fish requires a trusted primary request or operator call.",
+      ),
+    );
+  if (input.authorize_external !== true || input.confirm_free_terms !== true)
+    return Result.err(
+      failure(
+        "denied",
+        "speech_fish_authorization",
+        "Authorize sending this text to Fish and confirm the current free terms.",
+      ),
+    );
+  const voice = fishVoices.safeParse(input.voice ?? service.voice);
+  if (
+    !voice.success ||
+    format !== "wav" ||
+    input.stream_format === "sse" ||
+    input.instructions !== undefined ||
+    input.speed !== undefined
+  )
+    return Result.err(
+      failure(
+        "usage",
+        "speech_fish_options",
+        "Fish requires explicit WAV and a supported voice. Omit instructions, speed and SSE.",
+      ),
+    );
+  return requestFishSpeech(text, voice.data, options?.signal);
+}
+
+async function synthesizeWithEndpoint(
+  input: SynthesisInput,
+  text: string,
+  format: SpeechFormat,
+  service: Extract<SynthesisService, SpeechService>,
+  signal?: AbortSignal,
+) {
+  const body = JSON.stringify({
+    model: service.model,
+    input: text,
+    voice: input.voice ?? service.voice,
+    response_format: format,
+    instructions: input.instructions,
+    speed: input.speed,
+    stream_format: input.stream_format,
+  });
+  const sse = input.stream_format === "sse";
+  const response = await requestSpeech(service, "speech", body, signal, sse);
+  return sse ? response.andThen(decodeSpeechEvents) : response;
 }

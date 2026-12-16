@@ -25,22 +25,39 @@ const serviceSchema = z.strictObject({
     .optional(),
 });
 
+export const speechVoice = z.union([
+  z.string().trim().min(1),
+  z.strictObject({ id: z.string().trim().min(1).max(256) }),
+]);
+export const fishVoices = z.enum(["natsume", "kanna"]);
+
 export const speechConfigSchema = z.strictObject({
   asr: serviceSchema.optional(),
-  tts: serviceSchema.extend({ voice: z.string().trim().min(1) }).optional(),
+  tts: z
+    .union([
+      serviceSchema.extend({ voice: speechVoice }),
+      z.strictObject({
+        provider: z.literal("fish"),
+        model: z.literal("s3-pro-free"),
+        voice: fishVoices,
+      }),
+    ])
+    .optional(),
 });
 
 export type SpeechConfig = z.infer<typeof speechConfigSchema>;
 export type SpeechService = z.infer<typeof serviceSchema>;
 type Route = "transcriptions" | "speech";
-type SpeechResponse = { bytes: Uint8Array<ArrayBuffer>; contentType: string };
+export type SpeechResponse = { bytes: Uint8Array<ArrayBuffer>; contentType: string };
 
+export const maxSpeechBytes = 25 * 1024 * 1024;
+export const speechTimeoutMs = 120_000;
 const responseLimits: Record<Route, number> = {
   transcriptions: 1024 * 1024,
-  speech: 25 * 1024 * 1024,
+  speech: maxSpeechBytes,
 };
 
-function transportFailure(
+export function transportFailure(
   caller: AbortSignal | undefined,
   deadline: AbortSignal,
 ): ServerToolFailure {
@@ -66,7 +83,7 @@ function transportFailure(
   };
 }
 
-function httpFailure(status: number): ServerToolFailure {
+export function httpFailure(status: number): ServerToolFailure {
   return {
     kind: "unavailable",
     code: "speech_http_error",
@@ -89,11 +106,13 @@ export async function requestSpeech(
   route: Route,
   body: FormData | string,
   caller?: AbortSignal,
+  sse = false,
 ): Promise<ServerToolResult<SpeechResponse>> {
-  const deadline = AbortSignal.timeout(120_000);
+  const deadline = AbortSignal.timeout(speechTimeoutMs);
   if (caller?.aborted) return Result.err(transportFailure(caller, deadline));
   const headers: Record<string, string> = {};
   if (typeof body === "string") headers["Content-Type"] = "application/json";
+  if (sse) headers.Accept = "text/event-stream";
   if (service.apiKeyEnv) {
     const key = process.env[service.apiKeyEnv]?.trim();
     if (!key)
@@ -119,8 +138,8 @@ export async function requestSpeech(
   });
   if (response.isErr()) return Result.err(response.error);
   const reply = response.value;
-  if (!reply.ok) return Result.err(httpFailure(reply.status));
-  const limit = responseLimits[route];
+  if (!reply.ok || reply.status === 206) return Result.err(httpFailure(reply.status));
+  const limit = sse ? 2 * maxSpeechBytes : responseLimits[route];
   if (Number(reply.headers.get("content-length")) > limit) return Result.err(tooLarge(limit));
   if (!reply.body)
     return Result.err({

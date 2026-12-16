@@ -935,74 +935,78 @@ test.each(["steer", "Send Now"] as const)(
   },
 );
 
-test("Native startup restores a missed Send Now claim that never reached durable preparation", async () => {
-  let selected!: { inputId: string; deliveryId: string };
-  const fixture = await createNativeIntegrationFixture({
-    realBus: true,
-    seed: (store, transcript) => {
-      const thread = integrationValue(
-        store.createThread("owner", {
-          commandId: crypto.randomUUID(),
-          title: "Restarted queue",
-        }),
-      );
-      const resolvedModelRequest = {
-        alias: "main",
-        spec: "openai/native-fixture",
-        provider: "openai",
-        modelId: "native-fixture",
-        reasoningDisplay: "simple",
-      } as const;
-      const accept = (text: string, mode: "prompt" | "followup") =>
-        integrationValue(
-          store.acceptInput("owner", nativePrompt(thread.id, text, mode), {
-            resolvedModelRequest,
+test.each(["queued", "admitted"] as const)(
+  "Native startup restores an unpublished Send Now claim in state %s",
+  async (state) => {
+    let selected!: { inputId: string; deliveryId: string };
+    const fixture = await createNativeIntegrationFixture({
+      realBus: true,
+      seed: (store, transcript) => {
+        const thread = integrationValue(
+          store.createThread("owner", {
+            commandId: crypto.randomUUID(),
+            title: "Restarted queue",
           }),
         );
-      const initial = accept("Finished prompt", "prompt");
-      const active = integrationValue(store.prepareInput(initial.inputId))!;
-      integrationValue(store.settleInput(initial.inputId, "admitted"));
-      integrationValue(store.setActiveRun(thread.id, 0, active.requestId));
-      const receipt = accept("Recover this follow-up", "followup");
-      integrationValue(
-        store.sendQueuedNow("owner", {
-          threadId: thread.id,
-          historyGeneration: 0,
-          inputId: receipt.inputId,
-          runId: active.requestId,
-        }),
-      );
-      integrationValue(store.prepareInput(receipt.inputId));
-      const admitted = integrationValue(store.settleInput(receipt.inputId, "admitted"));
-      selected = { inputId: receipt.inputId, deliveryId: admitted.deliveryId };
-      integrationValue(
-        transcript.saveRequestTranscript({
-          requestId: active.requestId,
-          sessionId: `native:${thread.id}`,
-          requestClient: "native",
-          messages: [
-            { role: "user", content: "Finished prompt" },
-            { role: "assistant", content: "Done." },
-          ],
-        }),
-      );
-      integrationValue(store.markInputCompleted(initial.inputId));
-      integrationValue(store.setActiveRun(thread.id, 0, undefined));
-    },
-  });
-  try {
-    await completed(fixture.store, selected.inputId);
-    const recovered = integrationValue(fixture.store.getInput(selected.inputId));
-    expect(recovered.mode).toBe("followup");
-    expect(recovered.deliveryId).not.toBe(selected.deliveryId);
-    expect(integrationValue(nativeDeliveryState(fixture.realBus!.store, selected.deliveryId))).toBe(
-      "missing",
-    );
-    expect(fixture.fatalErrors).toEqual([]);
-  } finally {
-    await fixture.close();
-  }
-});
+        const resolvedModelRequest = {
+          alias: "main",
+          spec: "openai/native-fixture",
+          provider: "openai",
+          modelId: "native-fixture",
+          reasoningDisplay: "simple",
+        } as const;
+        const accept = (text: string, mode: "prompt" | "followup") =>
+          integrationValue(
+            store.acceptInput("owner", nativePrompt(thread.id, text, mode), {
+              resolvedModelRequest,
+            }),
+          );
+        const initial = accept("Finished prompt", "prompt");
+        const active = integrationValue(store.prepareInput(initial.inputId))!;
+        integrationValue(store.settleInput(initial.inputId, "admitted"));
+        integrationValue(store.setActiveRun(thread.id, 0, active.requestId));
+        const receipt = accept("Recover this follow-up", "followup");
+        integrationValue(
+          store.sendQueuedNow("owner", {
+            threadId: thread.id,
+            historyGeneration: 0,
+            inputId: receipt.inputId,
+            runId: active.requestId,
+          }),
+        );
+        const prepared = integrationValue(store.prepareInput(receipt.inputId))!;
+        expect(prepared.turnId).toBe(active.turnId);
+        if (state === "admitted") integrationValue(store.settleInput(receipt.inputId, state));
+        selected = { inputId: receipt.inputId, deliveryId: prepared.deliveryId };
+        integrationValue(
+          transcript.saveRequestTranscript({
+            requestId: active.requestId,
+            sessionId: `native:${thread.id}`,
+            requestClient: "native",
+            messages: [
+              { role: "user", content: "Finished prompt" },
+              { role: "assistant", content: "Done." },
+            ],
+          }),
+        );
+        integrationValue(store.markInputCompleted(initial.inputId));
+        integrationValue(store.setActiveRun(thread.id, 0, undefined));
+      },
+    });
+    try {
+      await completed(fixture.store, selected.inputId);
+      const recovered = integrationValue(fixture.store.getInput(selected.inputId));
+      expect(recovered.mode).toBe("followup");
+      expect(recovered.deliveryId).not.toBe(selected.deliveryId);
+      expect(
+        integrationValue(nativeDeliveryState(fixture.realBus!.store, selected.deliveryId)),
+      ).toBe("missing");
+      expect(fixture.fatalErrors).toEqual([]);
+    } finally {
+      await fixture.close();
+    }
+  },
+);
 
 test.each([true, false])(
   "a missed prepared steer keeps queue order when Send Now was first (%s)",
@@ -1096,7 +1100,7 @@ test.each([true, false])(
   },
 );
 
-test.each(["accepted", "parked"] as const)(
+test.each(["accepted", "accepted with a second promotion", "parked"] as const)(
   "later Native turns wait for an earlier %s steer",
   async (state) => {
     const started = Promise.withResolvers<void>();
@@ -1134,7 +1138,7 @@ test.each(["accepted", "parked"] as const)(
         const result = await handleDelivery(id);
         if (id === deliveryId) {
           intake.resolve(integrationValue(result).disposition);
-          if (state === "accepted") await releaseProjection.promise;
+          if (state !== "parked") await releaseProjection.promise;
         }
         return result;
       };
@@ -1158,11 +1162,28 @@ test.each(["accepted", "parked"] as const)(
         inputId: selected.inputId,
       });
       expect(await withBusDeadline(intake.promise, "steer acceptance")).toBe(
-        state === "accepted" ? "accepted" : "park",
+        state === "parked" ? "park" : "accepted",
       );
       expect(integrationValue(nativeDeliveryState(bus.store, deliveryId))).toBe(
-        state === "accepted" ? "owned" : "prepared",
+        state === "parked" ? "prepared" : "owned",
       );
+      if (state === "accepted with a second promotion") {
+        const markInputCompleted = fixture.store.markInputCompleted.bind(fixture.store);
+        fixture.store.markInputCompleted = (inputId) => {
+          if (inputId === initial.inputId) {
+            fixture.store.markInputCompleted = markInputCompleted;
+            integrationValue(
+              fixture.store.sendQueuedNow("owner", {
+                threadId: thread.id,
+                historyGeneration: 0,
+                runId: integrationValue(fixture.store.getInput(initial.inputId)).requestId,
+                inputId: later.inputId,
+              }),
+            );
+          }
+          return markInputCompleted(inputId);
+        };
+      }
       if (state === "parked") {
         const recovered = integrationValue(
           await recoverPreparedNativeSteers(bus.coordinator, bus.publisher),
@@ -1172,9 +1193,13 @@ test.each(["accepted", "parked"] as const)(
       }
       releaseTurn.resolve();
       await completed(fixture.store, initial.inputId);
-      if (state === "accepted") {
+      if (state !== "parked") {
         // The runner can finish the original run while projection is still gated.
         await fixture.runner.waitForIdle();
+        expect(
+          integrationValue(fixture.store.getThreadRecord(thread.id)).activeRunId,
+        ).toBeUndefined();
+        integrationValue(await fixture.runtime.maintain());
         expect(integrationValue(fixture.store.getInput(later.inputId)).state).toBe("queued");
         expect(prompts).toEqual([expect.stringContaining("Begin")]);
         releaseProjection.resolve();

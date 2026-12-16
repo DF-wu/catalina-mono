@@ -62,9 +62,11 @@ export function nativeDeliveryState(
 export function recoverPreparedNativeSteers(
   coordinator: CoreRequestDeliveryCoordinator,
   publisher: RequestDeliveryPublisher<CorePreparedRequestEnvelope>,
+  shouldContinue?: () => boolean,
 ) {
   return coordinator.recoverPreparedPublications(publisher, {
     include: ({ headers, data }) => headers.request_client === "native" && data.queue === "steer",
+    shouldContinue,
   });
 }
 

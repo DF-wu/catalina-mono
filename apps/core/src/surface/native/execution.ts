@@ -658,7 +658,6 @@ export function createNativeExecution(options: {
         pending.filter((input) => input.state === "queued").length,
         pending.filter((input) => input.state === "admitted").length,
       );
-      let earlierUnresolvedSteer = false;
       for (const snapshot of pending) {
         const thread = yield* store.getThreadRecord(threadId);
         if (thread.mutationPending || thread.deleted) return Result.ok(undefined);
@@ -676,10 +675,7 @@ export function createNativeExecution(options: {
             if (current.state !== "admitted" || current.completedAt !== undefined) continue;
             state = yield* options.deliveryState(listed.deliveryId);
           }
-          if (state === "owned" || state === "prepared") {
-            earlierUnresolvedSteer ||= listed.mode === "steer";
-            continue;
-          }
+          if (state === "owned" || state === "prepared") continue;
           const missed = state === "abandoned" || (state === "missing" && staleSteer);
           const requeued = missed ? yield* store.requeueMissedSteer(listed.id, "any") : null;
           if (requeued) candidate = requeued;
@@ -696,10 +692,6 @@ export function createNativeExecution(options: {
             continue;
           }
         }
-        // Let earlier steers settle before starting a later full turn. Runner settlement can
-        // enter this path, so leave the decision to the next kick instead of awaiting projection.
-        if (candidate.mode !== "steer" && earlierUnresolvedSteer && !thread.activeRunId)
-          return Result.ok(undefined);
         if (
           candidate.mode !== "steer" &&
           thread.activeRunId &&

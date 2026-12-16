@@ -46,6 +46,58 @@ describe("native store codecs", () => {
     });
 });
 describe("native store authority and admission", () => {
+  test("finishing an upload isolates a follow-up whose published attachment was deleted", () => {
+    const { store } = fixture();
+    const origin = store.createThread("alice", { commandId: "origin" }).unwrap();
+    const thread = store.createThread("alice", { commandId: "destination" }).unwrap();
+    const reserve = (threadId: string, filename: string) =>
+      store
+        .reserveUpload("alice", { threadId, filename, mediaType: "text/plain", size: 10 })
+        .unwrap();
+    const foreign = reserve(origin.id, "foreign.txt");
+    const local = reserve(thread.id, "local.txt");
+    const finish = (upload: typeof local) =>
+      store
+        .settleUpload(upload.id, {
+          attempt: upload.attempt,
+          historyGeneration: 0,
+          state: "ready",
+          resourceUri: `resource://${upload.id}`,
+        })
+        .unwrap();
+    finish(foreign);
+    store.publishUpload("alice", foreign.id).unwrap();
+    const initial = store.acceptInput("alice", prompt(thread.id, "begin")).unwrap();
+    const run = store.prepareInput(initial.inputId).unwrap()!;
+    store.settleInput(run.id, "admitted").unwrap();
+    store.setActiveRun(thread.id, 0, run.requestId).unwrap();
+    const queue = (commandId: string, attachmentIds: string[]) =>
+      store
+        .acceptInput("alice", {
+          ...prompt(thread.id, commandId),
+          mode: "followup",
+          attachmentIds,
+        })
+        .unwrap();
+    const affected = queue("missing attachment", [foreign.id, local.id]);
+    const independent = queue("local upload only", [local.id]);
+    expect(
+      store.deleteThread("alice", { threadId: origin.id, commandId: "delete" }).unwrap(),
+    ).toMatchObject({ threadId: origin.id });
+    const deleted = store.getThreadRecord(origin.id).unwrap();
+    store.finishMutation(origin.id, deleted.historyGeneration).unwrap();
+    expect(failureCode(store.getUpload(foreign.id))).toBe("not-found");
+    expect(store.listQueuedInputs("alice", thread.id, true).unwrap()).toEqual([
+      expect.objectContaining({ inputId: affected.inputId, state: "uploading" }),
+      expect.objectContaining({ inputId: independent.inputId, state: "uploading" }),
+    ]);
+
+    expect(finish(local).state).toBe("ready");
+    expect(store.getInput(affected.inputId).unwrap().state).toBe("failed");
+    expect(store.getInput(independent.inputId).unwrap().state).toBe("queued");
+    store.close();
+  });
+
   test("withdrawal denies a revoked published file without changing the follow-up", () => {
     const { store } = fixture();
     const source = store.createThread("owner", { commandId: "source" }).unwrap();

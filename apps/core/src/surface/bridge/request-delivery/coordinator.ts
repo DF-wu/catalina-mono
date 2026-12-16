@@ -487,7 +487,11 @@ export class RequestDeliveryCoordinator<
 
   async recoverPreparedPublications(
     publisher: RequestDeliveryPublisher<TEnvelope>,
-    input?: { readonly limit?: number; readonly include?: (envelope: TEnvelope) => boolean },
+    input?: {
+      readonly limit?: number;
+      readonly include?: (envelope: TEnvelope) => boolean;
+      readonly shouldContinue?: () => boolean;
+    },
   ): Promise<ResultType<PreparedPublicationRecoverySummary, RequestDeliveryStoreError>> {
     let published = 0;
     let alreadyPublished = 0;
@@ -496,7 +500,7 @@ export class RequestDeliveryCoordinator<
     const failures: Error[] = [];
     const limit = Math.max(1, Math.min(1_000, input?.limit ?? 100));
     let after: { readonly createdAt: number; readonly requestDeliveryId: string } | undefined;
-    for (;;) {
+    while (input?.shouldContinue?.() !== false) {
       const selected = this.#store.listPreparedForPublication({
         limit,
         ...(after ? { after } : {}),
@@ -513,6 +517,7 @@ export class RequestDeliveryCoordinator<
       });
       if (page.kind === "error") return Result.err(page.error);
       for (const record of page.records) {
+        if (input?.shouldContinue?.() === false) break;
         if (input?.include && !input.include(record.envelope)) continue;
         const recovery = await this.#publishPrepared(record, publisher);
         recovery.match({

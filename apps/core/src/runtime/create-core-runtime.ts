@@ -4,7 +4,11 @@ import { SqliteJobStore } from "../jobs/job-store";
 import { nativeThreadId } from "../surface/native/native-protocol";
 import { ConversationThreadSearchPool } from "../conversation/thread-search-pool";
 import { nativeFailure } from "../surface/native/errors";
-import { openNativeInstallation, type NativeInstallation } from "../surface/native/installation";
+import {
+  openNativeInstallation,
+  readRetainedNativeSteerDeliveryIds,
+  type NativeInstallation,
+} from "../surface/native/installation";
 import {
   createNativeRuntime,
   nativeRuntimeResultToHost,
@@ -1320,14 +1324,12 @@ export async function createCoreRuntime(
   let lastCoreConfigValidationError: string | null = null;
   let requestDeliveryMaintenanceTimer: ReturnType<typeof setInterval> | null = null;
   let requestDeliveryMaintenanceOperation: Promise<void> | null = null;
+  let retryingNativeSteers = false;
 
   function readRetainedNativeDeliveries(): readonly string[] | undefined {
-    if (!nativeInstallation) return nativeEnabled ? undefined : [];
-    return nativeInstallation.store.listPendingInputs().match({
-      ok: (inputs) =>
-        inputs
-          .filter((input) => input.mode === "steer" && input.state === "admitted")
-          .map((input) => input.deliveryId),
+    if (nativeEnabled && !nativeInstallation) return undefined;
+    return readRetainedNativeSteerDeliveryIds(env.dataDir, nativeInstallation?.store).match({
+      ok: (ids) => ids,
       err: (error) => {
         logger.warn("Native steer delivery cleanup deferred", formatTaggedErrorForLog(error));
         return undefined;
@@ -1336,14 +1338,19 @@ export async function createCoreRuntime(
   }
 
   function runDetachedRequestDeliveryMaintenance(): void {
-    if (requestDeliveryMaintenanceOperation) return;
+    if (!started || requestDeliveryMaintenanceOperation) return;
     const cycle = Promise.resolve().then(async () => {
+      if (!started) return;
       const activeBlobStore = blobStore;
       if (nativeRuntime) {
+        retryingNativeSteers = true;
         const recovered = await recoverPreparedNativeSteers(
           requestDeliveryCoordinator,
           createLilacBusRequestDeliveryPublisher(bus),
-        );
+          () => started,
+        ).finally(() => {
+          retryingNativeSteers = false;
+        });
         recovered.match({
           err: (error) =>
             logger.warn("Native steer publication retry deferred", formatTaggedErrorForLog(error)),
@@ -1355,6 +1362,7 @@ export async function createCoreRuntime(
           },
         });
       }
+      if (!started) return;
       const nativeMaintenance = await nativeRuntime?.maintain();
       nativeMaintenance?.match({
         ok: () => undefined,
@@ -3317,12 +3325,14 @@ export async function createCoreRuntime(
             clearInterval(requestDeliveryMaintenanceTimer);
             requestDeliveryMaintenanceTimer = null;
           }
-          const gracefulMaintenanceOperation = requestDeliveryMaintenanceOperation;
+          // Join an in-flight steer publication during full cleanup, after the agent drain.
+          const gracefulMaintenanceOperation = retryingNativeSteers
+            ? null
+            : requestDeliveryMaintenanceOperation;
           await safe(
             "graceful.requestDeliveryMaintenance.stop",
             gracefulMaintenanceOperation ? () => gracefulMaintenanceOperation : undefined,
           );
-          requestDeliveryMaintenanceOperation = null;
 
           const gracefulHeartbeat = stopHeartbeat;
           await cleanup.runOutcome(

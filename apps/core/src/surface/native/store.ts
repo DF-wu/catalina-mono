@@ -2459,7 +2459,7 @@ export class NativeStore {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
         let input = yield* this.getInput(inputId);
-        const thread = yield* nullableAuthority(
+        let thread = yield* nullableAuthority(
           this.authorizeThread(input.initiatingUserId, input.threadId, true),
         );
         if (!thread) {
@@ -2480,26 +2480,31 @@ export class NativeStore {
         )
           return Result.ok(null);
         if (input.mode === "steer" && input.runId !== thread.activeRunId) {
-          // A converted follow-up is admitted from fresh input and thread records.
-          // A promoted follow-up without a turn has never been prepared or sent as a steer.
-          if (input.state !== "admitted") {
-            const scope = input.state === "queued" && !input.turnId ? "any" : "automatic";
-            if (yield* this.requeueMissedSteer(input.id, scope)) return this.prepareInput(input.id);
+          // A promoted steer starts without a turn. Preparation assigns both its turn and tool mode
+          // before admission can publish it. A direct steer may already have a turn at submission.
+          const unread =
+            input.state === "queued" &&
+            (!input.turnId || (input.pinnedToolMode !== undefined && !input.questionReply));
+          const scope = unread ? "any" : "automatic";
+          const requeued =
+            input.state === "admitted" ? null : yield* this.requeueMissedSteer(input.id, scope);
+          if (!requeued) {
+            yield* this.settleInput(input.id, "target-ended");
+            return Result.ok(null);
           }
-          yield* this.settleInput(input.id, "target-ended");
-          return Result.ok(null);
+          input = requeued;
+          thread = yield* this.getThreadRecord(thread.id);
+        }
+        if (input.mode !== "steer" && !thread.activeRunId) {
+          // Include unresolved steers before every full turn, including a converted one.
+          const pending = yield* this.listPendingInputs(thread.id);
+          if (pending.some((item) => item.position < input.position)) return Result.ok(null);
         }
         if (input.state === "admitted") return Result.ok(input);
+        if (input.mode !== "steer" && thread.activeRunId) return Result.ok(null);
         const uploads = yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)));
         if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri))
           return Result.ok(null);
-        const pending = yield* this.listPendingInputs(thread.id);
-        if (
-          input.mode !== "steer" &&
-          pending.some((item) => item.mode !== "steer" && item.position < input.position)
-        )
-          return Result.ok(null);
-        if (input.mode !== "steer" && thread.activeRunId) return Result.ok(null);
         for (const upload of uploads) {
           const origin = yield* nullableAuthority(
             this.authorizeThread(starter.id, upload.threadId),
@@ -3145,7 +3150,12 @@ export class NativeStore {
           !input.attachmentIds.includes(resourceId)
         )
           continue;
-        const uploads = yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)));
+        const uploads = yield* this.findInputUploads(input);
+        if (!uploads) {
+          yield* this.settleInput(input.id, "failed");
+          current = yield* this.getThreadRecord(thread.id);
+          continue;
+        }
         if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri)) continue;
         this.writeRecord(
           input.id,
@@ -3157,6 +3167,16 @@ export class NativeStore {
       }
       return Result.ok(undefined);
     }, this);
+  }
+
+  private findInputUploads(
+    input: NativeInputRecord,
+  ): NativeStoreResult<NativeUploadRecord[] | null> {
+    return Result.all(input.attachmentIds.map((id) => this.getUpload(id))).tryRecover((error) =>
+      error._tag === "NativeStoreFailure" && error.code === "not-found"
+        ? Result.ok(null)
+        : Result.err(error),
+    );
   }
 
   appendMessage(
@@ -3507,12 +3527,10 @@ export class NativeStore {
             canWithdraw &&
             !input.command;
           const uploads =
-            sendCandidate && input.state === "uploading"
-              ? yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)))
-              : [];
+            sendCandidate && input.state === "uploading" ? yield* this.findInputUploads(input) : [];
           const canSendNow =
             sendCandidate &&
-            uploads.every((upload) => upload.state === "ready" && upload.resourceUri);
+            uploads?.every((upload) => upload.state === "ready" && upload.resourceUri);
           items.push({
             ...inputReceipt(input),
             authorId: input.authorId,

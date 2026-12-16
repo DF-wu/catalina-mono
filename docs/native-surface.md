@@ -358,16 +358,21 @@ queue. If the run has already changed, the entry follows its normal queue. After
 confirmed unread steer can return to its original queue position while the entry and permissions
 remain valid. Maintenance retries a steer that failed before durable preparation under its
 original delivery ID while its target is active. After the target ends, a steer with no
-publication or delivery record can return to its queue position. Maintenance retries prepared
-publications. After the target ends, Core can close a published steer that the runner has yet
-to accept and return the input to its queue position. A later full turn waits for an earlier
-unresolved steer to settle. The active run can finish while the runner is still handling that
-steer.
-Core retains terminal records and publication receipts while the Native steer is unresolved.
+publication or delivery record can return to its queue position, even if Native preparation
+already assigned it a turn. Maintenance retries prepared publications and stops starting new
+retries when Core begins shutting down. After the target ends, Core can close a published
+steer that the runner has yet to accept and return the input to its queue position. A later full
+turn waits for an earlier unresolved steer to settle. The active run can finish while the runner
+is still handling that steer.
+Core retains terminal records and publication receipts while the Native steer is unresolved,
+including when Native is disabled on the same data directory.
 A remaining receipt identifies a pruned delivery and prevents replay.
 The runner records unread outcomes when it can verify the input was never applied, including
 when a clean shutdown leaves a newly accepted steer before projection. After an abrupt stop,
 an accepted steer with an ended target and no durable unread evidence is never sent again.
+
+A completed upload remains available if a queued follow-up lost a file from another
+conversation. Core marks the affected follow-up failed and continues processing the queue.
 
 Deploy Core and its Web bundle together. [Send Now RPC](#send-now-rpc) ·
 [Upgrade compatibility](../MIGRATIONS.md#native-queue-send-now)

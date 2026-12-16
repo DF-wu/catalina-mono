@@ -123,6 +123,7 @@ export type NativeRuntimeOptions = {
   externalOutputs?: ExternalOutputs;
   externalHistory?: ExternalHistory;
   deliveryState: (id: string) => ResultType<NativeDeliveryState, Error>;
+  abandonPublishedSteer?: (id: string) => Promise<ResultType<void, Error>>;
   reportFatalError: (error: Error) => void;
   warn: (message: string, error: Error) => void;
   publishableKey?: string;
@@ -207,6 +208,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     customCommands: options.customCommands,
     validateSkill: (id) => skills.some((skill) => skill.name === id),
     deliveryState: options.deliveryState,
+    abandonPublishedSteer: options.abandonPublishedSteer,
     getDmContextGapMs: () => deployment().dmContextGapMs,
     getOldMessageSelectionMaxAgeMs: () => deployment().oldMessageSelectionMaxAgeMs ?? undefined,
   });

@@ -68,6 +68,23 @@ export function recoverPreparedNativeSteers(
   });
 }
 
+export async function abandonPublishedNativeSteer(
+  coordinator: CoreRequestDeliveryCoordinator,
+  requestDeliveryId: string,
+) {
+  const result = await coordinator.terminalize({
+    requestDeliveryId,
+    outcome: { kind: "abandoned", code: "native-steer-target-ended" },
+    requirePublishedPrepared: true,
+  });
+  return result
+    .map(() => undefined)
+    .tryRecover((error) => {
+      if (error._tag === "RequestDeliveryInvalidTransition") return Result.ok(undefined);
+      return Result.err(error);
+    });
+}
+
 /**
  * Routes every Core-owned cmd.request publication through the durable prepared
  * record. The transport bus remains private to the coordinator publisher so a

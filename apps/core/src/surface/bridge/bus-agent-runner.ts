@@ -8173,10 +8173,15 @@ export async function startBusAgentRunner(params: {
       requestDeliveryId,
       outcome: { kind: "cancelled", code: "native-admission-rejected" },
       transportCommitRequired: true,
+      acceptExistingTerminal: true,
     });
     const rejection = await Result.gen(async function* () {
-      yield* terminalized;
-      if (params.nativeExecution?.rejected)
+      const { record } = yield* terminalized;
+      if (
+        record.outcome.kind === "cancelled" &&
+        record.outcome.code === "native-admission-rejected" &&
+        params.nativeExecution?.rejected
+      )
         yield* Result.await(params.nativeExecution.rejected(requestDeliveryId));
       return Result.ok(undefined);
     });

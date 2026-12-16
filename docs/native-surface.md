@@ -358,9 +358,11 @@ queue. If the run has already changed, the entry follows its normal queue. After
 confirmed unread steer can return to its original queue position while the entry and permissions
 remain valid. Maintenance retries a steer that failed before durable preparation under its
 original delivery ID while its target is active. After the target ends, a steer with no
-publication or delivery record can return to its queue position. For prepared steers,
-maintenance retries the stored publication and later full turns wait for earlier prepared
-steers to reconcile.
+publication or delivery record can return to its queue position. Maintenance retries prepared
+publications. After the target ends, Core can close a published steer that the runner has yet
+to accept and return the input to its queue position. A later full turn waits for an earlier
+unresolved steer to settle. The active run can finish while the runner is still handling that
+steer.
 Core retains terminal records and publication receipts while the Native steer is unresolved.
 A remaining receipt identifies a pruned delivery and prevents replay.
 The runner records unread outcomes when it can verify the input was never applied, including

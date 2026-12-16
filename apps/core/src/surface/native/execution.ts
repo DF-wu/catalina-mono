@@ -57,6 +57,7 @@ export function createNativeExecution(options: {
   getDmContextGapMs?: () => number;
   now?: () => number;
   deliveryState?: (deliveryId: string) => ResultType<NativeDeliveryState, Error>;
+  abandonPublishedSteer?: (deliveryId: string) => Promise<ResultType<void, Error>>;
   jobs?: Pick<JobService, "stopSession" | "stopSessionJobsSince">;
 }) {
   const { store } = options;
@@ -657,19 +658,28 @@ export function createNativeExecution(options: {
         pending.filter((input) => input.state === "queued").length,
         pending.filter((input) => input.state === "admitted").length,
       );
-      let earlierPreparedSteer = false;
-      for (const listed of pending) {
+      let earlierUnresolvedSteer = false;
+      for (const snapshot of pending) {
         const thread = yield* store.getThreadRecord(threadId);
         if (thread.mutationPending || thread.deleted) return Result.ok(undefined);
+        const listed = yield* store.getInput(snapshot.id);
+        if (listed.completedAt !== undefined) continue;
         let candidate = listed;
         if (listed.state === "admitted" && options.deliveryState) {
-          const state = yield* options.deliveryState(listed.deliveryId);
-          if (state === "owned") continue;
-          if (state === "prepared") {
-            earlierPreparedSteer ||= listed.mode === "steer";
+          let state = yield* options.deliveryState(listed.deliveryId);
+          const staleSteer = listed.mode === "steer" && listed.runId !== thread.activeRunId;
+          if (state === "prepared" && staleSteer && options.abandonPublishedSteer) {
+            yield* Result.await(options.abandonPublishedSteer(listed.deliveryId));
+            const current = yield* store.getInput(listed.id);
+            // The runner may have already returned this entry to the queue during cleanup.
+            if (current.deliveryId !== listed.deliveryId) return Result.ok(undefined);
+            if (current.state !== "admitted" || current.completedAt !== undefined) continue;
+            state = yield* options.deliveryState(listed.deliveryId);
+          }
+          if (state === "owned" || state === "prepared") {
+            earlierUnresolvedSteer ||= listed.mode === "steer";
             continue;
           }
-          const staleSteer = listed.mode === "steer" && listed.runId !== thread.activeRunId;
           const missed = state === "abandoned" || (state === "missing" && staleSteer);
           const requeued = missed ? yield* store.requeueMissedSteer(listed.id, "any") : null;
           if (requeued) candidate = requeued;
@@ -686,8 +696,9 @@ export function createNativeExecution(options: {
             continue;
           }
         }
-        // Let the prepared publication reconcile before a later full turn can overtake it.
-        if (candidate.mode !== "steer" && earlierPreparedSteer && !thread.activeRunId)
+        // Let earlier steers settle before starting a later full turn. Runner settlement can
+        // enter this path, so leave the decision to the next kick instead of awaiting projection.
+        if (candidate.mode !== "steer" && earlierUnresolvedSteer && !thread.activeRunId)
           return Result.ok(undefined);
         if (
           candidate.mode !== "steer" &&

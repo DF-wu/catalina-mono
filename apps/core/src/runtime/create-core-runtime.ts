@@ -86,6 +86,7 @@ import {
 import { toReplyChainMessage } from "../surface/bridge/request-composition/reply-chain";
 import {
   createCoreRequestDelivery,
+  abandonPublishedNativeSteer,
   createDurableCoreRequestBus,
   nativeDeliveryState,
   recoverPreparedNativeSteers,
@@ -2027,6 +2028,8 @@ export async function createCoreRuntime(
                     .listOutputsForRequest(requestId)
                     .mapError(() => nativeFailure("sqlite", "Attachment history is unavailable")),
                 deliveryState: (id) => nativeDeliveryState(requestDeliveryStore!, id),
+                abandonPublishedSteer: (id) =>
+                  abandonPublishedNativeSteer(requestDeliveryCoordinator, id),
                 reportFatalError,
                 warn: (message, error) => logger.warn(message, { error: error.message }),
                 publishableKey: env.native.clerkPublishableKey,

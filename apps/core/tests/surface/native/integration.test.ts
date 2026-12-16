@@ -1096,6 +1096,109 @@ test.each([true, false])(
   },
 );
 
+test.each(["accepted", "parked"] as const)(
+  "later Native turns wait for an earlier %s steer",
+  async (state) => {
+    const started = Promise.withResolvers<void>();
+    const releaseTurn = Promise.withResolvers<void>();
+    const releaseProjection = Promise.withResolvers<void>();
+    const intake = Promise.withResolvers<string>();
+    const prompts: string[] = [];
+    const fixture = await createNativeIntegrationFixture({
+      realBus: true,
+      model: new MockLanguageModelV4({
+        doStream: async ({ prompt }) => {
+          prompts.push(JSON.stringify(prompt.at(-1)));
+          if (prompts.length === 1) {
+            started.resolve();
+            await releaseTurn.promise;
+          }
+          return nativeFixtureTextResponse("Done.");
+        },
+      }),
+    });
+    try {
+      const bus = fixture.realBus!;
+      const { client } = fixture.connect();
+      const thread = await client.threads.create({
+        commandId: crypto.randomUUID(),
+        title: "Steer settlement order",
+      });
+      const initial = await client.inputs.submit(nativePrompt(thread.id, "Begin"));
+      await started.promise;
+      const selected = await client.inputs.submit(nativePrompt(thread.id, "Selected", "followup"));
+      const later = await client.inputs.submit(nativePrompt(thread.id, "Later", "followup"));
+      const deliveryId = integrationValue(fixture.store.getInput(selected.inputId)).deliveryId;
+      const handleDelivery = bus.coordinator.handleDelivery.bind(bus.coordinator);
+      bus.coordinator.handleDelivery = async (id) => {
+        const result = await handleDelivery(id);
+        if (id === deliveryId) {
+          intake.resolve(integrationValue(result).disposition);
+          if (state === "accepted") await releaseProjection.promise;
+        }
+        return result;
+      };
+      let attempts = 0;
+      const accept = bus.store.accept.bind(bus.store);
+      bus.store.accept = (input) => {
+        if (input.requestDeliveryId === deliveryId && ++attempts === 1 && state === "parked")
+          return Result.err(
+            new RequestDeliverySqliteFailure({
+              operation: "accept",
+              code: "SQLITE_BUSY",
+              message: "Fixture acceptance failure",
+            }),
+          );
+        return accept(input);
+      };
+      await client.runs.sendQueuedNow({
+        threadId: thread.id,
+        historyGeneration: 0,
+        runId: integrationValue(fixture.store.getInput(initial.inputId)).requestId,
+        inputId: selected.inputId,
+      });
+      expect(await withBusDeadline(intake.promise, "steer acceptance")).toBe(
+        state === "accepted" ? "accepted" : "park",
+      );
+      expect(integrationValue(nativeDeliveryState(bus.store, deliveryId))).toBe(
+        state === "accepted" ? "owned" : "prepared",
+      );
+      if (state === "parked") {
+        const recovered = integrationValue(
+          await recoverPreparedNativeSteers(bus.coordinator, bus.publisher),
+        );
+        expect(recovered.alreadyPublished).toBe(1);
+        expect(attempts).toBe(1);
+      }
+      releaseTurn.resolve();
+      await completed(fixture.store, initial.inputId);
+      if (state === "accepted") {
+        // The runner can finish the original run while projection is still gated.
+        await fixture.runner.waitForIdle();
+        expect(integrationValue(fixture.store.getInput(later.inputId)).state).toBe("queued");
+        expect(prompts).toEqual([expect.stringContaining("Begin")]);
+        releaseProjection.resolve();
+      }
+      await completed(fixture.store, later.inputId);
+      expect(prompts).toEqual([
+        expect.stringContaining("Begin"),
+        expect.stringContaining("Selected"),
+        expect.stringContaining("Later"),
+      ]);
+      expect(integrationValue(bus.store.load(deliveryId))).toMatchObject({
+        state: "terminal",
+        outcome: { kind: "abandoned" },
+      });
+      expect(attempts).toBe(1);
+      expect(fixture.fatalErrors).toEqual([]);
+    } finally {
+      releaseTurn.resolve();
+      releaseProjection.resolve();
+      await fixture.close();
+    }
+  },
+);
+
 test("two sockets deliver only the selected follow-up to the active run", async () => {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();

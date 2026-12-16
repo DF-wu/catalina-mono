@@ -618,6 +618,8 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
     readonly terminalAt: number;
     readonly transportCommitRequired: boolean;
     readonly finalReplayDeadline?: number;
+    readonly requirePublishedPrepared?: true;
+    readonly acceptExistingTerminal?: true;
   }): ResultType<RequestDeliveryTerminalizeResult, RequestDeliveryStoreError> {
     if (
       !requiredTimestamp(input.terminalAt) ||
@@ -639,10 +641,23 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
       (): ResultType<RequestDeliveryTerminalizeResult, RequestDeliveryStoreError> => {
         const row = this.#selectRow(input.requestDeliveryId);
         if (!row) return Result.err(this.#missing(input.requestDeliveryId));
+        if (
+          input.requirePublishedPrepared &&
+          (row.state !== "prepared" || row.publication_stream_id === null)
+        )
+          return Result.err(
+            new RequestDeliveryInvalidTransition({
+              requestDeliveryId: row.request_delivery_id,
+              from: row.state,
+              to: "terminal",
+              message: "Only an unaccepted published delivery can be abandoned here",
+            }),
+          );
         if (row.state === "terminal") {
           return this.#decodeTerminal(row).andThen((record) =>
-            isDeepStrictEqual(record.outcome, input.outcome) &&
-            record.finalReplayDeadline === input.finalReplayDeadline
+            input.acceptExistingTerminal ||
+            (isDeepStrictEqual(record.outcome, input.outcome) &&
+              record.finalReplayDeadline === input.finalReplayDeadline)
               ? Result.ok({ status: "already-terminal", record } as const)
               : Result.err(
                   new RequestDeliveryConflict({

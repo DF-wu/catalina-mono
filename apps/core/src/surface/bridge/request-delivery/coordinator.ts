@@ -410,7 +410,14 @@ export class RequestDeliveryCoordinator<
             ok: (outcome) => outcome.disposition === "park",
             err: () => false,
           });
-          if (parked) this.#activity?.requestSettled(requestDeliveryId);
+          if (parked) {
+            this.#activity?.requestSettled(requestDeliveryId);
+            const closed = this.#store.load(requestDeliveryId).match({
+              ok: (entry) => entry.state === "terminal",
+              err: () => false,
+            });
+            if (closed) return Result.ok({ disposition: "commit", reason: "already-terminal" });
+          }
           return handled;
         },
       })();
@@ -458,15 +465,13 @@ export class RequestDeliveryCoordinator<
     readonly outcome: RequestDeliveryTerminalOutcome;
     readonly finalReplayDeadline?: number;
     readonly transportCommitRequired?: boolean;
+    readonly requirePublishedPrepared?: true;
+    readonly acceptExistingTerminal?: true;
   }): Promise<ResultType<RequestDeliveryTerminalizeResult, RequestDeliveryStoreError>> {
     const terminalized = this.#store.terminalize({
-      requestDeliveryId: input.requestDeliveryId,
-      outcome: input.outcome,
+      ...input,
       terminalAt: this.#now(),
       transportCommitRequired: input.transportCommitRequired ?? true,
-      ...(input.finalReplayDeadline === undefined
-        ? {}
-        : { finalReplayDeadline: input.finalReplayDeadline }),
     });
     return terminalized.match<
       () => Promise<ResultType<RequestDeliveryTerminalizeResult, RequestDeliveryStoreError>>

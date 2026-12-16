@@ -26,7 +26,7 @@ speech/
 | 註冊工具、更改輸入或變更目錄的顯示條件 | 修改 [index.ts](../examples/plugins/speech/src/index.ts) 或 [operations.ts](../examples/plugins/speech/src/operations.ts)。以安裝後的套件驗證目錄、說明、權限與實際呼叫。 |
 | 更改服務設定、憑證、逾時或讀取上限 | 修改 [provider.ts](../examples/plugins/speech/src/provider.ts)，重跑 [HTTP 測試](../examples/plugins/speech/tests/provider.test.ts)。 |
 | 更改格式、檔案處理或取消行為 | 修改 [audio-formats.ts](../examples/plugins/speech/src/audio-formats.ts) 或 operations。重跑 [檔案操作測試](../examples/plugins/speech/tests/operations.test.ts)，並用支援該格式的解碼器確認輸出。 |
-| 更改使用者能輸入的欄位、指令或取得附件的方式 | 同步更新中英文指南、需求對照與驗收案例，再執行下列完整的外掛測試。 |
+| 更改使用者能輸入的欄位、指令或取得附件的方式 | 同步更新中英文指南、工具指南範本、需求對照與驗收案例，再執行下列完整的外掛測試。[工具指南範本](../packages/utils/prompt-templates/TOOLS.md#optional-speech-plugin) |
 
 ```sh
 bun run test:speech

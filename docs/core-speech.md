@@ -27,7 +27,7 @@ cp examples/plugins/speech/package.json "$speech_data_dir/plugins/speech/"
 cp examples/plugins/speech/dist/index.js "$speech_data_dir/plugins/speech/dist/"
 ```
 
-Merge the fields you use into `DATA_DIR/core-config.yaml`. The example shares Core's named transcription server with `speech.transcribe` and gives `speech.synthesize` its own endpoint. If Core voice is already configured, retain that configuration and add only the TTS section you need.
+Merge the fields you use into `DATA_DIR/core-config.yaml` with `configVersion: 3`. The example uses a named OpenAI-compatible server for transcription and OpenAI Audio Speech for synthesis. If Core voice is already configured, retain that configuration and add only the TTS section you need. You can enable either callable on its own.
 
 ```yaml
 models:
@@ -45,7 +45,7 @@ plugins:
   config:
     speech:
       tts:
-        baseUrl: https://tts.example.org/v1
+        baseUrl: https://api.openai.com/v1
         model: gpt-4o-mini-tts
         voice: alloy
         apiKeyEnv: SPEECH_TTS_KEY
@@ -54,7 +54,8 @@ plugins:
 - The tool uses Core's voice model aliases, provider routing, credentials and hints. The source-based Core image at `bf5014d` supplies the resolver and SDK at runtime. Core config reload refreshes the callable catalog. [Core voice configuration](./core-config.md#native-voice-input)
 - An explicit legacy `plugins.config.speech.asr` with `baseUrl`, `model` and optional `apiKeyEnv` takes precedence. Its endpoint suffix is `/audio/transcriptions`. The OpenAI-compatible TTS suffix is `/audio/speech`. Include the API prefix such as `/v1` in each base URL and use an address reachable from Core.
 - `apiKeyEnv` names an environment variable that Core reads for the bearer token. Omit it for an endpoint that accepts unauthenticated requests. Make the named variables available to the Core service, for example through the container's `environment` or `env_file`. Recreate the container after changing its environment. URL credentials, query strings, fragments and literal key fields are rejected.
-- A valid Core config change reloads plugins. After copying a new bundle, run the reload explicitly in a trusted Core tool session, then inspect the catalog. To turn the plugin off, add `speech` to the existing `plugins.disabled` list. [Plugin loading and permissions](../PLUGIN_AUTHORING.md#config)
+- A valid Core config change reloads plugins. After copying a new bundle, run the reload explicitly in a trusted Core tool session, then inspect the catalog. To turn the plugin off, add `speech` to the existing `plugins.disabled` list. A subagent needs Level 2 access to the corresponding callable under the `speech` plugin. [Plugin loading and permissions](../PLUGIN_AUTHORING.md#config)
+- The repository's `TOOLS.md` template includes discovery and attachment examples for agents. Manage any local edits in your Core prompt workspace. [Tool guide template](../packages/utils/prompt-templates/TOOLS.md#optional-speech-plugin)
 
 ```bash
 tools onboarding.reload_tools --input='{}'
@@ -86,6 +87,16 @@ jq -n --arg path "$input_path" '{path: $path}' | tools speech.transcribe --stdin
 
 ## Speak and attach a reply
 
+For the OpenAI configuration above, set `SPEECH_TTS_KEY` in the Core service environment. Run this in an authorized tool session to generate a WAV with the configured model.
+
+```bash
+tools speech.synthesize --stdin <<'JSON'
+{"input":"The meeting starts at three.","model":"gpt-4o-mini-tts","voice":"alloy","instructions":"Speak clearly and calmly.","speed":1,"response_format":"wav","stream_format":"audio"}
+JSON
+```
+
+Existing calls can keep using `text` and `format`.
+
 ```bash
 tools speech.synthesize --stdin <<'JSON'
 {"text":"明天下午三點開會。","format":"mp3"}
@@ -100,7 +111,7 @@ tools speech.synthesize '明天下午三點開會。' --format=wav
 
 Use `input` or its existing alias `text` for 1–4,096 UTF-16 code units after trimming. Use `response_format` or its existing alias `format` to pick the encoding. When both aliases are supplied, their values must agree. The optional `model` must match `tts.model`. The optional `voice` overrides `tts.voice` and accepts a name or a custom voice object such as `{"id":"voice_1234"}` on a provider that supports it. `instructions` supplies speaking directions, and `speed` accepts 0.25 through 4.
 
-The optional `stream_format` accepts `audio` or `sse`. SSE requires provider support for Speech audio delta and done events. The tool waits for the full response and validates the audio before saving it. The CLI prints the absolute `path`, `mimeType` and `bytes`. Each completed file has a unique `speech-<uuid>` name and owner-only read/write permissions in Core's request working directory. The file remains there after delivery, subject to your workspace's cleanup policy.
+The optional `stream_format` accepts `audio` or `sse`. SSE requires provider support for Speech audio delta and done events. The tool validates the full response before atomically publishing the file. Invalid or incomplete responses fail without an output file. The CLI prints the absolute `path`, `mimeType` and `bytes`. Each completed file has a unique `speech-<uuid>` name and owner-only read/write permissions in Core's request working directory. The file remains there after delivery, subject to your workspace's cleanup policy.
 
 | `format` | File | Returned MIME type |
 | --- | --- | --- |
@@ -149,6 +160,7 @@ JSON
 | --- | --- |
 | A callable is missing | Verify the deployed directory name and the two files, service configuration, `plugins.disabled`, reload, and the subagent's Level 2 plugin and callable selections. Core denies external speech tools to restricted callers. |
 | Missing key or HTTP error | Check the named variable in the running Core process. Check the API prefix, model, voice and permissions against the configured service. The plugin reports the HTTP status and omits the provider's error body. |
+| Invalid synthesis input or response | Use the configured model and a supported voice and format. For SSE, check the provider sends a complete stream with a terminal audio done event. |
 | Timeout or oversized response | Provider calls have a two-minute deadline. Legacy ASR JSON is bounded to 1 MiB, Core ASR text to 50,000 characters and synthesized audio to 25 MiB. The plugin honors caller cancellation. |
 | Synthesis succeeded but attachment failed | `attachment.add_files` needs an active request. It permits at most 8 MiB per file and 16 MiB total per call. Shorten the text or use a compressed format when the generated file exceeds the attachment limit. |
 

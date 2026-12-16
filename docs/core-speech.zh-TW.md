@@ -29,7 +29,7 @@ cp examples/plugins/speech/package.json "$speech_data_dir/plugins/speech/"
 cp examples/plugins/speech/dist/index.js "$speech_data_dir/plugins/speech/dist/"
 ```
 
-將需要的設定合併到 `DATA_DIR/core-config.yaml`。轉錄工具共用 Core 的 `voice.transcription`、服務路由、金鑰與提示。若已設定 Core 語音轉錄，保留原設定即可。合成服務則在 `plugins.config.speech.tts` 設定。
+將需要的設定合併到 `configVersion: 3` 的 `DATA_DIR/core-config.yaml`。轉錄工具共用 Core 的 `voice.transcription`、服務路由、金鑰與提示。若已設定 Core 語音轉錄，保留原設定即可。合成服務在 `plugins.config.speech.tts` 設定，下例使用 OpenAI Audio Speech。兩個工具可各自啟用。
 
 ```yaml
 models:
@@ -47,7 +47,7 @@ plugins:
   config:
     speech:
       tts:
-        baseUrl: https://tts.example.org/v1
+        baseUrl: https://api.openai.com/v1
         model: gpt-4o-mini-tts
         voice: alloy
         apiKeyEnv: SPEECH_TTS_KEY
@@ -55,7 +55,7 @@ plugins:
 
 `baseUrl` 需能從 Core 或其容器連線。服務若使用 `/v1`，請一併填入。合成工具會接上 `/audio/speech`。`apiKeyEnv` 是 Core 程序可讀取的環境變數名稱。允許匿名請求的服務可省略此欄。原有的 `plugins.config.speech.asr` 設定可繼續使用，存在時會優先採用。設定重新載入時，工具清單會依啟用的服務更新。
 
-複製套件後，在受信任的 Core 工具工作階段重新載入外掛，查閱已設定的工具。若設定中只有 ASR，只需查第一個語音工具的說明。
+複製套件後，在受信任的 Core 工具工作階段重新載入外掛，查閱已設定的工具。子代理需要 `speech` 外掛對應工具的 Level 2 權限。若要停用整個外掛，把 `speech` 加入 `plugins.disabled`。儲存庫的 `TOOLS.md` 範本收錄查詢與附件操作範例，Core 提示工作區中的自訂內容由管理者維護。[工具指南範本](../packages/utils/prompt-templates/TOOLS.md#optional-speech-plugin)
 
 ```bash
 tools onboarding.reload_tools --input='{}'
@@ -76,6 +76,16 @@ JSON
 
 要測合成，可送入一段短句。預設使用 `tts.voice` 及 MP3 格式。`input` 和 `response_format` 也可填在 JSON 中，分別對應原有的 `text` 和 `format`。支援的服務還可指定自訂聲音、朗讀指示、0.25 至 4 倍語速或 SSE。選填的 `model` 必須和設定相符。Fish Audio 選用固定的免費模型及 WAV，由管理者逐次授權傳送文字並確認免費條款。[合成欄位](./core-speech.md#speak-and-attach-a-reply) · [Fish Audio 設定](./core-speech.md#optional-fish-audio-free-synthesis)
 
+使用上方的 OpenAI 設定時，先在 Core 服務環境中設定 `SPEECH_TTS_KEY`，再以下列指令產生 WAV。
+
+```bash
+tools speech.synthesize --stdin <<'JSON'
+{"input":"會議下午三點開始。","model":"gpt-4o-mini-tts","voice":"alloy","instructions":"請用平穩清楚的語氣朗讀。","speed":1,"response_format":"wav","stream_format":"audio"}
+JSON
+```
+
+原有的欄位仍可沿用。
+
 ```bash
 tools speech.synthesize --stdin <<'JSON'
 {"text":"會議下午三點開始。","format":"mp3"}
@@ -88,12 +98,13 @@ JSON
 tools speech.synthesize '會議下午三點開始。' --format=wav
 ```
 
-成功時會得到音檔的絕對路徑 `path`、媒體類型 `mimeType` 和檔案大小 `bytes`。要在目前回覆送出音檔，將回傳值交給 `attachment.add_files`。輸入若是 `resource://` 附件，先用 `resource.materialize` 取得這個請求可讀取的檔案，再把回傳的絕對路徑交給 `speech.transcribe`。兩條可直接執行的 Bash 管線收在英文版。[讀取對話附件](./core-speech.md#transcribe-a-recording) · [附上合成音檔](./core-speech.md#speak-and-attach-a-reply)
+外掛收齊並驗證音訊後，才在請求工作目錄發布只有檔案擁有者可讀寫的成品。SSE 須收到音訊結束事件。成功會回傳絕對路徑 `path`、媒體類型 `mimeType` 和檔案大小 `bytes`。要在目前回覆送出音檔，將回傳值交給 `attachment.add_files`。輸入若是 `resource://` 附件，先用 `resource.materialize` 取得這個請求可讀取的檔案，再把回傳的絕對路徑交給 `speech.transcribe`。[讀取對話附件](./core-speech.md#transcribe-a-recording) · [附上合成音檔](./core-speech.md#speak-and-attach-a-reply)
 
 | 遇到的情況 | 可以怎麼處理 |
 | --- | --- |
 | 工具清單找不到 ASR 或 TTS | 檢查安裝目錄是否叫 `speech`、對應服務是否填妥、外掛是否已載入，以及子代理的 Level 2 權限。受限對話無法呼叫這兩個工具。 |
 | 找不到錄音 | 確認路徑在 Core 程序或容器內可讀取。在 CLI 的 JSON 輸入使用絕對路徑，可以避免 Shell 子目錄與 Core 工作目錄不同。 |
+| 缺少金鑰或收到 HTTP 錯誤 | 檢查 Core 程序的金鑰環境變數、API 前綴、模型和聲音權限。錯誤回報可用的 HTTP 狀態碼，省略供應端的錯誤本文。 |
 | 太大、逾時或回應格式錯誤 | 轉錄單檔上限 25 MiB。合成文字去除頭尾空白後上限 4,096 個 UTF-16 碼元，合成結果上限 25 MiB。單次服務請求限時兩分鐘。可縮短錄音或文字，並指定服務實際輸出的格式。 |
 | 已合成，卻無法附檔 | `attachment.add_files` 需要正在進行的回覆。每個附件上限 8 MiB，一次合計 16 MiB。可以縮短要朗讀的內容，或選擇服務支援的壓縮格式後重新合成。 |
 

@@ -14,7 +14,7 @@ When a PR is available, replace the temporary source-commit reference with its P
 - **Removed — Native browser dictation.** The composer microphone uses Core voice. Retired browser
   transcription settings and shortcuts are ignored on load.
   [Voice input](docs/native-surface.md#core-voice-input) · [Upgrade behavior](MIGRATIONS.md#voice-input) ·
-  [Base commit](https://github.com/DF-wu/catalina-mono/commit/cf71dc1948fc619d31944fade830edb32a55f475).
+  [PR #164](https://github.com/DF-wu/catalina-mono/pull/164).
 
 - **Changed — Native streaming sync.** Adopt upstream's bounded text coalescing and shared stored
   message decoder. Recovery removes discarded out-of-order text from SQLite, replay, and tracked

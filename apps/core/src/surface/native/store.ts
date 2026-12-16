@@ -2482,8 +2482,10 @@ export class NativeStore {
         if (input.mode === "steer" && input.runId !== thread.activeRunId) {
           // A converted follow-up is admitted from fresh input and thread records.
           // A promoted follow-up without a turn has never been prepared or sent as a steer.
-          const scope = input.state === "queued" && !input.turnId ? "any" : "automatic";
-          if (yield* this.requeueMissedSteer(input.id, scope)) return this.prepareInput(input.id);
+          if (input.state !== "admitted") {
+            const scope = input.state === "queued" && !input.turnId ? "any" : "automatic";
+            if (yield* this.requeueMissedSteer(input.id, scope)) return this.prepareInput(input.id);
+          }
           yield* this.settleInput(input.id, "target-ended");
           return Result.ok(null);
         }
@@ -3122,10 +3124,39 @@ export class NativeStore {
           );
           current = this.bump(current, "upload", id, changes);
         }
-        if (current.revision === thread.revision) this.bump(current, "upload", id);
+        if (current.revision === thread.revision) current = this.bump(current, "upload", id);
+        if (next.state === "ready") yield* this.queueUploadedFollowups(current, id);
         return Result.ok(next);
       }, this),
     );
+  }
+
+  private queueUploadedFollowups(
+    thread: NativeThreadRecord,
+    resourceId: string,
+  ): NativeStoreResult<void> {
+    return Result.gen(function* () {
+      const pending = yield* this.listPendingInputs(thread.id);
+      let current = thread;
+      for (const input of pending) {
+        if (
+          input.mode !== "followup" ||
+          input.state !== "uploading" ||
+          !input.attachmentIds.includes(resourceId)
+        )
+          continue;
+        const uploads = yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)));
+        if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri)) continue;
+        this.writeRecord(
+          input.id,
+          { kind: "input", value: { ...input, state: "queued" } },
+          thread.id,
+          input.position,
+        );
+        current = this.bump(current, "input", input.id);
+      }
+      return Result.ok(undefined);
+    }, this);
   }
 
   appendMessage(

@@ -23,6 +23,15 @@ type CoreRequestDeliveryCoordinator = RequestDeliveryCoordinator<
   CoreRequestOutputMetadata
 >;
 
+export function recoverPreparedNativeSteers(
+  coordinator: CoreRequestDeliveryCoordinator,
+  publisher: RequestDeliveryPublisher<CorePreparedRequestEnvelope>,
+) {
+  return coordinator.recoverPreparedPublications(publisher, {
+    include: ({ headers, data }) => headers.request_client === "native" && data.queue === "steer",
+  });
+}
+
 /**
  * Routes every Core-owned cmd.request publication through the durable prepared
  * record. The transport bus remains private to the coordinator publisher so a

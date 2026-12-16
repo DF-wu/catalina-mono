@@ -87,6 +87,7 @@ import { toReplyChainMessage } from "../surface/bridge/request-composition/reply
 import {
   createCoreRequestDelivery,
   createDurableCoreRequestBus,
+  recoverPreparedNativeSteers,
   createLilacBusRequestDeliveryPublisher,
   createRequestDeliveryPostCommitObserver,
   type CoreRequestOutputMetadata,
@@ -1322,6 +1323,22 @@ export async function createCoreRuntime(
     if (requestDeliveryMaintenanceOperation) return;
     const cycle = Promise.resolve().then(async () => {
       const activeBlobStore = blobStore;
+      if (nativeRuntime) {
+        const recovered = await recoverPreparedNativeSteers(
+          requestDeliveryCoordinator,
+          createLilacBusRequestDeliveryPublisher(bus),
+        );
+        recovered.match({
+          err: (error) =>
+            logger.warn("Native steer publication retry deferred", formatTaggedErrorForLog(error)),
+          ok: ({ failures }) => {
+            if (failures[0])
+              logger.warn("Native steer publication retry deferred", {
+                error: failures[0].message,
+              });
+          },
+        });
+      }
       const nativeMaintenance = await nativeRuntime?.maintain();
       nativeMaintenance?.match({
         ok: () => undefined,

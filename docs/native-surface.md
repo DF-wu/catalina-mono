@@ -356,8 +356,12 @@ controls. The button is available in Native Web.
 If another tab claims or withdraws the entry first, Core reports a conflict and Web refreshes the
 queue. If the run has already changed, the entry follows its normal queue. After acceptance, a
 confirmed unread steer can return to its original queue position while the entry and permissions
-remain valid. Core keeps the existing delivery identity when retrying an uncertain publication and
-only requeues a steer when delivery can be ruled out.
+remain valid. Core retries prepared steer publications during request-delivery maintenance using
+the stored payload and delivery ID. A missing delivery record can also mean a completed delivery
+was pruned, so Core leaves an admitted steer with no record alone and settles it when its target ends.
+The runner records unread outcomes when it can verify the input was never applied, including
+when a clean shutdown leaves a newly accepted steer before projection. After an abrupt stop,
+an accepted steer with an ended target and no durable unread evidence is never sent again.
 
 Deploy Core and its Web bundle together. [Send Now RPC](#send-now-rpc) ·
 [Upgrade compatibility](../MIGRATIONS.md#native-queue-send-now)
@@ -679,6 +683,8 @@ Call `runs.sendQueuedNow({ threadId, inputId, runId, historyGeneration })` with 
 contains identifiers only. Core takes the payload from the stored entry. `{ ok: true }` acknowledges
 acceptance. A competing claim, withdrawal, natural dequeue, or stale run or generation can return
 `CONFLICT`. Refresh the queue after a conflict or an uncertain response.
+When an older Core rejects the opt-in query, Web retries the ordinary queue read. Send Now is
+available once Core supports the RPC.
 
 ## Design system
 

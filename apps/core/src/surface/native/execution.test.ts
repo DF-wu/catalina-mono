@@ -182,7 +182,7 @@ function fixture(
     setDmGap: (value: number) => {
       dmGapMs = value;
     },
-    failPublication: (error?: EventPublishContractInvalid | EventPublishTransportFailed) => {
+    failPublication: (error: EventPublishContractInvalid | EventPublishTransportFailed) => {
       publicationFailure = error;
     },
     failCancellation: (error?: Error) => {
@@ -806,50 +806,7 @@ describe("native execution admission", () => {
     }
   });
 
-  test("retrying a failed Send Now publication retains a single delivery identity", async () => {
-    let selectedDeliveryId: string | undefined;
-    const f = fixture(undefined, false, (id) =>
-      Result.ok(id === selectedDeliveryId ? "missing" : "owned"),
-    );
-    try {
-      f.submit("first");
-      value(await f.execution.kick(f.thread.id));
-      const first = f.request();
-      const selected = f.submit("selected", "followup");
-      selectedDeliveryId = value(f.store.getInput(selected.inputId)).deliveryId;
-      value(
-        f.store.sendQueuedNow("owner", {
-          threadId: f.thread.id,
-          historyGeneration: 0,
-          runId: first.requestId,
-          inputId: selected.inputId,
-        }),
-      );
-      f.failPublication(
-        new EventPublishTransportFailed({
-          cause: new Error("offline"),
-          eventType: lilacEventTypes.CmdRequestMessage,
-          topic: "cmd.request",
-          message: "publication uncertain",
-        }),
-      );
-      expect((await f.execution.kick(f.thread.id)).isErr()).toBe(true);
-      f.failPublication();
-      value(await f.execution.kick(f.thread.id));
-      const attempts = f.published.filter(
-        (item) => parseNativeRequestMetadata(item.data.raw)?.inputId === selected.inputId,
-      );
-      expect(attempts).toHaveLength(2);
-      expect(attempts[0]).toEqual(attempts[1]);
-      expect(attempts[1]?.data.queue).toBe("steer");
-      expect(attempts[1]?.headers.request_id).toBe(first.requestId);
-      expect(f.cancellations()).toBe(0);
-    } finally {
-      f.close();
-    }
-  });
-
-  test.each(["prepared", "owned", "completed"] as const)(
+  test.each(["prepared", "owned", "completed", "missing"] as const)(
     "stale steer validation only requeues a known unread %s delivery",
     async (state) => {
       let selectedDeliveryId: string | undefined;

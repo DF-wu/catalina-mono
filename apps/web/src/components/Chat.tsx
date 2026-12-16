@@ -156,8 +156,7 @@ export function Chat(props: ChatProps) {
   const { thread, threadId } = props;
   const rewindAttempt = useStore(draftStore, (state) => state.rewinds.get(threadId));
   const runningWithdrawal = useStore(draftStore, (state) => state.withdrawals.get(threadId));
-  const sendingQueued = useRef<string | undefined>(undefined);
-  const [sendingQueuedId, setSendingQueuedId] = useState<string>();
+  const sendingQueuedId = useStore(draftStore, (state) => state.sendingQueued.get(threadId));
   const local = threadId.startsWith("draft:");
   const localThread = useStore(
     draftStore,
@@ -776,9 +775,9 @@ export function Chat(props: ChatProps) {
     const rpc = client.rpc;
     const checkpoint = store.checkpoint;
     const runId = thread?.activeRunId;
-    if (!rpc || !checkpoint || !runId || sendingQueued.current) return;
-    sendingQueued.current = inputId;
-    setSendingQueuedId(inputId);
+    const state = draftStore.getState();
+    if (!rpc || !checkpoint || !runId || state.sendingQueued.has(threadId)) return;
+    state.setSendingQueued(threadId, inputId);
     setError(undefined);
     await attempt(
       () =>
@@ -791,8 +790,7 @@ export function Chat(props: ChatProps) {
       setError,
     );
     await refreshQueue();
-    sendingQueued.current = undefined;
-    setSendingQueuedId(undefined);
+    state.setSendingQueued(threadId);
   }
   async function returnToDraft(inputId: string) {
     const state = draftStore.getState();

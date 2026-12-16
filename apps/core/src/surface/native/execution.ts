@@ -105,9 +105,9 @@ export function createNativeExecution(options: {
           nativeFailure("stale", "Native request no longer matches its accepted intent"),
         );
       if (input.mode === "steer" && thread.activeRunId !== input.runId) {
-        const state = yield* options.deliveryState?.(input.deliveryId) ?? Result.ok("missing");
-        // A redelivery of accepted work may already have reached the model.
-        if (state === "prepared" || state === "missing" || state === "abandoned") {
+        const state = yield* options.deliveryState?.(input.deliveryId) ?? Result.ok("owned");
+        // Accepted work or a pruned terminal delivery may already have reached the model.
+        if (state === "prepared" || state === "abandoned") {
           if (!(yield* store.requeueMissedSteer(input.id, "any")))
             yield* store.settleInput(input.id, "target-ended");
         }
@@ -668,11 +668,8 @@ export function createNativeExecution(options: {
         if (listed.state === "admitted" && options.deliveryState) {
           const state = yield* options.deliveryState(listed.deliveryId);
           if (state === "owned" || state === "prepared") continue;
-          // A missing delivery was never published. An abandoned one was never read by the run.
-          const missed =
-            state === "abandoned" ||
-            (state === "missing" && listed.mode === "steer" && listed.runId !== thread.activeRunId);
-          const requeued = missed ? yield* store.requeueMissedSteer(listed.id, "any") : null;
+          const requeued =
+            state === "abandoned" ? yield* store.requeueMissedSteer(listed.id, "any") : null;
           if (requeued) candidate = requeued;
           // A steer that can no longer be requeued, such as after a rewind, ends as target-ended.
           if (!requeued && state === "abandoned" && listed.mode === "steer") {
@@ -681,6 +678,12 @@ export function createNativeExecution(options: {
           }
           if (!requeued && state !== "missing") {
             yield* completeInput(listed, state === "abandoned" ? "failed" : state);
+            continue;
+          }
+          if (state === "missing" && listed.mode === "steer") {
+            // A missing row may be a pruned terminal delivery. Even the original ID could replay.
+            if (listed.runId !== thread.activeRunId)
+              yield* store.settleInput(listed.id, "target-ended");
             continue;
           }
         }
@@ -777,6 +780,14 @@ export function createNativeExecution(options: {
       yield* completeInput(input, "cancelled");
       activeCompactions.delete(input.requestId);
       yield* Result.await(kick(input.threadId));
+      return Result.ok(undefined);
+    });
+  }
+
+  function unread(deliveryId: string): ResultType<void, Error> {
+    return Result.gen(function* () {
+      const input = yield* store.getInputByDeliveryId(deliveryId);
+      if (input) yield* store.requeueMissedSteer(input.id, "any");
       return Result.ok(undefined);
     });
   }
@@ -1036,6 +1047,7 @@ export function createNativeExecution(options: {
       validate,
       settled,
       rejected,
+      unread,
       compacted(requestId: string, messages: readonly ModelMessage[]) {
         activeCompactions.set(requestId, messages);
       },

@@ -136,6 +136,9 @@ function fixtureQuestions(
 export async function createNativeIntegrationFixture(
   options: {
     realBus?: boolean;
+    projectAuthenticatedRequest?: Parameters<
+      typeof startBusAgentRunner
+    >[0]["projectAuthenticatedRequest"];
     mcpRegistry?: NativeRuntimeOptions["mcpRegistry"];
     mcpOAuth?: NativeRuntimeOptions["mcpOAuth"];
     mcpOAuthCallback?: NativeRuntimeOptions["mcpOAuthCallback"];
@@ -379,15 +382,21 @@ export async function createNativeIntegrationFixture(
       runner: () => runner,
       workflows: subagentWorkflows,
       deliveryState: (id) =>
-        deliveryStore.load(id).map((record) => {
-          if (!record) return "missing" as const;
-          if (record.state === "prepared") return "prepared" as const;
-          if (record.state !== "terminal") return "owned" as const;
-          if (record.outcome.kind === "completed") return "completed" as const;
-          if (record.outcome.kind === "cancelled") return "cancelled" as const;
-          if (record.outcome.kind === "abandoned") return "abandoned" as const;
-          return "failed" as const;
-        }),
+        deliveryStore
+          .load(id)
+          .map((record) => {
+            if (record.state === "prepared") return "prepared" as const;
+            if (record.state !== "terminal") return "owned" as const;
+            if (record.outcome.kind === "completed") return "completed" as const;
+            if (record.outcome.kind === "cancelled") return "cancelled" as const;
+            if (record.outcome.kind === "abandoned") return "abandoned" as const;
+            return "failed" as const;
+          })
+          .tryRecover((error) =>
+            error._tag === "RequestDeliveryNotFound"
+              ? Result.ok("missing" as const)
+              : Result.err(error),
+          ),
       operatorTokenSha256: options.operatorTokenSha256,
       ...(options.mcpOAuth ? { mcpOAuth: options.mcpOAuth } : {}),
       ...(options.mcpOAuthCallback ? { mcpOAuthCallback: options.mcpOAuthCallback } : {}),
@@ -408,6 +417,7 @@ export async function createNativeIntegrationFixture(
   const pluginManager = fixturePluginManager(questions);
   runner = await startBusAgentRunner({
     questions,
+    projectAuthenticatedRequest: options.projectAuthenticatedRequest,
     ...(options.jobs ? { jobs: options.jobs } : {}),
     bus,
     blobStore: blobs,
@@ -547,6 +557,7 @@ export async function createNativeIntegrationFixture(
     bus,
     transcript,
     journal,
+    realBus,
     connect,
     loginAs,
     close,

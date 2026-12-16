@@ -15,6 +15,10 @@ import {
 import { waitForStore } from "./turn-fixture";
 import type { NativeStore } from "../../../src/surface/native/store";
 import { serializeCitation } from "@stanley2058/lilac-client-protocol";
+import { recoverPreparedNativeSteers } from "../../../src/surface/bridge/request-delivery";
+import { EventPublishTransportFailed, lilacEventTypes } from "@stanley2058/lilac-event-bus";
+import { withBusDeadline } from "../../helpers/real-core-bus";
+import { projectAuthenticatedRequest } from "../../../src/surface/authenticated-request";
 
 test("a skipped reply is silent and the next prompt retains its reason", async () => {
   const prompts: string[] = [];
@@ -686,6 +690,165 @@ test("file input is acknowledged before upload and model admission waits for its
   }
 });
 
+test("a fresh accepted steer with a failed runner projection returns to the Native queue", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const fixture = await createNativeIntegrationFixture({
+    realBus: true,
+    projectAuthenticatedRequest: (message) =>
+      message.data.queue === "steer" ? Result.ok(undefined) : projectAuthenticatedRequest(message),
+    model: new MockLanguageModelV4({
+      doStream: async () => {
+        started.resolve();
+        await release.promise;
+        return nativeFixtureTextResponse("Done.");
+      },
+    }),
+  });
+  try {
+    const { client } = fixture.connect();
+    const thread = await client.threads.create({
+      commandId: crypto.randomUUID(),
+      title: "Unread input",
+    });
+    const initial = await client.inputs.submit(nativePrompt(thread.id, "Begin"));
+    await started.promise;
+    const selected = await client.inputs.submit(nativePrompt(thread.id, "Selected", "followup"));
+    const deliveryId = integrationValue(fixture.store.getInput(selected.inputId)).deliveryId;
+    await client.runs.sendQueuedNow({
+      threadId: thread.id,
+      historyGeneration: 0,
+      runId: integrationValue(fixture.store.getInput(initial.inputId)).requestId,
+      inputId: selected.inputId,
+    });
+    await waitForStore(fixture.store, () => {
+      const input = integrationValue(fixture.store.getInput(selected.inputId));
+      return input.mode === "followup" && input.deliveryId !== deliveryId;
+    });
+    expect(integrationValue(fixture.realBus!.store.load(deliveryId))).toMatchObject({
+      state: "terminal",
+      outcome: { kind: "abandoned", code: "control-projection-failed" },
+    });
+    expect(
+      (await client.runs.queue({ threadId: thread.id })).items.map((item) => item.inputId),
+    ).toEqual([selected.inputId]);
+    release.resolve();
+    await completed(fixture.store, selected.inputId);
+    expect(fixture.fatalErrors).toEqual([]);
+  } finally {
+    release.resolve();
+    await fixture.close();
+  }
+});
+
+test("accepted unread Native steers return to their queue positions after a run fails", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const prompts: string[] = [];
+  const fixture = await createNativeIntegrationFixture({
+    realBus: true,
+    model: new MockLanguageModelV4({
+      doStream: async ({ prompt }) => {
+        prompts.push(JSON.stringify(prompt.at(-1)));
+        if (prompts.length === 1) {
+          started.resolve();
+          await release.promise;
+          throw new Error("Fixture provider rejected the first prompt");
+        }
+        return nativeFixtureTextResponse("Done.");
+      },
+    }),
+  });
+  try {
+    const bus = fixture.realBus!;
+    const { client } = fixture.connect();
+    const thread = await client.threads.create({
+      commandId: crypto.randomUUID(),
+      title: "Unread steers",
+    });
+    const initial = await client.inputs.submit(nativePrompt(thread.id, "Begin"));
+    await started.promise;
+    const earlier = await client.inputs.submit(nativePrompt(thread.id, "Earlier", "followup"));
+    const selected = await client.inputs.submit(nativePrompt(thread.id, "Selected", "followup"));
+    const runId = integrationValue(fixture.store.getInput(initial.inputId)).requestId;
+    const selectedDelivery = integrationValue(fixture.store.getInput(selected.inputId)).deliveryId;
+    const failure = Promise.withResolvers<void>();
+    const ordinaryStream = Promise.withResolvers<string>();
+    const publish = bus.publisher.publish.bind(bus.publisher);
+    const abandon = bus.publisher.abandon.bind(bus.publisher);
+    bus.publisher.abandon = async (request) => {
+      const outcome = await abandon(request);
+      if (request.claim.requestDeliveryId === selectedDelivery) failure.resolve();
+      return outcome;
+    };
+    bus.publisher.publish = async (request) => {
+      if (request.requestDeliveryId !== selectedDelivery) return publish(request);
+      return Result.err(
+        new EventPublishTransportFailed({
+          cause: new Error("Fixture Redis timeout"),
+          eventType: lilacEventTypes.CmdRequestMessage,
+          topic: "cmd.request",
+          message: "Fixture Redis timeout after preparation",
+        }),
+      );
+    };
+    await client.runs.sendQueuedNow({
+      threadId: thread.id,
+      historyGeneration: 0,
+      runId,
+      inputId: selected.inputId,
+    });
+    await failure.promise;
+    const prepared = integrationValue(bus.store.load(selectedDelivery));
+    expect(prepared.state).toBe("prepared");
+    expect(prepared.publication).toBeUndefined();
+
+    bus.publisher.publish = publish;
+    const retried = integrationValue(
+      await recoverPreparedNativeSteers(bus.coordinator, bus.publisher),
+    );
+    expect(retried).toMatchObject({ published: 1, failures: [] });
+    const selectedPublication = integrationValue(bus.store.load(selectedDelivery)).publication!;
+    await bus.waitForCommit(selectedPublication.streamId, "cmd.request");
+    expect(integrationValue(bus.store.load(selectedDelivery)).state).toBe("accepted");
+
+    bus.publisher.publish = async (request) => {
+      const outcome = await publish(request);
+      if (outcome.isOk()) ordinaryStream.resolve(outcome.value.streamId);
+      return outcome;
+    };
+    const plain = await client.inputs.submit(nativePrompt(thread.id, "Ordinary steer", "steer"));
+    const plainDelivery = integrationValue(fixture.store.getInput(plain.inputId)).deliveryId;
+    await bus.waitForCommit(await ordinaryStream.promise, "cmd.request");
+    bus.publisher.publish = publish;
+    bus.publisher.abandon = abandon;
+    release.resolve();
+    await completed(fixture.store, plain.inputId);
+    await fixture.runner.waitForIdle();
+    expect(prompts).toEqual([
+      expect.stringContaining("Begin"),
+      expect.stringContaining("Earlier"),
+      expect.stringContaining("Selected"),
+      expect.stringContaining("Ordinary steer"),
+    ]);
+    expect(integrationValue(fixture.store.getInput(earlier.inputId)).mode).toBe("followup");
+    for (const [inputId, originalDelivery] of [
+      [selected.inputId, selectedDelivery],
+      [plain.inputId, plainDelivery],
+    ] as const) {
+      expect(integrationValue(fixture.store.getInput(inputId)).mode).toBe("followup");
+      expect(integrationValue(bus.store.load(originalDelivery))).toMatchObject({
+        state: "terminal",
+        outcome: { kind: "abandoned", code: "control-unconsumed" },
+      });
+    }
+    expect(fixture.fatalErrors).toEqual([]);
+  } finally {
+    release.resolve();
+    await fixture.close();
+  }
+});
+
 test("two sockets deliver only the selected follow-up to the active run", async () => {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -709,10 +872,44 @@ test("two sockets deliver only the selected follow-up to the active run", async 
     await started.promise;
     const earlier = await first.inputs.submit(nativePrompt(thread.id, "Earlier", "followup"));
     const text = "Full queued message. ".repeat(220) + "Keep the tail.";
-    const selected = await first.inputs.submit(nativePrompt(thread.id, text, "followup"));
+    const bytes = new TextEncoder().encode("Native queue attachment");
+    const upload = await first.resources.reserve({
+      threadId: thread.id,
+      commandId: crypto.randomUUID(),
+      name: "queue.txt",
+      mediaType: "text/plain",
+      size: bytes.byteLength,
+    });
+    const selected = await first.inputs.submit({
+      ...nativePrompt(thread.id, text, "followup"),
+      attachmentIds: [upload.id],
+    });
     const later = await first.inputs.submit(nativePrompt(thread.id, "Later", "followup"));
     const input = integrationValue(fixture.store.getInput(selected.inputId));
     const runId = integrationValue(fixture.store.getInput(initial.inputId)).requestId;
+    expect(selected.state).toBe("uploading");
+    expect(
+      (await first.runs.queue({ threadId: thread.id, includeSendNow: true })).items[1]?.canSendNow,
+    ).toBeUndefined();
+    const events = await second.threads.watch({ threadId: thread.id });
+    await events.next();
+    const queued = (async () => {
+      for await (const event of events)
+        if (
+          event.kind === "input" &&
+          event.receipt.inputId === selected.inputId &&
+          event.receipt.state === "queued"
+        )
+          return;
+      throw new Error("Queue subscription ended before upload completion");
+    })();
+    const response = await fetch(new URL(`api/uploads/${upload.id}`, fixture.url), {
+      method: "PUT",
+      headers: { authorization: `Bearer ${fixture.token}` },
+      body: bytes,
+    });
+    expect(response.status).toBe(200);
+    await queued;
     const { items } = await first.runs.queue({ threadId: thread.id, includeSendNow: true });
     expect(items[1]).toMatchObject({
       inputId: selected.inputId,
@@ -721,6 +918,15 @@ test("two sockets deliver only the selected follow-up to the active run", async 
     });
     expect((await first.runs.queue({ threadId: thread.id })).items[1]?.canSendNow).toBeUndefined();
 
+    const bus = fixture.realBus!;
+    const published = Promise.withResolvers<string>();
+    const publish = bus.publisher.publish.bind(bus.publisher);
+    bus.publisher.publish = async (request) => {
+      const result = await publish(request);
+      if (request.requestDeliveryId === input.deliveryId && result.isOk())
+        published.resolve(result.value.streamId);
+      return result;
+    };
     const request = { threadId: thread.id, historyGeneration: 0, runId, inputId: selected.inputId };
     const attempts = await Promise.allSettled([
       first.runs.sendQueuedNow(request),
@@ -739,8 +945,26 @@ test("two sockets deliver only the selected follow-up to the active run", async 
         commandId: crypto.randomUUID(),
       }),
     ).rejects.toMatchObject({ code: "CONFLICT" });
+    const disposition = Promise.withResolvers<{ outcome: string; pruned: boolean }>();
+    const streamId = await withBusDeadline(published.promise, "selected steer publication", 2000);
+    await bus.waitForCommit(streamId, "cmd.request");
+    bus.publisher.publish = publish;
+    const terminalize = bus.coordinator.terminalize.bind(bus.coordinator);
+    bus.coordinator.terminalize = async (request) => {
+      const result = await terminalize(request);
+      if (request.requestDeliveryId === input.deliveryId) {
+        integrationValue(bus.store.deleteEligibleTombstones());
+        disposition.resolve({
+          outcome: request.outcome.kind,
+          pruned: bus.store.load(input.deliveryId).isErr(),
+        });
+      }
+      return result;
+    };
     release.resolve();
-    await completed(fixture.store, later.inputId);
+    await withBusDeadline(disposition.promise, "retained steer terminalization", 1500);
+    await withBusDeadline(completed(fixture.store, later.inputId), "remaining follow-ups", 2500);
+    expect(await disposition.promise).toEqual({ outcome: "completed", pruned: true });
     expect(integrationValue(fixture.store.getInput(selected.inputId))).toMatchObject({
       deliveryId: input.deliveryId,
       messageId: input.messageId,

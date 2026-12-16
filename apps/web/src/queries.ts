@@ -1,4 +1,4 @@
-import { ORPCError } from "@orpc/client";
+import { ORPCError, safe } from "@orpc/client";
 import { Result } from "better-result";
 import { useCallback, useSyncExternalStore } from "react";
 import {
@@ -259,9 +259,19 @@ export function queueOptions(client: NativeClient, threadId: string) {
   return queryOptions({
     queryKey: ["queue", threadId],
     queryFn: ({ signal }) =>
-      queryNativeRPC(client, (rpc) =>
-        rpc.runs.queue({ threadId, includeSendNow: true }, { signal }),
-      ),
+      queryNativeRPC(client, async (rpc) => {
+        const request = rpc.runs.queue({ threadId, includeSendNow: true }, { signal });
+        const result = await safe(request);
+        if (
+          !signal.aborted &&
+          !result.isSuccess &&
+          result.error instanceof ORPCError &&
+          result.error.code === "BAD_REQUEST" &&
+          result.error.message === "Input validation failed"
+        )
+          return rpc.runs.queue({ threadId }, { signal });
+        return request;
+      }),
     staleTime: 0,
   });
 }

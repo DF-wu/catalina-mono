@@ -14,7 +14,7 @@
 
 Telegram 傳入的語音訊息、音樂檔和作為文件上傳的音檔，目前只會讓助理看見附件資訊。要轉寫其中的內容，先將錄音存到裝置，再附到受信任的 Native Web 或 Discord 對話。[Telegram 附件支援](./telegram-feature-parity.zh-TW.md)
 
-如果想把口述內容放進 Native Web 的輸入框，先修改再送出，請使用瀏覽器的聽寫按鈕。要聽已經出現在畫面上的某一則訊息，可使用朗讀按鈕。兩者的語音服務都在 Native Web 裡設定。[瀏覽器聽寫](./native-surface.md#microphone-dictation) · [訊息朗讀](./native-surface.md#read-aloud)
+如果想把口述內容放進 Native Web 的輸入框，先修改再送出，請使用編輯器的語音輸入按鈕，並在 Core 設定語音轉文字。要聽畫面上的某一則訊息，可使用朗讀按鈕，並在 Native Web 設定朗讀服務。[Core 語音輸入](./native-surface.md#core-voice-input) · [訊息朗讀](./native-surface.md#read-aloud)
 
 ## 管理者安裝與設定
 

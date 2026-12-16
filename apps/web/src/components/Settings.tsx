@@ -1,6 +1,5 @@
 import { KeybindingsSettings } from "./KeybindingsSettings";
 import { NotificationSettings } from "./NotificationSettings";
-import { DictationSettings } from "./DictationSettings";
 import { SpeechSettings } from "./SpeechSettings";
 import { TokenUsageSetting } from "./TokenUsage";
 import type { SettingsTab } from "../router";
@@ -209,7 +208,6 @@ export function Settings({
                 <TokenUsageSetting preferences={preferences} />
                 <SidebarPreferences />
                 <NotificationSettings preferences={notifications} />
-                <DictationSettings preferences={preferences} />
                 <SpeechSettings preferences={preferences} />
                 <h2>Access</h2>
                 <dl className="settings-account grid gap-4 mb-6">

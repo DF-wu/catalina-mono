@@ -45,7 +45,7 @@ Catalina Native 已有兩個瀏覽器端操作。聽寫會將轉錄文字接到�
 
 [plugin]: ../../PLUGIN_AUTHORING.md
 [core-tools]: ../../PROJECT.md#level-2-core-tool-server
-[native]: ../native-surface.md#microphone-dictation
+[native]: ../native-surface.md#core-voice-input
 [provider]: ../../examples/plugins/speech/src/provider.ts
 [materialize]: ../../apps/core/src/tool-server/tools/resource.ts
 [attachments]: ../../apps/core/src/tool-server/tools/attachment.ts

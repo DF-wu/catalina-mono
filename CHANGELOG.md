@@ -11,6 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Removed — Native browser dictation.** The composer microphone uses Core voice. Retired browser
+  transcription settings and shortcuts are ignored on load. Saved active shortcuts keep strict validation.
+  [Voice input](docs/native-surface.md#core-voice-input) · [Upgrade behavior](MIGRATIONS.md#voice-input) ·
+  [PR #164](https://github.com/DF-wu/catalina-mono/pull/164).
+
 - **Changed — Native streaming sync.** Adopt upstream's bounded text coalescing and shared stored
   message decoder. Recovery removes discarded out-of-order text from SQLite, replay, and tracked
   Discord copies. Recovery also preserves reactions and replacement edits on surviving messages
@@ -35,7 +40,7 @@ When a PR is available, replace the temporary source-commit reference with its P
   recording attachments, HEIF previews, reply-chain images, and hourly model catalog updates.
   Use the upstream microphone and output menu. Keep browser dictation in More and on its shortcut,
   alongside PCM read aloud and queued-draft restoration.
-  [Native guide](docs/native-surface.md#microphone-dictation) ·
+  [Native guide](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/docs/native-surface.md#microphone-dictation) ·
   [Core voice setup](docs/core-config.md#native-voice-input) ·
   [Rollback](MIGRATIONS.md#voice-input) · [Fork differences](docs/fork-differences.md) ·
   [PR #161](https://github.com/DF-wu/catalina-mono/pull/161).
@@ -50,7 +55,7 @@ When a PR is available, replace the temporary source-commit reference with its P
   [PR #159](https://github.com/DF-wu/catalina-mono/pull/159).
 
 - **Fixed — Native dictation language tags.** Dictation accepts language hints such as `yue` and
-  `zh-TW`. [Dictation settings](docs/native-surface.md#microphone-dictation) ·
+  `zh-TW`. [Dictation settings](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/docs/native-surface.md#microphone-dictation) ·
   [PR #158](https://github.com/DF-wu/catalina-mono/pull/158).
 
 - **Added — Return queued follow-ups to draft.** Native Web can withdraw a pending follow-up
@@ -90,16 +95,16 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Changed — Native dictation API keys.** Dictation remembers the key for each transcription URL
   on this device. Clear the token field to forget the selected service's key.
-  [Dictation setup](docs/native-surface.md#microphone-dictation) ·
+  [Dictation setup](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/docs/native-surface.md#microphone-dictation) ·
   [PR #153](https://github.com/DF-wu/catalina-mono/pull/153)
 
 - **Added — Native dictation options.** Set the input language, transcription prompt and sampling
-  temperature in Dictation settings. [Dictation guide](docs/native-surface.md#microphone-dictation) ·
+  temperature in Dictation settings. [Dictation guide](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/docs/native-surface.md#microphone-dictation) ·
   [PR #152](https://github.com/DF-wu/catalina-mono/pull/152)
 
 - **Fixed — Native microphone dictation.** A WebM recording rejected by New API's duration parser
   can now be transcribed with one automatic WAV retry.
-  [Dictation setup](docs/native-surface.md#browser-and-service-setup) · [PR #151](https://github.com/DF-wu/catalina-mono/pull/151)
+  [Dictation setup](https://github.com/DF-wu/catalina-mono/blob/cf71dc1948fc619d31944fade830edb32a55f475/docs/native-surface.md#browser-and-service-setup) · [PR #151](https://github.com/DF-wu/catalina-mono/pull/151)
 
 - **Added — Native read aloud**: play conversation messages with a personal OpenAI-compatible speech
   service. Docs: [read-aloud setup](docs/native-surface.md#read-aloud).

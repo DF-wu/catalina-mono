@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 
-// Use the external browser runtime, as with dictation-shortcut.browser.cjs.
+// Use the external Playwright runtime.
 const [playwrightPath, executablePath, fixtureUrl, out] = process.argv.slice(2);
 if (!playwrightPath || !executablePath || !fixtureUrl || !out) {
   throw new Error(

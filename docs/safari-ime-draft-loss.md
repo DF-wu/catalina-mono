@@ -142,7 +142,7 @@ are untouched.
 ## Automated regression and controls
 
 [`composer-ime.browser.cjs`](../apps/web/tests/composer-ime.browser.cjs) uses an external Playwright
-runtime, following the existing `dictation-shortcut.browser.cjs` convention. It does not add a
+runtime. It does not add a
 workspace dependency. Start a fresh `bun run dev:web`, then pass its **empty-thread URL**:
 
 ```sh

@@ -40,14 +40,12 @@ subagent 對話上下文、網頁連線恢復與更新的 Result 規則，也都
 ## 繼承的 Native 聊天與 Heartbeat 更新
 
 十二月同步納入精簡的編輯器控制項、搜尋結果跳至相符訊息、Core 語音輸入與錄音附件、
-每小時更新模型目錄、HEIF 網頁預覽，以及回覆串的圖片重播。主要麥克風採用上游的
-Core 語音，並可從快顯選單選擇錄音輸出。**More → Browser dictation** 和「按住聽寫」
-快捷鍵會使用既有的轉錄網址、各網址的 API 金鑰及轉錄選項。Core 未設定轉錄模型時，
-仍可只附加錄音。觸控裝置可從傳送選單
+每小時更新模型目錄、HEIF 網頁預覽，以及回覆串的圖片重播。麥克風使用 Core 語音，並可從
+快顯選單選擇錄音輸出。Core 未設定轉錄模型時，仍可只附加錄音。觸控裝置可從傳送選單
 選擇排入佇列、引導進行中的回覆或中斷執行。「返回草稿」會還原排隊訊息的文字與附件，
 包括內嵌附件標籤。
 [PR #161](https://github.com/DF-wu/catalina-mono/pull/161) ·
-[語音輸入方式](./native-surface.md#microphone-dictation) ·
+[語音輸入方式](./native-surface.md#core-voice-input) ·
 [對話操作](./native-surface.md#conversation-behavior)
 
 PR #92 將上游的 native 永久私訊、背景推播與依裝置投遞的通知、依對話間隔切分的私訊上下文，
@@ -65,7 +63,6 @@ skill 遷移未完成事項。Native 工具送訊息預設排隊投遞，不啟�
 | --- | --- | --- | --- |
 | Native 回覆用量 | 在助理回覆下顯示模型回報的輸入、輸出、快取用量與時間。網頁設定可依帳號開關顯示 | [回覆用量](./native-surface.md#reply-token-usage) | 舊回合保留原有資料。新增事件與回放欄位需同步更新 Core 和 Native 用戶端 |
 | Native 輸出復原 | 檢查點回滾後會重排保留片段的索引並同步更新回放。保留的訊息沿用目前的表情回應與符合檢查點的文字編輯 | [Native 持久化與回滾](./native-surface.md#persistence-and-rollback)、fork PR [#163](https://github.com/DF-wu/catalina-mono/pull/163) | 已追蹤的 Discord 副本會補上回滾後可見的文字，仍受鏡像長度上限約束 |
-| Native 麥克風聽寫 | 瀏覽器直接呼叫設定的 OpenAI-compatible 轉錄服務，將文字附加到草稿。可指定輸入語言、轉錄提示詞與溫度，也可指派「按住聽寫」快捷鍵。 | [聽寫設定](./native-surface.md#microphone-dictation) | 依裝置上的 Native 安裝與帳號啟用。瀏覽器會為每個轉錄網址分別記住選填的 API 金鑰。需要麥克風權限、可連線的服務與 CORS 許可 |
 | Native 訊息朗讀 | 在對話工具列選取訊息後，由瀏覽器直接呼叫使用者設定的 OpenAI-compatible 語音服務並播放音訊 | [朗讀設定](./native-surface.md#read-aloud) | 依瀏覽器中的安裝與帳號啟用。服務須允許 Native 網頁的來源。選填的 API 金鑰僅存於分頁記憶體 |
 | Core 語音外掛 | `speech.transcribe` 將 Core 可讀取的錄音轉成文字，`speech.synthesize` 產生可附在當前回覆的音檔 | [安裝與操作](./core-speech.md) | 需安裝 Level 2 外掛，並在受信任的請求中使用。Core 須能連到設定的語音服務 |
 | Native 對話錄製 | 將已提交的 Native 使用者訊息、可見的助理文字或已就緒的附件傳到管理者設定的 Discord webhook。Threaded 模式會為每段 Native 對話使用獨立的 Discord 子討論串 | [設定與投遞保證](./native-discord-mirror.md)、fork PR [#96](https://github.com/DF-wu/lilac-mono/pull/96) 與 [#103](https://github.com/DF-wu/lilac-mono/pull/103) | 預設停用。盡力投遞，只處理新訊息 |
@@ -176,7 +173,6 @@ Telegram 是目前最大的 fork-only product delta。已實作的主要路徑�
 
 | 功能 | Fork 自有模組 | Upstream 接縫 |
 | --- | --- | --- |
-| Native 麥克風聽寫 | `apps/web/src/dictation.ts`、`components/DictationButton.tsx`、`components/DictationSettings.tsx`、`tests/dictation.test.ts`、`tests/dictation-shortcut.browser.cjs` | Keybindings 管理按住聽寫與舊設定相容性；Chat 與 Composer 管理取消和送出，編輯器插入文字，Preferences 依安裝與帳號分開保存設定，並為各轉錄網址保存 API 金鑰 |
 | Native 訊息朗讀 | `apps/web/src/speech.ts` 負責語音請求與播放，`components/SpeechSettings.tsx` 顯示帳號設定 | 對話工具列提供朗讀按鈕，Chat 管理播放的起訖，Preferences 依安裝與帳號儲存網址與選項，並把 API 金鑰留在分頁記憶體 |
 | Core 語音工具 | `examples/plugins/speech` 負責兩個 callable、服務設定與打包 | 透過現有 Level 2 外掛載入機制註冊，用 `resource.materialize` 取得輸入附件，以 `attachment.add_files` 送出語音回覆 |
 | Native 對話錄製 | `apps/core/src/surface/native/discord-mirror*.ts` 處理觀察、webhook 投遞、子討論串路由和附件選擇 | Native runtime 啟用 recorder。`NativeStore` 管理已提交的顯示事件與持久化的子討論串保留紀錄 |

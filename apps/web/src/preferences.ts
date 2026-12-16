@@ -1,7 +1,6 @@
 import { Result } from "better-result";
 import { createStore } from "zustand/vanilla";
 import type { CacheScope } from "@stanley2058/lilac-client";
-import { validateDictationEndpoint, type DictationOptions } from "./dictation";
 import { speechDefaults, speechFormats, validateSpeechEndpoint, type SpeechConfig } from "./speech";
 
 export type AnimationSpeed = "off" | "fast" | "slow";
@@ -18,7 +17,6 @@ export function createPreferences(scope: Pick<CacheScope, "installationId" | "pr
     ok: (value): AnimationSpeed => (value === "off" || value === "slow" ? value : "fast"),
     err: (): AnimationSpeed => "fast",
   });
-  const asrKey = `lilac-dictation-v1:${scopeKey}`;
   const speechKey = `lilac-speech-v1:${scopeKey}`;
   const tokenUsageKey = `lilac-show-token-usage-v1:${scopeKey}`;
   const read = (key: string, fallback: string) =>
@@ -26,18 +24,11 @@ export function createPreferences(scope: Pick<CacheScope, "installationId" | "pr
       try: () => localStorage.getItem(key),
       catch: () => "Storage unavailable",
     }).match({ ok: (value) => value ?? fallback, err: () => fallback });
-  const save = (key: string, value: string | null) =>
+  const save = (key: string, value: string) =>
     Result.try({
-      try: () => (value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value)),
+      try: () => localStorage.setItem(key, value),
       catch: () => "Storage unavailable",
     }).match({ ok: () => {}, err: () => {} });
-  const tokenKeyFor = (endpoint: string) =>
-    validateDictationEndpoint(endpoint, true) ? undefined : `${asrKey}:token:${endpoint}`;
-  const readAsrToken = (endpoint: string) => {
-    const key = tokenKeyFor(endpoint);
-    return key ? read(key, "") : "";
-  };
-  const asrEndpoint = read(`${asrKey}:endpoint`, "");
   const readSpeech = (field: keyof SpeechOptions | "endpoint", fallback: string) =>
     read(`${speechKey}:${field}`, fallback);
   const speechEndpoint = readSpeech("endpoint", "");
@@ -48,14 +39,6 @@ export function createPreferences(scope: Pick<CacheScope, "installationId" | "pr
     setAnimation: (animation: AnimationSpeed) => void;
     showTokenUsage: boolean;
     setShowTokenUsage: (visible: boolean) => void;
-    asrEndpoint: string;
-    asrModel: string;
-    asrToken: string;
-    asrOptions: DictationOptions;
-    setAsrEndpoint: (value: string) => void;
-    setAsrModel: (value: string) => void;
-    setAsrToken: (value: string) => void;
-    setAsrOption: (key: keyof DictationOptions, value: string) => void;
     speech: SpeechConfig;
     setSpeechEndpoint: (value: string) => void;
     setSpeechToken: (value: string) => void;
@@ -66,34 +49,6 @@ export function createPreferences(scope: Pick<CacheScope, "installationId" | "pr
     setShowTokenUsage(value) {
       set({ showTokenUsage: value });
       save(tokenUsageKey, String(value));
-    },
-    asrEndpoint,
-    asrModel: read(`${asrKey}:model`, "whisper-1"),
-    asrToken: readAsrToken(asrEndpoint),
-    asrOptions: {
-      language: read(`${asrKey}:language`, ""),
-      prompt: read(`${asrKey}:prompt`, ""),
-      temperature: read(`${asrKey}:temperature`, ""),
-    },
-    setAsrEndpoint(value) {
-      if (value === get().asrEndpoint) return;
-      set({ asrEndpoint: value, asrToken: readAsrToken(value) });
-      save(`${asrKey}:endpoint`, value && !validateDictationEndpoint(value) ? value : "");
-    },
-    setAsrModel(value) {
-      set({ asrModel: value });
-      save(`${asrKey}:model`, value);
-    },
-    setAsrToken(value) {
-      const key = tokenKeyFor(get().asrEndpoint);
-      if (key) save(key, value || null);
-      set({ asrToken: value });
-    },
-    setAsrOption(key, value) {
-      const { asrOptions } = get();
-      if (asrOptions[key] === value) return;
-      set({ asrOptions: { ...asrOptions, [key]: value } });
-      save(`${asrKey}:${key}`, value);
     },
     speech: {
       endpoint: speechEndpoint && !validateSpeechEndpoint(speechEndpoint) ? speechEndpoint : "",

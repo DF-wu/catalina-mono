@@ -36,7 +36,12 @@ const speechText = z.string().trim().min(1).max(4096);
 export const synthesizeInput = z
   .strictObject({
     text: speechText.optional().describe("Text to speak, alias for input"),
-    input: speechText.optional().describe("Text to speak"),
+    input: z
+      .string()
+      .max(4096)
+      .refine((value) => value.trim().length > 0, "Supply nonblank speech input.")
+      .optional()
+      .describe("Text to speak verbatim. Use --stdin for JSON input."),
     voice: speechVoice.optional().describe("Voice name or custom voice ID object"),
     format: z.enum(speechFormats).optional().describe("Alias for response_format"),
     response_format: z.enum(speechFormats).optional().describe("Output encoding (default: mp3)"),
@@ -47,10 +52,10 @@ export const synthesizeInput = z
     authorize_external: z
       .boolean()
       .optional()
-      .describe("Operator authorization to send text to Fish"),
-    confirm_free_terms: z.boolean().optional().describe("Operator confirmation of Fish free terms"),
+      .describe("Confirm authorization to send this text to Fish"),
+    confirm_free_terms: z.boolean().optional().describe("Confirm the current Fish free terms"),
   })
-  .refine(({ input, text }) => !!(input ?? text) && !(input && text && input !== text), {
+  .refine(({ input, text }) => !!(input ?? text) && !(input && text && input.trim() !== text), {
     message: "Supply input or text. If both are supplied, they must match.",
     path: ["input"],
   })
@@ -218,7 +223,8 @@ export function synthesize(
   return Result.gen(async function* () {
     const cwd = yield* requestDirectory(options);
     const text = input.input ?? input.text;
-    if (!text) return Result.err(failure("usage", "speech_text_required", "Supply input or text."));
+    if (!text?.trim())
+      return Result.err(failure("usage", "speech_text_required", "Supply input or text."));
     if (input.model !== undefined && input.model !== service.model)
       return Result.err(
         failure("usage", "speech_model_mismatch", "Use the configured speech synthesis model."),
@@ -256,16 +262,25 @@ async function synthesizeWithFish(
   service: Extract<SynthesisService, { provider: "fish" }>,
   options?: ServerToolCallOptions,
 ) {
-  if (
-    options?.context?.operator !== true ||
-    input.authorize_external !== true ||
-    input.confirm_free_terms !== true
-  )
+  const context = options?.context;
+  const primaryRequest =
+    context?.serverOwnedRequest === true &&
+    context.controlPolicy?.kind === "primary" &&
+    context.subagentProfile === undefined;
+  if (context?.safetyMode !== "trusted" || !(context.operator === true || primaryRequest))
     return Result.err(
       failure(
         "denied",
         "speech_fish_authorization",
-        "Fish requires an operator call that authorizes sending the text and confirms free terms.",
+        "Fish requires a trusted primary request or operator call.",
+      ),
+    );
+  if (input.authorize_external !== true || input.confirm_free_terms !== true)
+    return Result.err(
+      failure(
+        "denied",
+        "speech_fish_authorization",
+        "Authorize sending this text to Fish and confirm the current free terms.",
       ),
     );
   const voice = fishVoices.safeParse(input.voice ?? service.voice);
@@ -283,7 +298,7 @@ async function synthesizeWithFish(
         "Fish requires explicit WAV and a supported voice. Omit instructions, speed and SSE.",
       ),
     );
-  return requestFishSpeech(text, voice.data, options.signal);
+  return requestFishSpeech(text, voice.data, options?.signal);
 }
 
 async function synthesizeWithEndpoint(

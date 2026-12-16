@@ -13,7 +13,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Changed — Core speech tools.** The speech plugin shares Core voice transcription settings
   and retains explicitly configured legacy ASR. Synthesis accepts OpenAI Audio Speech fields,
-  complete SSE responses, raw PCM16, and optional operator-authorized Fish free-tier WAV.
+  complete SSE responses and raw PCM16. Canonical `input` preserves whitespace. A trusted primary
+  agent can use operator-configured Fish free-tier WAV with both per-call confirmations.
   The default tool guide shows how to discover both callables and pass audio through Core attachments.
   [Operator guide](docs/core-speech.md) ·
   [Tool guide](packages/utils/prompt-templates/TOOLS.md#optional-speech-plugin) ·

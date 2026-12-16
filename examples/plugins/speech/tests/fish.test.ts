@@ -1,24 +1,30 @@
 import { expect, spyOn, test } from "bun:test";
-import { mkdtempDisposable, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtempDisposable, readFile, readdir, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { synthesize } from "../src/operations";
 import { speechConfigSchema } from "../src/provider";
-import { wave } from "./fixture";
+import { installPlugin, wave } from "./fixture";
+import { call, startSpeechServer } from "./tool-server.fixture";
 
-test("Fish requires an operator, both confirmations, an explicit WAV and the free model", async () => {
+test("an authorized primary request can use configured Fish with both confirmations", async () => {
   await using directory = await mkdtempDisposable(join(tmpdir(), "speech-fish-test-"));
+  const cwd = join(directory.path, "workspace");
+  await mkdir(cwd);
+  await installPlugin(directory.path);
   const service = { provider: "fish", model: "s3-pro-free", voice: "natsume" } as const;
-  const text = "Quoted 'text'; $(example)\nSecond line";
+  const { manager, server, trusted, restricted } = await startSpeechServer(directory.path, cwd, {
+    tts: service,
+  });
+  await using _core = { [Symbol.asyncDispose]: () => server.stop() };
+  const text = "  Quoted 'text'; $(example)\nSecond line\t ";
   const input = {
     input: text,
     response_format: "wav",
     authorize_external: true,
     confirm_free_terms: true,
   } as const;
-  const options = {
-    context: { operator: true, safetyMode: "trusted", cwd: directory.path },
-  } as const;
+  const synthesize = (args: Record<string, unknown>, headers = trusted) =>
+    call(server, "speech.synthesize", args, headers);
   const spawn = Bun.spawn.bind(Bun);
   const desiredScript = join(homedir(), ".agents/skills/fish-audio-free-api/scripts/speak.py");
   const script = join(directory.path, "mock.py");
@@ -53,40 +59,64 @@ def main():
   expect(speechConfigSchema.safeParse({ tts: { ...service, executable: "python" } }).success).toBe(
     false,
   );
-  const withoutOperator = { context: { ...options.context, operator: false } };
+  expect(await synthesize(input, restricted)).toMatchObject({
+    status: "error",
+    error: { code: "restricted_mode_denied" },
+  });
   expect(
-    (await synthesize(input, service, withoutOperator)).match({
-      ok: () => undefined,
-      err: (error) => error.kind,
-    }),
-  ).toBe("denied");
-  for (const denied of [{ authorize_external: false }, { confirm_free_terms: false }]) {
-    expect(
-      (await synthesize({ ...input, ...denied }, service, options)).match({
-        ok: () => undefined,
-        err: (error) => error.kind,
-      }),
-    ).toBe("denied");
+    await synthesize(input, { ...trusted, "x-lilac-control-capability": "invalid" }),
+  ).toMatchObject({
+    status: "error",
+    error: { code: "authentication_failed" },
+  });
+  const tool = manager.getLevel2Items()[0]!;
+  const context = { cwd, safetyMode: "trusted", serverOwnedRequest: true } as const;
+  for (const caller of [
+    {
+      ...context,
+      serverOwnedRequest: false,
+      controlPolicy: { kind: "primary", allowedCallables: null },
+    },
+    { ...context, controlPolicy: { kind: "heartbeat", allowedCallables: ["speech.synthesize"] } },
+    {
+      ...context,
+      controlPolicy: { kind: "primary", allowedCallables: null },
+      subagentProfile: "full",
+    },
+  ] as const) {
+    expect(await tool.call("speech.synthesize", input, { context: caller })).toMatchObject({
+      status: "error",
+      error: { code: "speech_fish_authorization" },
+    });
   }
-  expect(
-    (await synthesize({ ...input, response_format: undefined }, service, options)).match({
-      ok: () => undefined,
-      err: (error) => error.kind,
-    }),
-  ).toBe("usage");
-  expect(
-    (await synthesize({ ...input, model: "s3-pro" }, service, options)).match({
-      ok: () => undefined,
-      err: (error) => error.kind,
-    }),
-  ).toBe("usage");
+  for (const denied of [{ authorize_external: false }, { confirm_free_terms: false }]) {
+    expect(await synthesize({ ...input, ...denied })).toMatchObject({
+      status: "error",
+      error: { kind: "denied" },
+    });
+  }
+  for (const invalid of [
+    { response_format: undefined },
+    { model: "s3-pro" },
+    { voice: { id: "voice_other" } },
+    { instructions: "Speak softly" },
+    { speed: 1 },
+    { stream_format: "sse" },
+    { operator: true },
+  ]) {
+    expect(await synthesize({ ...input, ...invalid })).toMatchObject({
+      status: "error",
+      error: { kind: "usage" },
+    });
+  }
   expect(intercept).not.toHaveBeenCalled();
-  expect(await readdir(directory.path)).toEqual(["mock.py"]);
-  const wrongHelper = await synthesize(input, service, options);
+  expect(await readdir(cwd)).toEqual([]);
+  const wrongHelper = await synthesize(input);
   expect(wrongHelper).toMatchObject({ status: "error", error: { code: "speech_fish_failed" } });
-  expect(await readdir(directory.path)).toEqual(["mock.py"]);
+  expect(await readdir(cwd)).toEqual([]);
   await writeFile(script, 'MODEL = "s3-pro-free"\n' + fixture);
-  const spoken = (await synthesize(input, service, options)).unwrap();
-  expect(await readFile(spoken.path)).toEqual(wave);
+  const spoken = await synthesize(input);
+  expect(spoken).toMatchObject({ status: "ok", value: { mimeType: "audio/wav" } });
+  expect(await readFile(spoken.value.path)).toEqual(wave);
   expect(intercept).toHaveBeenCalledTimes(2);
 });

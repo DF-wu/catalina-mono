@@ -109,7 +109,9 @@ For a service that always produces WAV, request WAV explicitly. The plugin check
 tools speech.synthesize '明天下午三點開會。' --format=wav
 ```
 
-Use `input` or its existing alias `text` for 1–4,096 UTF-16 code units after trimming. Use `response_format` or its existing alias `format` to pick the encoding. When both aliases are supplied, their values must agree. The optional `model` must match `tts.model`. The optional `voice` overrides `tts.voice` and accepts a name or a custom voice object such as `{"id":"voice_1234"}` on a provider that supports it. `instructions` supplies speaking directions, and `speed` accepts 0.25 through 4.
+Pass the canonical `input` field as JSON with `--stdin`. The CLI reserves `--input` for the entire argument payload. Canonical `input` accepts nonblank text up to 4,096 UTF-16 code units and preserves its whitespace. The legacy `text` alias trims surrounding whitespace before applying the limit. If both are supplied, their trimmed values must agree and the canonical value is sent verbatim.
+
+Use `response_format` or its existing alias `format` to pick the encoding. Supply the same encoding if you send both. The optional `model` must match `tts.model`. The optional `voice` overrides `tts.voice` and accepts a name or a custom voice object such as `{"id":"voice_1234"}` on a provider that supports it. `instructions` supplies speaking directions, and `speed` accepts 0.25 through 4.
 
 The optional `stream_format` accepts `audio` or `sse`. SSE requires provider support for Speech audio delta and done events. The tool validates the full response before atomically publishing the file. Invalid or incomplete responses fail without an output file. The CLI prints the absolute `path`, `mimeType` and `bytes`. Each completed file has a unique `speech-<uuid>` name and owner-only read/write permissions in Core's request working directory. The file remains there after delivery, subject to your workspace's cleanup policy.
 
@@ -146,10 +148,10 @@ plugins:
         voice: natsume
 ```
 
-After authorizing the external transfer and accepting the current free terms, run this from the Core operator CLI. Fish requires explicit WAV and supports `natsume` or `kanna` through this script.
+Once the operator configures Fish, a trusted primary agent with access to `speech.synthesize` can use it through its normal Core request. The Core operator CLI is also supported. Before each call, obtain explicit authorization to send the specific text to Fish and confirmation of the current free terms. Set both flags only after receiving those confirmations. Fish requires explicit WAV and supports `natsume` or `kanna` through this script. Leave out speaking instructions, speed overrides, and SSE.
 
 ```bash
-tools --operator speech.synthesize --stdin <<'JSON'
+tools speech.synthesize --stdin <<'JSON'
 {"input":"The meeting starts at three.","response_format":"wav","authorize_external":true,"confirm_free_terms":true}
 JSON
 ```

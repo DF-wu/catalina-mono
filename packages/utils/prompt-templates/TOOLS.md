@@ -22,6 +22,8 @@ Keep a compact existence map for tools hidden behind the `tools` CLI. Add detail
 
 Check `tools --list` for `speech.transcribe` and `speech.synthesize`. Each callable requires operator setup and a trusted request. Use `tools --help speech.transcribe` or `tools --help speech.synthesize` for the available inputs.
 
+For operator-configured Fish, a trusted primary agent with synthesis access must obtain authorization to send the specific text and confirmation of the current free terms before setting both flags. Pass canonical `input` in JSON via `--stdin`.
+
 For an incoming audio attachment, set `audio_uri` to its `resource://` URI. Materialize it in the current request and transcribe the returned path. For a spoken reply, attach the synthesis result while the reply is active. These examples use Bash and `jq`.
 
 ```bash

@@ -38,7 +38,7 @@ Core 查核請求授權、執行者可用的 Level 2 工具，以及伺服器認
 
 `provider.ts` 對明確設定的舊版 ASR 與 OpenAI 相容 TTS 保留 API 前綴，接上固定路徑並拒絕重新導向。這條路徑限制舊版 ASR JSON 為 1 MiB，二進位合成回應為 25 MiB，SSE 傳輸為 50 MiB 且解碼後音訊為 25 MiB。Core ASR 的傳輸交由 SDK，回傳文字最多 50,000 個 UTF-16 碼元。外掛合併呼叫端的取消訊號與 120 秒期限。錯誤採用結構化分類，HTTP 診斷可帶狀態碼，供應端錯誤本文省略。[服務傳輸](../examples/plugins/speech/src/provider.ts) · [SSE 驗證](../examples/plugins/speech/src/speech-events.ts)
 
-Fish 選項使用固定位置的管理者 Python 腳本。呼叫前檢查管理者身分、WAV 格式、傳送文字授權與免費條款確認。腳本須宣告 `s3-pro-free`，金鑰來自服務程序的 `FISH_API_KEY` 環境變數。文字透過標準輸入傳入，WAV 暫存檔受大小限制，逾時或取消會終止子程序。[Fish 轉接實作](../examples/plugins/speech/src/fish.ts)
+Fish 選項使用固定位置的管理者 Python 腳本。Core 已驗證且具工具權限的受信任主代理請求可使用，管理者 CLI 也可呼叫。外掛從 Core 提供的請求情境判定身分，並檢查 WAV 格式、本次文字傳送授權與當前免費條款確認。腳本須宣告 `s3-pro-free`，金鑰來自服務程序的 `FISH_API_KEY` 環境變數。文字透過標準輸入傳入，WAV 暫存檔受大小限制，逾時或取消會終止子程序。[Fish 轉接實作](../examples/plugins/speech/src/fish.ts)
 
 外掛透過 `Result.ok` 或 `Result.err` 完成一次呼叫。Core 負責將結果編碼為 `{ status: "ok", value }` 或 `{ status: "error", error }`。錯誤含 `kind`、`code`、`message` 與 `retryable`。語音內容經由受設定的供應端與既有附件流程傳遞。[工具回傳契約](../PLUGIN_AUTHORING.md#entrypoint-contract)
 

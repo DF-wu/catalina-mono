@@ -3,60 +3,9 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { createToolServer } from "../../../../apps/core/src/tool-server/create-tool-server";
-import { RequestControlAuthority } from "../../../../apps/core/src/tool-server/request-control-authority";
-import { ToolPluginManager } from "../../../../packages/plugin-runtime";
 import plugin from "../src/index";
 import { installPlugin, wave } from "./fixture";
-
-const principal = { platform: "native", userId: "fixture-user" } as const;
-const sessionRef = { platform: principal.platform, channelId: "fixture-thread" };
-const origin = { ...principal, sessionRef };
-
-function requestHeaders(
-  authority: RequestControlAuthority,
-  cwd: string,
-  safetyMode: "trusted" | "restricted",
-) {
-  const requestId = "fixture-" + safetyMode;
-  const capability = authority.issue({
-    kind: "primary",
-    profile: "primary",
-    requestId,
-    sessionId: "native:fixture-thread",
-    platform: "native",
-    principal,
-    authenticatedOrigin: origin,
-    safetyMode,
-    allowedCallables: null,
-    canonicalCwd: cwd,
-    expiresAt: Date.now() + 60_000,
-  });
-  return {
-    "x-lilac-request-id": requestId,
-    "x-lilac-session-id": "native:fixture-thread",
-    "x-lilac-request-client": "native",
-    "x-lilac-control-capability": capability,
-    "x-lilac-cwd": cwd,
-  };
-}
-
-function call(
-  server: ReturnType<typeof createToolServer>,
-  callableId: string,
-  input: Record<string, unknown>,
-  headers: Record<string, string>,
-) {
-  return server.app
-    .handle(
-      new Request("http://localhost/call", {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({ callableId, input }),
-      }),
-    )
-    .then((response) => response.json());
-}
+import { call, startSpeechServer } from "./tool-server.fixture";
 
 test("Core discovers the installed bundle and routes trusted speech calls to independent providers", async () => {
   await using directory = await fs.mkdtempDisposable(path.join(tmpdir(), "speech-integration-"));
@@ -101,35 +50,12 @@ test("Core discovers the installed bundle and routes trusted speech calls to ind
     asr: { baseUrl: asr.url.href + "asr/v1/", model: "fixture-asr", apiKeyEnv: keyEnv },
     tts: { baseUrl: tts.url.href + "tts/v1", model: "fixture-tts", voice: "default" },
   };
-  const manager = new ToolPluginManager({
-    dataDir: directory.path,
-    runtime: {},
-    getPluginConfig: (pluginId) => (pluginId === "speech" ? config : undefined),
-    adaptLevel1Item: (item) => item,
-    adaptLevel2Item: (item) => item,
-  });
-  const authority = new RequestControlAuthority();
-  const trusted = requestHeaders(authority, cwd, "trusted");
-  const restricted = requestHeaders(authority, cwd, "restricted");
-  const server = createToolServer({
-    pluginManager: Object.assign(manager, { getLevel2Tools: () => manager.getLevel2Items() }),
-    authorizeControlRequest: (request) => authority.authorize(request),
-    requestMessageCache: {
-      get: () => [],
-      getOrigin: (requestId) => ({
-        requestId,
-        requestClient: "native",
-        sessionId: "native:fixture-thread",
-        source: "external",
-        authenticatedActor: principal,
-        authenticatedOrigin: origin,
-        authenticationMetadataKind: "actor-origin",
-        verifiedIngress: true,
-      }),
-    },
-  });
+  const { manager, server, trusted, restricted } = await startSpeechServer(
+    directory.path,
+    cwd,
+    config,
+  );
   await using _core = { [Symbol.asyncDispose]: () => server.stop() };
-  await server.init();
   expect(manager.getStatuses()).toMatchObject([
     { pluginId: "speech", source: "external", state: "loaded", level1Names: [] },
   ]);
@@ -170,6 +96,10 @@ test("Core discovers the installed bundle and routes trusted speech calls to ind
       status: "error",
       error: { kind: "usage" },
     });
+    expect(await call(server, "speech.synthesize", { input: text }, trusted)).toMatchObject({
+      status: "error",
+      error: { kind: "usage" },
+    });
   }
   expect(ttsCalls).toHaveLength(0);
   const written = await call(server, "speech.transcribe", input, trusted);
@@ -191,7 +121,7 @@ test("Core discovers the installed bundle and routes trusted speech calls to ind
     server,
     "speech.synthesize",
     {
-      text: written.value.text,
+      text: `  ${written.value.text}\t`,
       voice: "override",
       format: "wav",
     },
@@ -208,6 +138,17 @@ test("Core discovers the installed bundle and routes trusted speech calls to ind
   expect(path.relative(cwd, output).split(path.sep)).not.toContain("..");
   expect(path.extname(output)).toBe(".wav");
   expect(await fs.readFile(output)).toEqual(wave);
+
+  const verbatim = " \tA pause.\n\nThen another sentence.  \n";
+  expect(
+    await call(server, "speech.synthesize", { input: verbatim, response_format: "wav" }, trusted),
+  ).toMatchObject({ status: "ok" });
+  expect(ttsCalls[1]).toEqual({
+    model: "fixture-tts",
+    input: verbatim,
+    voice: "default",
+    response_format: "wav",
+  });
 });
 
 const service = { baseUrl: "http://127.0.0.1", model: "fixture" };

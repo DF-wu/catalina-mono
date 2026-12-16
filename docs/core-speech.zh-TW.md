@@ -74,7 +74,7 @@ tools speech.transcribe --stdin <<'JSON'
 JSON
 ```
 
-要測合成，可送入一段短句。預設使用 `tts.voice` 及 MP3 格式。`input` 和 `response_format` 也可填在 JSON 中，分別對應原有的 `text` 和 `format`。支援的服務還可指定自訂聲音、朗讀指示、0.25 至 4 倍語速或 SSE。選填的 `model` 必須和設定相符。Fish Audio 選用固定的免費模型及 WAV，由管理者逐次授權傳送文字並確認免費條款。[合成欄位](./core-speech.md#speak-and-attach-a-reply) · [Fish Audio 設定](./core-speech.md#optional-fish-audio-free-synthesis)
+要測合成，可送入一段短句。預設使用 `tts.voice` 及 MP3 格式。用 `--stdin` 傳入含 `input` 的 JSON，因為 `--input` 保留給完整的工具參數。`input` 保留原始空白，且須包含非空白文字。舊有的 `text` 欄位仍會去除頭尾空白。`response_format` 對應原有的 `format`。支援的服務還可指定自訂聲音、朗讀指示、0.25 至 4 倍語速或 SSE。選填的 `model` 必須和設定相符。[合成欄位](./core-speech.md#speak-and-attach-a-reply)
 
 使用上方的 OpenAI 設定時，先在 Core 服務環境中設定 `SPEECH_TTS_KEY`，再以下列指令產生 WAV。
 
@@ -100,12 +100,14 @@ tools speech.synthesize '會議下午三點開始。' --format=wav
 
 外掛收齊並驗證音訊後，才在請求工作目錄發布只有檔案擁有者可讀寫的成品。SSE 須收到音訊結束事件。成功會回傳絕對路徑 `path`、媒體類型 `mimeType` 和檔案大小 `bytes`。要在目前回覆送出音檔，將回傳值交給 `attachment.add_files`。輸入若是 `resource://` 附件，先用 `resource.materialize` 取得這個請求可讀取的檔案，再把回傳的絕對路徑交給 `speech.transcribe`。[讀取對話附件](./core-speech.md#transcribe-a-recording) · [附上合成音檔](./core-speech.md#speak-and-attach-a-reply)
 
+管理者啟用 Fish Audio 後，有合成工具權限的主代理可在受信任的 Core 請求中使用免費模型與明確指定的 WAV 格式。每次呼叫前須取得傳送該段文字的明確授權，並確認當前免費條款。Core 管理者 CLI 也支援這項操作。[Fish Audio 設定與呼叫](./core-speech.md#optional-fish-audio-free-synthesis)
+
 | 遇到的情況 | 可以怎麼處理 |
 | --- | --- |
 | 工具清單找不到 ASR 或 TTS | 檢查安裝目錄是否叫 `speech`、對應服務是否填妥、外掛是否已載入，以及子代理的 Level 2 權限。受限對話無法呼叫這兩個工具。 |
 | 找不到錄音 | 確認路徑在 Core 程序或容器內可讀取。在 CLI 的 JSON 輸入使用絕對路徑，可以避免 Shell 子目錄與 Core 工作目錄不同。 |
 | 缺少金鑰或收到 HTTP 錯誤 | 檢查 Core 程序的金鑰環境變數、API 前綴、模型和聲音權限。錯誤回報可用的 HTTP 狀態碼，省略供應端的錯誤本文。 |
-| 太大、逾時或回應格式錯誤 | 轉錄單檔上限 25 MiB。合成文字去除頭尾空白後上限 4,096 個 UTF-16 碼元，合成結果上限 25 MiB。單次服務請求限時兩分鐘。可縮短錄音或文字，並指定服務實際輸出的格式。 |
+| 太大、逾時或回應格式錯誤 | 轉錄單檔上限 25 MiB。合成的 `input` 原文和去除頭尾空白後的 `text` 各以上限 4,096 個 UTF-16 碼元計算。合成結果上限 25 MiB。單次服務請求限時兩分鐘。可縮短錄音或文字，並指定服務實際輸出的格式。 |
 | 已合成，卻無法附檔 | `attachment.add_files` 需要正在進行的回覆。每個附件上限 8 MiB，一次合計 16 MiB。可以縮短要朗讀的內容，或選擇服務支援的壓縮格式後重新合成。 |
 
 錄音及語言提示會送到 ASR 服務，要朗讀的文字會送到 TTS 服務。附檔完成後，合成音檔仍留在 Core 的工作目錄，依部署端的檔案保留方式管理。[完整操作參考](./core-speech.md) · [開發指南](./core-speech-development.md) · [驗收紀錄](./core-speech-verification.md) · [研究與參考專案](./research/core-speech-tools.md)

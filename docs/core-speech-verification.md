@@ -22,6 +22,8 @@ bun run fork:footprint --strict
 | R5 權限與服務失敗 | 使用受限的 Native 請求，另測缺少金鑰、重新導向、429、無長度標示的大型回應，以及接收途中取消或逾時。 | 受限請求在接觸服務前遭拒。錯誤保留類別與狀態碼，省略服務回應本文。逾時與主動取消可以區分。[Core 權限測試](../examples/plugins/speech/tests/integration.test.ts) · [HTTP 行為](../examples/plugins/speech/tests/provider.test.ts) |
 | R6 交付與文件 | 執行外掛建置、型別檢查和測試，並以程式讀取中英文指南的設定與工具輸入範例。 | 兩份指南的範例都通過實作用的 schema，外掛測試已註冊在本機與 CI 共用的檢查群組。[文件範例](../examples/plugins/speech/tests/documentation.test.ts) · [CI 註冊測試](../__tests__/run-gates.test.ts) |
 
+以 `bf5014d` 為基底的外掛另以離線服務驗證 Core 設定重載、兩個 ASR 路由與金鑰、預設提示與逐次覆寫，以及停用或缺少金鑰時拒絕上傳。合成測試涵蓋標準欄位、PCM16、完整與不完整的 SSE、取消時的檔案處理，以及 Fish 管理者授權與 WAV 輸出。Fish 測試會執行本機的 Python 測試腳本。[Core ASR 驗收](../examples/plugins/speech/tests/core-asr.fixture.ts) · [Fish 驗收](../examples/plugins/speech/tests/fish.test.ts)
+
 ## 正式服務與對話介面驗收
 
 管理者先安裝外掛、設定服務與聲音，並確認受信任工作階段能列出工具。以下使用自製錄音，可用同一份素材跨版本比較。若只啟用其中一個工具，執行該工具的項目，記下另一項未啟用。[安裝步驟](./core-speech.md#install-and-configure)

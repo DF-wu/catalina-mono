@@ -29,24 +29,31 @@ cp examples/plugins/speech/package.json "$speech_data_dir/plugins/speech/"
 cp examples/plugins/speech/dist/index.js "$speech_data_dir/plugins/speech/dist/"
 ```
 
-將需要的服務合併到 `DATA_DIR/core-config.yaml` 的 `plugins.config.speech`。範例中的模型和聲音要換成你的服務支援的名稱。兩個服務可以使用同一個 API 基底網址，也可以各設不同網址、模型與金鑰。只需要其中一項時，保留對應的 `asr` 或 `tts` 區段，工具清單就只會出現那一項。
+將需要的設定合併到 `DATA_DIR/core-config.yaml`。轉錄工具共用 Core 的 `voice.transcription`、服務路由、金鑰與提示。若已設定 Core 語音轉錄，保留原設定即可。合成服務則在 `plugins.config.speech.tts` 設定。
 
 ```yaml
+models:
+  providers:
+    openaiCompatible:
+      voice-asr:
+        baseUrl: https://asr.example.org/v1
+        apiKeyEnv: CORE_VOICE_ASR_KEY
+voice:
+  transcription:
+    model: openai-compatible/voice-asr/whisper-1
+    language: zh
+    prompt: Catalina Mono, Lilac Core
 plugins:
   config:
     speech:
-      asr:
-        baseUrl: https://asr.example.org/v1
-        model: whisper-1
-        apiKeyEnv: SPEECH_ASR_KEY
       tts:
         baseUrl: https://tts.example.org/v1
-        model: tts-1
+        model: gpt-4o-mini-tts
         voice: alloy
         apiKeyEnv: SPEECH_TTS_KEY
 ```
 
-`baseUrl` 需能從 Core 或其容器連線。外掛會接上 `/audio/transcriptions` 或 `/audio/speech`，服務若使用 `/v1`，請一併填在 `baseUrl` 裡。`apiKeyEnv` 要填入環境變數名稱。請把實際金鑰提供給執行 Core 的程序。允許匿名請求的服務可省略 `apiKeyEnv`。用 Compose 新增金鑰變數後，請重建容器以載入新環境。
+`baseUrl` 需能從 Core 或其容器連線。服務若使用 `/v1`，請一併填入。合成工具會接上 `/audio/speech`。`apiKeyEnv` 是 Core 程序可讀取的環境變數名稱。允許匿名請求的服務可省略此欄。原有的 `plugins.config.speech.asr` 設定可繼續使用，存在時會優先採用。設定重新載入時，工具清單會依啟用的服務更新。
 
 複製套件後，在受信任的 Core 工具工作階段重新載入外掛，查閱已設定的工具。若設定中只有 ASR，只需查第一個語音工具的說明。
 
@@ -59,7 +66,7 @@ tools --help speech.synthesize
 
 ## 用 CLI 驗證
 
-將下方 `path` 換成 Core 程序可讀取的實際音檔路徑。`language` 可提示錄音語言，`prompt` 可提供專有名詞的拼法。成功時會得到 `{"text":"…"}`。沒有辨識到字詞時，服務可以回傳 `{"text":""}`。
+將下方 `path` 換成 Core 程序可讀取的實際音檔路徑。`language` 和 `prompt` 可覆寫 Core 的提示。成功時會得到 `{"text":"…"}`，工具直接回傳逐字稿，省略額外的文字潤飾。沒有辨識到字詞時，服務可以回傳 `{"text":""}`。
 
 ```bash
 tools speech.transcribe --stdin <<'JSON'
@@ -67,7 +74,7 @@ tools speech.transcribe --stdin <<'JSON'
 JSON
 ```
 
-要測合成，可送入一段短句。預設使用 `tts.voice` 及 MP3 格式。也可用 `--voice=名稱` 指定服務支援的另一個聲音。
+要測合成，可送入一段短句。預設使用 `tts.voice` 及 MP3 格式。`input` 和 `response_format` 也可填在 JSON 中，分別對應原有的 `text` 和 `format`。支援的服務還可指定自訂聲音、朗讀指示、0.25 至 4 倍語速或 SSE。選填的 `model` 必須和設定相符。Fish Audio 選用固定的免費模型及 WAV，由管理者逐次授權傳送文字並確認免費條款。[合成欄位](./core-speech.md#speak-and-attach-a-reply) · [Fish Audio 設定](./core-speech.md#optional-fish-audio-free-synthesis)
 
 ```bash
 tools speech.synthesize --stdin <<'JSON'

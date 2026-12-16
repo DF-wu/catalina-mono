@@ -1,6 +1,6 @@
 import { basename, extname } from "node:path";
 
-export const speechFormats = ["mp3", "wav", "opus", "aac", "flac"] as const;
+export const speechFormats = ["mp3", "wav", "opus", "aac", "flac", "pcm"] as const;
 type SpeechFormat = (typeof speechFormats)[number];
 
 export const audioFiles = {
@@ -9,6 +9,7 @@ export const audioFiles = {
   opus: { ext: "ogg", mime: "audio/ogg", aliases: ["audio/opus", "application/ogg"] },
   aac: { ext: "aac", mime: "audio/aac", aliases: ["audio/aacp", "audio/x-aac"] },
   flac: { ext: "flac", mime: "audio/flac", aliases: ["audio/x-flac"] },
+  pcm: { ext: "pcm", mime: "audio/pcm", aliases: ["audio/x-pcm"] },
 } satisfies Record<SpeechFormat, { ext: string; mime: string; aliases: string[] }>;
 
 // Identify containers, including common browser recordings, without decoding the audio.
@@ -43,7 +44,9 @@ function container(bytes: Uint8Array): string | undefined {
 }
 
 const inputTypes = new Map<string, string>([
-  ...Object.entries(audioFiles).map(([format, file]) => [format, file.mime] as const),
+  ...Object.entries(audioFiles)
+    .filter(([format]) => format !== "pcm")
+    .map(([format, file]) => [format, file.mime] as const),
   ["ogg", "audio/ogg"],
   ["oga", "audio/ogg"],
   ["mp4", "audio/mp4"],
@@ -80,5 +83,6 @@ export function matchesSpeechFormat(
     !file.aliases.includes(type)
   )
     return false;
+  if (format === "pcm") return bytes.byteLength > 0 && bytes.byteLength % 2 === 0;
   return container(bytes) === format;
 }

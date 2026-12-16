@@ -11,7 +11,7 @@ bun install --frozen-lockfile
 bun run build:speech
 ```
 
-根目錄安裝指令會準備 workspace 與 TypeScript。第二個指令依外掛自己的 `bun.lock` 安裝套件，再將公開 SDK 和執行時相依套件打包為 Bun ESM。交付下列兩個檔案，保留相對目錄結構。每次修改原始碼、SDK 或相依版本後，都要重新建置再複製。[套件與建置指令](../examples/plugins/speech/package.json) · [外掛入口契約](../PLUGIN_AUTHORING.md#package-layout)
+根目錄安裝指令會準備 workspace 與 TypeScript。第二個指令依外掛自己的 `bun.lock` 安裝套件，再將外掛依賴打包為 Bun ESM。使用 Core 語音設定時，外掛從正在執行的 Core 入口載入既有的轉錄解析器和 AI SDK。交付下列兩個檔案，保留相對目錄結構。每次修改原始碼、SDK 或相依版本後，都要重新建置再複製。[套件與建置指令](../examples/plugins/speech/package.json) · [外掛入口契約](../PLUGIN_AUTHORING.md#package-layout)
 
 ```text
 speech/

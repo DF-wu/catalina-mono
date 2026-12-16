@@ -9,11 +9,12 @@ test.each(guides)("%s contains usable configuration and stdin examples", async (
   const guide = await Bun.file(new URL(`../../../../docs/${filename}`, import.meta.url)).text();
   const yaml = guide.match(/^```ya?ml\s*\n([\s\S]*?)^```/m);
   if (!yaml?.[1]) throw new Error("Missing Core configuration example");
-  const { plugins } = coreConfigInputSchemaV3
-    .pick({ plugins: true })
+  const { plugins, voice } = coreConfigInputSchemaV3
+    .pick({ plugins: true, voice: true, models: true })
     .parse(Bun.YAML.parse(yaml[1]));
   const config = speechConfigSchema.parse(plugins.config.speech);
-  expect(config.asr).toBeDefined();
+  expect(voice.transcription.model).toBe("openai-compatible/voice-asr/whisper-1");
+  expect(config.asr).toBeUndefined();
   expect(config.tts).toBeDefined();
 
   for (const [command, schema] of Object.entries({
@@ -21,7 +22,7 @@ test.each(guides)("%s contains usable configuration and stdin examples", async (
     synthesize: synthesizeInput,
   })) {
     const heredoc = new RegExp(
-      `^tools speech\\.${command} --stdin <<'JSON'\\r?\\n([\\s\\S]*?)^JSON\\r?$`,
+      `^tools (?:--operator )?speech\\.${command} --stdin <<'JSON'\\r?\\n([\\s\\S]*?)^JSON\\r?$`,
       "gm",
     );
     const examples = [...guide.matchAll(heredoc)];

@@ -11,6 +11,12 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — Core speech tools.** The speech plugin shares Core voice transcription settings
+  and retains explicitly configured legacy ASR. Synthesis accepts OpenAI Audio Speech fields,
+  complete SSE responses, raw PCM16, and optional operator-authorized Fish free-tier WAV.
+  [Operator guide](docs/core-speech.md) ·
+  [Core compatibility baseline](https://github.com/DF-wu/catalina-mono/commit/bf5014d6253e3f5626bcd3975b64036128dbbea0).
+
 - **Changed — fork roadmap.** Compare the December 16 Catalina and Lilac main snapshots, document
   the remaining differences, and record the scope and merge SHA of each accepted upstream PR.
   [Fork differences](docs/fork-differences.md) · [繁體中文](docs/fork-differences.zh-TW.md) ·

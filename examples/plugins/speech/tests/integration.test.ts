@@ -244,3 +244,25 @@ test("invalid settings fail plugin creation with a static diagnostic", async () 
     /^Invalid speech configuration\. Check the ASR and TTS settings in plugins\.config\.speech\.$/u,
   );
 });
+
+test("the installed bundle shares Core transcription routing, keys, hints and reload", async () => {
+  await using directory = await fs.mkdtempDisposable(path.join(tmpdir(), "speech-core-asr-"));
+  const core = path.resolve(import.meta.dir, "../../../../apps/core");
+  const fixture = path.join(import.meta.dir, "core-asr.fixture.ts");
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--eval",
+      `await (await import(${JSON.stringify(fixture)})).verifyCoreASR(${JSON.stringify(directory.path)})`,
+    ],
+    {
+      cwd: core,
+      env: { DATA_DIR: directory.path, PATH: process.env.PATH },
+      stdout: "ignore",
+      stderr: "pipe",
+    },
+  );
+  const stderr = await new Response(child.stderr).text();
+  expect(await child.exited, stderr).toBe(0);
+});

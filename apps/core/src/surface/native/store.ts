@@ -2502,7 +2502,11 @@ export class NativeStore {
         }
         if (input.state === "admitted") return Result.ok(input);
         if (input.mode !== "steer" && thread.activeRunId) return Result.ok(null);
-        const uploads = yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)));
+        const uploads = yield* this.findInputUploads(input);
+        if (!uploads) {
+          yield* this.settleInput(input.id, "failed");
+          return Result.ok(null);
+        }
         if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri))
           return Result.ok(null);
         for (const upload of uploads) {
@@ -3526,11 +3530,18 @@ export class NativeStore {
             !thread.mutationPending &&
             canWithdraw &&
             !input.command;
-          const uploads =
-            sendCandidate && input.state === "uploading" ? yield* this.findInputUploads(input) : [];
           const canSendNow =
             sendCandidate &&
-            uploads?.every((upload) => upload.state === "ready" && upload.resourceUri);
+            (yield* this.checkSendNowAttachments(input, thread.starterId)
+              .map(() => true)
+              .tryRecover((error) =>
+                error._tag === "NativeStoreFailure" &&
+                (error.code === "conflict" ||
+                  error.code === "forbidden" ||
+                  error.code === "not-found")
+                  ? Result.ok(false)
+                  : Result.err(error),
+              ));
           items.push({
             ...inputReceipt(input),
             authorId: input.authorId,
@@ -3544,6 +3555,24 @@ export class NativeStore {
         return Result.ok(items);
       }, this),
     );
+  }
+
+  private checkSendNowAttachments(
+    input: NativeInputRecord,
+    starterId: string,
+  ): NativeStoreResult<void> {
+    return Result.gen(function* () {
+      const uploads = yield* this.findInputUploads(input);
+      if (!uploads)
+        return Result.err(nativeFailure("conflict", "A queued attachment is unavailable"));
+      for (const upload of uploads) {
+        yield* this.authorizeThread(input.initiatingUserId, upload.threadId);
+        yield* this.authorizeThread(starterId, upload.threadId);
+        if (upload.state !== "ready" || !upload.resourceUri)
+          return Result.err(nativeFailure("conflict", "A queued attachment is unavailable"));
+      }
+      return Result.ok(undefined);
+    }, this);
   }
 
   sendQueuedNow(
@@ -3582,13 +3611,7 @@ export class NativeStore {
           active.completedAt !== undefined
         )
           return Result.err(nativeFailure("stale", "The active run is unavailable"));
-        const uploads = yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)));
-        for (const upload of uploads) {
-          yield* this.authorizeThread(actorId, upload.threadId);
-          yield* this.authorizeThread(thread.starterId, upload.threadId);
-          if (upload.state !== "ready" || !upload.resourceUri)
-            return Result.err(nativeFailure("conflict", "A queued attachment is unavailable"));
-        }
+        yield* this.checkSendNowAttachments(input, thread.starterId);
         this.writeRecord(
           input.id,
           {

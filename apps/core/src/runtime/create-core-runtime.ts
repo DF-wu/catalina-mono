@@ -1337,38 +1337,49 @@ export async function createCoreRuntime(
     });
   }
 
+  async function retryNativeSteers(runtime: NativeRuntime): Promise<void> {
+    const recovered = await recoverPreparedNativeSteers(
+      requestDeliveryCoordinator,
+      createLilacBusRequestDeliveryPublisher(bus),
+      () => started,
+    );
+    recovered.match({
+      err: (error) =>
+        logger.warn("Native steer publication retry deferred", formatTaggedErrorForLog(error)),
+      ok: ({ failures }) => {
+        if (failures[0])
+          logger.warn("Native steer publication retry deferred", {
+            error: failures[0].message,
+          });
+      },
+    });
+    if (!started) return;
+    const retried = await runtime.retrySteers();
+    retried.match({
+      ok: () => undefined,
+      err: (error) => logger.warn("Native steer retry deferred", { error: error.message }),
+    });
+  }
+
   function runDetachedRequestDeliveryMaintenance(): void {
     if (!started || requestDeliveryMaintenanceOperation) return;
     const cycle = Promise.resolve().then(async () => {
       if (!started) return;
       const activeBlobStore = blobStore;
-      if (nativeRuntime) {
-        retryingNativeSteers = true;
-        const recovered = await recoverPreparedNativeSteers(
-          requestDeliveryCoordinator,
-          createLilacBusRequestDeliveryPublisher(bus),
-          () => started,
-        ).finally(() => {
-          retryingNativeSteers = false;
-        });
-        recovered.match({
-          err: (error) =>
-            logger.warn("Native steer publication retry deferred", formatTaggedErrorForLog(error)),
-          ok: ({ failures }) => {
-            if (failures[0])
-              logger.warn("Native steer publication retry deferred", {
-                error: failures[0].message,
-              });
-          },
-        });
-      }
-      if (!started) return;
       const nativeMaintenance = await nativeRuntime?.maintain();
       nativeMaintenance?.match({
         ok: () => undefined,
         err: (error) =>
           logger.warn("Native surface maintenance deferred", { error: error.message }),
       });
+      if (!started) return;
+      if (nativeRuntime) {
+        retryingNativeSteers = true;
+        await retryNativeSteers(nativeRuntime).finally(() => {
+          retryingNativeSteers = false;
+        });
+      }
+      if (!started) return;
       const [
         maintained,
         maintainedBlobs,
@@ -3367,6 +3378,10 @@ export async function createCoreRuntime(
     const registry = surfaceRuntimeRegistry;
     if (stopPass === "full") {
       // Stop in reverse order (best-effort).
+      await safe(
+        "native.publications.stop",
+        () => nativeRuntime?.stopPublications() ?? Promise.resolve(),
+      );
       await safe(
         "agentRunner.stop",
         () =>

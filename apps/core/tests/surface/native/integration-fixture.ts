@@ -511,6 +511,7 @@ export async function createNativeIntegrationFixture(
   async function close() {
     for (const socket of sockets) socket.close();
     await runtime.stopIngress();
+    await runtime.stopPublications();
     await runner?.stop();
     await questions?.stop();
     questionStore?.close();

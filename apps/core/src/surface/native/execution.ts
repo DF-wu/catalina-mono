@@ -659,6 +659,7 @@ export function createNativeExecution(options: {
         pending.filter((input) => input.state === "admitted").length,
       );
       for (const snapshot of pending) {
+        if (!accepting) return Result.ok(undefined);
         const thread = yield* store.getThreadRecord(threadId);
         if (thread.mutationPending || thread.deleted) return Result.ok(undefined);
         const listed = yield* store.getInput(snapshot.id);
@@ -669,6 +670,7 @@ export function createNativeExecution(options: {
           const staleSteer = listed.mode === "steer" && listed.runId !== thread.activeRunId;
           if (state === "prepared" && staleSteer && options.abandonPublishedSteer) {
             yield* Result.await(options.abandonPublishedSteer(listed.deliveryId));
+            if (!accepting) return Result.ok(undefined);
             const current = yield* store.getInput(listed.id);
             // The runner may have already returned this entry to the queue during cleanup.
             if (current.deliveryId !== listed.deliveryId) return Result.ok(undefined);
@@ -923,8 +925,11 @@ export function createNativeExecution(options: {
     });
   }
 
-  async function drainPublications(): Promise<ResultType<void, Error>> {
+  function stopAccepting(): void {
     accepting = false;
+  }
+
+  async function drainPublications(): Promise<ResultType<void, Error>> {
     return Result.all(await Promise.all(publications.values())).map(() => undefined);
   }
 
@@ -1042,6 +1047,7 @@ export function createNativeExecution(options: {
   return {
     context,
     validateCommand,
+    stopAccepting,
     drainPublications,
     kick,
     cancel,

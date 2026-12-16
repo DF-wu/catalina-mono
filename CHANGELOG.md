@@ -13,7 +13,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Added — Native queue Send Now.** Steer an active Native Web run with one of your queued follow-ups
   while keeping the rest of the queue and your draft. Confirmed unread steers return to their
-  original queue positions, and later full turns wait for earlier steers to settle.
+  original queue positions, and later full turns wait for earlier steers to settle. A follow-up
+  with a deleted attachment fails independently of the rest of the queue.
   [Native message queue](docs/native-surface.md#send-now) ·
   [Client compatibility](MIGRATIONS.md#native-queue-send-now) ·
   [PR #165](https://github.com/DF-wu/catalina-mono/pull/165).

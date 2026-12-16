@@ -903,6 +903,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   }
 
   async function stopIngress() {
+    execution.stopAccepting();
     await titles.stop();
     stopAgentIdentity();
     stopModelCatalog?.();
@@ -914,9 +915,10 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     await operatorGateway?.stop();
     await gateway.stop();
     await push.stop();
-    const uploads = await resources.stop();
-    const publications = await execution.drainPublications();
-    nativeRuntimeResultToHost(Result.all([uploads, publications]));
+    nativeRuntimeResultToHost(await resources.stop());
+  }
+  async function stopPublications() {
+    nativeRuntimeResultToHost(await execution.drainPublications());
   }
   async function stopOutput() {
     outputStopping = true;
@@ -960,6 +962,11 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
       yield* resources.reconcileReferences();
       yield* surface.pruneDeleted();
       yield* store.pruneReplay();
+      return Result.ok(undefined);
+    });
+  }
+  async function retrySteers() {
+    return Result.gen(async function* () {
       const pending = yield* store.listPendingInputs();
       const threads = new Set(
         pending
@@ -1038,10 +1045,12 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     startOutput,
     startIngress,
     stopIngress,
+    stopPublications,
     stopOutput,
     recover,
     recoverOperator,
     maintain,
+    retrySteers,
     updateCatalog,
   });
 }

@@ -853,7 +853,84 @@ test("accepted unread Native steers return to their queue positions after a run 
   }
 });
 
-test.each(["steer", "Send Now"] as const)(
+test("a deleted published attachment only fails its queued follow-up", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const prompts: string[] = [];
+  const fixture = await createNativeIntegrationFixture({
+    model: new MockLanguageModelV4({
+      doStream: async ({ prompt }) => {
+        prompts.push(JSON.stringify(prompt.at(-1)));
+        started.resolve();
+        await release.promise;
+        return nativeFixtureTextResponse("Done.");
+      },
+    }),
+  });
+  try {
+    const { client } = fixture.connect();
+    const create = (title: string) =>
+      client.threads.create({ commandId: crypto.randomUUID(), title });
+    const origin = await create("Attachment source");
+    const thread = await create("Queue");
+    const upload = integrationValue(
+      fixture.store.reserveUpload("owner", {
+        threadId: origin.id,
+        filename: "notes.txt",
+        mediaType: "text/plain",
+        size: 1,
+      }),
+    );
+    integrationValue(
+      fixture.store.settleUpload(upload.id, {
+        attempt: upload.attempt,
+        historyGeneration: 0,
+        state: "ready",
+        resourceUri: "resource://notes",
+      }),
+    );
+    integrationValue(fixture.store.publishUpload("owner", upload.id));
+    const initial = await client.inputs.submit(nativePrompt(thread.id, "Begin"));
+    await started.promise;
+    const affected = await client.inputs.submit({
+      ...nativePrompt(thread.id, "Missing attachment", "followup"),
+      attachmentIds: [upload.id],
+    });
+    const later = await client.inputs.submit(nativePrompt(thread.id, "Later", "followup"));
+    const queue = async () =>
+      (await client.runs.queue({ threadId: thread.id, includeSendNow: true })).items;
+    expect((await queue()).find((item) => item.inputId === affected.inputId)?.canSendNow).toBe(
+      true,
+    );
+    await client.threads.delete({
+      threadId: origin.id,
+      historyGeneration: 0,
+      commandId: crypto.randomUUID(),
+    });
+    const items = await queue();
+    expect(items.map(({ inputId, canSendNow }) => [inputId, canSendNow])).toEqual([
+      [affected.inputId, undefined],
+      [later.inputId, true],
+    ]);
+    await expect(
+      client.runs.sendQueuedNow({
+        threadId: thread.id,
+        historyGeneration: 0,
+        runId: integrationValue(fixture.store.getInput(initial.inputId)).requestId,
+        inputId: affected.inputId,
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    release.resolve();
+    await completed(fixture.store, later.inputId);
+    expect(integrationValue(fixture.store.getInput(affected.inputId)).state).toBe("failed");
+    expect(prompts).toEqual([expect.stringContaining("Begin"), expect.stringContaining("Later")]);
+  } finally {
+    release.resolve();
+    await fixture.close();
+  }
+});
+
+test.each(["steer", "Send Now", "Send Now during shutdown"] as const)(
   "Native maintenance retries %s after SQLite fails before durable preparation",
   async (mode) => {
     const started = Promise.withResolvers<void>();
@@ -870,6 +947,7 @@ test.each(["steer", "Send Now"] as const)(
         },
       }),
     });
+    let closing: Promise<void> | undefined;
     try {
       const bus = fixture.realBus!;
       const { client } = fixture.connect();
@@ -893,7 +971,7 @@ test.each(["steer", "Send Now"] as const)(
         nativePrompt(thread.id, "Steer after retry", mode === "steer" ? "steer" : "followup"),
       );
       const runId = integrationValue(fixture.store.getInput(initial.inputId)).requestId;
-      if (mode === "Send Now")
+      if (mode !== "steer")
         await client.runs.sendQueuedNow({
           threadId: thread.id,
           historyGeneration: 0,
@@ -905,6 +983,46 @@ test.each(["steer", "Send Now"] as const)(
       expect(integrationValue(fixture.store.getInput(selected.inputId)).state).toBe("admitted");
       expect((await fixture.runtime.execution.kick(thread.id)).isErr()).toBe(true);
       bus.store.prepare = prepare;
+      if (mode === "Send Now during shutdown") {
+        const entered = Promise.withResolvers<void>();
+        const unblock = Promise.withResolvers<void>();
+        const publish = bus.publisher.publish.bind(bus.publisher);
+        bus.publisher.publish = async (request) => {
+          if (request.requestDeliveryId === deliveryId) {
+            entered.resolve();
+            await unblock.promise;
+          }
+          return publish(request);
+        };
+        const maintenance = fixture.runtime.retrySteers();
+        let stopping: Promise<void> | undefined;
+        try {
+          await withBusDeadline(entered.promise, "Native maintenance publication");
+          stopping = fixture.runtime.stopIngress().then(() => fixture.runner.beginDrain());
+          release.resolve();
+          await withBusDeadline(stopping, "agent drain while Native publication is held", 1_500);
+          expect(
+            integrationValue(fixture.store.getInput(initial.inputId)).completedAt,
+          ).toBeDefined();
+          const closeWaiting = Promise.withResolvers<void>();
+          const stopPublications = fixture.runtime.stopPublications;
+          let joined = false;
+          fixture.runtime.stopPublications = async () => {
+            closeWaiting.resolve();
+            await stopPublications();
+            joined = true;
+          };
+          closing = fixture.close();
+          await withBusDeadline(closeWaiting.promise, "publication join during teardown");
+          expect(joined).toBe(false);
+          expect(integrationValue(nativeDeliveryState(bus.store, deliveryId))).toBe("prepared");
+        } finally {
+          unblock.resolve();
+          integrationValue(await maintenance);
+          await stopping;
+        }
+        return;
+      }
       const publication = Promise.withResolvers<string>();
       const publish = bus.publisher.publish.bind(bus.publisher);
       bus.publisher.publish = async (request) => {
@@ -913,7 +1031,7 @@ test.each(["steer", "Send Now"] as const)(
           publication.resolve(result.value.streamId);
         return result;
       };
-      integrationValue(await fixture.runtime.maintain());
+      integrationValue(await fixture.runtime.retrySteers());
       await bus.waitForCommit(
         await withBusDeadline(publication.promise, "retried steering publication"),
         "cmd.request",
@@ -930,7 +1048,7 @@ test.each(["steer", "Send Now"] as const)(
       expect(fixture.fatalErrors).toEqual([]);
     } finally {
       release.resolve();
-      await fixture.close();
+      await (closing ?? fixture.close());
     }
   },
 );
@@ -1199,7 +1317,7 @@ test.each(["accepted", "accepted with a second promotion", "parked"] as const)(
         expect(
           integrationValue(fixture.store.getThreadRecord(thread.id)).activeRunId,
         ).toBeUndefined();
-        integrationValue(await fixture.runtime.maintain());
+        integrationValue(await fixture.runtime.retrySteers());
         expect(integrationValue(fixture.store.getInput(later.inputId)).state).toBe("queued");
         expect(prompts).toEqual([expect.stringContaining("Begin")]);
         releaseProjection.resolve();

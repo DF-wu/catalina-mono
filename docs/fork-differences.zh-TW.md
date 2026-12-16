@@ -1,266 +1,143 @@
-# Fork Differences
+# Fork 差異
 
-語言：[`English（主要／規範版本）`](./fork-differences.md) · [`繁體中文（翻譯）`](./fork-differences.zh-TW.md)
+[English (canonical)](./fork-differences.md) · [繁體中文](./fork-differences.zh-TW.md)
 
-本文件描述 [Catalina Mono](https://github.com/DF-wu/catalina-mono) 相對於上游 [Lilac Mono](https://github.com/stanley2058/lilac-mono) 的現行差異。
+本清單以 2026-12-16 的 [Catalina Mono](https://github.com/DF-wu/catalina-mono) 與
+[Lilac Mono](https://github.com/stanley2058/lilac-mono) 為基準。Catalina main
+[`bf5014d6`](https://github.com/DF-wu/catalina-mono/commit/bf5014d6253e3f5626bcd3975b64036128dbbea0)
+透過 [Catalina #163](https://github.com/DF-wu/catalina-mono/pull/163) 納入 Lilac main
+[`c59da0ee`](https://github.com/stanley2058/lilac-mono/commit/c59da0ee362b4896f37f2b65333917327237fda0)。
+兩端共 501 個路徑有差異，涵蓋測試、產生的檔案及歷史文件。以下依實際行為整理。
+[比較固定版本](https://github.com/stanley2058/lilac-mono/compare/c59da0ee362b4896f37f2b65333917327237fda0...DF-wu:catalina-mono:bf5014d6253e3f5626bcd3975b64036128dbbea0)。
 
-2026 年 11 月 30 日的盤點以 Catalina [`7106f5d0`](https://github.com/DF-wu/catalina-mono/commit/7106f5d0) 與 Lilac [`3098c944`](https://github.com/stanley2058/lilac-mono/commit/3098c944) 為基準。後者已透過 [同步 #140](https://github.com/DF-wu/catalina-mono/pull/140) 納入 Catalina。[Issue #141](https://github.com/DF-wu/catalina-mono/issues/141) 記錄功能歸屬、程式碼依據與待討論項目。前一輪整併已在 [PR #133](https://github.com/DF-wu/catalina-mono/pull/133) 完成。
+## 路線圖摘要
 
-[11 月 11 日整合紀錄](./fork-integration-20261111/README.md) 保存 PR #101 基準、F01–F23 功能處置、程式碼歸屬與離線遷移支援。
+- **上游 PR** · 本 fork 有 8 個已合併、4 個未合併即關閉、0 個仍開啟。[已查證的 PR 紀錄](#上游貢獻)
+- **先前列為上游提案候選** · 來源 session 權限與 OpenAI `web.search`。截至本次盤點，兩項都尚未提交，仍供評估。
+- **待討論的維護取捨** · Issue #141 記錄 worker 主動探測與 watchdog 被動快照的取捨，包括 isolate 識別、未回應輪數、快照時效與健康端點延遲。也討論如何調整 Discord 鏡像程式碼的歸屬，同時保留提交、預留及重啟行為。政策議題包括 Telegram outbox 撤權後的行為、Discord 跨 surface 讀取、provider 的結束原因與媒體拒絕處理。其他議題包括具名 provider 的憑證診斷，以及將 fork 回歸測試移出反覆衝突的路徑。[Issue #141](https://github.com/DF-wu/catalina-mono/issues/141)
 
-> [!IMPORTANT]
-> 這是維護文件，不是永久相容性承諾。Upstream sync 後，已被上游接收或不再存在的差異必須從本表移除或重新分類。
+## 現行產品差異
 
-[2026-10-22 維護審查](./fork-review-2026-10-22.md) 記錄仍需保留的擴充、對照此基準修正的整合缺陷，
-以及已移除的 watchdog 補丁。較後的 v3 遷移與驗證見 [PR #95 整合紀錄](./fork-integration-pr95.md)。
-
-## 繼承的設定、媒體與 Native 更新
-
-PR #127 納入上游的 Core 與 MCP 設定表單，以及引導式 MCP OAuth 設定。Fork 的 Telegram 與 OpenAI 搜尋仍由版本化的 Core 設定 schema 管理，可在 YAML 編輯器修改。詳見 [Core 設定](./core-config.md)。
-
-[同步 #132](https://github.com/DF-wu/catalina-mono/pull/132) 納入具名 OpenAI-compatible 伺服器與各 worker 的記憶體 watchdog。Fork 的 Responses 搜尋共用具名端點選擇，工具圖片轉換同時涵蓋舊版及具名聊天端點。[同步 #136](https://github.com/DF-wu/catalina-mono/pull/136) 納入模型端的能力判斷，模型能力未知時會保留媒體。[同步 #140](https://github.com/DF-wu/catalina-mono/pull/140) 納入 subagent 讀取父層 Native 對話資源的支援，以及 iOS 輸入框的游標重繪。Catalina 保留既有的草稿選取範圍與跨 surface 權限規則。
-
-[PR #120 驗證紀錄](./pr120-sync-20261126.md) 保存當時的提交與衝突處理。繼承的遙測預設為 `errors: false` 與 `usage: false`。設定 `LILAC_TELEMETRY_DISABLED=1` 或 `DO_NOT_TRACK=1` 均可覆蓋啟用設定。
-
-Catalina 採用上游的 Core 記憶體 watchdog 政策。行程 RSS 達 1500 MiB 時會記錄警告事件。主 isolate 的
-`heapUsed` 連續三次達 768 MiB 時會重啟 Core，取樣間隔為五秒。各 worker 有獨立的記憶體
-watchdog。詳見[容器診斷](./docker-deployment.md#core-memory-diagnostics)。
-
-## 繼承的原生 Runner 與預覽更新
-
-PR #119 採用上游的 Rust SSH runner，移除 JavaScript runners 與原本發布的 runner package。
-受支援的遠端主機不再需要 JavaScript runtime 或 registry 存取。SSH 透過關閉 stdin 取消工作，
-保留 fork PR #118 的有限輸出收尾，stdin 等待與程序清理也有時限。
-建置及清理行為見 [DEVELOPMENT.md](../DEVELOPMENT.md#remote-runner)，升級與回滾見 [MIGRATIONS.md](../MIGRATIONS.md#native-ssh-remote-runner)。
-
-HTML 預覽以寫入該回覆的 run 權限讀取指定的單一檔案；本機資產須先內嵌，內建 visualize helper
-可協助處理。詳見 [native 預覽](./native-surface.md#rich-content-and-previews)。Discord 唯讀 thread control、
-subagent 對話上下文、網頁連線恢復與更新的 Result 規則，也都是繼承的上游能力，不列為 fork-only 功能。
-
-## 繼承的 Native 聊天與 Heartbeat 更新
-
-十二月同步納入精簡的編輯器控制項、搜尋結果跳至相符訊息、Core 語音輸入與錄音附件、
-每小時更新模型目錄、HEIF 網頁預覽，以及回覆串的圖片重播。麥克風使用 Core 語音，並可從
-快顯選單選擇錄音輸出。Core 未設定轉錄模型時，仍可只附加錄音。觸控裝置可從傳送選單
-選擇排入佇列、引導進行中的回覆或中斷執行。「返回草稿」會還原排隊訊息的文字與附件，
-包括內嵌附件標籤。
-[PR #161](https://github.com/DF-wu/catalina-mono/pull/161) ·
-[語音輸入方式](./native-surface.md#core-voice-input) ·
-[對話操作](./native-surface.md#conversation-behavior)
-
-PR #92 將上游的 native 永久私訊、背景推播與依裝置投遞的通知、依對話間隔切分的私訊上下文，
-以及以檔案維護的主動 heartbeat 整合進本 fork。這些功能屬於繼承的上游能力。
-操作方式見 [native 文件](./native-surface.md) 與 [heartbeat 設定及驗證](./heartbeat.md)。
-
-Heartbeat 的預設目的地支援 Discord、GitHub 與 native；此設定欄位不接受 Telegram。
-現有的客製工作流程檔與舊 inbox/archive 筆記會保留，但依賴新工作流程前，須先透過 heartbeat
-skill 遷移未完成事項。Native 工具送訊息預設排隊投遞，不啟動目標對話的執行；heartbeat
-維持純通知。Core 與網頁須一起部署，並先閱讀[遷移及回滾要求](../MIGRATIONS.md)。
-
-## 現行 Fork-only 功能
-
-| 領域 | 差異 | 使用入口 | 限制或注意事項 |
-| --- | --- | --- | --- |
-| Native 回覆用量 | 在助理回覆下顯示模型回報的輸入、輸出、快取用量與時間。網頁設定可依帳號開關顯示 | [回覆用量](./native-surface.md#reply-token-usage) | 舊回合保留原有資料。新增事件與回放欄位需同步更新 Core 和 Native 用戶端 |
-| Native 輸出復原 | 檢查點回滾後會重排保留片段的索引並同步更新回放。保留的訊息沿用目前的表情回應與符合檢查點的文字編輯 | [Native 持久化與回滾](./native-surface.md#persistence-and-rollback)、fork PR [#163](https://github.com/DF-wu/catalina-mono/pull/163) | 已追蹤的 Discord 副本會補上回滾後可見的文字，仍受鏡像長度上限約束 |
-| Native 訊息朗讀 | 在對話工具列選取訊息後，由瀏覽器直接呼叫使用者設定的 OpenAI-compatible 語音服務並播放音訊 | [朗讀設定](./native-surface.md#read-aloud) | 依瀏覽器中的安裝與帳號啟用。服務須允許 Native 網頁的來源。選填的 API 金鑰僅存於分頁記憶體 |
-| Core 語音外掛 | `speech.transcribe` 將 Core 可讀取的錄音轉成文字，`speech.synthesize` 產生可附在當前回覆的音檔 | [安裝與操作](./core-speech.md) | 需安裝 Level 2 外掛，並在受信任的請求中使用。Core 須能連到設定的語音服務 |
-| Native 對話錄製 | 將已提交的 Native 使用者訊息、可見的助理文字或已就緒的附件傳到管理者設定的 Discord webhook。Threaded 模式會為每段 Native 對話使用獨立的 Discord 子討論串 | [設定與投遞保證](./native-discord-mirror.md)、fork PR [#96](https://github.com/DF-wu/lilac-mono/pull/96) 與 [#103](https://github.com/DF-wu/lilac-mono/pull/103) | 預設停用。盡力投遞，只處理新訊息 |
-| Telegram surface | 新增 DM、group、forum topic ingress；streamed HTML output；cancel、reaction、command menu、inbound/outbound attachments、workflow cards/actions、same-surface tools，並參與跨 surface 的 conversation memory（每個 chat 或 topic 一個 indexed thread，受 `allowedChatIds` 管制） | [`telegram-surface.md`](./telegram-surface.md)、fork PR [#45](https://github.com/DF-wu/lilac-mono/pull/45)、[#75](https://github.com/DF-wu/lilac-mono/pull/75) | 預設停用；僅 long polling；history 來自 local SQLite index |
-| OpenAI-compatible image provider | `generate.image` 跟隨 upstream 的 script runner（commit [`05115838`](https://github.com/stanley2058/lilac-mono/commit/05115838)）；設定 `OPENAI_COMPATIBLE_BASE_URL` 時，本 fork 會把 operator 的 OpenAI-compatible endpoint 以 `openaiCompatible` 加入 script 的 `providers` global，並在 `image-generation` skill 加上 `openai-compatible.md` recipe（列出 models、處理 `b64_json` 或 `url` 結果的生成、帶檔名 multipart 的編輯，以及 new-api 注意事項）。先前的結構化工具與 `tools.generate.image` 路由已移除 | [`generate-image-openai-compatible.md`](./generate-image-openai-compatible.md) | 適用 upstream 的 script contract：restricted callers 會被拒絕、由 provider 驗證請求，provider 之間不會 fallback |
-| OpenAI `web.search` provider | Core 設定 v2 與 v3 的 `tools.web.extract.providers` 可填 `openai`。`web.search` 呼叫 OpenAI Responses 的 `web_search` 工具，先回傳答案引用的網址，再附上未引用的搜尋來源。`tools.web.openai` 可指定 `provider/model` 與搜尋 context 大小；v3 的 `openai-compatible/<server>/<model>` 共用已設定的具名聊天端點 | [搜尋設定與備援](./web-search-openai.md)、[設定遷移](./core-config-migrations.md) | 每次 OpenAI Responses 嘗試上限 30 秒，相容閘道亦同。端點需實作 `web_search`，日期限制透過提示詞傳達給模型，`web.extract` 會略過此供應商 |
-| GitHub final-publication policy | Issue 與 PR review 的 prompt 告知 agent 由 Lilac 自行發布最終回覆：agent 不得再透過 `gh`、GitHub API 或 `surface.messages.send` 重複發布；若已直接發布，或 `gh pr review` 送出成功，則回傳 `NO_REPLY` | `apps/core/src/github/webhook/github-webhook-server.ts`、fork PR [#56](https://github.com/DF-wu/lilac-mono/pull/56) | 只是 prompt 指引；模型若忽略仍可能重複發文 |
-| Custom media plugin example | 提供 external Level 2 image/video plugin，使用 OpenAI-compatible image API 與 QuantumNous/new-api-compatible video flow | [`custom-media/README.md`](../examples/plugins/custom-media/README.md)、fork PR [#30](https://github.com/DF-wu/lilac-mono/pull/30) | Plugin 是 trusted in-process code；restricted callers 目前不能直接使用 external callables |
-| 本次輸入的壓縮保護 | Core 在 threshold 檢查前驗證本次輸入邊界；沒有舊歷史時略過軟性壓縮，摘要舊歷史時保留本次輸入原文。未提供保護邊界的呼叫端維持上游的作用中請求壓縮行為 | `packages/agent/auto-compaction.ts`、`apps/core/src/surface/bridge/bus-agent-runner.ts`、fork PR [#82](https://github.com/DF-wu/lilac-mono/pull/82) | 真正 overflow 仍走既有恢復／失敗路徑；略過軟性壓縮不保證下一次請求能放入 context |
-| Compatible-provider tool calls | Compatible provider 即使回傳 `other` 等非標準 finish reason，只要已解析出 local tool calls 仍會執行並保存結果 | Commit [`1c58e532`](https://github.com/DF-wu/lilac-mono/commit/1c58e532201ee51782c98c1d8b16086f6bf45c34) | 只信任已通過 parser 的 local tool calls；不會把任意 provider text 當成 tool invocation |
-| Compatible-provider tool images | 舊版及具名相容聊天端點均會把 tool results 的圖片移至完整平行 tool-result group 後方，成為附有來源標籤的 user image message，讓通用 Chat Completions 接收視覺輸入而非序列化圖片資料 | `packages/utils/openai-compatible-tool-images.ts`、`packages/utils/tests/openai-compatible-tool-images.test.ts` | 僅轉換 provider view，canonical history 不變；endpoint 與模型仍須支援 user image inputs；官方 OpenAI Responses 路徑不使用此 shim |
-| Catalina 品牌 | 網頁字標與 PWA 圖示採用 Catalina Mono，儲存庫連結使用 `DF-wu/catalina-mono` | [更名與相容性說明](./catalina-mono.md) | 部署沿用既有 GHCR package、Core 設定名稱與 runtime 識別字 |
-| Container delivery | Build workflow 發布經驗證的 `catalina`、`claudia` 與 SHA tags，`latest` 指向 `catalina`；每個 variant 都有各自的帳號與 home directory，image 另加入 `rsync` | [`build-image.yml`](../.github/workflows/build-image.yml)、[`Dockerfile`](../Dockerfile) | 兩個發布 variant 都使用 UID/GID 3000；host bind mounts 必須允許該數字身分存取 |
-| Upstream maintenance | 每 6 小時檢查 upstream；乾淨候選合併通過完整 CI 後更新 `main` 並發布映像；Git 衝突開 PR，由 Claude 唯讀分析並要求 `Catalina-df` review | [`sync-upstream.yml`](../.github/workflows/sync-upstream.yml)、[設定說明](./upstream-sync.md) | CI 失敗停止更新；衝突解決與整合驗證由人工負責 |
-| Worker isolate 記憶體診斷 | Thread search、materializer 與 summarization workers 透過 `BroadcastChannel` 回報各自的 heap 計數。記憶體事件在 `isolates` 下顯示這些數值。Core 每 10 分鐘記錄一筆 `runtime.memory.sample`，包含 RSS、isolate 計數，以及每 30 秒取樣的 RSS 與主 isolate `heapTotal` 高點 | [容器診斷](./docker-deployment.md#core-memory-diagnostics)、fork PR [#131](https://github.com/DF-wu/lilac-mono/pull/131) | 各 isolate 的 `heapUsed` 為上次 GC 後的值，RSS 涵蓋整個行程。曾回報的 worker 超過一秒未回應時可能列為未回應 |
+| 領域 | Catalina 的差異 | 維護考量與依據 |
+| --- | --- | --- |
+| Telegram | 選用的 bot 支援私訊、群組及論壇主題，提供串流 HTML 回覆、媒體、取消、表情反應、指令別名、workflow 卡片與回覆等待，以及受允許清單限制的跨 surface 回憶。 | 維護時一併確認收件、workflow 目標重新驗證與記憶過濾。僅支援 long polling。本機索引收錄 bot 看過或送出的訊息，每個聊天或主題是一個 thread，附件以中繼資料呈現。[操作指南](./telegram-surface.md) · [與 Discord 的功能落差](./telegram-feature-parity.md) |
+| Native 排隊草稿與傳送控制 | **Return to draft** 可撤回自己的合格排隊訊息，復原文字、指令及行內或獨立附件。Catalina 在傳送鍵旁提供桌面與觸控都能開啟的 **Send options** 下拉按鈕。先為當前草稿選擇 **Steer** 或 **Queue follow-up**，再按傳送鍵。可中斷時，選單也提供 **Interrupt run**。Lilac 依執行狀態決定單一傳送鍵的動作，一般後續訊息用 Ctrl/Cmd 排隊。 | 撤回需要可寫的瀏覽器儲存空間與空白的一般草稿。Core 的持久收據與瀏覽器儲存支援跨分頁重試。編輯器重掛載時，Catalina 會復原相符草稿的選取範圍。[對話控制](./native-surface.md#conversation-behavior) · [Catalina #157](https://github.com/DF-wu/catalina-mono/pull/157) · [#161](https://github.com/DF-wu/catalina-mono/pull/161) |
+| Native 回覆用量 | Web 依帳號偏好顯示每則回覆的輸入、輸出及提示快取 token、經過時間與首段文字時間。復原或模型 fallback 後可能只有部分數據。 | Core 與客戶端一併更新，以支援選用的終止與 replay 欄位。既有回覆保留原紀錄。[回覆 token 用量](./native-surface.md#reply-token-usage) · [Catalina #148](https://github.com/DF-wu/catalina-mono/pull/148) |
+| Native 朗讀 | Web 透過 OpenAI-compatible 語音端點朗讀選取的訊息。長訊息會盡量先播放首句或首行，並預取下一段。PCM 串流依各回應的取樣率播放，緩衝可隨資料到達速度調整。 | 朗讀與 Core 語音麥克風各自運作。在裝置上啟用，讓服務允許 Native 網頁來源，選用金鑰只留在分頁記憶體。[朗讀](./native-surface.md#read-aloud) · [Catalina #159](https://github.com/DF-wu/catalina-mono/pull/159) · [#160](https://github.com/DF-wu/catalina-mono/pull/160) |
+| Core 語音與自訂媒體外掛 | 選用的外部 Level 2 範例。`speech.transcribe` 讀取 Core 可存取的錄音，`speech.synthesize` 產生可附在回覆中的音訊。自訂媒體範例支援 OpenAI-compatible 圖像與相容 new-api 的影片操作。 | 手動安裝、設定服務端點，並在受信任的 Core 請求中使用。[Core 語音](./core-speech.zh-TW.md) · [自訂媒體](../examples/plugins/custom-media/README.md) |
+| 圖像生成 | 設定 `OPENAI_COMPATIBLE_BASE_URL` 後，上游 `generate.image` script runner 會提供 `providers.openaiCompatible`。範例涵蓋模型清單、生成、URL 或 base64 結果，以及 multipart 編輯。 | 讓 provider 和範例跟上共用 runner。失敗由選定端點回報，執行 script 需要受信任的權限。[OpenAI-compatible 圖像 provider](./generate-image-openai-compatible.md) |
+| OpenAI 網頁搜尋 | Core config v2/v3 的 `tools.web.extract.providers` 可選 `openai`。`web.search` 使用 Responses `web_search`，先回傳引用，再列出未引用的檢索來源。`tools.web.openai` 可指定模型及搜尋範圍，也支援具名相容端點。 | 每次 OpenAI 嘗試限時 30 秒。日期條件由提示詞傳給模型。`web.extract` 略過這個僅供搜尋的 provider。[設定與 fallback](./web-search-openai.md) |
+| Native 錄製至 Discord | 選用的 webhook 記錄已提交的使用者訊息、可見的助理文字及已就緒附件。Threaded 模式為每個 Native 對話分配 Discord 子討論串。 | 啟用後採盡力投遞。檢查路由、編輯與回滾同步時，應一併驗證。[錄製設定與保證](./native-discord-mirror.md) |
+| 品牌與映像交付 | Catalina Web/PWA 品牌與 repository 連結。Variant workflow 驗證並發布 Catalina、Claudia 的 GHCR variant 和 SHA tags，Core 的 `latest` 指向 Catalina。映像包含 `rsync`，安裝程式為選定的執行帳號準備資料。 | 兩個映像都用 UID/GID 3000，帳號與家目錄各自獨立。發布時驗證候選 SHA，推送 tags 前確認 main 未前進。CI 驗證三種帳號映像，依 tag 發行時也會執行可重用的 CI。[改名相容性](./catalina-mono.md) · [安裝與映像](./installation.md#release-and-image-overrides) · [建置 workflow](../.github/workflows/build-image.yml) |
+| 上游整合 | 每六小時檢查。候選合併通過 CI 且 main 仍在原版本時，才推進 main 並觸發映像發布。Git 衝突會開審查 PR，附 Claude 唯讀分析並請 `Catalina-df` 審查。 | 檢查失敗會暫停發布，衝突由人員處理。CI 強制執行嚴格的 footprint 檢查與 fork 外掛測試。Repository 也設定了 CodeRabbit 自動增量審查。[同步指南](./upstream-sync.md) · [CI](../.github/workflows/ci.yml) · [審查設定](../.coderabbit.yaml) |
 
 ## 保留的修正與整合行為
 
-| 領域 | Fork 保留的行為 | 程式碼或驗證 |
+| 領域 | 固定版本間的行為差異 | 依據或維護檢查 |
 | --- | --- | --- |
-| 不明確的附件拒絕 | 一般 HTTP 400/413/415/422 錯誤不會觸發自動移除媒體的重試；canonical 圖片與檔案維持原樣。Codex 的 PDF 預先相容處理仍獨立保留 | `apps/core/src/surface/bridge/bus-agent-runner.ts`、一般 runner 的媒體保留迴歸測試 |
-| Safari 注音確認 | 確認組字時，即使瀏覽器在 React render 前先刪除再插回相同文字，草稿仍會保留；以連續編輯器值判斷更新，避免讀到舊 props | [根因與重現](./safari-ime-draft-loss.md)、`apps/web/src/components/composer-editor.tsx` |
-| 升級驗證 | 升級前後都先載入延後取得的工具活動文字，再保留完整相等比較 | [CI 診斷](./safari-ime-draft-loss.md#fork-ci-prerequisite-symmetric-upgrade-snapshots)、`apps/core/tests/e2e/upgrade.e2e.ts` |
-| HEIF 模型輸入 | Catalina 的 Native 摘要流程會辨識具有 HEIF 檔名的通用二進位上傳，並保留 Discord 摘要中的 HEIF 轉換 | [附件處理](./native-surface.md#heif-attachments)、fork [#126](https://github.com/DF-wu/lilac-mono/pull/126)、`apps/core/src/resource/heif-model-image.ts` |
-| Native 瀏覽器快取 | 由 IndexedDB 交易決定討論串的存取順序，確保多分頁與時間戳相同時仍能按順序淘汰 | `apps/web/src/cache.ts`、`apps/web/tests/cache.test.ts`、fork [#114](https://github.com/DF-wu/lilac-mono/pull/114) |
-| 原始 session 權限 | 為受限的工具呼叫與 surface 操作保留請求發起者的 session | `request-control-authority.ts`、[PR #101 執行階段盤點](./fork-integration-20261111/runtime.md) |
-| Subagent 重試與延後送達的控制指令 | 持久化接受後，重試沿用同一個子執行識別碼。帶 key 的 follow-up 會去除重複投遞，符合條件但錯過目標回合的自動 steer 可改為 follow-up | `workflow-subagent-dispatcher.ts`、`subagent-follow-up.ts`、`orchestrate.ts`、`workflow-subagent-convergence.test.ts` |
-| Redis 訂閱清理 | 並行清理共用同一次操作，失敗後可以重試 | `packages/event-bus/redis-streams-bus.ts`、`packages/event-bus/tests/redis-streams-bus.test.ts` |
-| GitHub 審查替換 | 新審查 prompt 持久化發布後，保留尚未完成的中斷操作，交由 webhook 重送時重試 | `apps/core/src/github/github-state.ts`、`apps/core/tests/github/github-webhook-durable-delivery.test.ts` |
-| SSH 輸出收尾與檔案一致性 | 終止後若 SSH ControlMaster 仍持有輸出串流，限制等待時間。遠端工作目錄與 glob 維持與本機相同的行為 | [Remote runner](../DEVELOPMENT.md#remote-runner)、fork [#118](https://github.com/DF-wu/lilac-mono/pull/118) 與 [#119](https://github.com/DF-wu/lilac-mono/pull/119) |
-| 安裝程式的映像帳號 | 依選定映像的執行帳號準備 bind mount 中的私有資料。CI 驗證預設映像、Catalina 與 Claudia | [安裝資料與映像選擇](./installation.md)、`apps/installer/src/data-files.ts` |
+| Native checkpoint 回滾 | 從 SQLite 與客戶端 replay 移除失序且應捨棄的文字，重新排列片段索引，保留存續訊息的表情反應和替換文字。同步已追蹤的 Discord 副本，並在長度預算內補上回滾後露出的文字。截斷時以 Unicode 碼位為界。 | 更新共用文字合併或 replay 時，保留復原與鏡像回歸測試。[復原](./native-surface.md#persistence-and-rollback) · [降版](../MIGRATIONS.md#native-output-recovery-frontier) · [Catalina #163](https://github.com/DF-wu/catalina-mono/pull/163) |
+| Native 快取 | IndexedDB 在寫入交易內決定清除順序，處理跨分頁與時間相同的情形。 | 快取儲存變更時確認排序。[快取](../apps/web/src/cache.ts) · [測試](../apps/web/tests/cache.test.ts) |
+| Native Web 載入驗證資訊 | Root 訂閱客戶端時，若客戶端已上線，Catalina 會直接載入驗證資訊。即使上線事件早於訂閱，帳號控制仍可載入。後續收到上線事件也會觸發載入。 | 一併確認掛載時已上線與重新連線兩條路徑。[Web 進入點](../apps/web/src/main.tsx) · [驗證資訊載入](../apps/web/src/auth-info.ts) |
+| Surface relay 切換回覆目標 | 在 commentary 階段切換輸出串流時，Catalina 會記住後續最終回答可能以階段分隔符開頭。Reducer 會追蹤此分隔符，並在新串流的最終回答中去除。 | 同步 relay 變更時，一併驗證 commentary、切換回覆目標與最終輸出。[Bus relay](../apps/core/src/surface/bridge/subscribe-from-bus.ts) · [Relay reducer](../apps/core/src/surface/bridge/relay-output-reducer.ts) |
+| 媒體輸入 | Provider 拒絕輸入時，Catalina 省略上游的移除附件重試，保留原始輸入並繼續套用事前的模型相容過濾。Native 摘要也從二進位附件的檔名辨識 HEIF，Discord 摘要則會轉換 HEIF。 | 將 provider 錯誤及摘要載入與兩邊共用的 HEIF 預覽、下載及回覆鏈圖像 replay 分開檢查。[Runner](../apps/core/src/surface/bridge/bus-agent-runner.ts) · [HEIF 指南](./native-surface.md#heif-attachments) |
+| Agent 與相容 provider | 保護當前輸入免於軟性 compaction。沒有較早的歷史時略過軟性 compaction。遇到 `other` 等非標準停止原因，仍執行已解析的本機工具呼叫。相容的 Chat Completions 在整批平行工具結果後，把圖像呈現為使用者的視覺輸入。 | 保留溢位復原、解析器檢查及原始歷史。驗證具名與舊式端點的工具圖像順序。[Compaction](../packages/agent/auto-compaction.ts) · [Adapter](../packages/agent/adapters/ai-sdk/adapter.ts) · [圖像呈現](../packages/utils/openai-compatible-tool-images.ts) |
+| 來源 session 權限與 Orchestrate 路由 | 有範圍限制的工具採用請求發起者的 session。Orchestrate 的 `client` 可用於讀取 thread、列出該使用者的項目及搜尋。傳送與中斷 thread 使用該 run 自己的 surface。Native run 有已連結的 Discord 帳號時，可讀取、列出及搜尋 Discord 內容。Discord 讀取只回傳頻道內已發送的訊息，並拒絕以單則訊息為目標的 transcript 讀取。Catalina 省略 Lilac 讓 Discord agent 經 relay 讀取 Native 的路徑。 | 整合上游時，逐項確認操作的呼叫端與允許的 surface。[工具權限](../apps/core/src/tool-server/request-control-authority.ts) · [Discord 讀取](../apps/core/src/surface/discord/discord-thread-control.ts) · [Orchestrate](../apps/core/src/tools/orchestrate.ts) |
+| 投遞與重試 | 重試 subagent 呼叫時找回已受理的子 run 識別碼。有 key 的傳送可去重，符合資格但太晚送出的自動 steer 會轉成後續訊息。Redis 訂閱清理會合併同時發生的操作，失敗後可重試。 | 整合 runtime 時保留重試識別碼和清理行為。[Subagent 回歸測試](../apps/core/tests/workflow/workflow-subagent-convergence.test.ts) · [Redis 回歸測試](../packages/event-bus/tests/redis-streams-bus.test.ts) |
+| GitHub 發布與替換 | Issue 與 review 提示詞說明系統會自動發布最終回覆，並要求自行發布或成功執行 `gh pr review` 後回傳 `NO_REPLY`。替換提示詞持久化後，尚未完成的中斷仍可在重送時重試。 | 發布指引取決於模型是否遵循。保留未完成中斷的重送測試。[Webhook](../apps/core/src/github/webhook/github-webhook-server.ts) · [持久投遞測試](../apps/core/tests/github/github-webhook-durable-delivery.test.ts) |
+| Native HTML 預覽 | 共用的單檔預覽在 Catalina 有本機擷取檢查，並使用產生該檔案的 session 暫存路徑。Visualize helper 解碼本機路徑的跳脫字元，並拒絕 `<base href>`。 | 同步預覽功能時比對檔案存取與資產內嵌。[預覽擷取](../apps/core/src/surface/native/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
+| SSH 與檔案系統 | SSH ControlMaster 持有串流時限制輸出排空與清理時間，區分 runner 消失和指令的結束狀態，驗證遠端工作目錄，並對齊遠端與本機的 glob 行為。另有位元組讀取上限修正。 | 同步維護 Rust runner 與 host 測試。[SSH 執行](../apps/core/src/ssh/ssh-exec.ts) · [遠端 glob](../apps/remote-runner/src/glob.rs) · [本機位元組讀取](../packages/fs/src/node-host.ts) |
+| 建置與相容性工具 | 遠端 runner 的 macOS 交叉建置在 Cargo 快取中重用穩定的 Zig linker 路徑。前一版協定的 schema 匯出會先暫存檔案，再取代基準。 | 更新發行工具時確認快取重用與匯出失敗的行為。[Runner 建置](../scripts/build-remote-runner.ts) · [Schema 匯出程式](../apps/core/scripts/generate-client-protocol-compat.ts) |
+| Core 診斷與錯誤處理 | Worker 探針在記憶體事件加入各 isolate heap 計數，定期取樣包含 RSS 與峰值。Catalina 有自己的啟動 Result 邊界，並在 Bash 輸出清理期間保留延後拋出的 Panic。 | 沿用上游 watchdog 重啟策略，更新 runtime 時確認 worker 回應及錯誤保留。[記憶體診斷](./docker-deployment.md#core-memory-diagnostics) · [啟動](../apps/core/src/runtime/start-core-runtime.ts) · [輸出清理](../apps/core/src/tools/bash-output-sanitizer.ts) |
 
-## Telegram 現況
+## 上游貢獻
 
-Telegram 是目前最大的 fork-only product delta。已實作的主要路徑包括：
-
-- DMs、groups、supergroups 與 forum topics。
-- Mention/active routing 由一個對齊 upstream Discord router 的 router 處理（debounce 批次、共用的 LLM gate、steer/interrupt/follow-up、`!model:`/`!continue`/`!interrupt` 指令），加上 streamed edits、HTML rendering 與 4096-character chunking。
-- Reply context、cancel、typing indicators、reactions、custom commands 與 menu aliases。
-- Inbound photos/documents、outbound attachments、workflow progress/actions、`waitForReply` 與 allowlist-bound surface tools。
-- 對話記憶：Telegram 聊天透過共用的跨 surface thread store 被索引、摘要、搜尋與自動召回，並以 `allowedChatIds` 把關（見 [`telegram-surface.md`](./telegram-surface.md#conversation-memory)）。
-
-仍未實作或受平台限制的項目：
-
-- 只有 long polling，沒有 webhook ingress。
-- 對話記憶以每個聊天或 topic 為一個 thread（長聊天室不分段）、沒有 run-in-progress 訊號、附件只保留 metadata；尚未辨識 Lilac 的 `/?ref=telegram:` 參照。
-- 沒有 inline queries、business accounts 或 voice/video transcription。
-- Message history 只包含 bot 實際觀察或送出的內容，不是 Telegram 既有完整歷史。
-- 向使用者提問的 question port、session divider、`/model` 與 `/context` 指令、reasoning 文字、略過輸出的清理，以及數個 Level 2 tool 操作仍是 Discord 專屬。
-
-面向操作者的 feature matrix 以 [`telegram-surface.md`](./telegram-surface.md#10-what-works-and-what-does-not) 為準；與 Discord 逐項對照的能力比較、每個差異的原因與所需改動，見 [`telegram-feature-parity.zh-TW.md`](./telegram-feature-parity.zh-TW.md)。
-
-## 回饋上游的貢獻
-
-下表記錄已送出的上游貢獻。已接收的變更若有 fork 專屬後續修正，會列在上方的現行清單。
+透過 GitHub 分頁檢查上游 `state=all` 的 34 個 PR，涵蓋所有作者與來源 repository。其中 12 個屬於本 fork 的貢獻紀錄，全由 `DF-wu` 從 `DF-wu/catalina-mono`（原 `DF-wu/lilac-mono`）提出。以下日期採 GitHub 的 UTC 合併或關閉日期。所有連結的合併 SHA 均為兩個固定 main 版本的祖先。[上游 PR 清單](https://github.com/stanley2058/lilac-mono/pulls?q=is%3Apr)。
 
 ### 已被上游接收的貢獻
 
-| 原始貢獻 | Upstream 狀態 | 分類方式 |
+| 上游 PR | 合併日期（UTC） | 接收範圍 | 固定版本的現況 |
+| --- | --- | --- | --- |
+| [#1](https://github.com/stanley2058/lilac-mono/pull/1) | 2026-02-19 · [`bd78042d`](https://github.com/stanley2058/lilac-mono/commit/bd78042d4de8856c369a849f0b3b2b198e14f909) | 可插拔的網頁搜尋 provider 層與 Exa 支援，包含設定選擇、結果正規化與測試、`EXA_API_KEY` 和選用的 `EXA_API_BASE_URL`。 | 共用 Exa，Catalina 的 Responses 搜尋另有實作。 |
+| [#4](https://github.com/stanley2058/lilac-mono/pull/4) | 2026-02-20 · [`957a9248`](https://github.com/stanley2058/lilac-mono/commit/957a9248e03151d32e5a1f3962481577ef131e3d) | 讓 Tavily provider 使用 `TAVILY_API_BASE_URL`。 | 共用。 |
+| [#5](https://github.com/stanley2058/lilac-mono/pull/5) | 2026-02-21 · [`43212721`](https://github.com/stanley2058/lilac-mono/commit/43212721fc83046937009697b547f8e12def0225) | 在範例環境變數及文件說明 Tavily 設定，並去除 Tavily、Exa 自訂 base URL 的首尾空白及正規化。 | 共用。 |
+| [#13](https://github.com/stanley2058/lilac-mono/pull/13) | 2026-06-08 · [`5688a065`](https://github.com/stanley2058/lilac-mono/commit/5688a065acc4046899dbc9c9499bf12388eb2618) | 標記 agent 發出的 GitHub 留言，收緊 issue 留言的觸發解析，避免自行觸發迴圈。 | 共用。最終發布提示詞是另一項 Catalina 補丁。 |
+| [#35](https://github.com/stanley2058/lilac-mono/pull/35) | 2026-10-05 · [`9e5da1a5`](https://github.com/stanley2058/lilac-mono/commit/9e5da1a5568ff5d0ef7fc2b574cd6de5b367fd92) | 回覆與 workflow 進度的 `In reply to` 連結採設定的 GitHub host，指向 issue/PR 內文或留言錨點。 | 共用，包含 GHES host 處理。源自 Catalina [#49](https://github.com/DF-wu/catalina-mono/pull/49) 及 [#78](https://github.com/DF-wu/catalina-mono/pull/78)。[Permalink 規範](./github-reply-permalinks.md) |
+| [#36](https://github.com/stanley2058/lilac-mono/pull/36) | 2026-11-11 · [`7b2f0abc`](https://github.com/stanley2058/lilac-mono/commit/7b2f0abcbe7e03d7ef311415b7e634875abca8d6) | 為 webhook 投遞產生具命名空間的穩定 UUIDv8。發布時正規化舊的 workflow 取消識別碼，保留原儲存 key 供完成處理。包含持久 bus 測試。 | 共用 UUID 邏輯。替換時的中斷重試是 Catalina 後續的獨立補丁。[相容性](../MIGRATIONS.md#uuid-request-delivery-identities) |
+| [#39](https://github.com/stanley2058/lilac-mono/pull/39) | 2026-12-08 · [`5dd1d368`](https://github.com/stanley2058/lilac-mono/commit/5dd1d368caba7d08dfeafa8270e0093747a0062a) | Safari 以 Enter 確認 IME 組字時比較編輯器的連續值，使刪除再插入後仍保留草稿。 | 兩端的修正相同。Catalina 保留 [#155](https://github.com/DF-wu/catalina-mono/pull/155) 與 [#156](https://github.com/DF-wu/catalina-mono/pull/156) 的交易回歸測試與整合證據。選取範圍復原另有實作。[Safari 診斷](./safari-ime-draft-loss.md) |
+| [#40](https://github.com/stanley2058/lilac-mono/pull/40) | 2026-12-15 · [`4f231c6f`](https://github.com/stanley2058/lilac-mono/commit/4f231c6fe550696693b13bafe7a5cc7f093f431e) | Turn 內與獨立的訊息紀錄共用片段數無上限的儲存解碼器，包含 130 片段的啟動回歸測試。Replay 傳輸每頁每則訊息仍以 128 片段為限。 | 兩端解碼器相同。Catalina [#162](https://github.com/DF-wu/catalina-mono/pull/162) 先提供修正，[#163](https://github.com/DF-wu/catalina-mono/pull/163) 改採共用版本。回滾投影與 Discord 副本同步仍是 Catalina 的獨立改動。 |
+
+### 未合併即關閉
+
+| 上游 PR | 關閉日期（UTC） | 結果 |
 | --- | --- | --- |
-| Configurable Exa web search provider | Upstream PR [#1](https://github.com/stanley2058/lilac-mono/pull/1) 於 2026-02-19 merge | 視為 inherited upstream capability |
-| `TAVILY_API_BASE_URL` 與相關 normalization/docs | Upstream PR [#4](https://github.com/stanley2058/lilac-mono/pull/4)、[#5](https://github.com/stanley2058/lilac-mono/pull/5) 於 2026-02-20、2026-02-21 merge | 視為 inherited upstream capability |
-| GitHub agent-comment marker、safe trigger parsing 與 self-trigger loop prevention | Upstream PR [#13](https://github.com/stanley2058/lilac-mono/pull/13) 於 2026-06-08 merge | 不列入 fork-only GitHub 差異 |
-| GitHub reply permalinks：`In reply to` 連結指向被引用的 issue/PR body 或 comment anchor，並使用設定的 GitHub host（支援 GHES）；agent 回覆與 workflow progress 訊息都適用（[`github-reply-permalinks.md`](./github-reply-permalinks.md)） | Upstream PR [#35](https://github.com/stanley2058/lilac-mono/pull/35) 於 2026-10-05 merge，源自 fork PR [#49](https://github.com/DF-wu/lilac-mono/pull/49) 與 [#78](https://github.com/DF-wu/lilac-mono/pull/78)；已於 [`ca808ccb`](https://github.com/DF-wu/lilac-mono/commit/ca808ccb) sync 回來 | 視為 inherited upstream capability；fork 的六個 permalink 接縫與兩個測試已與 upstream 相同，並已移出 footprint allowlist |
-| GitHub webhook 與 workflow 取消的投遞 UUID | 上游 PR [#36](https://github.com/stanley2058/lilac-mono/pull/36) 於 2026-11-11 合併 | 兩邊都在發布時建立或正規化 UUID。詳見[既有投遞識別碼相容性](../MIGRATIONS.md#uuid-request-delivery-identities) |
-| 啟動時讀取超過 128 個片段的 Native 訊息 | 上游 PR [#40](https://github.com/stanley2058/lilac-mono/pull/40)，也由 fork PR [#162](https://github.com/DF-wu/catalina-mono/pull/162) 提供 | Fork PR [#163](https://github.com/DF-wu/catalina-mono/pull/163) 採用共用的解碼器與 130 個片段的啟動回歸測試。Store 測試檔也驗證 fork 的回滾修正 |
+| [#6](https://github.com/stanley2058/lilac-mono/pull/6) | 2026-03-30 | 誤開的 README 改寫。 |
+| [#14](https://github.com/stanley2058/lilac-mono/pull/14) | 2026-06-15 | 誤開的 Discord 純文字預覽統計草稿。維護者說明統計會當成助理文字再次讀入。Catalina 已移除補丁。 |
+| [#15](https://github.com/stanley2058/lilac-mono/pull/15) | 2026-07-12 | 結構化自訂圖像 provider，後由上游獨立開發的 [script runner](https://github.com/stanley2058/lilac-mono/commit/05115838) 取代。Catalina 的 gateway 擴充改用此 runner。 |
+| [#22](https://github.com/stanley2058/lilac-mono/pull/22) | 2026-07-30 | 固定 host 的 GitHub 回覆留言連結，後改為支援設定 host 的 [#35](https://github.com/stanley2058/lilac-mono/pull/35)。 |
 
-### 未 merge 即關閉
+## 共用行為與已退役方案
 
-| Pull request | 結果 | Fork 現況 |
-| --- | --- | --- |
-| Upstream PR [#22](https://github.com/stanley2058/lilac-mono/pull/22)，GitHub reply comment links | 作者於 2026-07-30 自行關閉，先在 fork 重做（原本寫死 `github.com` host） | 已由 upstream PR [#35](https://github.com/stanley2058/lilac-mono/pull/35) 取代 |
-| Upstream PR [#15](https://github.com/stanley2058/lilac-mono/pull/15)，`generate.image` 的 custom image generation providers | 2026-07-12 未 merge 即關閉；upstream 之後把 `generate.image` 改成 script runner（commit [`05115838`](https://github.com/stanley2058/lilac-mono/commit/05115838)） | 本 fork 現已改用 upstream 的 script runner，只保留上方的 OpenAI-compatible script provider |
-| Upstream PR [#14](https://github.com/stanley2058/lilac-mono/pull/14)，Discord plain preview final reply 的 stats-for-nerds | 誤開的 draft；維護者提出設計意見後於 2026-06-15 關閉 | Fork 未保留 |
-| Upstream PR [#6](https://github.com/stanley2058/lilac-mono/pull/6)，README 改寫 | 誤開後關閉 | 不適用 |
-
-### 尚未送出
-
-- **OpenAI `web.search` provider**：準備回饋 upstream；其接縫在 footprint allowlist 中集中一組，被接收後即可移除。
-- **Origin-session authority**：第一個應回饋 upstream 的候選，因為它沒有 fork 自有模組，改動全在 upstream 檔案裡。
-
-## 不應列為現行差異
-
-- **Core runtime、Discord、GitHub webhook 基礎、event bus、workflows、tools 與 plugins**：它們主要來自 upstream。README 可以正常介紹，但不能歸功於本 fork。
-- **Architecture Atlas**：相關 workspace 與功能已完整 revert。
-- **Fork-specific Discord working-indicator defaults**：已回復 upstream defaults。
-- **舊 empty-reply feature flag**：已 revert 或由後續 upstream 行為取代。
-- **`smart-search` 基礎 runtime**：相關實作目前不存在於 tree，屬於 reverted/superseded 行為，不是現行 container capability。
-- **Native 搜尋的查詢範圍及索引**採用上游 [`5720b6b1`](https://github.com/stanley2058/lilac-mono/commit/5720b6b12bd5c69caea6450c09689c945244ce9e) 的實作。Fork 保留 [#121](https://github.com/DF-wu/lilac-mono/pull/121) 與 [#122](https://github.com/DF-wu/lilac-mono/pull/122) 的討論串隔離、訊息順序與穩定分頁測試。
-
-## 相容性與安全邊界
-
-本 fork 沿用上游的設定遷移政策。Telegram 與 OpenAI 搜尋支援 Core 設定 v2 與 v3，v1 欄位定義維持凍結。升級前請閱讀 [遷移文件](../MIGRATIONS.md)。
-
-下列機制是 guardrails 或 trusted execution，不是 hostile-code sandbox：
-
-- Core 的 Bash/filesystem checks。
-- Programmatic workflow policy。
-- External plugins 與 MCP stdio processes。
-- Tool server request capabilities。
-- Docker 內同 UID process 之間的 filesystem access。
-
-部署時請同時閱讀 [`docker-deployment.md`](./docker-deployment.md) 與 [`../PROJECT.md`](../PROJECT.md)。
+- **繼承上游。** Core、Discord、GitHub、workflow 及外掛的基礎架構來自 Lilac。十二月同步納入 Core 語音輸入（逐字稿、錄音或兩者）、精簡傳送鍵、程式碼區塊語言選擇、搜尋結果跳至訊息、HEIF 預覽、回覆鏈圖像、每小時模型目錄更新、已安裝的佈景與有上限的串流文字片段。TUI 與引用預覽會原樣接合相鄰文字片段。Native 搜尋來自上游，Catalina 另保留隔離、訊息序號及分頁的測試。Rust SSH runner、結構化 Core/MCP 設定、具名相容伺服器、heartbeat 及遙測預設值也來自上游。
+  [Catalina #145](https://github.com/DF-wu/catalina-mono/pull/145) · [#161](https://github.com/DF-wu/catalina-mono/pull/161) · [#163](https://github.com/DF-wu/catalina-mono/pull/163) · [語音模式](./native-surface.md#core-voice-input)
+- **各自實作後收斂。** Catalina 的長文字貼上補丁 [#146](https://github.com/DF-wu/catalina-mono/pull/146)
+  已收斂到[上游實作](https://github.com/stanley2058/lilac-mono/commit/9c2d5a57)。一般文字貼上達 32 KiB，或會超過行內草稿上限時，兩邊都改為附件。Catalina 舊有的貼上門檻偏好已退役，另保留返回草稿的附件處理。兩邊在比較升級前後的 snapshot 時，也都會載入延後讀取的 activity 文字。這來自
+  [上游獨立的測試修正](https://github.com/stanley2058/lilac-mono/commit/20dda780)，在 Safari PR #39 之外。
+- **已取代或退役。** 上游的 Core 麥克風取代 Catalina 瀏覽器聽寫，舊的 ASR 端點、語言、金鑰設定與快捷鍵一併退役。瀏覽器朗讀仍可使用。Script runner 取代舊的結構化圖像 provider 設定。歷史上的 Architecture Atlas、smart-search、Discord 工作中指示預設值與純文字預覽統計補丁，以及空回覆設定，均已退役。
+  [Catalina #164](https://github.com/DF-wu/catalina-mono/pull/164) · [語音遷移](../MIGRATIONS.md#voice-input) · [圖像遷移](../MIGRATIONS.md#image-generation-script-interface)
 
 ## Fork 程式碼配置
 
-優先將 fork 行為集中在自有模組，共用檔案保留註冊與組裝需要的接點。Footprint 也記錄共享路徑上的 Catalina 專用行為與迴歸測試。
+可行時將 fork 行為集中在自有模組。Core 路徑以 `apps/core/src` 為起點，完整 repository 路徑除外。[上游 footprint 允許清單](../scripts/fork/upstream-footprint.txt) 記錄每個修改的上游路徑為何需要保留，也包含僅有測試的變更。
 
-| 功能 | Fork 自有模組 | Upstream 接縫 |
+| 功能 | Fork 自有模組 | 共用路徑的整合 |
 | --- | --- | --- |
-| Native 訊息朗讀 | `apps/web/src/speech.ts` 負責語音請求與播放，`components/SpeechSettings.tsx` 顯示帳號設定 | 對話工具列提供朗讀按鈕，Chat 管理播放的起訖，Preferences 依安裝與帳號儲存網址與選項，並把 API 金鑰留在分頁記憶體 |
-| Core 語音工具 | `examples/plugins/speech` 負責兩個 callable、服務設定與打包 | 透過現有 Level 2 外掛載入機制註冊，用 `resource.materialize` 取得輸入附件，以 `attachment.add_files` 送出語音回覆 |
-| Native 對話錄製 | `apps/core/src/surface/native/discord-mirror*.ts` 處理觀察、webhook 投遞、子討論串路由和附件選擇 | Native runtime 啟用 recorder。`NativeStore` 管理已提交的顯示事件與持久化的子討論串保留紀錄 |
-| HEIF 模型輸入 | `apps/core/src/resource/heif-model-image.ts` 負責 Discord 摘要的有界轉換 | `conversation/thread-service.ts` 處理 Discord HEIF 摘要，`surface/native/conversation-attachments.ts` 辨識通用二進位上傳的 HEIF 檔名，交由上游轉換預覽 |
-| Native 瀏覽器快取 | `apps/web/src/cache.ts` 與相關測試 | IndexedDB 寫入交易控制存取順序與淘汰 |
-| Telegram surface | `apps/core/src/surface/telegram/`（adapter、ingress、output、store、protocol，以及拆成 `telegram-request-router.ts`、`telegram-request-router-composition.ts` 與 `telegram-request-router-publish.ts` 的 router；router 使用 `surface/discord/discord-request-router/` 下的共用 helpers 與共用的 `formatSurfaceMetadataLine`，見 [`telegram-feature-parity.zh-TW.md`](./telegram-feature-parity.zh-TW.md)）。`telegram-surface-runtime.ts` 負責啟動時的 adapter 解析、descriptor 初始化與監督、config hot-reload 與 workflow target 授權；`TelegramAdapter` 將初始化與 ingress 啟動分開 | `runtime/create-core-runtime.ts`（啟動時的 adapter 解析、runtime descriptor input、Telegram 初始化與 ingress 順序、config hot-reload 與 workflow target authorizer）、`runtime/compose-builtin-surface-runtimes.ts`（一個 descriptor entry）、`surface/types.ts` 的 closed platform unions、`builtin-surface-protocols.ts`、`bridge/request-ids.ts`、`surface/adapter.ts` 的 attachment-resolver capability、`surface/bridge/` 下 platform-aware 的 composition 與 relay refs、`transcript/transcript-store.ts` 與 legacy snapshot decoders 的 Telegram platform filters，以及 `workflow/` 下的 domain 型別、engine、waits、operation policy、progress projector 與 view、trigger scheduler 與 durable store（Telegram targets、`waitForReply`、progress cards 與 target 重新驗證） |
-| Telegram conversation memory | `apps/core/src/surface/telegram/telegram-conversation-source.ts`（覆蓋 `telegram-surface.db` 的 SQL views、projection decoders、attachment metadata）以及 `telegram-surface-runtime.ts` 裡的 `telegramConversationMemoryInput` / `hydrateTelegramConversationAttachments` | `conversation/thread-store.ts`（第三個 source 分支、`telegram_thread` kind、allowlist 子句）、`thread-service.ts`（surface 標籤與 allowlist 檢查）、summarization worker、其 protocol 與 `thread-worker.ts`、`runtime/create-core-runtime.ts`（掛上 source、hydrate Telegram refs、傳入 worker 路徑，並把 `surface.telegram.botName` 加入 thread store 的 main-agent user names）、`bus-agent-runner.ts`（recall 的 surface 標籤）、`tool-server/tools/conversation-thread.ts`（enum）、`packages/utils/prompt-templates/TOOLS.md`（Telegram `t.me` 連結） |
-| Telegram 設定 | `packages/utils/core-config/telegram-surface.ts`（型別、預設值、v2 schema）與 `telegram-runtime.ts`（token 與 database path helpers） | `core-config/types.ts`、`v1.ts`、`v2.ts`（各一個欄位）與 `core-config.ts` 的 re-export |
-| OpenAI 搜尋設定 | `packages/utils/core-config/openai-web-search.ts`（v2 provider 擴充、tuning schema 與推導型別） | `core-config/types.ts` 與 `v2.ts` import fork 定義；editor schema generator 依選定版本的 provider items 產生舊版單數 alias |
-| OpenAI-compatible image provider | `apps/core/src/tool-server/tools/image-script-openai-compatible.ts`、`packages/utils/builtin-skills/image-generation/references/openai-compatible.md` 與 `apps/core/tests/tool-server/image-script-openai-compatible.test.ts` | `tool-server/tools/image-script.ts`（在 `configuredImageProviders` 加入 provider）、`image-generation` `SKILL.md` 的 catalog 列，以及 `tests/tool-server-image-generation.test.ts`（讓 provider 不受環境影響） |
-| OpenAI `web.search` provider | `apps/core/src/tool-server/tools/web-search/openai-web-search-provider.ts`（Responses 請求、citation 解碼、摘要標示）、`openai-web-search-model.ts`（`tools.web.openai.model` 的端點解析）與 `apps/core/tests/tools/web-search-openai*.test.ts` | `tools/web-search.ts`（export）、`web-search/default-web-search-providers.ts`（註冊）、`resolve-provider.ts`（缺少 key 的訊息）、`web-search/types.ts`（provider id）、`tools/web.ts` 與 `web/provider-page-extraction.ts`（環境變數與 search-only 略過）、`core-config/types.ts` 與 `v2.ts`（`openai` provider id 與 `tools.web.openai`） |
-| Command menu aliases | `packages/utils/custom-commands-menu.ts`（alias 文法、會檢查 `@target` 的 token parsing）與 `apps/core/src/custom-commands/menu-aliases.ts`（確定性的 alias 指派） | `custom-commands/manager.ts`（alias index 與 parse options）與 `packages/utils/index.ts` |
-| Origin-session authority | 尚無；改動仍在 upstream 檔案裡 | `tool-server/create-tool-server.ts`、`request-control-authority.ts`、`tools/surface.ts`、`tools/bash-impl.ts`、`apps/tool-bridge/client.ts`、`packages/plugin-runtime/types.ts`。這是第一個應回饋 upstream 的候選 |
-| GitHub final-publication policy | 尚無；改動仍在 upstream 檔案裡 | `github/webhook/github-webhook-server.ts`（issue 與 PR review prompt 的發布政策）。Reply permalinks 已改由 upstream PR #35 提供，不再占用任何接縫 |
-| Agent 與 event bus 修正 | 尚無；改動仍在 upstream 檔案裡 | `packages/agent/adapters/ai-sdk/adapter.ts`（非標準 finish reason 下的 tool calls）、`packages/agent/auto-compaction.ts`（本次輸入保護）、`packages/event-bus/redis-streams-bus.ts`（single-flight subscription cleanup）。Idle watchdog 現在與 upstream 相同，已移除無使用者的 timer-injection 補丁 |
-| Compatible-provider tool images | `packages/utils/openai-compatible-tool-images.ts` | `packages/utils/model-provider.ts` 僅包裝 `openai-compatible` chat provider |
-| Legacy blob cutover | Historical upstream offline tool at `f2c90667ac5616796c992602ca5fb5be726cf40d` | Automatic startup migration and backups are retired. Follow the [current offline support and rollback procedure](./fork-integration-20261111/migration.md). |
-| Core 啟動 Result 邊界 | `apps/core/src/runtime/start-core-runtime.ts` | `runtime/main.ts` 委派此 helper 處理 Core 建立與啟動的 Result；它不會執行自動 blob migration |
-| Worker isolate memory telemetry | `apps/core/src/shared/isolate-memory.ts`（channel 協定、worker 回應端、collector）與 `apps/core/src/runtime/memory-sampler.ts` | `conversation/thread-search-worker.ts`、`thread-materializer-worker-isolate.ts`、`thread-summarization-worker.ts` 各一行 `installIsolateMemoryResponder`；`runtime/create-core-runtime.ts`（collector、`isolates` 記憶體診斷、sampler 啟停）；`scripts/architecture/manifest.ts` 與 `core-final-boundary-identities.ts` 的 decoder 登錄 |
-| Architecture gate | 無 | `scripts/architecture/manifest.ts`、`precise-exception-identities.ts` 與 `core-final-boundary-identities.ts` 註冊 fork 模組；`architecture.test.ts` 預期 Telegram request router 的 event consumer |
+| Telegram surface | `surface/telegram/` 負責 adapter、polling、outbox、呈現、儲存與協定。路由分在 `telegram-request-router.ts`、`telegram-request-router-composition.ts` 與 `telegram-request-router-publish.ts`。`telegram-surface-runtime.ts` 解析 adapter、監督收件、處理設定重載與 workflow 目標授權。 | `runtime/create-core-runtime.ts` 與 `compose-builtin-surface-runtimes.ts` 負責註冊及啟動順序。`surface/types.ts`、`builtin-surface-protocols.ts`、`bridge/request-ids.ts` 與 `surface/adapter.ts` 提供平台及附件規範。路由共用 Discord 的 gate 與指令處理函式，並使用 `formatSurfaceMetadataLine`。Relay 與 transcript store 傳遞含平台的參照。Workflow engine、waits、operation policy、progress projector 與 view、trigger scheduler 及 durable store 處理 Telegram 目標與重新驗證。 |
+| Telegram 對話記憶 | `telegram-conversation-source.ts` 從 `telegram-surface.db` 投影 SQL views、訊息紀錄與附件中繼資料。`telegram-surface-runtime.ts` 提供來源並載入附件。 | `conversation/thread-store.ts` 管理來源聯集與允許清單過濾。`thread-service.ts`、搜尋與摘要 worker 及其協定，以及 `thread-worker.ts` 傳遞投影。Core 接入來源與 bot 名稱。`bus-agent-runner.ts` 標示召回的 Telegram 內容，`conversation-thread.ts` 提供篩選，`TOOLS.md` 說明 Telegram 連結。 |
+| Telegram 設定與指令別名 | `packages/utils/core-config/telegram-surface.ts` 定義型別、預設值與 schema。`telegram-runtime.ts` 解析 token 和資料庫路徑。`packages/utils/custom-commands-menu.ts` 解析別名，`apps/core/src/custom-commands/menu-aliases.ts` 分配別名。 | `core-config/types.ts`、`v1.ts`、`v2.ts` 及 `core-config.ts` 接入 surface 欄位、版本處理與匯出。`custom-commands/manager.ts` 管理別名索引，`packages/utils/index.ts` 匯出共用函式。 |
+| Native 排隊草稿與快取 | `apps/web/src/components/chat-draft.tsx` 復原文字與附件並保留指令意圖。 | `Chat.tsx`、`QueuedMessage.tsx`、`Composer.tsx` 及其編輯器與 Markdown codec 負責介面及附件轉換。`draft-store.ts` 追蹤進行中的操作。`cache.ts` 管理 IndexedDB 淘汰順序與跨分頁撤回紀錄。`packages/client-protocol/src/rpc.ts` 定義 `runs.withdrawQueued`。Native 的 `rpc.ts` 與 `rpc-services.ts` 將呼叫交給 `store.ts`，由它管理原子撤回及重試收據。 |
+| Native 回覆用量 | `packages/agent/reported-model-usage.ts` 正規化回報的計數。`bus-agent-runner/native-turn-usage.ts` 彙總數據。`apps/web/src/components/TokenUsage.tsx` 顯示回覆用量。 | AI SDK、OpenAI Responses 與 Claude SDK adapter 透過 `agent-adapter.ts` 及 agent executor 傳遞用量。`bus-agent-runner.ts` 將它附在 Native 終止事件。`packages/event-bus/native-output.ts`、Native 的 `output.ts` 與 `output-projection.ts`，以及 `packages/client-protocol/src/replay.ts` 將它傳至客戶端。Web 偏好與 `TimelineTurn.tsx` 控制顯示。 |
+| Native 朗讀與語音外掛 | `apps/web/src/speech.ts`、`speech-text.ts` 與 `speech-pcm*.ts` 負責語音請求、分段與播放。`ReadAloud.tsx` 和 `SpeechSettings.tsx` 提供控制介面。`examples/plugins/speech` 及 `examples/plugins/custom-media` 各自管理 callable 與服務設定。 | Chat 管理播放期間，偏好設定儲存帳號層級的選項。既有 Level 2 外掛載入器註冊語音工具。外掛使用 `resource.materialize` 與 `attachment.add_files`。 |
+| Native 回滾與 Discord 錄製 | `surface/native/discord-mirror*.ts` 負責提交觀察、webhook 投遞、子討論串路由、附件選擇與復原後同步。 | Native 的 `runtime.ts` 啟用鏡像。`output-projection.ts` 追蹤片段來源並在回滾時重新排列保留的片段。`store.ts` 提交投影與 replay，並管理鏡像預留紀錄。`adapter.ts` 與 `store-surface.ts` 將編輯及表情反應帶入投影。`store-review.test.ts` 及投影與鏡像測試涵蓋復原。`codec.ts` 的儲存訊息解碼器已與上游共用。 |
+| Native 連線與 relay 修正 | — | `apps/web/src/main.tsx` 為已上線的客戶端觸發驗證資訊載入。`surface/bridge/subscribe-from-bus.ts` 將 commentary 邊界傳至下一條輸出串流，共用的 `relay-output-reducer.ts` 追蹤分隔符。 |
+| HEIF 模型輸入 | `apps/core/src/resource/heif-model-image.ts` 負責 Discord 摘要轉換與檔名辨識。 | `conversation/thread-service.ts` 為 Discord 摘要套用轉換。Native 的 `conversation-attachments.ts` 從二進位上傳檔名辨識 HEIF，並使用共用的預覽轉換。 |
+| OpenAI 網頁搜尋與設定 | `tool-server/tools/web-search/openai-web-search-provider.ts` 負責 Responses 請求及引用投影。`openai-web-search-model.ts` 解析端點。`packages/utils/core-config/openai-web-search.ts` 定義 provider 與調整選項的 schema。 | `tools/web-search.ts` 匯出 provider。`default-web-search-providers.ts`、`resolve-provider.ts` 與 `types.ts` 處理註冊、錯誤及 provider ID。`tools/web.ts` 與 `web/provider-page-extraction.ts` 處理環境及僅搜尋的路由。Core config 的 `types.ts`、`v2.ts` 接入 schema，Web 設定產生器也納入舊版別名。 |
+| 相容端點的圖像生成與工具圖像 | `tool-server/tools/image-script-openai-compatible.ts` 負責圖像 script provider，由 `apps/core/tests/tool-server/image-script-openai-compatible.test.ts` 涵蓋。圖像生成 skill 提供對應範例。`packages/utils/openai-compatible-tool-images.ts` 負責 chat 模型輸入的轉換。 | `tools/image-script.ts` 註冊 script provider，相關測試隔離環境選擇。`packages/utils/model-provider.ts` 將圖像轉換套用至相容的 Chat Completions。 |
+| 來源 session 權限與 Orchestrate | — | `tool-server/create-tool-server.ts`、`request-control-authority.ts`、`tools/surface.ts`、`tools/bash-impl.ts`、`apps/tool-bridge/client.ts` 與 `packages/plugin-runtime/types.ts` 傳遞或使用發起者的 session。`tools/orchestrate.ts` 與 `surface/discord/discord-thread-control.ts` 負責路由及已發送訊息的讀取限制。 |
+| GitHub 發布與替換 | — | `github/webhook/github-webhook-server.ts` 負責發布提示詞與重送檢查。`github/github-state.ts` 追蹤待完成的中斷。Permalink 與 UUID 產生方式繼承自上游 PR #35 和 #36。 |
+| Agent、subagent 與 Redis 修正 | — | `packages/agent/adapters/ai-sdk/adapter.ts` 與 `auto-compaction.ts` 處理結束原因與輸入保護。Core 的 `bus-agent-runner.ts` 提供輸入邊界。`workflow/workflow-subagent-dispatcher.ts`、`subagent-follow-up.ts` 及 `tools/orchestrate.ts` 處理重試與有 key 的傳送。`packages/event-bus/redis-streams-bus.ts` 協調訂閱清理。 |
+| Core 啟動與記憶體診斷 | `runtime/start-core-runtime.ts` 負責啟動 Result 收束。`shared/isolate-memory.ts` 負責探測與收集，`runtime/memory-sampler.ts` 負責定期取樣。 | `runtime/main.ts` 委派啟動流程，`create-core-runtime.ts` 接入收集器、事件診斷與取樣器。`thread-search-worker.ts`、`thread-materializer-worker-isolate.ts` 與 `thread-summarization-worker.ts` 安裝回應程式。重啟 watchdog 政策與上游共用。 |
+| 架構檢查 | — | `scripts/architecture/manifest.ts`、`precise-exception-identities.ts` 與 `core-final-boundary-identities.ts` 註冊 Catalina 的邊界。`architecture.test.ts` 涵蓋 Telegram router consumer 的註冊。 |
 
-`bun run fork:footprint` 會列出所有相對於 `upstream/main` merge base 有差異的 upstream 檔案，遇到不在 [`scripts/fork/upstream-footprint.txt`](../scripts/fork/upstream-footprint.txt) 裡的檔案就失敗；清單中每一筆都記錄該接縫存在的理由。它也會回報檔案已不再有差異的過期項目，讓清單隨著 upstream 接收改動而縮小。CI 在每次 push 到 `main` 與每個 pull request 都會執行。
+較早的整合證據見 [11 月 11 日盤點](./fork-integration-20261111/README.md) 與 [10 月維護審查](./fork-review-2026-10-22.md)。
 
-## Branch 政策
+## 相容性與安全邊界
 
-以 [開發生命週期與收尾規則](../DEVELOPMENT.md#change-lifecycle-and-closeout) 為準，統一規範
-changelog 更新、正式文件歸檔、tag，以及 branch/worktree 的安全清理。
+Catalina 沿用上游的 Core 設定版本與儲存遷移政策。Telegram 與 OpenAI 搜尋支援 Core config v2 及 v3，v1 維持凍結。舊版 blob 資料請依文件離線切換，降版前請確認 Native 復原規則與客戶端相容性。
+[Fork 設定擴充](../MIGRATIONS.md#downstream-core-config-extensions) ·
+[舊版 blob 切換](../MIGRATIONS.md#offline-transcript-and-workflow-blob-cutover) ·
+[Native 復原與降版](../MIGRATIONS.md#native-output-recovery-frontier) ·
+[客戶端相容性](../MIGRATIONS.md#client-compatibility-release-baseline)
 
-`main` 是唯一的長期分支：upstream `main` 加上本 fork 的功能，且永遠保持綠燈。其他分支都是短命的，透過 pull request 合入。乾淨的自動 upstream 候選分支是例外：完整 CI（含 upstream-footprint job）先跑過，再將 `main` 快轉至已存在的候選 commit；只有 Git 衝突才開同步 PR。
+Core 的 Bash 與檔案系統檢查、程式化 workflow 政策及工具伺服器的請求權限，都是應用層的防護。外部外掛與 MCP stdio 在受信任的環境執行。容器內相同 UID 的程序共用檔案系統權限。執行不受信任的程式碼需要明確的隔離邊界。Level 2 伺服器須保留在受信任的網路內。
+[信任與失敗邊界](../PROJECT.md#trust-and-failure-boundaries) ·
+[儲存與 UID](./docker-deployment.md#storage-and-uid)
 
-| 前綴 | 用途 | 生命週期 |
-| --- | --- | --- |
-| `chore/sync-upstream-<run-id>-<attempt>` | 乾淨 upstream 合併候選，通過驗證才更新 `main` | `main` 快轉後、映像發布前刪除。CI 失敗或 `main` 已變動時保留 |
-| `automation/sync-upstream` | Upstream 衝突 PR，由人工解決與 review | 後續衝突流程會在沒有開啟中的 review PR 且分支 tip 已合入基線時回收 |
-| `feat/`、`fix/`、`refactor/`、`docs/`、`test/` | 一個分支一件事，以改動內容命名（`feat/telegram-forum-topics`） | PR 合併後刪除 |
-| `archive/<舊分支名>`（tag，不是 branch） | 已退役、commits 不在 `main` 但日後可能要查閱的工作 | 永久保留；不再從它開新工作 |
-| `milestone/YYYY-MM-DD-short-name`（tag，不是 branch） | `main` 上經驗證的重要里程碑，annotation 記錄成果與 PR | 永久保留；一般 PR 不必打 tag |
+## 分支與上游同步政策
 
-規則：
+`main` 是唯一的長期分支。每項變更使用一條短期分支，例如 `feat/`、`fix/`、`refactor/`、`docs/` 或 `test/`，並在 PR 合併後完成收尾。刪除分支或閒置且乾淨的 worktree 前，須查證分支 tip 是否已納入，以及是否仍有後續工作。開發指南說明變更紀錄、長期文件、選定退役工作的 `archive/<old-branch>` 標籤，以及選定已合併里程碑的附註標籤 `milestone/YYYY-MM-DD-short-name`。
+[合併前](../DEVELOPMENT.md#before-merging) · [合併後](../DEVELOPMENT.md#after-merging) ·
+[退役工作與歷史](../DEVELOPMENT.md#retired-work-and-history)
 
-- 不再使用 `backup/`、`dep/`、`pr/`、`review-*` 分支。rebase 前的安全點用 tag 或 stash。Upstream PR 關閉後，先確認 fork 已保留需要的成果，或將已 commit 的 tip 封存成 tag，再退役分支。
-- PR 合併後通過收尾檢查才刪除分支；`git branch --merged origin/main` 只是初步檢查，不能單獨判定 squash/rebase merge 或已有後續改動的分支可否刪除。 自動分支的生命週期見[上游同步說明](./upstream-sync.md)。
-- Worktree 比照辦理：一個進行中的分支對應一個 worktree；退役時只移除沒有 session 使用且乾淨的 worktree。
-- 2026-09-26 的整理將 22 個分支（其中一個是未 commit 的 worktree）封存為 `archive/*` tags，並刪除了 79 個本地與遠端分支；最後只留下 `main`。
+自動同步保留上游歷史，在 `chore/sync-upstream-<run-id>-<attempt>` 建立合併 commit。完整 CI 驗證固定的候選版本。通過後，若 `main` 仍在原版本，就快轉更新、刪除候選分支並發布該 SHA。CI 失敗或 `main` 已變動時，保留候選分支供檢查。Git 衝突使用 `automation/sync-upstream` 並開 PR 交由人員審查。既有衝突分支只有在審查關閉且分支 tip 已納入基線時才能重用。
+[同步流程與分支生命週期](./upstream-sync.md#workflow) ·
+[唯讀審查權限](./upstream-sync.md#prompt-and-authority)
 
-## Upstream Sync Policy
+保留 fork 的回歸測試，並在移除重疊補丁前比對行為規範。共用路徑收斂後，同步更新嚴格 footprint。
 
-```mermaid
-flowchart TD
-    Check[Scheduled or manual sync] --> Fetch[Fetch upstream main]
-    Fetch --> Behind{Fork behind upstream?}
-    Behind -->|No| Stop[No change]
-    Behind -->|Yes| Merge[Merge upstream main]
-    Merge --> Clean{Git conflicts?}
-    Clean -->|No| CI[Full CI on candidate SHA]
-    CI --> Passed{All gates pass?}
-    Passed -->|No| Hold[Keep candidate; stop update]
-    Passed -->|Yes| Push[Fast-forward unchanged fork main]
-    Push --> Build[Trigger image build]
-    Clean -->|Yes| PR[Open PR; request Catalina-df review]
-    PR --> AI[Read-only Claude conflict analysis]
-    AI --> Manual[Human resolution and validation]
-```
+## 更新盤點
 
-同步原則：
-
-1. 保留 upstream commit history，以 merge 方式整合。
-2. Fork-only features 必須有獨立 tests 與文件，避免 sync 時只能依賴 commit message 猜測行為。
-3. Upstream 接收同等功能後，先比較 contract，再移除重複 patch 與本文件中的 fork-only claim。
-4. 發生 conflict 時不以忽略 tests 或直接覆蓋 fork behavior 的方式換取綠色 sync。
-5. 每次 sync 與每次 fork 改動後都執行 `bun run fork:footprint`。移除過期項目；新的外溢先搬進 fork 自有模組，再考慮新增項目。
-
-## 更新本文件
-
-每次新增 fork-only feature 或完成大型 upstream sync 時，至少核對：
-
-```bash
-git fetch origin
-git fetch upstream
-git log --no-merges upstream/main..origin/main
-gh pr list -R stanley2058/lilac-mono --author DF-wu --state all
-git diff --stat upstream/main..origin/main
-bun run fork:footprint
-```
-
-分類時要區分：
-
-- **Fork-only**：目前 upstream 沒有同等 contract。
-- **Inherited**：直接來自 upstream。
-- **Upstream-accepted**：最初由 fork 貢獻，但現在兩邊都具備。
-- **Reverted/superseded**：不再存在，不應出現在 README feature list。
+1. 分別使用 `gh api repos/{owner}/{repo}/commits/main --jq .sha` 讀取兩邊最新的 main SHA。用
+   `git diff <lilac-sha> <catalina-sha>` 比較兩端的內容，並用 `git merge-base --is-ancestor` 確認 fork 已整合的歷史。
+2. 使用 `gh api --paginate 'repos/stanley2058/lilac-mono/pulls?state=all&per_page=100'` 查詢所有作者與來源 repository。確認貢獻來源，記錄 UTC 日期與合併 SHA，驗證祖先關係，再比對兩端現存的程式碼與測試。
+3. 更新雙語文件及變更紀錄。檢查連結並執行 `git diff --check` 與
+   `bun run fork:footprint -- --upstream=<lilac-sha> --strict`。Footprint 從共同祖先檢查上游路徑的改動。盤點使用完整兩端差異，涵蓋 fork 新增的檔案及共同祖先之後的上游變更。

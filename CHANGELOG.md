@@ -13,7 +13,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Added — Native queue Send Now.** Steer an active Native Web run with one of your queued follow-ups
   while keeping the rest of the queue and your draft.
-  [Native message queue](docs/native-surface.md#conversation-behavior).
+  [Native message queue](docs/native-surface.md#conversation-behavior) ·
+  [PR #165](https://github.com/DF-wu/catalina-mono/pull/165).
 
 - **Removed — Native browser dictation.** The composer microphone uses Core voice. Retired browser
   transcription settings and shortcuts are ignored on load. Saved active shortcuts keep strict validation.

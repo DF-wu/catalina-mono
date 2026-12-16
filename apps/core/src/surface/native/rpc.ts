@@ -294,6 +294,9 @@ export function createNativeRouter(
       queue: secured.runs.queue.handler(async ({ input, context, signal }) =>
         nativeRpcValue(await services.runs.queue(context.principal, input, signal)),
       ),
+      sendQueuedNow: secured.runs.sendQueuedNow.handler(async ({ input, context, signal }) =>
+        nativeRpcValue(await services.runs.sendQueuedNow(context.principal, input, signal)),
+      ),
       removeQueued: secured.runs.removeQueued.handler(async ({ input, context, signal }) =>
         nativeRpcValue(await services.runs.removeQueued(context.principal, input, signal)),
       ),

@@ -686,6 +686,80 @@ test("file input is acknowledged before upload and model admission waits for its
   }
 });
 
+test("two sockets deliver only the selected follow-up to the active run", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const prompts: string[] = [];
+  const fixture = await createNativeIntegrationFixture({
+    realBus: true,
+    model: new MockLanguageModelV4({
+      doStream: async ({ prompt }) => {
+        prompts.push(JSON.stringify(prompt.at(-1)));
+        started.resolve();
+        await release.promise;
+        return nativeFixtureTextResponse("Done.");
+      },
+    }),
+  });
+  try {
+    const first = fixture.connect().client;
+    const second = fixture.connect().client;
+    const thread = await first.threads.create({ commandId: crypto.randomUUID(), title: "Queue" });
+    const initial = await first.inputs.submit(nativePrompt(thread.id, "Begin"));
+    await started.promise;
+    const earlier = await first.inputs.submit(nativePrompt(thread.id, "Earlier", "followup"));
+    const text = "Full queued message. ".repeat(220) + "Keep the tail.";
+    const selected = await first.inputs.submit(nativePrompt(thread.id, text, "followup"));
+    const later = await first.inputs.submit(nativePrompt(thread.id, "Later", "followup"));
+    const input = integrationValue(fixture.store.getInput(selected.inputId));
+    const runId = integrationValue(fixture.store.getInput(initial.inputId)).requestId;
+    const { items } = await first.runs.queue({ threadId: thread.id, includeSendNow: true });
+    expect(items[1]).toMatchObject({
+      inputId: selected.inputId,
+      text: text.slice(0, 4096),
+      canSendNow: true,
+    });
+    expect((await first.runs.queue({ threadId: thread.id })).items[1]?.canSendNow).toBeUndefined();
+
+    const request = { threadId: thread.id, historyGeneration: 0, runId, inputId: selected.inputId };
+    const attempts = await Promise.allSettled([
+      first.runs.sendQueuedNow(request),
+      second.runs.sendQueuedNow(request),
+    ]);
+    expect(attempts.map((attempt) => attempt.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(
+      (await first.runs.queue({ threadId: thread.id })).items.map((item) => item.inputId),
+    ).toEqual([earlier.inputId, later.inputId]);
+    expect(integrationValue(fixture.store.getThreadRecord(thread.id)).activeRunId).toBe(runId);
+    await expect(
+      first.runs.withdrawQueued({
+        threadId: thread.id,
+        historyGeneration: 0,
+        inputId: selected.inputId,
+        commandId: crypto.randomUUID(),
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    release.resolve();
+    await completed(fixture.store, later.inputId);
+    expect(integrationValue(fixture.store.getInput(selected.inputId))).toMatchObject({
+      deliveryId: input.deliveryId,
+      messageId: input.messageId,
+      mode: "steer",
+      turnId: initial.turnId,
+    });
+    expect(prompts).toEqual([
+      expect.stringContaining("Begin"),
+      expect.stringContaining(text),
+      expect.stringContaining("Earlier"),
+      expect.stringContaining("Later"),
+    ]);
+    expect(fixture.fatalErrors).toEqual([]);
+  } finally {
+    release.resolve();
+    await fixture.close();
+  }
+});
+
 test("two sockets steer the active turn, compete to withdraw a follow-up, remove and cancel", async () => {
   const started = Promise.withResolvers<void>();
   let modelCalls = 0;

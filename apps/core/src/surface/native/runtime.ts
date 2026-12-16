@@ -123,7 +123,10 @@ export type NativeRuntimeOptions = {
   externalHistory?: ExternalHistory;
   deliveryState: (
     id: string,
-  ) => ResultType<"missing" | "owned" | "completed" | "failed" | "cancelled" | "abandoned", Error>;
+  ) => ResultType<
+    "missing" | "prepared" | "owned" | "completed" | "failed" | "cancelled" | "abandoned",
+    Error
+  >;
   reportFatalError: (error: Error) => void;
   warn: (message: string, error: Error) => void;
   publishableKey?: string;
@@ -545,7 +548,9 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
 
   function flushSurfaceSends(threadId?: string) {
     return Result.gen(function* () {
-      yield* reconcileNativeDeferredSends(store, options.deliveryState);
+      yield* reconcileNativeDeferredSends(store, (id) =>
+        options.deliveryState(id).map((state) => (state === "prepared" ? "owned" : state)),
+      );
       const delivered = yield* store.deliverSurfaceSends(threadId);
       for (const requestId of delivered.requestIds) yield* linkProjectedMessages(requestId);
       for (const id of delivered.notifications) push.posted(id);

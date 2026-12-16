@@ -11,6 +11,10 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Added — Native queue Send Now.** Steer an active Native Web run with one of your queued follow-ups
+  while keeping the rest of the queue and your draft.
+  [Native message queue](docs/native-surface.md#conversation-behavior).
+
 - **Removed — Native browser dictation.** The composer microphone uses Core voice. Retired browser
   transcription settings and shortcuts are ignored on load. Saved active shortcuts keep strict validation.
   [Voice input](docs/native-surface.md#core-voice-input) · [Upgrade behavior](MIGRATIONS.md#voice-input) ·

@@ -276,6 +276,14 @@ until you change it or switch drafts. **Interrupt run** in the menu keeps your u
 empty draft, the send button itself becomes **Interrupt** when work can be canceled. A steer that
 arrives after the run stopped reading input becomes a follow-up. Interrupting drops queued follow-ups.
 
+Use **Send Now** below your queued follow-up to steer the active run with that message. It keeps
+the full message, attachments, and skill selections, and leaves the other queued messages and the
+composer draft in place. It becomes available after attachments finish uploading. Commands and
+question replies follow their usual delivery rules. If the active run changes before Core accepts
+the action, the message follows its normal queue. If the runner confirms it missed the steer,
+the message resumes at its original queue position.
+Deploy Core and its Web bundle together to use Send Now.
+
 Use **Return to draft** on your own queued follow-up to edit it in the same conversation. Clear or
 send any current draft first. The action restores the message and its
 files after their uploads finish, then focuses the composer. If Core already prepared the follow-up

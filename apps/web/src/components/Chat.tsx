@@ -156,6 +156,8 @@ export function Chat(props: ChatProps) {
   const { thread, threadId } = props;
   const rewindAttempt = useStore(draftStore, (state) => state.rewinds.get(threadId));
   const runningWithdrawal = useStore(draftStore, (state) => state.withdrawals.get(threadId));
+  const sendingQueued = useRef<string | undefined>(undefined);
+  const [sendingQueuedId, setSendingQueuedId] = useState<string>();
   const local = threadId.startsWith("draft:");
   const localThread = useStore(
     draftStore,
@@ -769,6 +771,28 @@ export function Chat(props: ChatProps) {
         }),
       setError,
     ).then(refreshQueue);
+  }
+  async function sendQueuedNow(inputId: string) {
+    const rpc = client.rpc;
+    const checkpoint = store.checkpoint;
+    const runId = thread?.activeRunId;
+    if (!rpc || !checkpoint || !runId || sendingQueued.current) return;
+    sendingQueued.current = inputId;
+    setSendingQueuedId(inputId);
+    setError(undefined);
+    await attempt(
+      () =>
+        rpc.runs.sendQueuedNow({
+          threadId,
+          runId,
+          inputId,
+          historyGeneration: checkpoint.historyGeneration,
+        }),
+      setError,
+    );
+    await refreshQueue();
+    sendingQueued.current = undefined;
+    setSendingQueuedId(undefined);
   }
   async function returnToDraft(inputId: string) {
     const state = draftStore.getState();
@@ -1474,7 +1498,13 @@ export function Chat(props: ChatProps) {
               entry.canWithdraw ? () => void returnToDraft(entry.inputId) : undefined
             }
             returningToDraft={runningWithdrawal?.inputId === entry.inputId}
-            queueActionsDisabled={!online || !!runningWithdrawal}
+            onSendNow={
+              entry.canSendNow && thread?.activeRunId
+                ? () => void sendQueuedNow(entry.inputId)
+                : undefined
+            }
+            sendingNow={sendingQueuedId === entry.inputId}
+            queueActionsDisabled={!online || !!runningWithdrawal || !!sendingQueuedId}
             removeLabel="Remove queued message"
             onRemove={() => removeQueued(entry.inputId)}
           />

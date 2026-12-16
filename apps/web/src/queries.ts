@@ -259,7 +259,9 @@ export function queueOptions(client: NativeClient, threadId: string) {
   return queryOptions({
     queryKey: ["queue", threadId],
     queryFn: ({ signal }) =>
-      queryNativeRPC(client, (rpc) => rpc.runs.queue({ threadId }, { signal })),
+      queryNativeRPC(client, (rpc) =>
+        rpc.runs.queue({ threadId, includeSendNow: true }, { signal }),
+      ),
     staleTime: 0,
   });
 }

@@ -381,6 +381,7 @@ export async function createNativeIntegrationFixture(
       deliveryState: (id) =>
         deliveryStore.load(id).map((record) => {
           if (!record) return "missing" as const;
+          if (record.state === "prepared") return "prepared" as const;
           if (record.state !== "terminal") return "owned" as const;
           if (record.outcome.kind === "completed") return "completed" as const;
           if (record.outcome.kind === "cancelled") return "cancelled" as const;

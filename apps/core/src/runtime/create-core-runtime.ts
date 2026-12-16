@@ -1994,6 +1994,7 @@ export async function createCoreRuntime(
                   requestDeliveryStore!
                     .load(id)
                     .map((record) => {
+                      if (record.state === "prepared") return "prepared" as const;
                       if (record.state !== "terminal") return "owned" as const;
                       const kind = record.outcome.kind;
                       if (kind === "completed" || kind === "cancelled" || kind === "abandoned")

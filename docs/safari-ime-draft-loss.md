@@ -230,11 +230,10 @@ test-only correction hydrates the before snapshot with the same existing helper.
 fetches text only for parts marked `omitted`; older releases carrying inline output keep their
 existing behavior. The full equality assertion remains, so missing or changed tool output still
 fails. This harness does not mount the browser composer, and the correction changes no production
-code or stored data. CI on the corrected head must confirm the test passes.
+code or stored data.
 
-This is independent of the Safari defect and is kept in a separate commit for the fork's required
-CI gate. Exclude this prerequisite and the fork maintenance documents from an upstream composer
-patch unless upstream separately needs and reviews the test correction.
+The upgrade test correction was independent of the Safari defect. Upstream made the same test
+correction separately in [`20dda780`](https://github.com/stanley2058/lilac-mono/commit/20dda780).
 
 ## References and upstream transfer
 
@@ -253,11 +252,9 @@ patch unless upstream separately needs and reviews the test correction.
 5. [React DOM: flushSync](https://react.dev/reference/react-dom/flushSync) documents the explicit
    synchronous commit boundary used only by the browser regression harness.
 6. [Pinned upstream editor source](https://github.com/stanley2058/lilac-mono/blob/a046919dafbeefa537162929620cf04982bfdf56/apps/web/src/components/composer-editor.tsx)
-   contains the same `text !== p.text` notification comparison. This source inspection supports
-   proposing the minimal patch upstream; it is **not** a completed reproduction on an upstream
-   checkout.
+   contains the former `text !== p.text` notification comparison. The reproduction evidence above
+   comes from the Catalina investigation.
 
-For an upstream PR, carry the editor fix and relevant regression/reproduction material, adapt
-the test to upstream's fixture conventions, and repeat native Safari reproduction plus baseline
-red/fixed green checks against the selected upstream base. Fork changelog/index/footprint updates
-are maintenance for this repository. The current PR targets `DF-wu/catalina-mono` only.
+Upstream adopted the editor correction in [PR #39](https://github.com/stanley2058/lilac-mono/pull/39).
+See the [fork roadmap](./fork-differences.md#accepted-upstream-contributions) for its verified
+scope and the regression coverage retained in Catalina.

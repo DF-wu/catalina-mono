@@ -34,19 +34,7 @@ GitHub 位置、改名盤點和既有部署的相容性見 [Catalina Mono 改名
 
 ## 本 Fork 的主要差異
 
-現行功能與修正、上游整合基準和已接收的貢獻，見 [fork 維護清單](./docs/fork-differences.zh-TW.md)。
-
-| 領域 | 本 fork 提供的差異 | 重要限制 |
-| --- | --- | --- |
-| Telegram surface | DMs、群組、forum topics、串流 HTML 回覆、取消、reaction、command menu、inbound/outbound attachments、workflow cards、同 surface tools，以及納入跨 surface 對話記憶的 Telegram 歷史 | 預設停用；僅 long polling；記憶以每個聊天或 topic 為一個 thread |
-| Native 對話錄製 | 將 Native 使用者訊息、可見的助理文字及已就緒的附件傳到 Discord。詳見[設定與投遞保證](./docs/native-discord-mirror.md) | 預設停用，啟用後才開始盡力投遞。可選擇每段對話一個 Discord 子討論串 |
-| Native 語音輸入 | 使用編輯器的麥克風插入逐字稿、附加錄音，或同時執行兩者。[語音輸入方式](./docs/native-surface.md#core-voice-input) | 文字模式需要在 Core 設定語音轉文字。編輯器可附加檔案時，也能只附加錄音 |
-| Native 訊息朗讀 | 用自訂的 OpenAI-compatible 語音服務朗讀對話中的個別訊息。詳見[朗讀設定](./docs/native-surface.md#read-aloud) | 須手動啟用。瀏覽器須能連到服務，服務也須允許 Native 網頁的來源 |
-| Core 語音工具 | Agent 可轉錄錄音，也能將回答合成語音並附在回覆中。ASR 與 TTS 可分別指定服務。[安裝與操作範例](./docs/core-speech.md) | 需安裝 `speech` 外掛，並在受信任的 Core 請求中使用 |
-| OpenAI-compatible 圖像 provider | 將 operator 的 OpenAI-compatible endpoint 以 `providers.openaiCompatible` 提供給上游的 `generate.image` scripts，並在 `image-generation` skill 附上 gateway recipe | 需要 `OPENAI_COMPATIBLE_BASE_URL`；restricted caller 不能執行圖像 script；provider 之間無自動 fallback |
-| OpenAI `web.search` provider | `tools.web.extract.providers` 填入 `openai` 後，`web.search` 改走 OpenAI Responses 的 `web_search` 工具，回傳答案引用的來源 | 支援 Core 設定 v2 與 v3。`web.extract` 會略過。日期限制透過提示詞傳達給模型 |
-| Custom media plugin | 可部署的 Level 2 image/video plugin 範例，示範嚴格設定與檔案安全處理 | Plugin 是 trusted in-process code；restricted caller 目前不能使用 external callables |
-| 維運與交付 | 每 6 小時檢查 upstream、發布經驗證的 GHCR `catalina`/`claudia` tags，CI 並強制執行 upstream-footprint allowlist | 自動合併發生衝突時仍需人工處理 |
+Catalina 提供 Telegram、Native 排隊草稿復原、回覆用量、朗讀與 Discord 錄製，也維護 provider 擴充及自己的映像交付流程。固定版本比較、保留的修正與上游 PR 紀錄，見 [fork 路線圖](./docs/fork-differences.zh-TW.md)。
 
 ## 架構概覽
 
@@ -316,8 +304,7 @@ bun run fmt:check
 
 - 本 fork 新功能、部署 workflow、Telegram、OpenAI `web.search` 或相容式圖像生成問題：請在 [Catalina Mono 的 issue tracker](https://github.com/DF-wu/catalina-mono/issues) 回報。
 - 可在未修改 upstream 重現的問題：先確認 upstream 狀態，再向 [`stanley2058/lilac-mono`](https://github.com/stanley2058/lilac-mono/issues) 回報。
-- 歷史上由本 fork 回饋並已被 upstream 接收的功能，不再列為當前差異。清單見 [`docs/fork-differences.zh-TW.md`](./docs/fork-differences.zh-TW.md#已被上游接收的貢獻)。
-- Fork 的行為放在 fork 自有模組；upstream 檔案只保留很薄的接縫。`bun run fork:footprint` 會把每個被修改的 upstream 檔案對照 [`scripts/fork/upstream-footprint.txt`](./scripts/fork/upstream-footprint.txt)，[`docs/fork-differences.zh-TW.md`](./docs/fork-differences.zh-TW.md#fork-程式碼配置) 則列出每項功能對應的模組與接縫。
+- [Fork 路線圖](./docs/fork-differences.zh-TW.md#已被上游接收的貢獻)記錄上游已接收的 PR 與 Catalina 仍保留的補丁。[程式碼配置與 footprint](./docs/fork-differences.zh-TW.md#fork-程式碼配置)可查找 fork 自有模組與上游路徑的變更。
 
 ## 文件
 

@@ -8,7 +8,7 @@
 
 | 文件 | 內容 |
 | --- | --- |
-| [`fork-differences.zh-TW.md`](./fork-differences.zh-TW.md) | 本 fork 與 upstream 的現行差異、限制、同步政策與已 upstreamed 貢獻 |
+| [Fork 差異](./fork-differences.zh-TW.md) · [English](./fork-differences.md) | Catalina 與 Lilac 固定版本的現行行為差異、維護考量與已查證的上游 PR 結果 |
 | [`catalina-mono.md`](./catalina-mono.md) | 專案名稱、改名盤點、相容性與 GitHub 切換步驟 |
 | [`upstream-sync.md`](./upstream-sync.md) | 上游同步流程、衝突審查與映像發布 |
 | [`fork-review-2026-10-22.md`](./fork-review-2026-10-22.md) | 對照 upstream `4f7eedb8` 的 fork 維護審查：保留的擴充、移除的補丁、修正與驗證限制 |

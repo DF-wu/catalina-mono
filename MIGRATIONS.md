@@ -369,6 +369,15 @@ commit atomically. Question-store initialization retains old Discord calls/token
 mode to those rows. For current notification, question, DM, and reference behavior, see the native
 operating guide instead of inferring behavior from the schema that first introduced a feature.
 
+### Native queue Send Now
+
+Deploy Core and the Web bundle together and reload open tabs. Send Now uses Native protocol
+version 1 and the existing stored input records, so this feature requires no data migration.
+Existing queue callers can continue sending `runs.queue({ threadId })` and receive the same
+response shape. Updated Web requests `includeSendNow: true` and uses `runs.sendQueuedNow`.
+Core builds that predate Send Now reject the new queue parameter under the strict request codec.
+[Native queue RPCs](docs/native-surface.md#send-now-rpc)
+
 ### Native schema 4: deferred surface sends
 
 A default native send returns a queued acknowledgment without a visible message reference. Groups

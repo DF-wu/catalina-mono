@@ -276,14 +276,6 @@ until you change it or switch drafts. **Interrupt run** in the menu keeps your u
 empty draft, the send button itself becomes **Interrupt** when work can be canceled. A steer that
 arrives after the run stopped reading input becomes a follow-up. Interrupting drops queued follow-ups.
 
-Use **Send Now** below your queued follow-up to steer the active run with that message. It keeps
-the full message, attachments, and skill selections, and leaves the other queued messages and the
-composer draft in place. It becomes available after attachments finish uploading. Commands and
-question replies follow their usual delivery rules. If the active run changes before Core accepts
-the action, the message follows its normal queue. If the runner confirms it missed the steer,
-the message resumes at its original queue position.
-Deploy Core and its Web bundle together to use Send Now.
-
 Use **Return to draft** on your own queued follow-up to edit it in the same conversation. Clear or
 send any current draft first. The action restores the message and its
 files after their uploads finish, then focuses the composer. If Core already prepared the follow-up
@@ -349,6 +341,26 @@ run. A dash means the provider did not report that field. Older replies may have
 
 Under Settings > Thread, turn off **Show token usage** to hide the icon. The preference defaults to
 on and is saved for your account in the current browser.
+
+### Send Now
+
+On desktop and touch, select **Send Now** next to **Return to draft** below your queued follow-up.
+Core sends that message as a steer to the active run using its full text, attachments, and skill
+selections. The run keeps its model and reasoning settings, the other queue entries keep their
+order, and your composer draft stays in place.
+
+The action requires edit access, a follow-up you authored in this conversation, and ready
+attachments. Commands go through their normal queue, and question replies use the question
+controls. The button is available in Native Web.
+
+If another tab claims or withdraws the entry first, Core reports a conflict and Web refreshes the
+queue. If the run has already changed, the entry follows its normal queue. After acceptance, a
+confirmed unread steer can return to its original queue position while the entry and permissions
+remain valid. Core keeps the existing delivery identity when retrying an uncertain publication and
+only requeues a steer when delivery can be ruled out.
+
+Deploy Core and its Web bundle together. [Send Now RPC](#send-now-rpc) ·
+[Upgrade compatibility](../MIGRATIONS.md#native-queue-send-now)
 
 ## Conversation links
 
@@ -654,6 +666,19 @@ bootstrap duration, replay kind/resets, queue pressure and handoff failures. Req
 correlate output commits with socket enqueue timing. This timing ends at the server's socket send,
 not at client rendering. Byte counters exclude TLS and WebSocket framing overhead. Metric fields
 omit credentials and conversation bodies.
+
+### Send Now RPC
+
+An authenticated client can call `runs.queue({ threadId, includeSendNow: true })` to receive
+optional `canSendNow: true` on eligible entries. Eligibility reflects the queue snapshot. Core
+checks ownership, edit access, attachment access, history generation, and the active run again
+when it claims the entry.
+
+Call `runs.sendQueuedNow({ threadId, inputId, runId, historyGeneration })` with the queued entry's
+`inputId`, the current active `runId`, and the thread's current history generation. The request
+contains identifiers only. Core takes the payload from the stored entry. `{ ok: true }` acknowledges
+acceptance. A competing claim, withdrawal, natural dequeue, or stale run or generation can return
+`CONFLICT`. Refresh the queue after a conflict or an uncertain response.
 
 ## Design system
 

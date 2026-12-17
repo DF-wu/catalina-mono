@@ -220,6 +220,8 @@ export const CORE_FINAL_BOUNDARY_IDENTITIES = [
     "decodeThreadMaterializerWorkerResponse",
   ],
   ["src/conversation/thread-materializer-worker-isolate.ts", "addEventListener.<callback@2>"],
+  ["src/shared/isolate-memory.ts", "decodeIsolateMemoryMessage"],
+  ["src/shared/isolate-memory.ts", "openIsolateMemoryChannel.onMessage.<callback>"],
   [
     "src/conversation/thread-materializer-worker.ts",
     "startConversationThreadMaterializer.configureWorker.setMessageHandler.<callback@1>",
@@ -445,6 +447,7 @@ export const CORE_FINAL_BOUNDARY_IDENTITIES = [
 export const CORE_FINAL_CAPABILITY_IDENTITIES = [
   ["src/surface/adapter.ts", "hasCacheBurstProvider"],
   ["src/surface/adapter.ts", "hasRequestReadScopeProvider"],
+  ["src/surface/adapter.ts", "hasSurfaceAttachmentResolver"],
   ["src/surface/discord/discord-adapter.ts", "classifyDiscordSurfaceNotFound"],
   ["src/surface/bridge/bus-agent-runner/raw.ts", "isModelReasoningEffort"],
   ["src/surface/bridge/bus-agent-runner/raw.ts", "requestRawReferencesMessage"],

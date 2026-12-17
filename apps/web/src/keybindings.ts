@@ -41,7 +41,13 @@ export type Keybindings = Record<ShortcutAction, Keybinding | null>;
 const storedSchema = z
   .object({
     version: z.literal(1),
-    bindings: z.record(z.enum(shortcutActions), bindingSchema.nullable()),
+    bindings: z
+      .record(z.enum([...shortcutActions, "holdToDictate"]), z.unknown())
+      .transform((bindings): Record<ShortcutAction, unknown> => {
+        Reflect.deleteProperty(bindings, "holdToDictate");
+        return bindings;
+      })
+      .pipe(z.record(z.enum(shortcutActions), bindingSchema.nullable())),
   })
   .strict();
 const binding = (code: string, alt = false, shift = false): Keybinding => ({

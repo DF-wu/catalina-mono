@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -38,6 +38,7 @@ import {
   createDurableCoreRequestBus,
   createLilacBusRequestDeliveryPublisher,
   createRequestDeliveryPostCommitObserver,
+  recoverPreparedNativeSteers,
   type CorePreparedRequestEnvelope,
   type CoreRequestOutputMetadata,
   type CoreAcceptedRequestWork,
@@ -45,6 +46,8 @@ import {
 } from "../../../src/surface/bridge/request-delivery";
 
 import { SqliteTranscriptStore } from "../../../src/transcript/transcript-store";
+import { readRetainedNativeSteerDeliveryIds } from "../../../src/surface/native/installation";
+import { NativeStore } from "../../../src/surface/native/store";
 
 function value<T, E extends Error>(result: ResultType<T, E>): T {
   return result.match({
@@ -1244,6 +1247,156 @@ describe("durable request delivery", () => {
     reopened.close();
     await blobs.close({ deadlineAtMs: Date.now() + 1_000 });
     rmSync(directory, { recursive: true, force: true });
+  });
+
+  test("maintenance retains unresolved steers from an offline Native database", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "native-steer-retention-"));
+    const dbPath = path.join(directory, "native-surface.db");
+    const blobs = await memoryBlobStore();
+    const store = createStore();
+    try {
+      expect(value(readRetainedNativeSteerDeliveryIds(directory))).toEqual([]);
+      expect(existsSync(dbPath)).toBe(false);
+      writeFileSync(dbPath, "unreadable Native database");
+      expect(readRetainedNativeSteerDeliveryIds(directory).isErr()).toBe(true);
+      rmSync(dbPath);
+
+      using database = new Database(dbPath, { create: true });
+      const native = new NativeStore(database);
+      value(native.initialize());
+      value(
+        native.upsertUser({
+          id: "owner",
+          providerId: "owner",
+          displayName: "Owner",
+          role: "owner",
+          toolMode: "full",
+        }),
+      );
+      const thread = value(native.createThread("owner", { commandId: "thread" }));
+      const submit = (mode: "prompt" | "followup", text: string) =>
+        value(
+          native.acceptInput("owner", {
+            threadId: thread.id,
+            historyGeneration: 0,
+            commandId: text,
+            text,
+            mode,
+            attachmentIds: [],
+            skillIds: [],
+          }),
+        );
+      const initial = submit("prompt", "Begin");
+      const active = value(native.prepareInput(initial.inputId))!;
+      value(native.settleInput(initial.inputId, "admitted"));
+      value(native.setActiveRun(thread.id, 0, active.requestId));
+      const selected = submit("followup", "Selected");
+      value(
+        native.sendQueuedNow("owner", {
+          threadId: thread.id,
+          historyGeneration: 0,
+          inputId: selected.inputId,
+          runId: active.requestId,
+        }),
+      );
+      value(native.prepareInput(selected.inputId));
+      const { deliveryId } = value(native.settleInput(selected.inputId, "admitted"));
+      database.close();
+      const unrelatedId = crypto.randomUUID();
+      const delivery = coordinator({ store, blobStore: blobs, now: () => 3 });
+      for (const requestDeliveryId of [deliveryId, unrelatedId]) {
+        value(
+          store.prepare({
+            requestDeliveryId,
+            requestId: active.requestId,
+            envelope: envelope({ requestDeliveryId, requestId: active.requestId }),
+            inputHandles: [],
+            createdAt: 1,
+          }),
+        );
+        value(store.recordPublication({ requestDeliveryId, streamId: "1-0", recordedAt: 2 }));
+        value(await delivery.handleDelivery(requestDeliveryId));
+        value(
+          await delivery.terminalize({
+            requestDeliveryId,
+            outcome: { kind: "completed" },
+            transportCommitRequired: false,
+          }),
+        );
+      }
+      const result = value(
+        await delivery.maintain({
+          now: 3 + REQUEST_DELIVERY_RECEIPT_RETENTION_MS,
+          readRetainedDeliveryIds: () =>
+            readRetainedNativeSteerDeliveryIds(directory).unwrapOr(undefined),
+        }),
+      );
+      expect(result).toMatchObject({ tombstonesDeleted: 1, receiptsDeleted: 1 });
+      expect(value(store.load(deliveryId)).state).toBe("terminal");
+      expect(value(store.hasReceipt(deliveryId))).toBe(true);
+      expect(value(store.hasReceipt(unrelatedId))).toBe(false);
+    } finally {
+      store.close();
+      await blobs.close({ deadlineAtMs: Date.now() + 1_000 });
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("Native steer publication recovery stops selecting work during shutdown", async () => {
+    const store = createStore();
+    const blobs = await memoryBlobStore();
+    const delivery = coordinator({ store, blobStore: blobs });
+    const first = crypto.randomUUID();
+    const pending = crypto.randomUUID();
+    const requestId = "native-steer-target";
+    for (const [index, requestDeliveryId] of [first, pending].entries()) {
+      const request = envelope({ requestDeliveryId, requestId });
+      value(
+        store.prepare({
+          requestDeliveryId,
+          requestId,
+          envelope: {
+            headers: { ...request.headers, request_client: "native" },
+            data: { ...request.data, queue: "steer" },
+          },
+          inputHandles: [],
+          createdAt: index + 1,
+        }),
+      );
+    }
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const published: string[] = [];
+    const publisher: RequestDeliveryPublisher<CorePreparedRequestEnvelope> = {
+      ...publicationClaimMethods(),
+      async publish({ requestDeliveryId }) {
+        published.push(requestDeliveryId);
+        started.resolve();
+        await release.promise;
+        return Result.ok({ streamId: "1-0" });
+      },
+      classifyFailure: () => ({ certainty: "ambiguous", code: "unexpected" }),
+    };
+    let running = true;
+    const recovering = recoverPreparedNativeSteers(delivery, publisher, () => running);
+    try {
+      await started.promise;
+      running = false;
+      release.resolve();
+      expect(value(await recovering).published).toBe(1);
+      expect(published).toEqual([first]);
+      expect(value(store.load(pending))).toMatchObject({
+        state: "prepared",
+        requestDeliveryId: pending,
+      });
+      expect(value(store.hasReceipt(pending))).toBe(false);
+    } finally {
+      running = false;
+      release.resolve();
+      await recovering;
+      store.close();
+      await blobs.close({ deadlineAtMs: Date.now() + 1_000 });
+    }
   });
 
   test("records a receipt when a request is accepted before its publication is recorded", async () => {

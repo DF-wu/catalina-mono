@@ -101,6 +101,33 @@ export const coreManifest: Manifest<P> = {
   kind: "core",
   unplaced: {
     configVersion: "Shown as a notice; form pages edit the current version only.",
+    "tools.web.openai.model": "Fork configuration remains editable in YAML.",
+    "tools.web.openai.searchContextSize": "Fork configuration remains editable in YAML.",
+    "surface.telegram.enabled": "Fork configuration remains editable in YAML.",
+    "surface.telegram.token": "Fork configuration remains editable in YAML.",
+    "surface.telegram.botName": "Fork configuration remains editable in YAML.",
+    "surface.telegram.botUsername": "Fork configuration remains editable in YAML.",
+    "surface.telegram.allowedChatIds": "Fork configuration remains editable in YAML.",
+    "surface.telegram.allowedUserIds": "Fork configuration remains editable in YAML.",
+    "surface.telegram.dbPath": "Fork configuration remains editable in YAML.",
+    "surface.telegram.apiRoot": "Fork configuration remains editable in YAML.",
+    "surface.telegram.outputMode": "Fork configuration remains editable in YAML.",
+    "surface.telegram.parseMode": "Fork configuration remains editable in YAML.",
+    "surface.telegram.streamEditIntervalMs": "Fork configuration remains editable in YAML.",
+    "surface.telegram.outputNotification": "Fork configuration remains editable in YAML.",
+    "surface.telegram.workingIndicators": "Fork configuration remains editable in YAML.",
+    "surface.telegram.commandMenu": "Fork configuration remains editable in YAML.",
+    "surface.telegram.markdownTableRender.enabled": "Fork configuration remains editable in YAML.",
+    "surface.telegram.markdownTableRender.style": "Fork configuration remains editable in YAML.",
+    "surface.telegram.markdownTableRender.maxWidth": "Fork configuration remains editable in YAML.",
+    "surface.telegram.markdownTableRender.fallbackMode":
+      "Fork configuration remains editable in YAML.",
+    "surface.telegram.inboundMedia.enabled": "Fork configuration remains editable in YAML.",
+    "surface.telegram.inboundMedia.maxBytesPerAttachment":
+      "Fork configuration remains editable in YAML.",
+    "surface.telegram.inboundMedia.maxBytesPerRequest":
+      "Fork configuration remains editable in YAML.",
+
     "models.def.*.agentCanSelect": "Ignored in version 3.",
     "tools.batch.maxCalls": "Ignored; the batch tool is retired.",
   },
@@ -1083,7 +1110,7 @@ export const coreManifest: Manifest<P> = {
             {
               path: "tools.web.extract.providers",
               label: "Extraction providers",
-              help: "Ordered list of web extraction providers: `tavily`, `exa`, or `firecrawl`. Duplicates are removed; set each provider's credentials in your environment.",
+              help: "Ordered search and extraction providers: `tavily`, `exa`, `firecrawl`, or `openai` (search only). Duplicates are removed; configure credentials in your environment.",
               ordered: true,
             },
             {

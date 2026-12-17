@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { parseCoreConfig } from "@stanley2058/lilac-utils";
 import { ConfigFiles, diffConfigText } from "../../src/runtime/config-files";
 
 const dirs: string[] = [];
@@ -46,6 +47,47 @@ describe("config file patching", () => {
     expect(outcome.diff).toContain("+    maxDepth: 2");
     expect(outcome.restartPaths).toEqual([]);
   });
+
+  it.each([2, 3])(
+    "preserves fork settings and opt-in defaults through v%s patches",
+    async (configVersion) => {
+      const { files, dataDir } = await fixture();
+      await fs.writeFile(
+        path.join(dataDir, "core-config.yaml"),
+        `configVersion: ${configVersion}\n`,
+      );
+      const outcome = (
+        await files.patch({
+          kind: "core",
+          operations: [
+            { op: "set", path: ["surface", "telegram", "allowedChatIds"], value: ["-100123"] },
+            {
+              op: "set",
+              path: ["tools", "web", "extract", "providers"],
+              value: ["openai", "tavily"],
+            },
+            {
+              op: "set",
+              path: ["tools", "web", "openai", "model"],
+              value: "openai-compatible/search-model",
+            },
+            { op: "set", path: ["tools", "web", "openai", "searchContextSize"], value: "high" },
+          ],
+        })
+      ).unwrap();
+      const config = await parseCoreConfig(Bun.YAML.parse(outcome.document.text));
+      expect(config.surface.telegram).toMatchObject({
+        enabled: false,
+        allowedChatIds: ["-100123"],
+      });
+      expect(config.telemetry).toEqual({ errors: false, usage: false });
+      expect(config.tools.web.extract.providers).toEqual(["openai", "tavily"]);
+      expect(config.tools.web.openai).toEqual({
+        model: "openai-compatible/search-model",
+        searchContextSize: "high",
+      });
+    },
+  );
 
   it("dry runs without writing", async () => {
     const { files, dataDir } = await fixture();

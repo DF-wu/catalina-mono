@@ -1,5 +1,7 @@
 import type { CoreConfig } from "@stanley2058/lilac-utils";
-import { Result } from "better-result";
+import { Panic, Result } from "better-result";
+
+import { captureError } from "../../shared/error-capture";
 
 import {
   SurfaceInvalidInput,
@@ -13,9 +15,6 @@ import { formatDiscordMessageRequestId } from "../bridge/request-ids";
 import { nativeThreadId } from "../native/native-protocol";
 import {
   boundTimelineText,
-  pageTimeline,
-  projectThreadTimeline,
-  sliceTimelineItem,
   type SurfaceThreadControlPort,
   type ThreadReadInput,
   type ThreadInterruptResult,
@@ -37,9 +36,6 @@ import {
   type DiscordRelayPort,
   type DiscordRouterView,
 } from "./discord-relay";
-import { buildDiscordUserAliasById } from "./discord-request-router/common";
-import { composeDiscordThreadSegments } from "../bridge/request-composition";
-import { subagentMessages } from "../native/subagents";
 import type { TranscriptStore } from "../../transcript/transcript-store";
 
 const discordTargets: SurfaceToolTargetRouting<"discord"> = discordToolTargetRouting;
@@ -90,6 +86,21 @@ function timelineItem(
   };
 }
 
+async function captureDiscordThreadReadOperation<T>(
+  effect: () => Promise<T>,
+  message: string,
+): Promise<Result<T, SurfaceUnavailable>> {
+  const captured = await Result.tryPromise({ try: effect, catch: captureError });
+  if (captured.isErr()) {
+    const cause = captured.error.cause;
+    if (Panic.is(cause)) throw cause;
+    return Result.err(
+      new SurfaceUnavailable({ platform: "discord", operation: "list-messages", message }),
+    );
+  }
+  return Result.ok(captured.value);
+}
+
 /**
  * Thread control for Discord. Reads use the same channel allowlist as the surface message tools,
  * because Lilac has no per-user Discord read access to check. A send from a native run posts a
@@ -105,11 +116,11 @@ export function createDiscordThreadControl(input: {
 }): SurfaceThreadControlPort {
   const { adapter, getConfig, relay } = input;
 
-  async function resolveChannel(threadId: string) {
+  async function resolveChannel(threadId: string, config: CoreConfig) {
     const resolved = await discordTargets.resolveSession({
       selector: threadId,
       adapter,
-      getConfig,
+      getConfig: async () => config,
     });
     return resolved.mapError(
       (error) =>
@@ -129,14 +140,13 @@ export function createDiscordThreadControl(input: {
     item: NonNullable<ThreadReadInput["item"]>,
     maxChars: number,
   ) {
-    return Result.gen(async function* () {
-      const message = yield* Result.await(
-        adapter.readMsg({ platform: "discord", channelId, messageId: item.id }),
-      );
-      const self = yield* Result.await(selfUserId());
-      const read = message && timelineItem(message, self, maxChars, item.textOffset);
-      return Result.ok({ ...header, activeRunId: null, items: read ? [read] : [], hasMore: false });
-    });
+    const message = await adapter.readMsg({ platform: "discord", channelId, messageId: item.id });
+    if (message.isErr()) return Result.err(message.error);
+    const self = await selfUserId();
+    if (self.isErr()) return Result.err(self.error);
+    const read =
+      message.value && timelineItem(message.value, self.value, maxChars, item.textOffset);
+    return Result.ok({ ...header, activeRunId: null, items: read ? [read] : [], hasMore: false });
   }
 
   /** A page with the named message in it; a deleted message still marks the place. */
@@ -179,98 +189,49 @@ export function createDiscordThreadControl(input: {
   }
 
   async function selfUserId() {
-    const self = await Result.tryPromise({
-      try: () => adapter.getSelf(),
-      catch: (cause) =>
-        new SurfaceUnavailable({
-          platform: "discord",
-          operation: "list-messages",
-          message: `Discord identity is unavailable: ${String(cause)}`,
-        }),
-    });
+    const self = await captureDiscordThreadReadOperation(
+      () => adapter.getSelf(),
+      "Discord identity is unavailable",
+    );
     return self.map((value) => value.userId);
-  }
-
-  /**
-   * The Lilac thread that a reply to this message continues, as that reply's agent would see it:
-   * user messages with their metadata line, then each request's transcript with its tool calls.
-   * Items are named `<discord message id>.<part>` after the Discord message they came from.
-   */
-  async function readThread(
-    target: { readonly channelId: string; readonly messageId: string; readonly title: string },
-    read: ThreadReadInput,
-  ) {
-    return Result.gen(async function* () {
-      const config = await getConfig();
-      const self = yield* Result.await(selfUserId());
-      const segments = yield* Result.await(
-        composeDiscordThreadSegments(adapter, {
-          target: { platform: "discord", channelId: target.channelId, messageId: target.messageId },
-          botUserId: self,
-          botName: config.surface.discord.botName,
-          transcriptStore: input.transcriptStore?.(),
-          discordUserAliasById: buildDiscordUserAliasById(config),
-        }),
-      );
-      if (segments.length === 0)
-        return invalidRead(`No Discord message ${target.messageId} in ${target.channelId}`);
-      const display = segments.flatMap((segment) =>
-        subagentMessages(segment.messages).map((message) => ({
-          ...message,
-          id: `${segment.anchorMessageId}.${message.id}`,
-        })),
-      );
-      const active = input.router?.activeRequest(target.channelId);
-      const header = {
-        threadId: `discord:${target.channelId}:${target.messageId}`,
-        title: target.title,
-        activeRunId:
-          active && active.outputMessageIds.includes(target.messageId) ? active.requestId : null,
-      };
-      if (read.item) {
-        const full = projectThreadTimeline(display, "activity", Number.MAX_SAFE_INTEGER);
-        const items = sliceTimelineItem(full, read.item, read.maxCharsPerItem);
-        return Result.ok({ ...header, items, hasMore: false });
-      }
-      const page = pageTimeline(
-        projectThreadTimeline(display, read.view, read.maxCharsPerItem),
-        read,
-      );
-      if (!page) return invalidRead("The cursor or message is not from this thread");
-      return Result.ok({ ...header, ...page });
-    });
   }
 
   return {
     async read(_caller, threadId, read) {
-      return Result.gen(async function* () {
-        const messageTarget = parseDiscordMessageTarget(threadId);
-        const target = yield* Result.await(resolveChannel(messageTarget?.channelId ?? threadId));
-        const { channelId } = target.sessionRef;
-        const alias = target.config
-          ? bestEffortAliasForDiscordChannelId({ channelId, cfg: target.config })
-          : undefined;
-        const header = { threadId: channelId, title: alias ? `#${alias}` : channelId };
-        if (messageTarget)
-          return await readThread({ ...messageTarget, channelId, title: header.title }, read);
-        if (read.item) return await readItem(channelId, header, read.item, read.maxCharsPerItem);
-        const { messages, hasMore } = yield* Result.await(listPage(target.sessionRef, read));
-        const self = yield* Result.await(selfUserId());
-        // Discord returns pages newest first; agents read oldest first, as on native.
-        const ordered = [...messages].sort(bySnowflake);
-        const first = ordered[0]?.ref.messageId;
-        const last = ordered.at(-1)?.ref.messageId ?? read.after;
-        return Result.ok({
-          ...header,
-          activeRunId: input.router?.activeRequest(channelId)?.requestId ?? null,
-          // Discord keeps only posted messages, so both views return the same text items.
-          items: ordered.flatMap(
-            (message) => timelineItem(message, self, read.maxCharsPerItem) ?? [],
-          ),
-          hasMore: Boolean(first && hasMore),
-          ...(first && hasMore ? { before: first } : {}),
-          ...(last ? { after: last } : {}),
-        });
+      const config = await captureDiscordThreadReadOperation(
+        getConfig,
+        "Discord configuration is unavailable",
+      );
+      if (config.isErr()) return Result.err(config.error);
+      if (parseDiscordMessageTarget(threadId))
+        return invalidRead(
+          "Discord message-target transcript reads are unavailable; use the channel id to read posted messages",
+        );
+      const target = await resolveChannel(threadId, config.value);
+      if (target.isErr()) return Result.err(target.error);
+      const { channelId } = target.value.sessionRef;
+      const alias = bestEffortAliasForDiscordChannelId({ channelId, cfg: config.value });
+      const header = { threadId: channelId, title: alias ? `#${alias}` : channelId };
+      if (read.item) return await readItem(channelId, header, read.item, read.maxCharsPerItem);
+      const page = await listPage(target.value.sessionRef, read);
+      if (page.isErr()) return Result.err(page.error);
+      const { messages, hasMore } = page.value;
+      const self = await selfUserId();
+      if (self.isErr()) return Result.err(self.error);
+      // Discord returns pages newest first; agents read oldest first, as on native.
+      const ordered = [...messages].sort(bySnowflake);
+      const first = ordered[0]?.ref.messageId;
+      const last = ordered.at(-1)?.ref.messageId ?? read.after;
+      return Result.ok({
+        ...header,
+        activeRunId: input.router?.activeRequest(channelId)?.requestId ?? null,
+        // Discord keeps only posted messages, so both views return the same text items.
+        items: ordered.flatMap(
+          (message) => timelineItem(message, self.value, read.maxCharsPerItem) ?? [],
+        ),
+        hasMore: Boolean(first && hasMore),
+        ...(first && hasMore ? { before: first } : {}),
+        ...(last ? { after: last } : {}),
       });
     },
     async send(caller, threadId, send) {
@@ -291,7 +252,10 @@ export function createDiscordThreadControl(input: {
             }),
           );
         const messageTarget = parseDiscordMessageTarget(threadId);
-        const target = yield* Result.await(resolveChannel(messageTarget?.channelId ?? threadId));
+        const config = await getConfig();
+        const target = yield* Result.await(
+          resolveChannel(messageTarget?.channelId ?? threadId, config),
+        );
         const { channelId } = target.sessionRef;
         const nonce = discordRelayNonce(send.commandId, {
           userId: source.userId,
@@ -376,7 +340,10 @@ export function createDiscordThreadControl(input: {
             }),
           );
         const messageTarget = parseDiscordMessageTarget(threadId);
-        const target = yield* Result.await(resolveChannel(messageTarget?.channelId ?? threadId));
+        const config = await getConfig();
+        const target = yield* Result.await(
+          resolveChannel(messageTarget?.channelId ?? threadId, config),
+        );
         const { channelId } = target.sessionRef;
         // A session runs one request at a time; stopping it is the channel's Cancel button.
         const active = input.router?.activeRequest(channelId);

@@ -1016,19 +1016,17 @@ test("checkpoint rollback removes out-of-order higher-ordinal segments without c
 });
 
 test("coalescing starts a new text part instead of mutating a trailing non-text part", () => {
-  const first = projectNativeOutput(slot(), event(text(1, "Hello"), "attempt", 1));
+  const first = projectNativeOutput(slot(), event(text(1, "Hello"), "attempt", 3));
+  const reaction = {
+    type: "data-reactions",
+    id: "reactions_1",
+    data: { items: [{ emoji: "👍", count: 1, reacted: true }] },
+  } as const satisfies ReadyTurnSlot["messages"][number]["parts"][number];
   const withReaction: ReadyTurnSlot = {
     ...first.slot,
     messages: first.slot.messages.with(1, {
       ...first.slot.messages[1]!,
-      parts: [
-        ...first.slot.messages[1]!.parts,
-        {
-          type: "data-reactions",
-          id: "reactions_1",
-          data: { items: [{ emoji: "👍", count: 1, reacted: true }] },
-        },
-      ],
+      parts: [...first.slot.messages[1]!.parts, reaction],
     }),
   };
   const next = projectNativeOutput(
@@ -1039,4 +1037,14 @@ test("coalescing starts a new text part instead of mutating a trailing non-text 
   expect(next.slot.messages[1]?.parts).toHaveLength(3);
   expect(next.slot.messages[1]?.parts[2]).toEqual({ type: "text", text: " world" });
   expect(next.changes.some((change) => change.kind === "append-text")).toBe(false);
+
+  const reset = projectNativeOutput(
+    next.slot,
+    event({ type: "reset", previousAttemptId: "attempt", retainThroughOrdinal: 2 }, "retry", 4),
+    next.projection,
+  );
+  expect(reset.slot.messages[1]?.parts).toEqual([reaction, { type: "text", text: " world" }]);
+  expect(reset.projection.messages[0]?.parts).toEqual([
+    { kind: "text", partIndex: 1, createdOrdinal: 2 },
+  ]);
 });

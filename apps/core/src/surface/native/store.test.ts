@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Result } from "better-result";
-import { NativeStore } from "./store";
+import { NativeStore, type NativeStoreResult } from "./store";
 import { NativeSearchStore } from "./store-search";
 import { decodeNativeRecord, nativeRecordCodecCases } from "./codec";
 import { nativeFailure } from "./errors";
@@ -18,6 +18,12 @@ function fixture(db = new Database(":memory:")) {
   ] as const)
     store.upsertUser({ id, providerId: id, displayName: id, role, toolMode }).unwrap();
   return { store, db };
+}
+function failureCode<T>(result: NativeStoreResult<T>) {
+  return result.match({
+    ok: () => undefined,
+    err: (error) => ("code" in error ? error.code : undefined),
+  });
 }
 function prompt(threadId: string, commandId: string, text = "Hello", historyGeneration = 0) {
   return {
@@ -40,6 +46,338 @@ describe("native store codecs", () => {
     });
 });
 describe("native store authority and admission", () => {
+  test("finishing an upload isolates a follow-up whose published attachment was deleted", () => {
+    const { store } = fixture();
+    const origin = store.createThread("alice", { commandId: "origin" }).unwrap();
+    const thread = store.createThread("alice", { commandId: "destination" }).unwrap();
+    const reserve = (threadId: string, filename: string) =>
+      store
+        .reserveUpload("alice", { threadId, filename, mediaType: "text/plain", size: 10 })
+        .unwrap();
+    const foreign = reserve(origin.id, "foreign.txt");
+    const local = reserve(thread.id, "local.txt");
+    const finish = (upload: typeof local) =>
+      store
+        .settleUpload(upload.id, {
+          attempt: upload.attempt,
+          historyGeneration: 0,
+          state: "ready",
+          resourceUri: `resource://${upload.id}`,
+        })
+        .unwrap();
+    finish(foreign);
+    store.publishUpload("alice", foreign.id).unwrap();
+    const initial = store.acceptInput("alice", prompt(thread.id, "begin")).unwrap();
+    const run = store.prepareInput(initial.inputId).unwrap()!;
+    store.settleInput(run.id, "admitted").unwrap();
+    store.setActiveRun(thread.id, 0, run.requestId).unwrap();
+    const queue = (commandId: string, attachmentIds: string[]) =>
+      store
+        .acceptInput("alice", {
+          ...prompt(thread.id, commandId),
+          mode: "followup",
+          attachmentIds,
+        })
+        .unwrap();
+    const affected = queue("missing attachment", [foreign.id, local.id]);
+    const independent = queue("local upload only", [local.id]);
+    expect(
+      store.deleteThread("alice", { threadId: origin.id, commandId: "delete" }).unwrap(),
+    ).toMatchObject({ threadId: origin.id });
+    const deleted = store.getThreadRecord(origin.id).unwrap();
+    store.finishMutation(origin.id, deleted.historyGeneration).unwrap();
+    expect(failureCode(store.getUpload(foreign.id))).toBe("not-found");
+    expect(store.listQueuedInputs("alice", thread.id, true).unwrap()).toEqual([
+      expect.objectContaining({ inputId: affected.inputId, state: "uploading" }),
+      expect.objectContaining({ inputId: independent.inputId, state: "uploading" }),
+    ]);
+
+    expect(finish(local).state).toBe("ready");
+    expect(store.getInput(affected.inputId).unwrap().state).toBe("failed");
+    expect(store.getInput(independent.inputId).unwrap().state).toBe("queued");
+    store.close();
+  });
+
+  test("withdrawal denies a revoked published file without changing the follow-up", () => {
+    const { store } = fixture();
+    const source = store.createThread("owner", { commandId: "source" }).unwrap();
+    const thread = store.createThread("alice", { commandId: "destination" }).unwrap();
+    const upload = store
+      .reserveUpload("owner", {
+        threadId: source.id,
+        filename: "notes.txt",
+        mediaType: "text/plain",
+        size: 10,
+      })
+      .unwrap();
+    store
+      .settleUpload(upload.id, {
+        attempt: upload.attempt,
+        historyGeneration: 0,
+        state: "ready",
+        resourceUri: "resource://notes",
+      })
+      .unwrap();
+    store.publishUpload("owner", upload.id).unwrap();
+    const grant = { threadId: source.id, userId: "alice" };
+    store.shareThread("owner", { ...grant, grant: "read" }).unwrap();
+    const run = store.acceptInput("alice", prompt(thread.id, "run")).unwrap();
+    const prepared = store.prepareInput(run.inputId).unwrap()!;
+    store.settleInput(run.inputId, "admitted").unwrap();
+    store.setActiveRun(thread.id, 0, prepared.requestId).unwrap();
+    const followup = store
+      .acceptInput("alice", {
+        ...prompt(thread.id, "follow-up"),
+        mode: "followup",
+        attachmentIds: [upload.id],
+      })
+      .unwrap();
+    const request = {
+      threadId: thread.id,
+      inputId: followup.inputId,
+      commandId: "withdraw",
+      historyGeneration: 0,
+    };
+    store.shareThread("owner", { ...grant, grant: null }).unwrap();
+    expect(failureCode(store.withdrawQueuedInput("alice", request))).toBe("forbidden");
+    expect(
+      failureCode(store.sendQueuedNow("alice", { ...request, runId: prepared.requestId })),
+    ).toBe("forbidden");
+    expect(store.getInput(followup.inputId).unwrap().state).toBe("queued");
+    store.shareThread("owner", { ...grant, grant: "read" }).unwrap();
+    const result = store.withdrawQueuedInput("alice", request).unwrap();
+    expect(result.attachments[0]?.id).toBe(upload.id);
+    store.shareThread("owner", { ...grant, grant: null }).unwrap();
+    expect(failureCode(store.withdrawQueuedInput("alice", request))).toBe("forbidden");
+  });
+
+  test("Send Now checks queue ownership, payload readiness and the active run before claiming", () => {
+    const { store, db } = fixture();
+    const thread = store.createThread("alice", { commandId: "new" }).unwrap();
+    const other = store.createThread("alice", { commandId: "other" }).unwrap();
+    const run = store.acceptInput("alice", prompt(thread.id, "run")).unwrap();
+    const prepared = store.prepareInput(run.inputId).unwrap()!;
+    store.settleInput(run.inputId, "admitted").unwrap();
+    store.setActiveRun(thread.id, 0, prepared.requestId).unwrap();
+    const followup = { ...prompt(thread.id, "follow-up"), mode: "followup" as const };
+    const earlier = store.acceptInput("alice", followup).unwrap();
+    const upload = store
+      .reserveUpload("alice", {
+        threadId: thread.id,
+        filename: "notes.txt",
+        mediaType: "text/plain",
+        size: 10,
+      })
+      .unwrap();
+    const selected = store
+      .acceptInput("alice", {
+        ...followup,
+        commandId: "selected",
+        text: "Full queued text ".repeat(300),
+        attachmentIds: [upload.id],
+        skillIds: ["example-skill"],
+      })
+      .unwrap();
+    const command = store
+      .acceptInput("alice", {
+        ...followup,
+        commandId: "command",
+        command: { id: "compact", arguments: "" },
+      })
+      .unwrap();
+    const withdrawn = store.acceptInput("alice", { ...followup, commandId: "edit" }).unwrap();
+    const request = {
+      threadId: thread.id,
+      runId: prepared.requestId,
+      historyGeneration: 0,
+      inputId: selected.inputId,
+    };
+    expect(failureCode(store.sendQueuedNow("owner", request))).toBe("forbidden");
+    expect(failureCode(store.sendQueuedNow("alice", { ...request, threadId: other.id }))).toBe(
+      "forbidden",
+    );
+    expect(failureCode(store.sendQueuedNow("alice", { ...request, historyGeneration: 1 }))).toBe(
+      "stale",
+    );
+    expect(failureCode(store.sendQueuedNow("alice", { ...request, runId: "old" }))).toBe("stale");
+    expect(failureCode(store.sendQueuedNow("alice", request))).toBe("conflict");
+    expect(
+      failureCode(store.sendQueuedNow("alice", { ...request, inputId: command.inputId })),
+    ).toBe("conflict");
+    store
+      .withdrawQueuedInput("alice", {
+        ...request,
+        inputId: withdrawn.inputId,
+        commandId: "withdraw",
+      })
+      .unwrap();
+    expect(
+      failureCode(store.sendQueuedNow("alice", { ...request, inputId: withdrawn.inputId })),
+    ).toBe("conflict");
+    store
+      .settleUpload(upload.id, {
+        attempt: upload.attempt,
+        historyGeneration: 0,
+        state: "ready",
+        resourceUri: "resource://notes",
+      })
+      .unwrap();
+    expect(
+      store
+        .listQueuedInputs("alice", thread.id, true)
+        .unwrap()
+        .filter((input) => input.canSendNow)
+        .map((input) => input.inputId),
+    ).toEqual([earlier.inputId, selected.inputId]);
+    const original = store.getInput(selected.inputId).unwrap();
+    store.sendQueuedNow("alice", request).unwrap();
+    expect(failureCode(store.sendQueuedNow("alice", request))).toBe("conflict");
+    expect(store.prepareInput(selected.inputId).unwrap()).toMatchObject({
+      ...original,
+      mode: "steer",
+      state: "queued",
+      turnId: prepared.turnId,
+      pinnedToolMode: prepared.pinnedToolMode,
+    });
+    store.settleInput(selected.inputId, "admitted").unwrap();
+    store.markInputCompleted(run.inputId).unwrap();
+    store.setActiveRun(thread.id, 0, undefined).unwrap();
+    const next = store.prepareInput(earlier.inputId).unwrap()!;
+    store.settleInput(next.id, "admitted").unwrap();
+    store.setActiveRun(thread.id, 0, next.requestId).unwrap();
+    expect(failureCode(store.sendQueuedNow("alice", { ...request, inputId: next.id }))).toBe(
+      "stale",
+    );
+    expect(
+      failureCode(
+        store.sendQueuedNow("alice", { ...request, inputId: next.id, runId: next.requestId }),
+      ),
+    ).toBe("conflict");
+    db.close();
+  });
+
+  test("withdrawing a follow-up and preparing it for delivery are mutually exclusive", () => {
+    const { store } = fixture();
+    const thread = store.createThread("alice", { commandId: "new" }).unwrap();
+    const other = store.createThread("alice", { commandId: "other" }).unwrap();
+    const run = store.acceptInput("alice", prompt(thread.id, "run")).unwrap();
+    const prepared = store.prepareInput(run.inputId).unwrap()!;
+    store.settleInput(run.inputId, "admitted").unwrap();
+    store.setActiveRun(thread.id, 0, prepared.requestId).unwrap();
+    const followup = { ...prompt(thread.id, "follow-up"), mode: "followup" as const };
+    const upload = store
+      .reserveUpload("alice", {
+        threadId: thread.id,
+        filename: "notes.txt",
+        mediaType: "text/plain",
+        size: 10,
+      })
+      .unwrap();
+    const text = "Full queued text ".repeat(300);
+    const first = store
+      .acceptInput("alice", {
+        ...followup,
+        text,
+        attachmentIds: [upload.id],
+        skillIds: ["example-skill"],
+      })
+      .unwrap();
+    const second = store.acceptInput("alice", { ...followup, commandId: "next" }).unwrap();
+    const steer = store
+      .acceptInput("alice", { ...followup, commandId: "steer", mode: "steer" })
+      .unwrap();
+    const request = {
+      threadId: thread.id,
+      commandId: "withdraw",
+      historyGeneration: 0,
+      inputId: first.inputId,
+    };
+    expect(store.listQueuedInputs("alice", thread.id).unwrap()[0]?.canWithdraw).toBe(true);
+    expect(store.listQueuedInputs("owner", thread.id).unwrap()[0]?.canWithdraw).toBeUndefined();
+    expect(failureCode(store.withdrawQueuedInput("owner", request))).toBe("forbidden");
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, threadId: other.id })),
+    ).toBe("forbidden");
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, historyGeneration: 1 })),
+    ).toBe("stale");
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, inputId: steer.inputId })),
+    ).toBe("conflict");
+    expect(failureCode(store.withdrawQueuedInput("alice", request))).toBe("conflict");
+    store
+      .settleUpload(upload.id, {
+        attempt: upload.attempt,
+        historyGeneration: 0,
+        state: "ready",
+        resourceUri: "resource://notes",
+      })
+      .unwrap();
+
+    const restored = store.withdrawQueuedInput("alice", request).unwrap();
+    expect(restored).toMatchObject({
+      text,
+      skillIds: ["example-skill"],
+      attachments: [{ id: upload.id, name: "notes.txt", mediaType: "text/plain", size: 10 }],
+    });
+    expect(store.withdrawQueuedInput("alice", request).unwrap()).toEqual(restored);
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, commandId: "another-tab" })),
+    ).toBe("conflict");
+    expect(store.prepareInput(first.inputId).unwrap()).toBeNull();
+    expect(store.getThreadRecord(thread.id).unwrap().activeRunId).toBe(prepared.requestId);
+    expect(
+      store
+        .listQueuedInputs("alice", thread.id)
+        .unwrap()
+        .map((item) => item.inputId),
+    ).toEqual([second.inputId, steer.inputId]);
+
+    store.setActiveRun(thread.id, 0).unwrap();
+    store.markInputCompleted(run.inputId).unwrap();
+    expect(store.prepareInput(second.inputId).unwrap()?.turnId).toBeDefined();
+    expect(
+      failureCode(
+        store.withdrawQueuedInput("alice", {
+          ...request,
+          commandId: "after-claim",
+          inputId: second.inputId,
+        }),
+      ),
+    ).toBe("conflict");
+    expect(store.getInput(second.inputId).unwrap().state).toBe("queued");
+
+    const revision = store.getThreadRecord(thread.id).unwrap().revision;
+    store
+      .beginRewind("alice", {
+        threadId: thread.id,
+        turnId: prepared.turnId!,
+        commandId: "rewind",
+        historyGeneration: 0,
+        revision,
+      })
+      .unwrap();
+    expect(store.getThreadRecord(thread.id).unwrap().historyGeneration).toBe(1);
+    expect(store.withdrawQueuedInput("alice", request).unwrap()).toEqual(restored);
+    store.finishMutation(thread.id, 1).unwrap();
+    expect(store.withdrawQueuedInput("alice", request).unwrap()).toEqual(restored);
+    expect(
+      failureCode(
+        store.withdrawQueuedInput("alice", { ...request, commandId: "new-after-rewind" }),
+      ),
+    ).toBe("stale");
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, inputId: second.inputId })),
+    ).toBe("conflict");
+    expect(
+      failureCode(store.withdrawQueuedInput("alice", { ...request, historyGeneration: 1 })),
+    ).toBe("stale");
+    expect(failureCode(store.withdrawQueuedInput("owner", request))).toBe("forbidden");
+    expect(store.getInput(first.inputId).unwrap().state).toBe("canceled");
+    expect(store.getInput(second.inputId).unwrap().state).toBe("canceled");
+    expect(store.getThreadRecord(thread.id).unwrap().historyGeneration).toBe(1);
+  });
+
   test("owner sees all, starter retains restricted access, shared restricted users only read", () => {
     const { store } = fixture();
     const a = store.createThread("alice", { commandId: "new" }).unwrap();

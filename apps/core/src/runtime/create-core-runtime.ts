@@ -4,7 +4,11 @@ import { SqliteJobStore } from "../jobs/job-store";
 import { nativeThreadId } from "../surface/native/native-protocol";
 import { ConversationThreadSearchPool } from "../conversation/thread-search-pool";
 import { nativeFailure } from "../surface/native/errors";
-import { openNativeInstallation, type NativeInstallation } from "../surface/native/installation";
+import {
+  openNativeInstallation,
+  readRetainedNativeSteerDeliveryIds,
+  type NativeInstallation,
+} from "../surface/native/installation";
 import {
   createNativeRuntime,
   nativeRuntimeResultToHost,
@@ -12,6 +16,8 @@ import {
 } from "../surface/native/runtime";
 import { maintainWorkflowArtifactPublications } from "../workflow/workflow-artifact-store";
 import { captureError } from "../shared/error-capture.js";
+import { createIsolateMemoryCollector } from "../shared/isolate-memory";
+import { startMemorySampler, type MemorySampler } from "./memory-sampler";
 import type { LogLevel } from "@stanley2058/simple-module-logger";
 import {
   configureTelemetry,
@@ -45,6 +51,15 @@ import { lilacEventTypes } from "@stanley2058/lilac-event-bus";
 import { DiscordAdapter } from "../surface/discord/discord-adapter";
 import { createDiscordResourceOriginAdapter } from "../surface/discord/discord-resource-origin";
 import { GithubAdapter } from "../surface/github/github-adapter";
+import type { TelegramAdapter } from "../surface/telegram/telegram-adapter";
+import {
+  createTelegramWorkflowTargetAuthorizer,
+  refreshTelegramCoreConfig,
+  resolveTelegramAdapterForStartup,
+  telegramSurfaceRuntimeInput,
+  hydrateTelegramConversationAttachments,
+  telegramConversationMemoryInput,
+} from "../surface/telegram/telegram-surface-runtime";
 import { createDiscordRuntimeHealthPort } from "../surface/discord/discord-runtime-health";
 import { createDescriptorBoundSurfaceEventSource } from "../surface/produced-ref-guard";
 import {
@@ -75,7 +90,10 @@ import {
 import { toReplyChainMessage } from "../surface/bridge/request-composition/reply-chain";
 import {
   createCoreRequestDelivery,
+  abandonPublishedNativeSteer,
   createDurableCoreRequestBus,
+  nativeDeliveryState,
+  recoverPreparedNativeSteers,
   createLilacBusRequestDeliveryPublisher,
   createRequestDeliveryPostCommitObserver,
   type CoreRequestOutputMetadata,
@@ -1002,7 +1020,10 @@ export async function createCoreRuntime(
         openConversationThread: () => {
           conversationThreadStore = new ConversationThreadStore(discordSearchDbPath, {
             surfaceDbPath: discordSurfaceDbPath,
-            mainAgentUserNames: [initialCoreConfig.surface.discord.botName],
+            mainAgentUserNames: [
+              initialCoreConfig.surface.discord.botName,
+              initialCoreConfig.surface.telegram.botName,
+            ],
           });
         },
         openDiscovery: () => {
@@ -1177,6 +1198,7 @@ export async function createCoreRuntime(
     reportFatalPanic: reportFatalError,
   });
   const githubAdapter = new GithubAdapter();
+  let telegramAdapter: TelegramAdapter | null = null;
   const discordEventSource = createDescriptorBoundSurfaceEventSource("discord", adapter);
   let discordSearchService: DiscordSearchService | null = null;
   let conversationThreadService: ConversationThreadService | null = null;
@@ -1291,6 +1313,8 @@ export async function createCoreRuntime(
     return finishCoreRuntimeCreateFailure(mcpRegistryFailure, eventBusResources);
   }
   let surfaceRuntimeRegistry: SurfaceRuntimeRegistry | null = null;
+  const isolateMemory = createIsolateMemoryCollector();
+  let memorySampler: MemorySampler | null = null;
   let runtimeFullyStarted = false;
   let routerSubscriptionHealthy = true;
   let mcpRegistryInitPromise: Promise<void> | null = null;
@@ -1300,10 +1324,47 @@ export async function createCoreRuntime(
   let lastCoreConfigValidationError: string | null = null;
   let requestDeliveryMaintenanceTimer: ReturnType<typeof setInterval> | null = null;
   let requestDeliveryMaintenanceOperation: Promise<void> | null = null;
+  let retryingNativeSteers = false;
+
+  function readRetainedNativeDeliveries(): readonly string[] | undefined {
+    if (nativeEnabled && !nativeInstallation) return undefined;
+    return readRetainedNativeSteerDeliveryIds(env.dataDir, nativeInstallation?.store).match({
+      ok: (ids) => ids,
+      err: (error) => {
+        logger.warn("Native steer delivery cleanup deferred", formatTaggedErrorForLog(error));
+        return undefined;
+      },
+    });
+  }
+
+  async function retryNativeSteers(runtime: NativeRuntime): Promise<void> {
+    const recovered = await recoverPreparedNativeSteers(
+      requestDeliveryCoordinator,
+      createLilacBusRequestDeliveryPublisher(bus),
+      () => started,
+    );
+    recovered.match({
+      err: (error) =>
+        logger.warn("Native steer publication retry deferred", formatTaggedErrorForLog(error)),
+      ok: ({ failures }) => {
+        if (failures[0])
+          logger.warn("Native steer publication retry deferred", {
+            error: failures[0].message,
+          });
+      },
+    });
+    if (!started) return;
+    const retried = await runtime.retrySteers();
+    retried.match({
+      ok: () => undefined,
+      err: (error) => logger.warn("Native steer retry deferred", { error: error.message }),
+    });
+  }
 
   function runDetachedRequestDeliveryMaintenance(): void {
-    if (requestDeliveryMaintenanceOperation) return;
+    if (!started || requestDeliveryMaintenanceOperation) return;
     const cycle = Promise.resolve().then(async () => {
+      if (!started) return;
       const activeBlobStore = blobStore;
       const nativeMaintenance = await nativeRuntime?.maintain();
       nativeMaintenance?.match({
@@ -1311,6 +1372,14 @@ export async function createCoreRuntime(
         err: (error) =>
           logger.warn("Native surface maintenance deferred", { error: error.message }),
       });
+      if (!started) return;
+      if (nativeRuntime) {
+        retryingNativeSteers = true;
+        await retryNativeSteers(nativeRuntime).finally(() => {
+          retryingNativeSteers = false;
+        });
+      }
+      if (!started) return;
       const [
         maintained,
         maintainedBlobs,
@@ -1318,7 +1387,9 @@ export async function createCoreRuntime(
         maintainedTranscriptBlobs,
         maintainedWorkflowArtifacts,
       ] = await Promise.all([
-        requestDeliveryCoordinator.maintain(),
+        requestDeliveryCoordinator.maintain({
+          readRetainedDeliveryIds: readRetainedNativeDeliveries,
+        }),
         activeBlobStore ? activeBlobStore.maintain() : Promise.resolve(null),
         resourceService?.maintain({ limit: 64 }) ?? Promise.resolve(null),
         activeBlobStore && transcriptStore
@@ -1555,6 +1626,7 @@ export async function createCoreRuntime(
               ...surfaceMemoryDiagnostics,
               openObserve: getOpenObserveDiagnostics(),
               telemetry: getTelemetryDiagnostics(),
+              isolates: await isolateMemory.collect(),
               workers: workerMemory,
             },
           }
@@ -1605,6 +1677,7 @@ export async function createCoreRuntime(
         coreConfigValidationHadError = false;
         lastCoreConfigValidationError = null;
         if (discordEnabled) await adapter.refreshCoreConfig();
+        await refreshTelegramCoreConfig(telegramAdapter, logger);
         await toolServer?.reload();
         conversationThreadMaterializer?.invalidate();
       },
@@ -1738,6 +1811,11 @@ export async function createCoreRuntime(
             };
           }
           const startupConfig = initialCoreConfig;
+          telegramAdapter ??= resolveTelegramAdapterForStartup({
+            config: startupConfig,
+            customCommands,
+            logger,
+          });
           const activeDurableWorkflowStore = durableWorkflowStore;
           const activeTranscriptStore = transcriptStore;
           const activeDiscordSearchStore = discordSearchStore;
@@ -1798,7 +1876,9 @@ export async function createCoreRuntime(
               ),
             };
           }
-          const initialRequestDeliveryMaintenance = await requestDeliveryCoordinator.maintain();
+          const initialRequestDeliveryMaintenance = await requestDeliveryCoordinator.maintain({
+            readRetainedDeliveryIds: readRetainedNativeDeliveries,
+          });
           if (initialRequestDeliveryMaintenance.isErr()) {
             return {
               kind: "result",
@@ -1966,21 +2046,9 @@ export async function createCoreRuntime(
                   requestDeliveryStore!
                     .listOutputsForRequest(requestId)
                     .mapError(() => nativeFailure("sqlite", "Attachment history is unavailable")),
-                deliveryState: (id) =>
-                  requestDeliveryStore!
-                    .load(id)
-                    .map((record) => {
-                      if (record.state !== "terminal") return "owned" as const;
-                      const kind = record.outcome.kind;
-                      if (kind === "completed" || kind === "cancelled" || kind === "abandoned")
-                        return kind;
-                      return "failed" as const;
-                    })
-                    .tryRecover((error) =>
-                      error._tag === "RequestDeliveryNotFound"
-                        ? Result.ok("missing" as const)
-                        : Result.err(error),
-                    ),
+                deliveryState: (id) => nativeDeliveryState(requestDeliveryStore!, id),
+                abandonPublishedSteer: (id) =>
+                  abandonPublishedNativeSteer(requestDeliveryCoordinator, id),
                 reportFatalError,
                 warn: (message, error) => logger.warn(message, { error: error.message }),
                 publishableKey: env.native.clerkPublishableKey,
@@ -1996,7 +2064,6 @@ export async function createCoreRuntime(
             discordEnabled,
             ...(nativeRuntime ? { nativeDescriptor: nativeRuntime.descriptor } : {}),
             discordQuestionAnswers: adapter,
-            discordMessageRelay: adapter,
             discordRouter: {
               activeRequest: (sessionId) => stopRouter?.activeRequest(sessionId),
               relayAdmission: (relay) =>
@@ -2005,6 +2072,15 @@ export async function createCoreRuntime(
             githubAdapter,
             descriptorBoundDiscordEventSource: discordEventSource,
             discordHealth: createDiscordRuntimeHealthPort(adapter),
+            ...(telegramAdapter
+              ? {
+                  telegram: telegramSurfaceRuntimeInput({
+                    adapter: telegramAdapter,
+                    customCommands,
+                    getWorkflowStore: () => activeDurableWorkflowStore,
+                  }),
+                }
+              : {}),
             bus: durableBus,
             blobStore: activeBlobStore,
             subscriptionPrefix,
@@ -2099,203 +2175,6 @@ export async function createCoreRuntime(
               });
             },
           });
-          const hydrateThreadAttachments: ConversationThreadAttachmentHydrator = async (input) => {
-            const hydrated: Awaited<
-              ReturnType<ConversationThreadAttachmentHydrator>
-            > extends ResultType<infer Value, ConversationThreadOperationFailed>
-              ? Value
-              : never = [];
-            const hydrateNativeAt = async (
-              index: number,
-              ref: Parameters<ConversationThreadAttachmentHydrator>[0]["refs"][number],
-            ): Promise<ResultType<typeof hydrated, ConversationThreadOperationFailed>> => {
-              if (!nativeRuntime)
-                return Result.err(
-                  new ConversationThreadOperationFailed({
-                    operation: "summarize-thread",
-                    message: "Native conversation storage is unavailable",
-                  }),
-                );
-              const remainingBytes =
-                50 * 1024 * 1024 -
-                hydrated.reduce(
-                  (total, item) =>
-                    total +
-                    item.attachments.reduce(
-                      (sum, attachment) => sum + (attachment.data?.byteLength ?? 0),
-                      0,
-                    ),
-                  0,
-                );
-              const result = await nativeRuntime.hydrateConversationAttachments(
-                ref,
-                remainingBytes,
-              );
-              const decision = result.match<
-                | { kind: "value"; value: (typeof hydrated)[number] }
-                | { kind: "error"; error: ConversationThreadOperationFailed }
-              >({
-                ok: (value) => ({ kind: "value" as const, value }),
-                err: (error) => ({ kind: "error" as const, error }),
-              });
-              if (decision.kind === "error") return Result.err(decision.error);
-              hydrated.push(decision.value);
-              return hydrateAt(index + 1);
-            };
-            const hydrateAt = async (
-              index: number,
-            ): Promise<ResultType<typeof hydrated, ConversationThreadOperationFailed>> => {
-              const ref = input.refs[index];
-              if (!ref) return Result.ok(hydrated);
-              if (ref.surface === "native") return hydrateNativeAt(index, ref);
-              const read = await surfaceAdapter.readMsg({
-                platform: "discord",
-                ...ref,
-              });
-              const continueRead = read.match<
-                () => Promise<ResultType<typeof hydrated, ConversationThreadOperationFailed>>
-              >({
-                err: (error) => async () =>
-                  Result.err(
-                    new ConversationThreadOperationFailed({
-                      operation: "summarize-thread",
-                      message: error.message,
-                    }),
-                  ),
-                ok: (message) => async () => {
-                  if (!message) {
-                    return Result.err(
-                      new ConversationThreadOperationFailed({
-                        operation: "summarize-thread",
-                        message: `Surface message not found: ${ref.messageId}`,
-                      }),
-                    );
-                  }
-                  hydrated.push({
-                    ref,
-                    attachments: toReplyChainMessage(message).attachments,
-                  });
-                  return await hydrateAt(index + 1);
-                },
-              });
-              return await continueRead();
-            };
-            return await hydrateAt(0);
-          };
-          const nativeConversationDbPath = nativeInstallation
-            ? path.join(env.dataDir, "native-surface.db")
-            : undefined;
-          if (nativeConversationDbPath)
-            activeConversationThreadStore.attachNativeSource(nativeConversationDbPath);
-          conversationThreadSearchPool = new ConversationThreadSearchPool({
-            searchDbPath: discordSearchDbPath,
-            surfaceDbPath: discordSurfaceDbPath,
-            nativeDbPath: nativeConversationDbPath,
-            botName: initialCoreConfig.surface.discord.botName,
-          });
-          const threadService = new ConversationThreadService({
-            searchPool: conversationThreadSearchPool,
-            store: activeConversationThreadStore,
-            getConfig: () => getCoreConfig(),
-            getEmbeddingAdapter: getConversationThreadEmbeddingAdapter,
-            entityMapper: conversationThreadEntityMapper,
-            attachmentHydrator: hydrateThreadAttachments,
-          });
-          conversationThreadService = threadService;
-          const captureSummarizationRuntimeOperation = async <T>(
-            operation: ConversationThreadSummarizationRuntimeOperation,
-            effect: () => Promise<T>,
-          ): Promise<ResultType<T, ConversationThreadSummarizationRuntimeError>> => {
-            {
-              const captured = await Result.tryPromise({
-                try: async () => {
-                  return Result.ok(await effect());
-                },
-                catch: captureError,
-              });
-
-              if (captured.isErr()) {
-                const cause = captured.error.cause;
-                rethrowPanic(cause);
-                return Result.err(
-                  new ConversationThreadSummarizationRuntimeError({
-                    operation,
-                    cause,
-                    message: errorMessage(cause),
-                  }),
-                );
-              }
-              return captured.value;
-            }
-          };
-          const runInProcessSummarization = (input: ConversationThreadRunSummarizationInput = {}) =>
-            captureSummarizationRuntimeOperation("in-process", () =>
-              threadService.runSummarization(input),
-            );
-          stopConversationThreadSummarizationWorker = startConversationThreadSummarizationWorker({
-            nativeDbPath: nativeConversationDbPath,
-            attachmentHydrator: hydrateThreadAttachments,
-            searchDbPath: discordSearchDbPath,
-            surfaceDbPath: discordSurfaceDbPath,
-            adapter: surfaceAdapter,
-          });
-          conversationThreadSummarizationRunner = {
-            async runSummarization(input) {
-              if (conversationThreadSummarizationStopping) {
-                return Result.err(
-                  new ConversationThreadSummarizationTransportError({
-                    operation: "stopped",
-                    message: "conversation thread summarization is stopping",
-                  }),
-                );
-              }
-              const trigger = input?.trigger ?? "manual";
-              const flushed = await captureSummarizationRuntimeOperation(
-                "materializer-flush",
-                async () => {
-                  await conversationThreadMaterializer?.flush();
-                },
-              );
-              const continueRun = () =>
-                input?.dryRun === true || !stopConversationThreadSummarizationWorker
-                  ? runInProcessSummarization(input)
-                  : stopConversationThreadSummarizationWorker.runSummarization(input);
-              if (flushed.isErr()) return Result.err(flushed.error);
-              if (conversationThreadSummarizationStopping) {
-                return Result.err(
-                  new ConversationThreadSummarizationTransportError({
-                    operation: "stopped",
-                    message: "conversation thread summarization is stopping",
-                  }),
-                );
-              }
-              if (trigger !== "periodic") return continueRun();
-              const config = await captureSummarizationRuntimeOperation("configuration", () =>
-                getCoreConfig(),
-              );
-              if (config.isErr()) return Result.err(config.error);
-              const value = config.value;
-              if (value.conversation.thread.summarization.enabled === true) {
-                return continueRun();
-              }
-              return Result.ok({
-                dryRun: false,
-                refreshed: { channels: 0, threads: 0, messages: 0 },
-                eligible: 0,
-                eligibleTotal: 0,
-                eligibility: {
-                  summary: 0,
-                  embeddingOnly: 0,
-                  reasons: {},
-                },
-                cleared: 0,
-                summarized: 0,
-                failed: 0,
-                failures: [],
-                threadIds: [],
-              });
-            },
-          };
           stopDiscordSearchIndexer = await startDiscordSearchIndexer({
             eventSource: discordEventSource,
             search: discordSearchService,
@@ -2379,11 +2258,243 @@ export async function createCoreRuntime(
 
           await questionService.finishStartupRecovery();
 
+          const hydrateThreadAttachments: ConversationThreadAttachmentHydrator = async (input) => {
+            const hydrated: Awaited<
+              ReturnType<ConversationThreadAttachmentHydrator>
+            > extends ResultType<infer Value, ConversationThreadOperationFailed>
+              ? Value
+              : never = [];
+            const hydrateNativeAt = async (
+              index: number,
+              ref: Parameters<ConversationThreadAttachmentHydrator>[0]["refs"][number],
+            ): Promise<ResultType<typeof hydrated, ConversationThreadOperationFailed>> => {
+              if (!nativeRuntime)
+                return Result.err(
+                  new ConversationThreadOperationFailed({
+                    operation: "summarize-thread",
+                    message: "Native conversation storage is unavailable",
+                  }),
+                );
+              const remainingBytes =
+                50 * 1024 * 1024 -
+                hydrated.reduce(
+                  (total, item) =>
+                    total +
+                    item.attachments.reduce(
+                      (sum, attachment) => sum + (attachment.data?.byteLength ?? 0),
+                      0,
+                    ),
+                  0,
+                );
+              const result = await nativeRuntime.hydrateConversationAttachments(
+                ref,
+                remainingBytes,
+              );
+              const decision = result.match<
+                | { kind: "value"; value: (typeof hydrated)[number] }
+                | { kind: "error"; error: ConversationThreadOperationFailed }
+              >({
+                ok: (value) => ({ kind: "value" as const, value }),
+                err: (error) => ({ kind: "error" as const, error }),
+              });
+              if (decision.kind === "error") return Result.err(decision.error);
+              hydrated.push(decision.value);
+              return hydrateAt(index + 1);
+            };
+            const hydrateTelegramAt = async (
+              index: number,
+              ref: Parameters<ConversationThreadAttachmentHydrator>[0]["refs"][number],
+            ): Promise<ResultType<typeof hydrated, ConversationThreadOperationFailed>> => {
+              const result = await hydrateTelegramConversationAttachments({
+                adapter: telegramAdapter,
+                ref,
+              });
+              const decision = result.match<
+                | { kind: "value"; value: (typeof hydrated)[number] }
+                | { kind: "error"; error: ConversationThreadOperationFailed }
+              >({
+                ok: (value) => ({ kind: "value" as const, value }),
+                err: (error) => ({ kind: "error" as const, error }),
+              });
+              if (decision.kind === "error") return Result.err(decision.error);
+              hydrated.push(decision.value);
+              return hydrateAt(index + 1);
+            };
+            const hydrateAt = async (
+              index: number,
+            ): Promise<ResultType<typeof hydrated, ConversationThreadOperationFailed>> => {
+              const ref = input.refs[index];
+              if (!ref) return Result.ok(hydrated);
+              if (ref.surface === "native") return hydrateNativeAt(index, ref);
+              if (ref.surface === "telegram") return hydrateTelegramAt(index, ref);
+              const read = await surfaceAdapter.readMsg({
+                platform: "discord",
+                ...ref,
+              });
+              const continueRead = read.match<
+                () => Promise<ResultType<typeof hydrated, ConversationThreadOperationFailed>>
+              >({
+                err: (error) => async () =>
+                  Result.err(
+                    new ConversationThreadOperationFailed({
+                      operation: "summarize-thread",
+                      message: error.message,
+                    }),
+                  ),
+                ok: (message) => async () => {
+                  if (!message) {
+                    return Result.err(
+                      new ConversationThreadOperationFailed({
+                        operation: "summarize-thread",
+                        message: `Surface message not found: ${ref.messageId}`,
+                      }),
+                    );
+                  }
+                  hydrated.push({
+                    ref,
+                    attachments: toReplyChainMessage(message).attachments,
+                  });
+                  return await hydrateAt(index + 1);
+                },
+              });
+              return await continueRead();
+            };
+            return await hydrateAt(0);
+          };
+          const nativeConversationDbPath = nativeInstallation
+            ? path.join(env.dataDir, "native-surface.db")
+            : undefined;
+          if (nativeConversationDbPath)
+            activeConversationThreadStore.attachNativeSource(nativeConversationDbPath);
+          // Telegram connection creates its history schema before conversation readers attach it.
+          const telegramConversationMemory = telegramConversationMemoryInput({
+            adapter: telegramAdapter,
+            config: startupConfig,
+          });
+          if (telegramConversationMemory)
+            activeConversationThreadStore.attachTelegramSource(
+              telegramConversationMemory.dbPath,
+              telegramConversationMemory.botName,
+            );
+          conversationThreadSearchPool = new ConversationThreadSearchPool({
+            searchDbPath: discordSearchDbPath,
+            surfaceDbPath: discordSurfaceDbPath,
+            nativeDbPath: nativeConversationDbPath,
+            telegramDbPath: telegramConversationMemory?.dbPath,
+            telegramBotName: telegramConversationMemory?.botName,
+            botName: initialCoreConfig.surface.discord.botName,
+          });
+          const threadService = new ConversationThreadService({
+            searchPool: conversationThreadSearchPool,
+            store: activeConversationThreadStore,
+            getConfig: () => getCoreConfig(),
+            getEmbeddingAdapter: getConversationThreadEmbeddingAdapter,
+            entityMapper: conversationThreadEntityMapper,
+            attachmentHydrator: hydrateThreadAttachments,
+          });
+          conversationThreadService = threadService;
+          const captureSummarizationRuntimeOperation = async <T>(
+            operation: ConversationThreadSummarizationRuntimeOperation,
+            effect: () => Promise<T>,
+          ): Promise<ResultType<T, ConversationThreadSummarizationRuntimeError>> => {
+            {
+              const captured = await Result.tryPromise({
+                try: async () => {
+                  return Result.ok(await effect());
+                },
+                catch: captureError,
+              });
+
+              if (captured.isErr()) {
+                const cause = captured.error.cause;
+                rethrowPanic(cause);
+                return Result.err(
+                  new ConversationThreadSummarizationRuntimeError({
+                    operation,
+                    cause,
+                    message: errorMessage(cause),
+                  }),
+                );
+              }
+              return captured.value;
+            }
+          };
+          const runInProcessSummarization = (input: ConversationThreadRunSummarizationInput = {}) =>
+            captureSummarizationRuntimeOperation("in-process", () =>
+              threadService.runSummarization(input),
+            );
+          stopConversationThreadSummarizationWorker = startConversationThreadSummarizationWorker({
+            nativeDbPath: nativeConversationDbPath,
+            telegramDbPath: telegramConversationMemory?.dbPath,
+            telegramBotName: telegramConversationMemory?.botName,
+            attachmentHydrator: hydrateThreadAttachments,
+            searchDbPath: discordSearchDbPath,
+            surfaceDbPath: discordSurfaceDbPath,
+            adapter: surfaceAdapter,
+          });
+          conversationThreadSummarizationRunner = {
+            async runSummarization(input) {
+              if (conversationThreadSummarizationStopping) {
+                return Result.err(
+                  new ConversationThreadSummarizationTransportError({
+                    operation: "stopped",
+                    message: "conversation thread summarization is stopping",
+                  }),
+                );
+              }
+              const trigger = input?.trigger ?? "manual";
+              const flushed = await captureSummarizationRuntimeOperation(
+                "materializer-flush",
+                async () => {
+                  await conversationThreadMaterializer?.flush();
+                },
+              );
+              const continueRun = () =>
+                input?.dryRun === true || !stopConversationThreadSummarizationWorker
+                  ? runInProcessSummarization(input)
+                  : stopConversationThreadSummarizationWorker.runSummarization(input);
+              if (flushed.isErr()) return Result.err(flushed.error);
+              if (conversationThreadSummarizationStopping) {
+                return Result.err(
+                  new ConversationThreadSummarizationTransportError({
+                    operation: "stopped",
+                    message: "conversation thread summarization is stopping",
+                  }),
+                );
+              }
+              if (trigger !== "periodic") return continueRun();
+              const config = await captureSummarizationRuntimeOperation("configuration", () =>
+                getCoreConfig(),
+              );
+              if (config.isErr()) return Result.err(config.error);
+              const value = config.value;
+              if (value.conversation.thread.summarization.enabled === true) {
+                return continueRun();
+              }
+              return Result.ok({
+                dryRun: false,
+                refreshed: { channels: 0, threads: 0, messages: 0 },
+                eligible: 0,
+                eligibleTotal: 0,
+                eligibility: {
+                  summary: 0,
+                  embeddingOnly: 0,
+                  reasons: {},
+                },
+                cleared: 0,
+                summarized: 0,
+                failed: 0,
+                failures: [],
+                threadIds: [],
+              });
+            },
+          };
           workflowProgressProjector = new WorkflowProgressProjector({
             bus: durableBus,
             store: activeDurableWorkflowStore,
             ports: workflowProgressPorts,
             subscriptionId: subId(subscriptionPrefix, "workflow-progress"),
+            isTargetAuthorized: createTelegramWorkflowTargetAuthorizer(getCoreConfig),
             reportFatalPanic: reportFatalError,
           });
           await workflowProgressProjector.start();
@@ -2621,12 +2732,6 @@ export async function createCoreRuntime(
           await toolServer.init();
           await toolServer.start(toolServerPort);
 
-          await startSurfaceOutputs({
-            registry,
-            requestIngress: surfaceRequestIngressHandles,
-            relays: surfaceRelayHandles,
-          });
-
           let loadedJournalHeads: readonly AgentRunRecoveryHead[] = [];
           if (agentRunJournal) {
             const loadedJournal = agentRunJournal.loadRecoveryHeads();
@@ -2774,7 +2879,7 @@ export async function createCoreRuntime(
             }
           }
 
-          // Start agent runner last so it can't publish replies before relay is online.
+          // Subscribe while paused before surface routers can replay retained adapter events.
           const startedAgentRunner = await startBusAgentRunner({
             questions: questionService,
             ...(jobService ? { jobs: jobService } : {}),
@@ -2870,6 +2975,12 @@ export async function createCoreRuntime(
             },
           });
           stopAgentRunner = startedAgentRunner;
+          await startSurfaceOutputs({
+            registry,
+            requestIngress: surfaceRequestIngressHandles,
+            relays: surfaceRelayHandles,
+          });
+          await telegramAdapter?.startIngress();
           if (nativeRuntime) {
             nativeRuntimeResultToHost(await nativeRuntime.recoverOperator());
             nativeRuntimeResultToHost(await nativeRuntime.execution.recoverMutations());
@@ -3068,6 +3179,11 @@ export async function createCoreRuntime(
           }
 
           runtimeFullyStarted = routerSubscriptionHealthy;
+          memorySampler ??= startMemorySampler({
+            logger: createLogger({ module: "runtime-memory" }),
+            collector: isolateMemory,
+            activeLevel1WorkCount: () => stopAgentRunner?.getActiveLevel1Work().length ?? 0,
+          });
 
           logger.info(
             `Core runtime started (tool-server port=${toolServerPort}, subscriptionPrefix=${subscriptionPrefix})`,
@@ -3121,6 +3237,9 @@ export async function createCoreRuntime(
     if (stopPass === "none") return;
     const wasFullyStarted = runtimeFullyStarted;
     runtimeFullyStarted = false;
+    memorySampler?.stop();
+    memorySampler = null;
+    if (stopPass === "full") isolateMemory.close();
     started = false;
     conversationThreadSummarizationStopping = true;
     const cleanup = createCoreRuntimeCleanupSupervisor(priorPanic);
@@ -3217,12 +3336,14 @@ export async function createCoreRuntime(
             clearInterval(requestDeliveryMaintenanceTimer);
             requestDeliveryMaintenanceTimer = null;
           }
-          const gracefulMaintenanceOperation = requestDeliveryMaintenanceOperation;
+          // Join an in-flight steer publication during full cleanup, after the agent drain.
+          const gracefulMaintenanceOperation = retryingNativeSteers
+            ? null
+            : requestDeliveryMaintenanceOperation;
           await safe(
             "graceful.requestDeliveryMaintenance.stop",
             gracefulMaintenanceOperation ? () => gracefulMaintenanceOperation : undefined,
           );
-          requestDeliveryMaintenanceOperation = null;
 
           const gracefulHeartbeat = stopHeartbeat;
           await cleanup.runOutcome(
@@ -3257,6 +3378,10 @@ export async function createCoreRuntime(
     const registry = surfaceRuntimeRegistry;
     if (stopPass === "full") {
       // Stop in reverse order (best-effort).
+      await safe(
+        "native.publications.stop",
+        () => nativeRuntime?.stopPublications() ?? Promise.resolve(),
+      );
       await safe(
         "agentRunner.stop",
         () =>

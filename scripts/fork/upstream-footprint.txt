@@ -1,0 +1,322 @@
+# Upstream-owned paths changed by the fork since the integrated upstream merge base.
+# See docs/fork-differences.md for the current baseline and feature ownership.
+# Validate with bun run fork:footprint -- --strict after fetching upstream main.
+
+.env.example  # documents fork-only environment variables
+.github/workflows/ci.yml  # container variant matrix and the upstream-footprint job
+.github/workflows/release.yaml  # F21: verified publication, Catalina Mono release title and stable repository ID for Core tag ownership
+.gitignore  # ignores local agent state directories
+.oxfmtrc.json  # ignores local agent state directories
+AGENTS.md  # fork development lifecycle and PR closeout requirements
+Dockerfile  # container identity variants (CONTAINER_USER/UID build args)
+DEVELOPMENT.md  # Catalina Mono project identity and PR119 bounded SSH cleanup guidance
+MIGRATIONS.md  # F16/F23: offline historical blob cutover, current compatibility and rollback boundaries
+PROJECT.md  # Catalina Mono project identity, fork surfaces/providers, and imported Result and tool-call containment guidance
+README.md  # Catalina Mono entry point, upstream attribution, fork features and maintenance
+__tests__/docker-build-script.test.ts  # covers the container identity variants
+__tests__/release-gate.test.ts  # F21: verified publication and Catalina Mono Core tag ownership after a repository rename
+apps/core/package.json  # grammY dependency
+apps/core/scripts/generate-config-schemas.ts  # fail-closed Zod conversion and version-correct legacy web provider aliases
+apps/core/scripts/generate-design-tool-activities.ts  # includes the existing fork workflow content format in generated fixture types
+apps/core/src/conversation/thread-materializer-worker-isolate.ts  # answers isolate memory probes
+apps/core/src/conversation/thread-search-protocol.ts  # carries Telegram filters, allowlists, source paths, and hits across the search worker boundary
+apps/core/src/conversation/thread-search-worker.ts  # opens the Telegram conversation source in each search worker; answers isolate memory probes
+apps/core/src/conversation/thread-service.ts  # Telegram surface labels and chat allowlists plus HEIF conversion and fallback for summaries
+apps/core/src/conversation/thread-store.ts  # telegram source branch, telegram_thread kind, chat allowlist clause
+apps/core/src/conversation/thread-summarization-worker-protocol.ts  # telegram surface enum and source path fields
+apps/core/src/conversation/thread-summarization-worker.ts  # opens the telegram source and bot name in the worker; answers isolate memory probes
+apps/core/src/conversation/thread-worker.ts  # forwards the telegram source and hydrates telegram refs
+apps/core/src/custom-commands/manager.ts  # menu alias index and @target-aware command parsing
+apps/core/src/generated/config-schemas/core-config.schema.json  # generated from fork input schemas including Telegram and OpenAI search
+apps/core/src/github/webhook/github-webhook-server.ts  # final publication policy, interrupt replay, and redacted contract error logging
+apps/core/src/runtime/compose-builtin-surface-runtimes.ts  # includes the Telegram runtime descriptor entry
+apps/core/src/runtime/create-core-runtime.ts  # constructs and registers the Telegram surface module; collects worker isolate memory and starts the memory sampler
+apps/core/src/runtime/main.ts  # settles Core creation/start Results through the fork-owned startCoreRuntime helper
+apps/core/src/ssh/ssh-exec.ts  # PR119: preserves bounded output drain and handles cancelled dispatch, async stdin failures, Panic cleanup, and surviving process-group helpers
+apps/core/src/surface/adapter.ts  # adds the optional attachment-resolver capability and resolve-attachment operation
+apps/core/src/surface/bridge/bus-agent-runner.ts  # Telegram recall and authority; retains capability-only media views without ambiguous provider-rejection stripping
+apps/core/src/surface/bridge/bus-agent-runner/auto-inject-thread-search.ts  # F01–F08/F14/F15: Surface registration/origin/resource seams on current upstream shared owners
+apps/core/src/surface/bridge/request-composition/attachments.ts  # resolves Telegram attachment refs during composition
+apps/core/src/surface/bridge/request-ids.ts  # telegram:<session>:<message> request-id form
+apps/core/src/surface/bridge/request-delivery/coordinator.ts  # filters the existing prepared publication retry pass for Native steers
+apps/core/src/surface/bridge/request-delivery/durable-request-bus.ts  # retries prepared Native steers from their stored envelopes during runtime maintenance
+apps/core/src/surface/bridge/request-delivery/sqlite-store.ts  # preserves terminal delivery evidence while a Native steer remains unresolved
+apps/core/src/surface/bridge/subscribe-from-bus.ts  # platform-generic relay refs
+apps/core/src/surface/builtin-surface-protocols.ts  # registers telegramSurfaceProtocol in the closed catalog
+apps/core/src/surface/native/adapter.ts  # identifies text replacement edits for checkpoint provenance
+apps/core/src/surface/native/conversation-attachments.ts  # reads HEIF uploads that the browser labels as generic binary files
+apps/core/src/surface/native/execution.ts  # returns a missed Send Now steer to its queue position only when delivery is known unread
+apps/core/src/surface/native/installation.ts  # reads unresolved steer delivery IDs from existing Native storage when the surface is disabled
+apps/core/src/surface/native/runtime.ts  # composes the opt-in fork-owned Discord recorder at native ingress and shutdown
+apps/core/src/surface/native/store-surface.ts  # remaps checkpoint provenance when a reaction refresh moves display parts
+apps/core/src/surface/native/store.ts  # committed display notifications, durable Discord child routing, revoked-steer admission, assistant attribution, and provenance updates for surface edits
+apps/core/src/surface/native/rpc-services.ts  # exposes Native queue withdrawal through the authenticated service
+apps/core/src/surface/native/rpc.ts  # binds the authenticated queue-withdrawal RPC
+apps/core/src/surface/native/store-review.test.ts  # verifies persisted and replayed checkpoint rollback across the text chunk boundary
+apps/core/src/surface/native/store.test.ts  # covers queue withdrawal racing preparation and checks its scope and receipt
+apps/core/src/surface/native/push.test.ts  # updates the native schema upgrade regression for durable Discord child routing
+
+apps/core/src/surface/types.ts  # adds "telegram" to the closed SessionRef/MsgRef unions
+apps/core/src/tool-server/create-tool-server.ts  # x-lilac-origin-session-id header and initiator-scoped restricted calls
+apps/core/src/tool-server/request-control-authority.ts  # origin session authority
+apps/core/src/tool-server/tools/conversation-thread.ts  # telegram in the surface filter enum
+apps/core/src/tool-server/tools/image-script.ts  # adds the openaiCompatible provider to the script providers
+apps/core/src/tool-server/tools/surface.ts  # Telegram allowlist filtering for list-sessions and initiator session defaults
+apps/core/src/tool-server/tools/web-search.ts  # exports OpenAIWebSearchProvider
+apps/core/src/tool-server/tools/web-search/default-web-search-providers.ts  # registers the openai provider
+apps/core/src/tool-server/tools/web-search/resolve-provider.ts  # OPENAI_API_KEY missing-config message
+apps/core/src/tool-server/tools/web-search/types.ts  # "openai" provider id
+apps/core/src/tool-server/tools/web.ts  # openai environment/policy plumbing; web.extract skips search-only providers
+apps/core/src/tool-server/tools/web/provider-page-extraction.ts  # openai environment and supportsPageExtraction
+apps/core/src/tools/bash-impl.ts  # forwards LILAC_ORIGIN_SESSION_ID to tool processes
+apps/core/src/transcript/transcript-store.ts  # Telegram platform filters
+apps/core/src/workflow/durable-workflow-store.ts  # Telegram target revalidation
+apps/core/src/workflow/workflow-domain.ts  # Telegram workflow targets
+apps/core/src/workflow/workflow-engine.ts  # Telegram waitForReply and target integration
+apps/core/src/workflow/workflow-operation-policy.ts  # Telegram waitForReply policy
+apps/core/src/workflow/workflow-progress-projector.ts  # target authorization hook and Telegram ports
+apps/core/src/workflow/workflow-progress-view.ts  # Telegram progress card rendering
+apps/core/src/workflow/workflow-trigger-scheduler.ts  # rechecks Telegram target authorization before fire
+apps/core/src/workflow/workflow-waits.ts  # Telegram reply waits
+apps/core/tests/conversation/cross-surface.test.ts  # preserves current source revisions with the Telegram-aware search worker integration
+apps/core/tests/conversation/thread-store.test.ts  # covers HEIF conversion, wrong MIME labels, and summary fallback
+apps/core/tests/github/github-webhook-dispatch.test.ts  # F19: Final publication/sentinel prompt policy over upstream admission
+apps/core/tests/heartbeat/heartbeat-service.test.ts  # machine-independent quiet-hours timezone test
+apps/core/tests/resource/resource-service.test.ts  # covers HEIF conversion around the inline size limit and preservation of originals
+apps/core/tests/runtime/compose-builtin-surface-runtimes.test.ts  # covers the Telegram runtime entry
+apps/core/tests/runtime/core-runtime-resilience.case.ts  # verifies fresh Telegram history startup with a nested database path
+apps/core/tests/runtime/config-schemas.test.ts  # verifies fork editor schema acceptance and removed image config diagnostics
+apps/core/tests/surface/authenticated-request.test.ts  # Telegram principals
+apps/core/tests/surface/bridge/adapter-event-projection.test.ts  # Telegram adapter events
+apps/core/tests/surface/bridge/bus-agent-runner-auto-inject.test.ts  # F01–F08/F14/F15: Surface registration/origin/resource seams on current upstream shared owners
+apps/core/tests/surface/bridge/bus-agent-runner.test.ts  # Telegram authority
+apps/core/tests/surface/bridge/request-delivery.test.ts  # covers disabled Native steer retention and stopping publication retries at shutdown
+apps/core/tests/surface/bridge/subscribe-from-bus.test.ts  # platform-generic relay refs
+apps/core/tests/surface/native/browser-fixture.ts  # holds an active turn on a synchronous question for Send Now browser verification
+apps/core/tests/surface/native/integration-fixture.ts  # exposes prepared delivery state for Native Send Now regressions
+apps/core/tests/surface/native/operator-integration.test.ts  # Inherited verification: Real operator gateway fixture uses an ephemeral listener, preserving production port
+apps/core/tests/surface/native/resources-live.test.ts  # verifies exclusive concurrent saves without assuming asynchronous authorization order
+apps/core/tests/surface/native/resources.test.ts  # covers generic binary HEIC uploads through summary hydration
+apps/core/tests/surface/native/search.test.ts  # verifies single-thread context isolation, message ordinals and pagination
+apps/core/tests/surface/operation-contract.test.ts  # resolve-attachment operation
+apps/core/tests/surface/runtime-descriptor.test.ts  # Telegram descriptor
+apps/core/tests/tool-server-create-tool-server.test.ts  # origin-session authority
+apps/core/tests/tool-server-health-state.test.ts  # Catalina incident fixture, RSS warning and readiness, and main-isolate heap accounting regressions
+apps/core/tests/tool-server-image-generation.test.ts  # isolates the openaiCompatible provider from the environment
+apps/core/tests/tool-server-surface.test.ts  # Telegram session listing
+apps/core/tests/tools/bash.test.ts  # probes stdin with readSync to distinguish EBADF from EOF across cat implementations
+apps/core/tests/tools/subagent.test.ts  # origin session context
+apps/core/tests/tools/web.test.ts  # covers search-only provider skipping
+apps/core/tests/transcript/transcript-store.test.ts  # Telegram platform filters
+apps/core/tests/workflow/durable-workflow-store.test.ts  # Telegram authorization and real cancellation outbox/engine/durable delivery regression (#108)
+apps/core/tests/workflow/workflow-engine.test.ts  # Telegram workflow targets
+apps/core/tests/workflow/workflow-progress-projector.test.ts  # target authorization
+apps/core/tests/workflow/workflow-trigger-scheduler.test.ts  # target rechecks
+apps/core/tests/workflow/workflow-wait-resolver.test.ts  # Telegram reply waits
+apps/installer/src/wizard.ts  # reports private data preparation for the selected runtime image
+apps/tool-bridge/client.test.ts  # origin session header
+apps/tool-bridge/client.ts  # forwards the origin session header
+apps/tool-bridge/index.ts  # preserves lazy runtime configuration for content.inspect in the standalone bridge
+apps/web/src/cache.ts  # issue #111: transaction-derived persistent cache recency across clock ties
+apps/web/src/generated/tool-activities.ts  # generated from fork tool definitions and workflow progress content
+apps/web/src/queries.ts  # requests Send Now eligibility for the Native Web message queue
+apps/web/tests/cache.test.ts  # issue #111: recache, cross-instance ordering, capacity and safe-integer regressions
+apps/web/tests/draft-store.test.ts  # checks that Send Now operations remain scoped to their conversation
+apps/web/tests/queries.test.ts  # covers queue read fallback when older Core rejects Send Now eligibility
+bun.lock  # Catalina Mono private workspace name and grammY dependency
+compose.yaml  # container identity variants, native surface port and optional native Discord webhook forwarding
+docker/direct-entrypoint.sh  # restores configured image identity/home and preserves the direct-launch contract
+docker/verify-image.sh  # verifies the container identity variants
+docs/core-config.md  # documents configuration fields retained by the fork
+docs/core-config-migrations.md  # documents configuration upgrades for fork features
+docs/docker-deployment.md  # documents container identity variants and optional native Discord recording setup
+docs/heartbeat.md  # clarifies that the fork's Telegram surface is not a heartbeat default destination
+docs/installation.md  # distinguishes Catalina Mono releases and documents variant-specific data ownership
+docs/native-surface.md  # documents fork-only Discord recording and read-aloud setup and behavior
+package.json  # Catalina Mono private workspace name and fork lint, format, typecheck and footprint commands
+packages/agent/adapters/ai-sdk/adapter.ts  # executes parsed local tool calls on nonstandard finish reasons
+packages/agent/auto-compaction.ts  # applies the existing current-input boundary in compaction preflight; selection policy is owned by this upstream module
+packages/agent/tests/ai-sdk-pi-agent.test.ts  # nonstandard finish reason tool calls
+packages/agent/tests/auto-compaction.test.ts  # regression coverage for protected-current-input threshold compaction and overflow in the existing agent harness
+packages/event-bus/redis-streams-bus.ts  # single-flight subscription cleanup
+packages/event-bus/tests/redis-streams-bus.test.ts  # single-flight cleanup
+packages/plugin-runtime/types.ts  # originSessionId / requestInitiator in RequestContext
+packages/utils/builtin-skills/heartbeat/references/setup.md  # keeps heartbeat setup aligned with the default destination schema in the Telegram fork
+packages/utils/builtin-skills/image-generation/SKILL.md  # catalog row for the openaiCompatible provider recipe
+packages/utils/builtin-skills/workflow-authoring/REFERENCE.md  # documents Telegram workflow targets
+packages/utils/builtin-skills/workflow-authoring/RUNTIME.md  # documents Telegram workflow targets
+packages/utils/builtin-skills/workflow-authoring/SKILL.md  # documents Telegram workflow targets
+packages/utils/core-config.ts  # re-exports fork config modules
+packages/utils/core-config/types.ts  # UniversalCoreConfig gains surface.telegram
+packages/utils/core-config/v1.ts  # v1 fallbacks for fork config keys
+packages/utils/core-config/v2.ts  # v2 schema includes fork config modules
+packages/utils/index.ts  # re-exports the custom-command menu module
+packages/utils/model-provider.ts  # wires provider-local tool-image middleware; transformation lives in a fork-owned module
+packages/utils/openai-compatible-servers.ts  # shares upstream named endpoint selection with fork Responses web.search
+packages/utils/prompt-templates/TOOLS.md  # mentions Telegram t.me links for conversation tools
+packages/utils/tests/core-config.versioning.test.ts  # v1/v2 drift test for fork keys
+packages/utils/tests/core-config.web-search-provider.test.ts  # covers the openai provider config
+plan/README.md  # records confirmed limits of fork extensions for later review
+scripts/architecture/architecture.test.ts  # expects the Telegram request router event consumer
+scripts/architecture/core-final-boundary-identities.ts  # registers the attachment-resolver capability predicate and the isolate memory channel decoder
+scripts/architecture/manifest.ts  # registers fork module boundaries, codecs, and exception adapters
+scripts/architecture/precise-exception-identities.ts  # registers fork module exception identities
+scripts/run-gates.ts  # runs external custom-media source/bundle regression and typecheck in the repository gate
+
+# --- PR113 integration regressions
+apps/installer/src/data-files.ts  # preserves the existing image runtime identity when preparing private bind-mounted data
+apps/installer/tests/integration/verify-installation.ts  # verifies private installer ownership against each image's actual account
+apps/core/src/surface/native/execution.test.ts  # guards revoked automatic-steer admission and busy-send assistant attribution
+apps/installer/tests/runtime-contract.test.ts  # resolves existing fork Docker ARG defaults without weakening runtime environment assertions
+apps/core/scripts/generate-client-protocol-compat.ts  # stages historical schema export before replacing frozen fixtures
+apps/core/src/github/github-state.ts  # preserves unfinished interrupt retry after durable prompt publication
+apps/core/src/tools/agent-targets.ts  # relay records cannot authorize access to Native threads
+apps/core/src/tools/context-directory.ts  # exclude Telegram memory hits from the Native and Discord ref directory
+apps/core/src/tools/context.ts  # preserve posted Discord reads and independent Native authorization
+apps/core/src/tools/orchestrate.ts  # same-surface thread control and stable keyed follow-up identity across parent request retries
+apps/core/tests/tools/context.test.ts  # cover Telegram filtering and denied relay-derived access
+apps/core/src/workflow/workflow-subagent-dispatcher.ts  # reuses existing transactional invocation receipts and stored run handles
+apps/core/src/workflow/subagent-follow-up.ts  # derives missed-steer child identity from the existing durable delivery
+apps/core/tests/e2e/conversation.e2e.ts  # quotes synthetic FIFO paths
+apps/core/tests/e2e/discord.e2e.ts  # quotes FIFO paths and exercises a temporary path containing spaces
+apps/core/tests/e2e/harness/core-process.ts  # observes crashes, fatal errors, output drains and diagnostic-directory setup
+apps/core/tests/e2e/harness/index.ts  # preserves cleanup failures after forced termination
+apps/core/tests/e2e/harness/native-session.ts  # disposes clients on setup failure
+apps/core/tests/e2e/harness/previous-release.ts  # verifies predecessor ancestry and falls back to remote release tags
+apps/core/tests/e2e/harness/responses-protocol.ts  # isolates stored continuation messages from normalization mutation
+apps/core/tests/e2e/harness/scripted-model.ts  # treats synthetic tool-returned image messages as tool data
+apps/core/tests/e2e/mcp.e2e.ts  # asserts structured binary materialization and retained image attachment
+apps/core/tests/e2e/wire-compat.e2e.ts  # applies old-client validation only to endpoints present in its verified release
+apps/core/tests/e2e/recovery.e2e.ts  # observes completed durable replay from an independent client before reconnect
+apps/core/tests/github/github-webhook-durable-delivery.test.ts  # regression for unfinished interrupt-stage redelivery
+apps/core/tests/heartbeat/heartbeat-real-bus.test.ts  # retains body and cleanup failures with lexical disposal
+apps/core/tests/helpers/client-compat.ts  # historical integrity list excludes workflow endpoints absent from that release
+apps/core/tests/surface/bridge/bus-agent-runner-controls.test.ts  # preserves deferred ordinary input after target finalization
+apps/core/tests/surface/bridge/bus-agent-runner-session-queue.test.ts  # fences late steering during failure finalization
+apps/core/tests/tools/orchestrate.test.ts  # real durable publication regression for keyed live-to-ended concurrency
+apps/core/tests/workflow/workflow-subagent-convergence.test.ts  # concurrent, reopened-store and hard-exit receipt regressions; real bus deadlines
+apps/web/src/components/composer-editor.tsx  # restores withdrawn attachments, preserves selection across Activity recreation, and synchronizes Safari IME confirmation updates
+apps/web/src/components/composer-markdown.ts  # restores linked queue attachments in place and preserves source text when removing a separate attachment
+packages/client-protocol/compat/previous-release/actionsPartSchema.schema.json  # removes generated schema absent from verified release build-3c01ce2c29a6-42575569714-1
+packages/client-protocol/compat/previous-release/bootstrap.get.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/bootstrap.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/bootstrap.watch.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/bootstrapReplySchema.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/catalogEventSchema.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/nativeThreadSchema.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/sidebar.list.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/sidebarPageSchema.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/streams.watch.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/threadEventSchema.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/threadListSchema.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/threads.create.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/threads.get.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/threads.list.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/threads.update.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/threads.watch.schema.json  # regenerated from verified historical release schemas
+packages/client-protocol/compat/previous-release/workflowRunSummarySchema.schema.json  # removes generated schema absent from verified historical release
+packages/client-protocol/compat/previous-release/workflows.get.schema.json  # removes generated endpoint fixture absent from verified historical release
+packages/client-protocol/compat/previous-release/workflows.list.schema.json  # removes generated endpoint fixture absent from verified historical release
+packages/event-bus/tests/redis-load.test.ts  # observes actual post-commit burst completion before trim assertions
+packages/fs/src/glob-match.ts  # preserves character exclusions and ranges while matching dot-prefixed segments
+packages/fs/tests/glob-match.test.ts  # cross-runtime negated-class, range and brace regressions
+
+# PR #119 integration and verified upstream review fixes
+apps/core/src/ssh/remote-filesystem-host.ts  # PR119: preserves remote glob paths when optional metadata is unavailable
+apps/core/src/surface/discord/discord-thread-control.ts  # PR119: captures configuration errors and preserves identity Panics during thread reads
+apps/core/src/surface/native/resources-live.ts  # PR119: binds preview containment and bounded byte reads to one symlink-safe open handle
+apps/core/src/tools/apply-patch/remote-apply-patch.ts  # PR119: preserves physical remote cwd semantics before parent-relative patches
+apps/core/src/tools/bash-output-sanitizer.ts  # PR119: stops output reads after an overflow flush defers a Panic
+apps/core/src/tools/fs/remote-fs.ts  # PR119: canonicalizes remote cwd before filesystem path resolution
+apps/core/tests/ssh/remote-filesystem-parity.test.ts  # PR119: covers dangling links, normalized globs, and physical remote cwd parity
+apps/core/tests/surface/bridge/subagent-profile-parity.test.ts  # PR119: verifies conversation identifiers reach Claude Code and OpenAI provider prompts
+apps/core/tests/surface/discord/discord-thread-control.test.ts  # PR119: covers configuration failure and exact Panic identity on Discord reads
+apps/core/tests/tools/bash-output-sanitizer.test.ts  # PR119: verifies a spill Panic stops before another stream read
+apps/remote-runner/src/glob.rs  # PR119: preserves matched paths independently of successful metadata lookup
+apps/web/src/main.tsx  # Catalina Mono sign-in wordmark and PR119 auth settings reload
+packages/utils/builtin-skills/visualize/SKILL.md  # PR119: documents run-scoped preview paths and required asset prebundling
+packages/utils/builtin-skills/visualize/scripts/build.ts  # PR119: decodes HTML asset URLs and rejects unsupported document bases
+scripts/architecture/analyzer.ts  # PR119: recognizes wrapped named Result continuation handlers
+scripts/architecture/fixtures/real-libraries/result-continuation.ts  # PR119: fixtures for parenthesized and satisfies-wrapped handlers
+scripts/build-remote-runner.ts  # PR119: aligns Cargo output and copy paths and keeps macOS linker inputs stable in the target cache
+scripts/oxlint-plugins/production-syntax.mts  # PR119: avoids redundant-condition false positives for initialized var and getter reads
+scripts/oxlint-plugins/production-syntax.test.mts  # PR119: covers var writes and unstable member conditions
+apps/core/tests/surface/bridge/bus-agent-runner-core-primary.test.ts  # PR119: isolates the compaction fixture system prompt from operator-owned global skills while retaining real compaction
+apps/core/tests/tool-server-skills.test.ts  # PR119: asserts invocation-cwd skill results independently of unrelated global discovery warnings
+apps/core/tests/tool-server/ssh.test.ts  # PR119: gives the SSH child fixture its real stdin pipe contract when testing stream and exit failures
+apps/core/tests/ssh/ssh-exec.test.ts  # PR119: covers overflow cleanup and exact supported SSH error paths
+packages/fs/src/fs-impl.ts  # PR119: carries glob detail mode to backends and enforces whole-file limits during bounded reads
+packages/fs/src/search-backend.ts  # PR119: carries requested metadata mode to the private remote glob backend
+packages/fs/tests/read-byte-prefix.test.ts  # PR119: rejects growth between whole-file size preflight and bounded read
+packages/fs/src/node-host.ts  # PR119: reads a bounded prefix from the opened handle without capping at stale metadata size
+apps/remote-runner/src/fsops.rs  # PR119: bounded prefix reads observe growth after opened-handle metadata
+
+# --- Native queued drafts and web settings
+apps/web/src/components/Chat.tsx  # integrates queued-draft restoration and scopes voice and read-aloud controls to the foreground conversation
+apps/web/src/components/QueuedMessage.tsx  # offers Return to draft on eligible Native follow-ups
+apps/web/src/components/chat-draft.tsx  # restores withdrawn input and its uploaded file chips to the composer
+apps/web/src/draft-store.ts  # tracks a withdrawal request across conversation switches
+apps/web/src/types.ts  # exposes the browser draft cache operations for recoverable queue withdrawal
+apps/web/tests/chat-draft.test.ts  # covers draft protection and attachment restoration for withdrawn inputs
+apps/web/src/components/Composer.tsx  # preserves queued drafts, separate attachments, voice draft boundaries, and touch send modes
+apps/web/src/components/Settings.tsx  # mounts read-aloud and token usage settings
+apps/web/src/design-system/ComposerSection.tsx  # exercises attachment staging and removal in the composer specimen
+apps/web/src/preferences.ts  # scopes playback and token usage preferences to installation and principal and keeps the read-aloud key in memory
+apps/web/tests/preferences.test.ts  # verifies scoped preferences and the memory-only read-aloud key
+
+# --- Native read aloud
+apps/web/src/design-system/Messages.tsx  # includes the production speech settings and read-aloud control specimen
+
+# --- PR127 mechanical integration
+__tests__/run-gates.test.ts  # preserves explicit custom-media and fork typecheck coverage under the upstream split gate runner
+apps/core/src/generated/config-schemas/config-fields.ts  # derives typed editor paths for retained Telegram and OpenAI search configuration
+apps/core/tests/runtime/config-files.test.ts  # proves the shared patch path preserves fork settings and disabled opt-in defaults
+apps/core/tests/ssh/remote-runner-hosts.ts  # shares the fork's bounded process-exit assertion with upstream's relocated SSH tests
+apps/core/tests/ssh/remote-runner-shell-fallback.test.ts  # retains PID-before-readiness and bounded cleanup assertions after upstream relocation
+apps/web/src/config-ui/core-manifest.ts  # retains fork configuration in the YAML editor alongside upstream structured forms
+
+apps/core/tests/conversation/thread-embedding.test.ts  # verifies named endpoint document/query embeddings survive the tool-image wrapper and config replacement
+packages/utils/tests/openai-compatible-servers.test.ts  # verifies wrapped provider methods and upstream snapshot client caching
+
+# --- Native saved shortcut compatibility and gallery
+apps/web/src/keybindings.ts  # ignores the retired dictation field in saved v1 bindings
+apps/web/tests/keybindings.test.ts  # verifies compatibility with saved v1 bindings from the fork
+apps/web/src/design-system/Controls.tsx  # renders production keyboard shortcut settings in the gallery
+
+# --- Catalina Mono branding
+apps/web/index.html  # Catalina Mono browser title
+apps/web/public/apple-touch-icon.png  # Catalina Mono Apple home-screen icon
+apps/web/public/manifest.webmanifest  # Catalina Mono app name and install icons
+apps/web/src/App.tsx  # uses the Catalina Mono sidebar wordmark
+apps/web/src/DesignSystem.tsx  # presents the Catalina Mono design system and logo
+apps/web/src/assets/logo.svg  # shared Catalina Mono brand mark
+apps/web/src/components/LilacMark.tsx  # replaced by the Catalina Mono wordmark
+apps/web/src/design-system/Layout.tsx  # uses the production Catalina Mono wordmark specimen
+apps/web/src/styles.css  # removes the flower mark styles and aligns the sign-in heading
+
+# --- Native reply token usage
+apps/core/src/surface/native/output-projection.ts  # projects Native reply usage and preserves surviving parts, reaction state, and edits after checkpoint rollback
+apps/core/src/surface/native/output-projection.test.ts  # verifies compaction preserves interleaved non-text display parts
+apps/core/src/surface/native/output.ts  # publish optional Native reply usage in terminal output
+apps/core/src/surface/native/store-client.test.ts  # cover persisted and replayed Native reply usage
+apps/core/tests/surface/bridge/bus-agent-runner-recovery.test.ts  # verify terminal usage while preserving Native silent replies
+apps/core/tests/surface/native/integration.test.ts  # cover Native reply usage through the production runtime
+apps/web/src/agent-work-fixtures.ts  # show complete and partial reply usage in the design-system conversation
+apps/web/src/components/TimelineTurn.tsx  # attaches Native usage to replies or terminal status and mounts read aloud in the message toolbar
+apps/web/tests/agent-work-demo.test.tsx  # cover reply usage controls and silent turns in the conversation renderer
+packages/agent/adapters/ai-sdk/model-call.ts  # capture provider usage before multi-step SDK aggregation loses field presence
+packages/agent/adapters/openai-responses/adapter.test.ts  # test per-response usage presence and de-duplication
+packages/agent/adapters/openai-responses/adapter.ts  # emit provider-reported usage once per terminal model response
+packages/agent/agent-adapter.ts  # carry presence-aware model usage beside the existing aggregate
+packages/agent/agent-executor.ts  # forward the observation once from adapter accounting to Core
+packages/agent/agent-runtime-support.ts  # declare the per-model-response usage event
+packages/claude-code-bridge/claude-sdk-call.ts  # capture provider-reported usage from the direct Claude SDK path
+packages/claude-code-bridge/tests/claude-sdk-call.test.ts  # verify the distinction between reported zero and unavailable Claude cache fields
+packages/client-protocol/src/replay.ts  # decode optional Native reply usage in snapshots and live updates
+packages/client-protocol/src/domain.ts  # exposes the authenticated caller's queue-withdrawal eligibility
+packages/client-protocol/src/rpc.ts  # defines the Native queue-withdrawal request and draft payload
+packages/client/src/cache.ts  # isolate replay cache rows that carry optional Native reply usage
+packages/client/src/thread-store.ts  # apply Native reply usage and clear it when a turn is reopened
+packages/client/tests/thread-store.test.ts  # cover replay and reset of Native reply usage
+packages/event-bus/native-output.ts  # carry optional Native reply usage on the terminal event
+packages/event-bus/tests/native-output.test.ts  # cover Native usage codec compatibility and bounds

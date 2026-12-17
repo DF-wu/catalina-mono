@@ -246,7 +246,7 @@ async function topicMatches(
     .map((result) =>
       result.results.flatMap((hit) => {
         const session = hit.session;
-        if (!session) return [];
+        if (!session || hit.surface === "telegram") return [];
         if (hit.surface === "discord" && !allowedDiscordChannel(input.config, session)) return [];
         const messageId = hit.anchors?.subjectMessageId ?? hit.anchors?.startMessageId;
         return [

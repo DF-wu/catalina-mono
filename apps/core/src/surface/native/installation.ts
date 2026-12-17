@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { statSync } from "node:fs";
 import path from "node:path";
 import type { NativeSurfaceConfig } from "@stanley2058/lilac-utils";
 import { Result, TaggedError } from "better-result";
@@ -30,6 +31,32 @@ export type NativeInstallation = {
   login?: (request: Request, clientKey: string) => Promise<Result<NativeLogin, NativeAuthError>>;
 };
 
+const NATIVE_DATABASE_FILENAME = "native-surface.db";
+
+export function readRetainedNativeSteerDeliveryIds(
+  dataDir: string,
+  installedStore?: NativeStore,
+): Result<readonly string[], NativeInstallationError> {
+  return Result.gen(function* () {
+    const databasePath = path.join(dataDir, NATIVE_DATABASE_FILENAME);
+    using database = yield* Result.try({
+      try: () =>
+        !installedStore && statSync(databasePath, { throwIfNoEntry: false })
+          ? new Database(databasePath, { readonly: true })
+          : null,
+      catch: () => new NativeInstallationFailed({ message: "Cannot read native surface storage" }),
+    });
+    const store = installedStore ?? (database ? new NativeStore(database) : undefined);
+    if (!store) return Result.ok([]);
+    const inputs = yield* store.listPendingInputs();
+    return Result.ok(
+      inputs
+        .filter((input) => input.mode === "steer" && input.state === "admitted")
+        .map((input) => input.deliveryId),
+    );
+  });
+}
+
 export async function openNativeInstallation(input: {
   config: NativeSurfaceConfig;
   secrets: NativeInstallationSecrets;
@@ -38,7 +65,7 @@ export async function openNativeInstallation(input: {
   return Result.gen(async function* () {
     yield* Result.await(validateNativeInstallation(input.config, input.secrets));
     const database = yield* Result.try({
-      try: () => new Database(path.join(input.dataDir, "native-surface.db"), { create: true }),
+      try: () => new Database(path.join(input.dataDir, NATIVE_DATABASE_FILENAME), { create: true }),
       catch: () => new NativeInstallationFailed({ message: "Cannot open native surface storage" }),
     });
     const initialized = await initializeNativeInstallation(database, input);

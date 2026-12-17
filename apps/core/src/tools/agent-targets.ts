@@ -123,28 +123,7 @@ export function createAgentTargets(options: AgentTargetsOptions) {
       caller: {
         userId,
         sourceThreadId: requestContext.requestInitiatorSessionId ?? requestContext.sessionId,
-        ...(surface !== known.platform && known.platform === "native"
-          ? { source: { platform: "native" as const, userId: known.userId } }
-          : {}),
       },
-    };
-  }
-
-  /**
-   * A Discord run may read a native thread that relayed into its own channel, as that thread's
-   * user. Discord runs have no verified initiator, so the relay record is the only authority.
-   */
-  function relayedThreadAccess(threadId: string): ThreadAccess | null {
-    if (requestContext.requestClient !== "discord") return null;
-    const resolver = options.threadControl;
-    const channelId = requestContext.requestInitiatorSessionId ?? requestContext.sessionId;
-    const sources = resolver?.resolve("discord")?.relaySources?.(channelId) ?? [];
-    const source = sources.find((candidate) => candidate.threadId === threadId);
-    const port = source ? resolver?.resolve(source.platform) : null;
-    if (!source || !port) return null;
-    return {
-      port,
-      caller: { userId: source.userId, sourceThreadId: source.threadId, relayed: true },
     };
   }
 
@@ -297,7 +276,6 @@ export function createAgentTargets(options: AgentTargetsOptions) {
     identity,
     userIdsOn,
     threadAccess,
-    relayedThreadAccess,
     requireThreadAccess,
     requireWorkflows,
     loadRun,

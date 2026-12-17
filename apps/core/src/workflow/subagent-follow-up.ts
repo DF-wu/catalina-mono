@@ -14,6 +14,7 @@ import {
 } from "../tools/subagent";
 import type { WorkflowRevision, WorkflowRun } from "./workflow-domain";
 import type { WorkflowRequestPolicy } from "./workflow-request-authority";
+import { sha256 } from "./workflow-definition";
 
 /** Model settings a sender may change for a subagent's next run. */
 export type SubagentRunSettings = {
@@ -81,6 +82,7 @@ export function subagentFollowUpRegistration(input: {
   readonly policy: WorkflowRequestPolicy | null;
   readonly task: string;
   readonly idleTimeoutMs: number;
+  readonly requestDeliveryId: string;
   readonly config: CoreConfig;
   /** The request and tool call that sent the message, in the same parent session. */
   readonly sender: { readonly parentRequestId: string; readonly parentToolCallId: string };
@@ -106,6 +108,7 @@ export function subagentFollowUpRegistration(input: {
     profile: target.profile,
     sessionName: target.sessionName,
     task: input.task,
+    childRequestId: `sub:missed-steer:${sha256(input.requestDeliveryId)}`,
     ...(target.title ? { title: target.title } : {}),
     idleTimeoutMs: input.idleTimeoutMs,
     depth: target.depth,

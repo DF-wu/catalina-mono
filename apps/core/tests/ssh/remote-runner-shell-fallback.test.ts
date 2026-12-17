@@ -54,15 +54,19 @@ describe("remote runner shell fallback", () => {
       const pidFile = path.join(hosts.tempDir, `${host}.pids`);
       const cancelled = await runUntilReady({
         host,
-        // The child reports ready only after its trap is in place.
-        cmd: `bash -c "trap '' TERM; echo ready; exec sleep 300" & echo $! > ${pidFile}; wait`,
+        // The child records its PID before ready; cancellation can kill its parent immediately.
+        cmd: `bash -c 'trap "" TERM; echo $$ > ${pidFile}; echo ready; exec sleep 300' & wait`,
         abortAfterReady: true,
       });
       expect(cancelled.aborted).toBeTrue();
       const pid = Number((await readFile(pidFile, "utf8")).trim());
       // Core stops reading output two seconds after the client exits, which is also when the remote
       // watcher sends SIGKILL, so the call can return just before the child dies.
-      await waitForExit(pid);
+      try {
+        await waitForExit(pid);
+      } finally {
+        if (isAlive(pid)) process.kill(pid, "SIGKILL");
+      }
     },
     TEST_TIMEOUT_MS,
   );

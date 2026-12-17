@@ -19,6 +19,24 @@ describe("check gates", () => {
     }
   });
 
+  test("external plugins and fork typechecking run locally and in their CI groups", () => {
+    for (const mode of ["check", "ci"] as const) {
+      const gates = buildGates(workspaces, { mode });
+      expect(gates.find((gate) => gate.id === "test custom-media")).toMatchObject({
+        group: "tests",
+        command: ["bun", "run", "test:custom-media"],
+      });
+      expect(gates.find((gate) => gate.id === "test speech")).toMatchObject({
+        group: "tests",
+        command: ["bun", "run", "test:speech"],
+      });
+      expect(gates.find((gate) => gate.id === "typecheck fork")).toMatchObject({
+        group: "static",
+        command: ["bun", "run", "typecheck:fork"],
+      });
+    }
+  });
+
   test("a CI shard applies only to the Core tests", () => {
     const sharded = buildGates(workspaces, { mode: "ci", shard: "2/3" }).filter((gate) =>
       gate.command.includes("--shard=2/3"),

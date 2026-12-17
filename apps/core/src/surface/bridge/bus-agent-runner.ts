@@ -238,6 +238,7 @@ import {
   createAgentOutputPublisher,
 } from "./bus-agent-runner/output-publisher";
 import { createTransientModelRetryController } from "./bus-agent-runner/transient-retry";
+import { createNativeTurnUsage } from "./bus-agent-runner/native-turn-usage";
 import {
   type materializeClaudeCodeRunResult,
   type MaterializedClaudeCodeRun,
@@ -303,7 +304,10 @@ import {
   maybeMarkOldToolOutputsCompacted,
   scrubLargeBinaryForModelView,
 } from "./bus-agent-runner/tool-output-policy";
-import { maybeBuildAutoInjectedThreadSearchMessages } from "./bus-agent-runner/auto-inject-thread-search";
+import {
+  conversationSurfaceOfRequestClient,
+  maybeBuildAutoInjectedThreadSearchMessages,
+} from "./bus-agent-runner/auto-inject-thread-search";
 import {
   appendGeneratedContextLineage,
   corePrimaryLineageHasCompactionCheckpoint,
@@ -353,6 +357,7 @@ export {
   AUTO_INJECTED_THREAD_BRIEF_DISPLAY_LENGTH,
   type AutoInjectedThreadSearchPayload,
   buildAutoInjectedThreadSearchMessages,
+  conversationSurfaceOfRequestClient,
   maybeBuildAutoInjectedThreadSearchMessages,
 } from "./bus-agent-runner/auto-inject-thread-search";
 export {
@@ -919,6 +924,7 @@ export type NativeRunnerLifecycle = {
   compacted?(requestId: string, messages: readonly ModelMessage[]): void;
   waiting?(request: Pick<NativeRunnerRequest, "requestId" | "raw">, waiting: boolean): void;
   rejected?(requestDeliveryId: string): Promise<ResultType<void, Error>>;
+  unread?(requestDeliveryId: string): ResultType<void, Error>;
   validate(request: NativeRunnerRequest): ResultType<
     {
       readonly safetyMode: SessionSafetyMode;
@@ -1842,6 +1848,9 @@ export async function startBusAgentRunner(params: {
       error: BusAgentRunnerDeliveryError,
     ): Promise<ResultType<void, BusAgentRunnerDeliveryError>> => {
       if (!acceptedRecord) return Result.err(error);
+      const { work } = acceptedRecord;
+      if (work.requestClient === "native" && work.data.queue === "steer")
+        return abandonUnreadNativeSteer(work.requestDeliveryId, "control-projection-failed");
       const resumed = await resumeAcceptedDelivery(acceptedRecord);
       return resumed.match<() => ResultType<void, BusAgentRunnerDeliveryError>>({
         ok: () => () => Result.ok(undefined),
@@ -2180,7 +2189,13 @@ export async function startBusAgentRunner(params: {
                 outcome,
                 transportCommitRequired: true,
               });
-              const terminalError = terminalized.match({
+              const settled = terminalized.andThen(() =>
+                kind === "abandoned" && entry.requestClient === "native" && entry.queue === "steer"
+                  ? (params.nativeExecution?.unread?.(entry.requestDeliveryId!) ??
+                    Result.ok(undefined))
+                  : Result.ok(undefined),
+              );
+              const terminalError = settled.match({
                 ok: () => null,
                 err: (error) => error,
               });
@@ -2279,6 +2294,10 @@ export async function startBusAgentRunner(params: {
               return;
             }
 
+            if (draining && entry.requestClient === "native" && entry.queue === "steer") {
+              await terminalizeProjectedDelivery("abandoned", "control-drained-before-admission");
+              return;
+            }
             if (draining) {
               // Accepted durable work stays non-terminal so the next start recovers it.
               logger.debug(
@@ -2424,16 +2443,6 @@ export async function startBusAgentRunner(params: {
               if (state.running) return routeBehindOtherRequest();
               return routeToIdleSession();
             };
-            const dropControlForEndedRun = async (): Promise<void> => {
-              logQueueTransition({
-                action: "drop",
-                queueDepthBefore: state.queue.length,
-                queueDepthAfter: state.queue.length,
-                reason: "target_run_ended",
-              });
-              if (await terminalizeProjectedDelivery("abandoned", "control-target-absent")) return;
-              if (intakeError) signalBusAgentRunnerHostFailure(intakeError);
-            };
             const controlTargetFor = (
               runningAgent: AiSdkPiAgent<ToolSet>,
             ): RunningAgentControlTarget => {
@@ -2441,7 +2450,7 @@ export async function startBusAgentRunner(params: {
               return {
                 isCurrent: () => state.activeRun === targetRun && state.agent === runningAgent,
                 acceptsInput: () => targetRun?.acceptsInput === true,
-                dropEnded: dropControlForEndedRun,
+                dropEnded: routeAfterTargetEnded,
               };
             };
 
@@ -3138,6 +3147,7 @@ export async function startBusAgentRunner(params: {
           revision,
           policy,
           task,
+          requestDeliveryId: entry.requestDeliveryId ?? entry.queueEntryId,
           idleTimeoutMs: deriveSubagentIdleTimeoutMs(cfg.agent.idleTimeoutMs),
           config: cfg,
           sender,
@@ -3919,6 +3929,11 @@ export async function startBusAgentRunner(params: {
       lastTurnFinishReason?: FinishReason;
     } = {};
     const runSpeed = createRunSpeedTracker();
+    const nativeUsage = nativeOutput
+      ? createNativeTurnUsage(next.recovery !== undefined)
+      : undefined;
+    let nativeFirstTextAt: number | undefined;
+    let nativeRunEndedAt: number | undefined;
     let completedCompactionCount = 0;
     const streamWarnings: CallWarning[] = [];
     const modelCapabilityConfig = cfg.models.capability;
@@ -4013,7 +4028,15 @@ export async function startBusAgentRunner(params: {
       const state = ({ completed: "complete", cancelled: "canceled", failed: "failed" } as const)[
         kind
       ];
-      const result = await nativeOutput.terminal(state);
+      const result = await nativeOutput.terminal(
+        state,
+        nativeUsage?.summarize({
+          state,
+          startedAt: runStartedAt,
+          endedAt: nativeRunEndedAt,
+          firstTextAt: nativeFirstTextAt,
+        }),
+      );
       const failure = result.match({ ok: () => null, err: (error) => error });
       if (failure) {
         shouldTerminalizeRequest = false;
@@ -5018,6 +5041,7 @@ export async function startBusAgentRunner(params: {
             activeModelIndex = nextFallback.index;
             didSwitchModel = true;
             telemetryDidSwitchModel = true;
+            nativeUsage?.markPartial();
             modelCapabilityInfo = nextBinding.capabilityInfo;
             costEstimateStatus = nextBinding.costEstimateStatus;
             costEstimateReason = nextBinding.costEstimateReason;
@@ -5085,36 +5109,6 @@ export async function startBusAgentRunner(params: {
             return true;
           };
           const modelMediaFilter = createModelMediaFilter();
-          const retryWithoutRejectedMedia = <ErrorCause>(
-            error: ErrorCause,
-            projectedError: ReturnType<typeof projectBusAgentRunnerError>,
-            errorContext: Parameters<
-              NonNullable<Parameters<typeof attachAutoCompaction>[1]["baseTurnErrorHandler"]>
-            >[1],
-          ): boolean => {
-            if (
-              !agent ||
-              !errorContext.retrySafety.canRetry ||
-              errorContext.phase !== "model-call" ||
-              errorContext.abortSignal?.aborted
-            )
-              return false;
-            const recorded = modelMediaFilter.recordRejection({
-              error,
-              details: projectedError.details,
-              messages: agent.state.messages,
-            });
-            if (!recorded) return false;
-            logger.warn(
-              "provider rejected input attachments; retrying without them",
-              formatBridgeLogContext({
-                requestId: headers.request_id,
-                sessionId: headers.session_id,
-                modelSpec: activeBinding.resolved.spec,
-              }),
-            );
-            return true;
-          };
           const turnErrorHandler = async <ErrorCause>(
             error: ErrorCause,
             errorContext: Parameters<
@@ -5131,8 +5125,6 @@ export async function startBusAgentRunner(params: {
                 errorContext,
               )
             )
-              return "retry" as const;
-            if (retryWithoutRejectedMedia(error, projectedError, errorContext))
               return "retry" as const;
             return "fail" as const;
           };
@@ -5390,6 +5382,9 @@ export async function startBusAgentRunner(params: {
                 agent.state.modelSpecifier ?? activeBinding.resolved.spec,
               prepareFullModelView: toolPruneTransform,
               prepareFullBudgetView: fullBudgetTransform,
+              resolveCurrentInputCanonicalStart: () =>
+                (state.activeRun?.corePrimaryLineage ?? next.corePrimaryLineage)
+                  ?.currentCanonicalStart ?? null,
               baseTurnErrorHandler: turnErrorHandler,
               onServerCompactionError: reportServerCompactionError,
               onUnknownCapability: ({ spec, reason }) => {
@@ -6104,6 +6099,8 @@ export async function startBusAgentRunner(params: {
               }
             }
 
+            if (event.type === "model_usage") nativeUsage?.record(event.usage);
+
             if (event.type === "turn_start") {
               runWait.resume();
               runSpeed.resume();
@@ -6228,6 +6225,7 @@ export async function startBusAgentRunner(params: {
             }
 
             if (event.type === "turn_abort") {
+              nativeUsage?.markPartial();
               nativeOutput?.stepEnd("canceled");
               if (bufferNoReplyTurnText) {
                 finalText = finalText.slice(0, turnTextStartIndex);
@@ -6247,6 +6245,7 @@ export async function startBusAgentRunner(params: {
               event.type === "turn_retry" ||
               (event.type === "messages_reset" && event.reason === "recovery")
             ) {
+              nativeUsage?.markPartial();
               nativeOutput?.reset(crypto.randomUUID(), nativeStepId());
               if (event.type === "messages_reset") {
                 const retainedToolCallIds = toolCallIdsFromMessages(event.messages);
@@ -6331,6 +6330,7 @@ export async function startBusAgentRunner(params: {
               event.type === "message_update" &&
               event.assistantMessageEvent.type === "text_delta"
             ) {
+              if (nativeUsage) nativeFirstTextAt ??= Date.now();
               const phase =
                 openAIMessagePhase(event.assistantMessageEvent.raw.providerMetadata) ??
                 assistantTextPhaseByPartId.get(event.assistantMessageEvent.id);
@@ -6720,7 +6720,7 @@ export async function startBusAgentRunner(params: {
               !control.requiresActive
                 ? await waitForPreAgent(
                     maybeBuildAutoInjectedThreadSearchMessages({
-                      surface: next.requestClient === "native" ? "native" : "discord",
+                      surface: conversationSurfaceOfRequestClient(next.requestClient),
                       cfg,
                       conversationThreads:
                         next.requestClient === "native"
@@ -6985,6 +6985,7 @@ export async function startBusAgentRunner(params: {
           runWait.resume();
           runSpeed.resume();
           runIdleWatchdog?.stop();
+          if (nativeUsage) nativeRunEndedAt = Date.now();
 
           let isCancelled = cancelledByRequestId.has(headers.request_id);
           if (isCancelled) {
@@ -7444,6 +7445,7 @@ export async function startBusAgentRunner(params: {
         err: (error) => error,
       });
       if (runFailure) {
+        if (state.activeRun) state.activeRun.acceptsInput = false;
         if (requiresAgentRecovery()) {
           shouldTerminalizeRequest = false;
           preserveWorkflowClaim = true;
@@ -7967,9 +7969,21 @@ export async function startBusAgentRunner(params: {
           workflowRequest: workflowHint !== null,
         })
       ) {
-        case "requeue":
-          requeueUnconsumedControls(state, unconsumedControls);
+        case "requeue": {
+          // Native owns follow-up order and admission. Report its unread steers through settlement.
+          const nativeSteers = unconsumedControls.filter(
+            (entry) => entry.requestClient === "native" && entry.queue === "steer",
+          );
+          if (nativeSteers.length > 0) {
+            await abandonUnconsumedControls(state, nativeSteers);
+            releaseControlOwners(nativeSteers);
+          }
+          requeueUnconsumedControls(
+            state,
+            unconsumedControls.filter((entry) => !nativeSteers.includes(entry)),
+          );
           break;
+        }
         case "abandon":
           await abandonUnconsumedControls(state, unconsumedControls);
           releaseControlOwners(unconsumedControls);
@@ -8166,16 +8180,42 @@ export async function startBusAgentRunner(params: {
       requestDeliveryId,
       outcome: { kind: "cancelled", code: "native-admission-rejected" },
       transportCommitRequired: true,
+      acceptExistingTerminal: true,
     });
     const rejection = await Result.gen(async function* () {
-      yield* terminalized;
-      if (params.nativeExecution?.rejected)
+      const { record } = yield* terminalized;
+      if (
+        record.outcome.kind === "cancelled" &&
+        record.outcome.code === "native-admission-rejected" &&
+        params.nativeExecution?.rejected
+      )
         yield* Result.await(params.nativeExecution.rejected(requestDeliveryId));
       return Result.ok(undefined);
     });
     return rejection.mapError(
       (error) => new BusAgentRunnerIntakeFailed({ cause: error, message: cause.message }),
     );
+  }
+
+  async function abandonUnreadNativeSteer(
+    requestDeliveryId: string,
+    code: string,
+  ): Promise<ResultType<void, BusAgentRunnerDeliveryError>> {
+    if (!params.requestDelivery) return Result.ok(undefined);
+    const terminalized = await params.requestDelivery.terminalize({
+      requestDeliveryId,
+      outcome: { kind: "abandoned", code },
+      transportCommitRequired: true,
+    });
+    return terminalized
+      .andThen(() => params.nativeExecution?.unread?.(requestDeliveryId) ?? Result.ok(undefined))
+      .mapError(
+        (cause) =>
+          new BusAgentRunnerIntakeFailed({
+            cause,
+            message: "Unread Native steer could not return to its queue",
+          }),
+      );
   }
 
   /** Ends accepted work whose stored messages cannot be loaded so the session queue can continue. */

@@ -149,6 +149,113 @@ describe("native store adversarial regressions", () => {
     store.close();
   });
 
+  test.each([8_191, 8_192])(
+    "checkpoint rollback retains delayed text after a %i-character part",
+    (length) => {
+      const { store, thread, submit, start, turns } = fixture();
+      const receipt = submit("rollback-delayed-text");
+      const { requestId } = start(receipt.inputId);
+      const turnId = receipt.turnId!;
+      const text = (value: string) => ({
+        type: "text" as const,
+        partId: "p1",
+        stepId: "s1",
+        position: 1,
+        phase: "commentary" as const,
+        text: value,
+        incomplete: false,
+      });
+      const project = (
+        eventId: string,
+        ordinal: number,
+        payload: Parameters<typeof projectNativeOutput>[1]["payload"],
+      ) =>
+        store
+          .projectTurn(thread.id, 0, eventId, turnId, (slot, projection) => {
+            if (eventId === "append") {
+              expect(projection?.messages[0]?.parts).toEqual([
+                { kind: "text", partIndex: 0, createdOrdinal: 2 },
+              ]);
+            }
+            return Result.ok(
+              projectNativeOutput(
+                slot,
+                {
+                  threadId: thread.id,
+                  turnId,
+                  generation: 0,
+                  requestId,
+                  attemptId: "a",
+                  sequence: ordinal,
+                  ordinal,
+                  eventId,
+                  occurredAt: 100,
+                  payload,
+                },
+                projection,
+              ),
+            );
+          })
+          .unwrap();
+      const tool = {
+        type: "activity",
+        activityId: "tool",
+        stepId: "s1",
+        position: 2,
+        kind: "tool",
+        state: "start",
+        label: "Tool",
+      } as const;
+      project("high", 3, text("x".repeat(length)));
+      project("tool-start", 1, tool);
+      project("delayed", 2, text("!"));
+      project("tool-complete", 4, { ...tool, state: "complete" });
+      const usage = { inputTokens: 4, outputTokens: 6 };
+      project("terminal", 5, { type: "terminal", state: "complete", usage });
+      expect(turns()[0]?.usage).toEqual(usage);
+      const client = new NativeThreadStore();
+      client.replay(store.sync("owner", thread.id).unwrap());
+
+      const reset = { type: "reset", previousAttemptId: "a", retainThroughOrdinal: 2 } as const;
+      project("reset", 6, reset);
+      expect(turns()[0]?.messages[1]?.parts).toHaveLength(1);
+      expect(turns()[0]?.messages[1]?.parts).toEqual([{ type: "text", text: "!" }]);
+      expect(turns()[0]?.messages[2]?.parts[0]).toMatchObject({
+        type: "data-activity",
+        data: { kind: "tool", state: "running" },
+      });
+      expect(turns()[0]?.usage).toBeUndefined();
+      const replay = store.sync("owner", thread.id, client.checkpoint).unwrap();
+      expect(replay.kind).toBe("delta");
+      client.replay(replayReplySchema.parse(replay));
+      expect(client.get(turnId)).toEqual(turns()[0]);
+
+      project("append", 7, text(" again"));
+      const appended = store.sync("owner", thread.id, client.checkpoint).unwrap();
+      expect(appended.kind === "delta" && appended.changes).toMatchObject([
+        { kind: "append-text", partIndex: 0, text: " again" },
+      ]);
+      client.replay(replayReplySchema.parse(appended));
+      expect(turns()[0]?.messages[1]?.parts).toEqual([{ type: "text", text: "! again" }]);
+      expect(client.get(turnId)).toEqual(turns()[0]);
+
+      const streamed = turns()[0]!.messages[1]!;
+      store
+        .updateSurfaceMessage("owner", thread.id, streamed.id, {
+          ...streamed,
+          parts: [{ type: "text", text: "edited after recovery" }],
+        })
+        .unwrap();
+      project("reset-again", 8, reset);
+      client.replay(store.sync("owner", thread.id, client.checkpoint).unwrap());
+      expect(turns()[0]?.messages[1]?.parts).toEqual([
+        { type: "text", text: "edited after recovery" },
+      ]);
+      expect(client.get(turnId)).toEqual(turns()[0]);
+      store.close();
+    },
+  );
+
   for (const oversized of [false, true]) {
     test(
       oversized

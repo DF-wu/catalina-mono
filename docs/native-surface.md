@@ -4,9 +4,99 @@ The native surface runs inside Core. It owns `native-surface.db` independently o
 the web app, authenticated HTTP bootstrap, file endpoints, and typed oRPC over WebSocket or HTTP+SSE. A native
 thread is a session. Messages start work without a mention or active-channel mode.
 
+The DF fork can optionally [record new native user-surface messages to Discord](native-discord-mirror.md)
+using an owner-provisioned webhook. Recording is disabled by default and does not backfill history.
+
 Use [Local setup](#local-setup) and [Clerk](#clerk) to configure access, [Settings and updates](#settings-and-updates)
 for runtime settings, and [Persistence and rollback](#persistence-and-rollback) before upgrading.
 The container console is covered under [Temporary operator console](#temporary-operator-console).
+
+## Text input
+
+On desktop, Enter confirms an active IME composition (including macOS Safari Zhuyin) without
+clearing the draft. After composition finishes, Enter sends the message and Shift+Enter adds a line
+break. The composer synchronizes consecutive editor updates even when Safari briefly deletes and
+reinserts the same text during confirmation. See the [Safari IME diagnosis and reproduction](./safari-ime-draft-loss.md)
+for the observed event sequence, regression test, and verification limits.
+
+## Read aloud
+
+In **Settings → Settings → Text-to-speech**, enter the details of your OpenAI-compatible speech service.
+
+| Setting | Value |
+| --- | --- |
+| Speech URL | Enter an API base such as `https://tts.example.com/v1`, or a complete URL such as `https://tts.example.com/v1/audio/speech`. Catalina expands exactly `/v1` and `/v1/` to `/v1/audio/speech`. Other paths go to the service as entered. Clear the URL to disable read aloud. |
+| Model and voice | Enter a speech model ID that your service accepts. The voice defaults to `alloy`. Enter any voice ID supported by your model. |
+| API key | Enter the speech service's bearer key if required. |
+| Speed and format | Speech generation speed defaults to 1× and accepts values from 0.25× to 4×. MP3 is the default. Choose WAV, Opus, AAC, or FLAC if supported by both the service and browser. Choose PCM for streaming from a compatible service. |
+| Instructions | Optionally describe tone, pacing, or pronunciation for models that support speech instructions. Leave this empty for models that reject the field. |
+
+Catalina saves the URL and synthesis options for your account and installation in this browser.
+The key stays in the current tab's memory. Reloading, signing out, switching accounts or
+installations, and changing the speech URL clear the key.
+
+In a conversation, select **Read aloud** (speaker) in the toolbar beside Copy, Copy link, and
+reactions. Catalina sends readable text from that message to your service and plays the returned
+audio. This works for both user messages and finished assistant replies. Links contribute their
+visible labels, and the reader skips fenced code, tables, and attachments. For messages longer
+than 256 characters, Native requests the first sentence or line separately when possible. It
+groups the remaining sentences and sends at most 4,096 characters per request. During playback,
+it requests up to one segment ahead. Stopping or switching messages cancels both requests. Select
+**Cancel speech generation** while loading or **Stop reading** during playback. Starting a different
+message replaces the current one. Leaving the conversation stops playback. If the browser blocks
+automatic playback, select **Play generated speech** to start the audio it already received.
+
+### Speech service connection
+
+- Use the final HTTP(S) endpoint. Catalina rejects URL credentials, queries, fragments, and redirects.
+  Keys require HTTPS, with HTTP allowed for `localhost`, `127.0.0.1`, or `[::1]`. The speech request
+  sends the service key as `Authorization: Bearer …` and omits cookies and the referrer.
+- The browser sends the selected text directly to the service only when you request playback.
+  Reachability depends on the device running your browser. Check mixed-content and local network
+  permissions when a secure Native page calls a local service. Text and audio retention on the
+  service depends on its operator.
+- For a different service origin, allow the Native application's exact origin, such as
+  `https://chat.example.com`. The service's CORS preflight must allow `POST` and `Content-Type`,
+  and `Authorization` if you use a key. The speech response also needs the CORS origin header.
+  [Browser CORS documentation](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS).
+- For HTTP 401 or 403, check the key and its model access. For HTTP 404, check the full route
+  and model ID. For HTTP 400 or 422, check the voice, speed, format, and optional instructions
+  against the service's supported options. If audio cannot play, try MP3 and verify that the
+  endpoint returns audio bytes.
+
+The browser posts JSON with `model`, `input`, `voice`, and `response_format`, adding custom
+`speed` and `instructions` when set. The request shape follows the
+[OpenAI Create Speech API](https://developers.openai.com/api/reference/python/resources/audio/subresources/speech/methods/create).
+
+For PCM, Catalina also sends `stream_format: "audio"` and plays raw, signed 16-bit little-endian
+mono samples with Web Audio. Playback starts with 20 ms of audio or the final shorter block.
+If playback runs out of samples, the player adjusts the restart buffer to recent delays, up to
+150 ms. [OpenAI speech output formats](https://developers.openai.com/api/docs/guides/text-to-speech#supported-output-formats)
+
+The player reads each segment's sample rate (8,000–96,000 Hz) from a `rate` or `sample_rate`
+parameter such as `Content-Type: audio/pcm;rate=16000`, or from `X-Sample-Rate`,
+`X-Audio-Sample-Rate` or `X-MOSS-Sample-Rate`. Cross-origin services using custom headers must
+expose them to the browser with `Access-Control-Expose-Headers`. For `audio/pcm`, generic
+`application/octet-stream` or missing content types, the default is 24 kHz. An `audio/l16`
+response must declare both a sample rate and little-endian byte order. The player rejects
+conflicting rates and incompatible channel counts.
+
+The per-message speaker control and speech-oriented text preparation draw on Open WebUI. Open WebUI and
+LibreChat configure their hosted speech providers on the server.
+[Open WebUI TTS guide](https://docs.openwebui.com/features/chat-conversations/audio/text-to-speech/openai-tts-integration/) ·
+[LibreChat speech configuration](https://www.librechat.ai/docs/configuration/librechat_yaml/object_structure/speech).
+
+## HEIF attachments
+
+Native Web shows a WebP thumbnail and a JPEG viewer preview for supported HEIC and HEIF uploads.
+Downloads return the original bytes. Core prepares a bounded PNG or JPEG for stored model input and
+Native summaries, including uploads labeled as binary by the browser when their HEIF filename and
+verified content identify the image. On conversion failure the model receives attachment metadata.
+Use `resource.materialize` to retrieve the original resource. Discord conversation summaries retain
+their bounded JPEG conversion for attachments read from Discord.
+
+The Core container image includes ImageMagick. When running Core from source, put ImageMagick 7's
+`magick` on Core's `PATH` and check that `magick -list format` reports HEIC read support.
 
 ## Local setup
 
@@ -161,8 +251,9 @@ offers a Reload button; drafts remain on the device until sent or cleared.
 
 New conversation opens a local draft. Typing or attaching files adds it to the sidebar; the server
 thread is created on the first Send. Draft text survives reloads, while unsent files must be reattached.
-The composer supports basic Markdown formatting through Plate. Enter sends; Shift+Enter continues
-writing. Attachments appear as inline file chips. Drafts restored after reload require missing files
+The composer supports basic Markdown formatting. On desktop, Enter sends and Shift+Enter adds a
+line break. On touch devices, Enter adds a line break and the send button submits the draft.
+Attachments appear as inline file chips. Drafts restored after reload require missing files
 to be reattached or removed before sending. Sidebar rows show the starter and activity time; rename,
 archive and delete replace the timestamp on hover or focus. A completed indicator remains until the
 latest settled turn is visible in the foreground tab. Working and failed runs have separate states.
@@ -171,14 +262,33 @@ Settling or archiving a conversation stops its background jobs without telling t
 it does. Settling is a per-user preference, so it stops jobs only when that person has edit access.
 Moving a conversation back does not restart them.
 
-The thread's model selection applies to new full turns. Active runs retain their selected model.
-With config v3, the picker searches the available provider catalog and configured aliases. Favorites
-belong to the user; reasoning belongs to the thread and resets to the new model's default on a model
-change. Favorites do not restrict models available to delegated agents. Subagent rows show the task,
-permission profile, and executing model, including changes after fallback.
-Sending while a run is active steers by default; follow-up mode queues a full turn. A steer that
-arrives after the run stopped reading input becomes a follow-up, so it is still answered. Cancel drops
-queued follow-ups. Users can remove queued entries but cannot reorder or edit them.
+The thread's response model applies to new full turns. Active runs retain their selected model.
+With config v3, **Response model** searches configured aliases and the provider catalog. Open the
+picker to choose a reasoning level for the current model. Favorites belong to the user. Reasoning
+belongs to the thread and resets to the new model's default when the model changes. Favorites
+do not restrict models available to delegated agents. Subagent rows show the task, permission profile,
+and executing model, including changes after fallback.
+
+During an active run, the send button defaults to **Steer**. On desktop, hold Ctrl (Cmd on macOS)
+while clicking send or pressing Enter to queue a full turn. On desktop and touch, open **Send options**
+and choose **Queue follow-up** or **Steer**, then press the send button. The selected mode applies
+until you change it or switch drafts. **Interrupt run** in the menu keeps your unsent draft. With an
+empty draft, the send button itself becomes **Interrupt** when work can be canceled. A steer that
+arrives after the run stopped reading input becomes a follow-up. Interrupting drops queued follow-ups.
+
+Use **Return to draft** on your own queued follow-up to edit it in the same conversation. Clear or
+send any current draft first. The action restores the message and its
+files after their uploads finish, then focuses the composer. If Core already prepared the follow-up
+for delivery, the action reports that the message left the queue. If a response is interrupted,
+reopen the conversation and choose **Retry return to draft**. Recovery follows the signed-in
+account and conversation in the same browser profile, including after closing the tab. It depends
+on the browser retaining its site data. Starting a withdrawal requires writable browser draft
+storage. If another tab finishes the same withdrawal, retry opens its saved draft. A completed
+withdrawal can be retried after a rewind while the conversation and files remain accessible.
+Files without inline links, or whose chips would exceed the text limit, appear below the editor.
+A restored message keeps its original text and command arguments until you edit the text or
+choose another command. A confirmed denial or missing input clears its retry so you can return
+another queued message. Queued entries can also be removed individually.
 Custom commands sent during an active run automatically queue as follow-ups, including when the
 composer was set to steering. They use the selected next-run model and execute at the start of that
 new full turn.
@@ -213,6 +323,61 @@ Old-message selection and storage retention are separate settings:
 `oldMessageSelectionMaxAgeMs` and `storageRetentionMaxAgeMs`. Both default to `null`, which disables
 them. Replay history has its own bounded retention; an expired replay cursor replaces the visible
 window and leaves older history available for hydration.
+
+### Large pastes
+
+An ordinary paste becomes a text attachment when its UTF-8 size reaches 32 KiB or when
+pasting it inline would take the serialized draft over the separate 65,536-character limit. The
+composer chooses an unused name such as `pasted-text.txt` or `pasted-text-2.txt`. Use Ctrl+Shift+V
+(Cmd+Shift+V on macOS) to paste plain text inline. The draft limit still applies. New paste
+attachments appear inline when editing a returned follow-up. Restored files displayed below the
+editor stay there.
+
+### Reply token usage
+
+Select the information icon under an assistant reply to see its token counts, cache usage, time to
+first text, and average output speed. Average output speed includes model and tool waits during the
+run. A dash means the provider did not report that field. Older replies may have no summary.
+
+Under Settings > Thread, turn off **Show token usage** to hide the icon. The preference defaults to
+on and is saved for your account in the current browser.
+
+### Send Now
+
+On desktop and touch, select **Send Now** next to **Return to draft** below your queued follow-up.
+Core sends that message as a steer to the active run using its full text, attachments, and skill
+selections. The run keeps its model and reasoning settings, the other queue entries keep their
+order, and your composer draft stays in place.
+
+The action requires edit access, a follow-up you authored in this conversation, and ready
+attachments. Commands go through their normal queue, and question replies use the question
+controls. The button is available in Native Web.
+
+If another tab claims or withdraws the entry first, Core reports a conflict and Web refreshes the
+queue. If the run has already changed, the entry follows its normal queue. After acceptance, a
+confirmed unread steer can return to its original queue position while the entry and permissions
+remain valid. Maintenance retries a steer that failed before durable preparation under its
+original delivery ID while its target is active. After the target ends, a steer with no
+publication or delivery record can return to its queue position, even if Native preparation
+already assigned it a turn. Maintenance retries prepared publications and stops starting new
+retries when Core begins shutting down. The agent drain can proceed while a publication is in
+flight. Core waits for those publications before closing the request bus and Native storage.
+After the target ends, Core can close a published steer that the runner has yet to accept and
+return the input to its queue position. A later full turn waits for an earlier unresolved steer
+to settle. The active run can finish while the runner is still handling that steer.
+Core retains terminal records and publication receipts while the Native steer is unresolved,
+including when Native is disabled on the same data directory.
+A remaining receipt identifies a pruned delivery and prevents replay.
+The runner records unread outcomes when it can verify the input was never applied, including
+when a clean shutdown leaves a newly accepted steer before projection. After an abrupt stop,
+an accepted steer with an ended target and no durable unread evidence is never sent again.
+
+If an attachment is deleted before a queued follow-up runs, Send Now becomes unavailable for
+that entry. Core marks the affected follow-up failed at admission and continues processing the
+queue. A separate upload can still complete when another attachment in the follow-up disappears.
+
+Deploy Core and its Web bundle together. [Send Now RPC](#send-now-rpc) ·
+[Upgrade compatibility](../MIGRATIONS.md#native-queue-send-now)
 
 ## Conversation links
 
@@ -255,30 +420,45 @@ failure instead of a saved page.
 The built-in `visualize` skill is native-only. Custom skills can declare a nonempty `surfaces` list;
 invalid lists cause the skill to be skipped. Skills without it remain available across surfaces.
 
-## Voice input
+## Core voice input
 
-Tap the microphone to record, then the checkmark to add the result to the draft. Send it when ready.
-To choose what is added, right-click either button, or touch and hold it. Their icons show the current
-mode, and the browser remembers it.
+Tap **Voice input** to record, then select the checkmark to add the result to the draft. Select
+**Cancel voice input** to discard the take. Right-click the microphone or checkmark, touch and hold
+either button, or focus it and press Shift+F10 to change the output. The icons show the current mode
+and the browser remembers the selection for that site. A fresh preference starts at **Text only**
+when Core transcription is configured. Without a transcription model, **Audio only** is available
+where the composer accepts attachments.
 
-- **Text only** inserts the transcript at the cursor.
-- **Text and audio** also attaches the WAV file. The file stays in the draft if transcription fails.
-- **Audio only** attaches the WAV file and skips transcription and cleanup. Models with audio
-  input can use the recording directly. Other agents can access it as a resource.
+| Mode | Finish action | What happens |
+| --- | --- | --- |
+| **Text only** | **Insert transcript** | The browser uploads the WAV to Core for transcription. The returned text goes at the cursor. |
+| **Text and audio** | **Insert transcript and attach recording** | The browser requests transcription and adds the WAV to the draft. An attached WAV stays in the draft if transcription fails. |
+| **Audio only** | **Attach recording** | The WAV goes into the draft through the ordinary attachment path. This mode skips transcription and cleanup. After you send, an audio-capable model can receive the recording when its input rules allow it. Other models can request the resource. |
 
-Audio only works wherever the composer accepts attachments. To enable the text modes, set
-`voice.transcription.model` in Settings > Core > Web app. The browser records mono WAV at 16 kHz,
-or at the microphone's rate when that is lower, for up to 10 minutes. For the text modes it posts
-the recording to `/api/voice/transcriptions`. Core accepts uploads up to 25 MB and sends them to the model's
-speech-to-text endpoint. `openai`, `groq`, `xai`, `google`, and `vercel` use their own APIs.
-`openrouter/<model>` and `openai-compatible/<server>/<model>` use the OpenAI
-`/audio/transcriptions` request, which vLLM, LocalAI, llama.cpp server, and whisperfile accept.
-Ollama and LM Studio do not serve it.
+Adding a recording to an existing conversation starts staging the upload to Core when you attach
+it, before you send the message. In a new local draft, the file stays in the browser until you
+first send and Core creates the conversation.
 
-By default the `fast` model then fixes punctuation and filler words; set `voice.cleanup.enabled` to
-false to insert the raw transcript. If cleanup fails, the composer inserts the raw text. A recording
-with no speech is discarded, and one over the upload limit shows an error without a retry. After any
-other transcription failure the composer keeps the recording so the user can retry.
+In the two text modes the browser sends the recording to the signed-in Native session at
+`POST /api/voice/transcriptions`. Core sends the audio to the operator's speech-to-text provider using
+Core's configured credentials. When cleanup is enabled, Core sends the returned transcript as text to the cleanup model,
+which may use another provider. Cleanup is enabled by default when transcription is configured and
+uses the `fast` slot. Select **Skip** during cleanup to insert the raw transcript for that take.
+Cleanup failure also inserts the raw text. [Core configuration and provider setup](core-config.md#native-voice-input)
+
+Core voice records up to 10 minutes of mono WAV at 16 kHz, or the microphone's sample rate if lower.
+The transcription route accepts up to 25 MiB, allows up to 120 seconds for the provider call, and
+returns at most 50,000 characters. Cleanup has a 30-second deadline. A no-speech result discards
+the take, and an oversized take produces an error without a retry. For other failed transcriptions,
+the browser keeps the take while the error is open so you can retry or discard it. Review the draft
+before sending.
+
+Operators can verify each route with a non-sensitive take and a test provider. With the Core
+speech-to-text model blank, check that **Audio only** adds a WAV and uses the ordinary upload path.
+With the model set, check that **Text only** inserts editable text and **Text and audio** adds the
+file as well. Inspect the request destinations in browser developer tools. If Core cannot receive a take, check
+that the reverse proxy permits the transcription request and its body size.
+[Voice upgrade and rollback](../MIGRATIONS.md#voice-input)
 
 ## Permanent direct conversation
 
@@ -474,8 +654,20 @@ copying a live database without its WAL can lose accepted work.
 
 Native input receipts and upload readiness are durable before execution admission. Native output
 uses a managed nonexpiring event topic; projection receipts make replay idempotent. Agent-run
-checkpoints record the output frontier they cover, so restart retains the committed prefix and removes
-abandoned output. External tool effects still have the existing at-least-once recovery behavior.
+checkpoints record the output frontier they cover. Recovery keeps the output covered by that frontier
+and removes abandoned output, including discarded text that arrived before retained text. Core
+compacts surviving parts and replays the corrected indexes to connected clients. External tool effects
+still have the existing at-least-once recovery behavior.
+
+Reactions added or removed by users remain current on surviving messages. A replacement text edit
+survives when the checkpoint covers any of the replaced text, without inheriting discarded stream
+fragments or their incomplete flags.
+
+Core coalesces adjacent streamed text into parts of at most 8,192 UTF-16 code units. The terminal and
+reference previews join adjacent text parts verbatim and keep attachment boundaries.
+
+Core reads complete stored messages when it rebuilds transcript links at startup. Messages with more
+than 128 parts need no migration. Clients receive them in pages of at most 128 parts per message.
 
 See [MIGRATIONS.md](../MIGRATIONS.md) before downgrading. Older builds do not understand native refs,
 resource origins or native recovery checkpoint fields. Drain work and keep a consistent backup before
@@ -495,6 +687,21 @@ bootstrap duration, replay kind/resets, queue pressure and handoff failures. Req
 correlate output commits with socket enqueue timing. This timing ends at the server's socket send,
 not at client rendering. Byte counters exclude TLS and WebSocket framing overhead. Metric fields
 omit credentials and conversation bodies.
+
+### Send Now RPC
+
+An authenticated client can call `runs.queue({ threadId, includeSendNow: true })` to receive
+optional `canSendNow: true` on eligible entries. Eligibility reflects the queue snapshot. Core
+checks ownership, edit access, attachment access, history generation, and the active run again
+when it claims the entry.
+
+Call `runs.sendQueuedNow({ threadId, inputId, runId, historyGeneration })` with the queued entry's
+`inputId`, the current active `runId`, and the thread's current history generation. The request
+contains identifiers only. Core takes the payload from the stored entry. `{ ok: true }` acknowledges
+acceptance. A competing claim, withdrawal, natural dequeue, or stale run or generation can return
+`CONFLICT`. Refresh the queue after a conflict or an uncertain response.
+When an older Core rejects the opt-in query, Web retries the ordinary queue read. Send Now is
+available once Core supports the RPC.
 
 ## Design system
 

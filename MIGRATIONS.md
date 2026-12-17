@@ -6,6 +6,24 @@ day-to-day behavior are in [Native surface](docs/native-surface.md). Git history
 of feature introductions. This file keeps the cutover steps and compatibility constraints that still
 matter when upgrading an older installation.
 
+<a id="automatic-transcript-and-workflow-blob-migration"></a>
+
+## Offline transcript and workflow blob cutover
+
+Current Core requires managed-blob transcript schema 6 or later and workflow schema 26 or later.
+The Docker entrypoint no longer migrates legacy data or creates a migration backup. The old
+`LILAC_AUTO_MIGRATE_BLOB_STORAGE` opt-out and startup migration wrappers have been retired.
+
+Legacy transcript schema 5 with workflow schema 25 must cross the offline migration at upstream
+commit `f2c90667ac5616796c992602ca5fb5be726cf40d` before starting this build. Stop producers,
+create and verify a coordinated database/blob/state backup, run the historical command's dry-run,
+then apply and verify it offline. Mixed, corrupt, drifted or future states require diagnosis;
+no deployed baseline is assumed. Other legacy combinations need their matching historical path.
+
+See the [verified offline procedure, support boundary and rollback instructions](docs/fork-integration-20261111/migration.md).
+Restore matching pre-upgrade databases and blob storage together when rolling back or recovering
+from a partially applied migration. Starting an older binary alone does not undo the cutover.
+
 ## Plan the cutover
 
 1. Identify the installed build, config version, and database schema versions. Configuration,
@@ -23,7 +41,7 @@ matter when upgrading an older installation.
    Verify native deployment settings and subagent authority after adopting v3.
 
 Rollback uses the matching pre-upgrade databases and blob storage together. Current workflow schema
-29, transcript schema 15, and native schema 7 are not readable by older builds. Strict record codecs
+29, transcript schema 15, and native schema 8 are not readable by older builds. Strict record codecs
 can also change within a schema version; a matching version number alone does not establish downgrade
 compatibility. Keep producers stopped while restoring. Never remove migration markers to force an
 older binary to open current data.
@@ -40,14 +58,26 @@ browser caches the selected themes under `lilac-theme-cache-v1`. No stored data 
 
 ### Voice input
 
-Config v3 adds an optional `voice` section. `voice.transcription.model` turns on composer dictation;
-cleanup defaults to the `fast` slot. Older builds ignore the section with an unknown-key warning.
-Core adds the `voice.status` and `voice.cleanup` procedures and the
-`POST /api/voice/transcriptions` gateway route, so deploy Core and web together. Audio only works without
-transcription. The browser saves the selected mode under `lilac-voice-mode-v1`. Until a user picks
-a mode, the old `lilac-voice-keep-audio-v1` value of `true` selects Text and audio, otherwise Text
-only is the default. Older clients keep using the old preference. Stored audio attachments on a
-model without audio input include `resource.materialize` guidance after their placeholder.
+Core adds the `voice.status` and `voice.cleanup` procedures and the authenticated
+`POST /api/voice/transcriptions` route. Upgrade or roll back Core and its web bundle together.
+See [configuration upgrades](docs/core-config-migrations.md#native-voice-configuration).
+
+The retired browser dictation endpoint, model, options and per-URL tokens are ignored. This upgrade
+leaves those site-storage entries in place. Version-1 keybindings ignore the retired hold-to-dictate
+field. Any other unknown field or invalid active binding makes the decoder use defaults. The next
+shortcut edit saves the active bindings. Configure Core speech-to-text separately to enable text modes.
+
+The browser stores the Core recording mode in site local storage under `lilac-voice-mode-v1`.
+Until there is a new selection, an existing `lilac-voice-keep-audio-v1` value of `true` maps to
+**Text and audio** when transcription is available. The default is **Text only** with transcription,
+or **Audio only** where attachments are available and transcription is off. The old key is left
+in place for builds that read it. Keep browser site data to preserve choices across rollback.
+
+This sync adds no Native SQLite or replay-cache schema version and requires no backfill. Saved
+recordings use the existing Native upload and resource store, so they follow the same backup,
+retention, and access rules as ordinary attachments. A model without audio input receives an
+attachment marker and `resource.materialize` guidance on the new build. Models on older builds
+use their earlier media capability handling. [Native voice and recording](docs/native-surface.md#core-voice-input)
 
 ### Anthropic prompt caching
 
@@ -134,7 +164,11 @@ aliases for the old arguments, and stored transcripts keep the old calls as hist
   do not change.
 - Runs in restricted safety mode gain `context` for their own conversation only. Automatic recall in
   those runs no longer brings in other conversations.
-- Automatic recall entries carry a `ref` that `context read` opens when the run has `context`.
+- Automatic recall uses refs when the run has `context` and every entry has a supported ref.
+  Batches containing Telegram use `conversation.thread.read` with each original thread ID and
+  optional offset. Telegram chat permissions are checked again on read.
+- Use `discord:<channelId>#<messageId>` to open a posted message. Discord transcript expansion
+  and cross-surface thread control remain unavailable. A relay record grants no Native access.
 - A customized `TOOLS.md` in the data directory is not rewritten. Update any text that tells agents to
   read or search with `orchestrate`.
 - The telemetry proxy Worker drops the `context` tool name and its argument keys until it is
@@ -210,7 +244,7 @@ readable; no stored-data or configuration version changes are needed.
 `generate.image` now accepts only `{ code: string }`, with JavaScript executed by Bun in the calling
 CLI's cwd and Core's inherited container environment. Replace calls using `prompt`, `model`, `size`,
 `aspectRatio`, `inputImages`, `maskImage`, or `outputDir` with scripts. The injected global `providers`
-maps configured `openai`, `openrouter`, and `xai` connections to `{ baseURL, apiKey? }`. Tool discovery
+maps configured `openai`, `openrouter`, and `xai` connections (plus the fork's `openaiCompatible` endpoint when configured) to `{ baseURL, apiKey? }`. Tool discovery
 advertises configured provider names; model choices and request examples live in the built-in
 `image-generation` skill.
 
@@ -287,6 +321,27 @@ Docker writes version metadata only in `/app/build/build-info.json` and links th
 metadata file to it. Local tool builds write their metadata beside the executables.
 Metadata changes no longer change the worker ID or require recompiling either executable.
 
+## Downstream Core Config Extensions
+
+Manual v1-to-v2 upgrades follow [`docs/core-config-migrations.md`](docs/core-config-migrations.md). The
+DF-wu fork adds these downstream-only v2/v3 contracts:
+
+- `surface.discord.outputPreviewPlainFinalStats` was removed. Discord preview plus plain final output
+  appends the stats footer whenever stats metadata is produced.
+- `surface.telegram` is disabled by default and requires `configVersion: 2` or `3` to enable or configure. Frozen
+  v1 configs receive the disabled universal fallback. Existing v2 configs using `tokenEnv` are rejected;
+  copy the secret to `token` in `core-config.yaml`. `allowedChatIds` fails closed, `streamEditIntervalMs`
+  defaults to `1500`, and `parseMode` defaults to `html`. See
+  [`docs/telegram-surface.md`](docs/telegram-surface.md).
+- `tools.generate` was removed together with the structured `generate.image` tool; the fork now uses
+  upstream's script runner. A leftover `tools.generate` block parses with an `unknown core-config key
+  ignored` warning and no effect. Scripts reach an OpenAI-compatible endpoint as
+  `providers.openaiCompatible` when `OPENAI_COMPATIBLE_BASE_URL` is set. See
+  [`docs/generate-image-openai-compatible.md`](docs/generate-image-openai-compatible.md).
+- `surface.telegram.inboundMedia` delivers inbound Telegram photos and documents to the model. It is
+  enabled by default with `maxBytesPerAttachment: 5MiB` and `maxBytesPerRequest: 10MiB`; set
+  `inboundMedia.enabled: false` to restore caption-only routing.
+
 ## Native deployment upgrade
 
 Native uses protocol version 1 with strict display and RPC codecs. Deploy Core and clients together
@@ -295,7 +350,15 @@ by installation and principal; canonical conversation history remains on the ser
 conversation views after upgrading. Old standalone terminal binaries and their credential/cache files
 are no longer used; run the container-local operator console and remove obsolete local files if unwanted.
 
-Native schema migrations run automatically. The current schema is 7:
+Native terminal events, saved turns, and live turn-state changes may include a reply's token usage.
+Existing turns remain readable without backfill. Older Core versions reject turns and unprocessed
+events that include the added field. Update Core and native clients together. Replay cache projection
+4 stores the optional usage object under a new browser cache key. The client fetches a fresh replay
+window after upgrade. Drafts and other account-scoped preferences keep their existing keys. Web stores
+the display preference under `lilac-show-token-usage-v1` for the current installation and account in
+this browser. Missing, invalid, or unavailable storage defaults to showing usage.
+
+Native schema migrations run automatically. The current schema is 8:
 
 - Schema 1 establishes the native store. Record additions include deployment settings, DMs,
   temporary operator conversations, HTML previews, identity, and title-generation metadata.
@@ -308,6 +371,12 @@ Native schema migrations run automatically. The current schema is 7:
 - Schema 6 adds native questions and optional question-reply references. Existing records are retained.
 - Schema 7 adds per-user model favorites, optional reasoning on threads/inputs, and child task/model
   display metadata. Existing aliases and old completion targets remain valid.
+- Schema 8 adds `native_discord_threads`: one routing reservation/mapping per webhook ID,
+  parent-channel ID, and Native conversation ID. A NULL Discord thread ID means creation is unresolved;
+  it blocks another create across restart. No credentials or message correspondence are stored.
+  Existing records are retained. Back up `native-surface.db` consistently before upgrading; older builds
+  reject schema 8. Restore the matching pre-upgrade backup for rollback. See
+  [mirror recovery](docs/native-discord-mirror.md#thread-routing-recovery) before changing a reservation.
 
 Before moving customized native settings to config v3, start with v2 and verify the one-time import
 of `titleModel`, `outputStreaming`, `oldMessageSelectionMaxAgeMs`, `storageRetentionMaxAgeMs`, and
@@ -337,6 +406,33 @@ Native question replies use ordinary input submission with `questionReply`; acce
 commit atomically. Question-store initialization retains old Discord calls/tokens and assigns sync
 mode to those rows. For current notification, question, DM, and reference behavior, see the native
 operating guide instead of inferring behavior from the schema that first introduced a feature.
+
+### Native queue Send Now
+
+Deploy Core and the Web bundle together and reload open tabs. Send Now uses Native protocol
+version 1 and the existing stored input records, so this feature requires no data migration.
+Existing queue callers can continue sending `runs.queue({ threadId })` and receive the same
+response shape. Updated Web requests `includeSendNow: true` and uses `runs.sendQueuedNow`.
+Core builds that predate Send Now reject the new queue parameter under the strict request codec.
+Web falls back to the ordinary queue read on that validation error, with Send Now unavailable.
+[Native queue RPCs](docs/native-surface.md#send-now-rpc)
+
+Before downgrading to a Core build without Send Now, pause Native input and let the current Core
+settle active runs and reconcile queued steers. Stop Core and verify that a consistent copy of
+`native-surface.db` has zero unfinished steers. Use a read-only SQLite connection and check
+the count:
+
+```sql
+SELECT COUNT(*) FROM native_records
+WHERE kind = 'input'
+  AND json_extract(data_json, '$.value.mode') = 'steer'
+  AND json_extract(data_json, '$.value.completedAt') IS NULL
+  AND json_extract(data_json, '$.value.state') IN ('uploading', 'queued', 'admitted');
+```
+
+If the count is nonzero, restart the Send Now-capable Core and reconcile these inputs before
+downgrading. Older Core can mark an unconsumed Send Now claim as target-ended and remove it
+from the actionable queue.
 
 ### Native schema 4: deferred surface sends
 
@@ -738,6 +834,15 @@ its retained message content or history generation changes, including edits, rew
 Model selection, titles, archiving, and grant changes preserve existing summaries. Downgrading requires
 rebuilding the derived index for the older runtime; do not reuse cross-surface derived rows with an older binary.
 
+This fork additionally attaches `telegram-surface.db` as a conversation source when the Telegram
+surface is usable. Telegram sessions are projected into the same derived tables as `telegram_thread`
+rows with thread references `telegram:<sessionId>`, one thread per chat or forum topic, and are
+subject to `surface.telegram.allowedChatIds` on every read. Retained Telegram messages are unchanged;
+derived Telegram rows are rebuilt whenever a session's message count, latest timestamp, latest edit, or
+deletion count changes. Removing the Telegram surface leaves stale `telegram_thread` rows that the
+next materialization pass deletes. Downgrading to a runtime without the Telegram source requires the
+same derived-index rebuild as above.
+
 ### Conversation memory entries and DM context windows
 
 A conversation thread can now hold several summary entries, one per distinct subject. Summary, facet,
@@ -745,11 +850,11 @@ and embedding rows are keyed by thread and entry ordinal. The first open without
 `conversation_index_v3` marker drops and recreates the derived thread, summary, facet, FTS, and
 embedding tables, as the `conversation_index_v2` cutover did. No summaries are copied. Core then
 rematerializes every Discord channel once in the background; the marker keeps that rebuild pending
-across restarts until it finishes. Native threads are projected from retained turns on the first
-refresh. Recall is incomplete until the summarization worker has regenerated every quiet eligible
+across restarts until it finishes. Native threads and Telegram sessions are projected from their retained
+sources on the first refresh. Recall is incomplete until the summarization worker has regenerated every quiet eligible
 thread and its embeddings. The worker handles `conversation.thread.summarization.batchSize` threads
 every ten minutes; manual `conversation.thread.runSummarization` has no batch limit. Retained Discord messages,
-native records, and canonical transcripts are unchanged.
+native records, retained Telegram messages, and canonical transcripts are unchanged.
 
 Search and automatic recall return one result per entry. A result keeps its `threadId` and adds
 `offset` when the entry's subject starts after the first message; pass it to
@@ -769,13 +874,14 @@ runtime.
 
 ### Discord relay records
 
-The Discord surface store creates `discord_relay_messages`, `discord_relay_refs`, and `discord_relay_results` on first start. No
-existing data changes. A native `orchestrate send` to a Discord ref writes a relay row before it
-posts, and the Discord router links the consuming request's output messages to it. Relay messages carry
-`raw.discord.relay` on adapter events and a `relay` object in their `LILAC_META` line. A rollback leaves
-the tables unused: the older build treats a relay as ordinary bot output, so it no longer routes it, and
-an admitted relay's stored surface projection keeps its relay metadata. Discord runs on the older build
-cannot read the relaying native thread.
+The Discord surface store creates `discord_relay_messages`, `discord_relay_refs`, and
+`discord_relay_results` on first start. No existing data changes. The fork leaves the new
+cross-surface relay control unbound and does not derive Native read authority from these records.
+Existing relay metadata stays readable in stored surface projections. The tables are not used by
+older builds; rolling back does not need a table deletion. Ordinary Discord reads and the existing
+Native Discord webhook mirror retain their authorization and routing paths. Discord thread-control
+reads remain limited to posted messages; the new message-target internal transcript reader is withheld
+for every config version. Use a channel id, mention or alias and posted-message item ids.
 
 ### Background jobs
 
@@ -938,17 +1044,18 @@ taking the first 128 bits, and setting the UUID version/variant bits. The exact 
 | Workflow cancellation with a non-UUID stored key | `["workflow-cancel", original delivery_id]` |
 | Workflow cancellation with an already-valid UUID key | Preserve that UUID exactly |
 
-GitHub requests without a nonempty delivery header retain generated UUIDs. Different delivery/operation
-tuples and cancellation keys, including different dispatch epochs, derive separate identities. UUID
-validation, actor permissions, correlation headers and transport fencing are unchanged.
+GitHub requests without a nonempty delivery header retain generated UUIDs. The shared mapping keeps
+GitHub identities from the first UUID repair unchanged. Different delivery/operation tuples and
+cancellation keys, including different dispatch epochs, derive separate identities. UUID validation,
+actor permissions, correlation headers and transport fencing are unchanged.
 
 The workflow schema-28 trigger still stores its original text key. The engine normalizes at the wire
 boundary and calls completion/deletion with the **original stored key**, only after durable publication
 returns success. Existing persisted legacy intents therefore work without a new schema version, SQL
 migration or data rewrite. Already-admitted valid request records retain their identities. The rejected
 non-UUID producer envelopes never reached durable preparation, so they have no admitted records to
-convert. Deploy the updated Core normally. Rolling back the producer fix reintroduces rejection for
-pending legacy cancellation keys.
+convert. Deploy the updated Core normally; no production replay is part of this repair. Rolling back
+the producer fix reintroduces rejection for pending legacy cancellation keys.
 
 Cancellation's request ID, session, queue, empty messages and cancel flags remain fixed across attempts.
 An acquisition/publication failure leaves the intent pending and its prepared envelope reusable across
@@ -959,9 +1066,10 @@ this change adds no recovery worker or queue and does not promise retries after 
 terminal contract failures. Interrupt publication is not proof that an agent has already stopped.
 
 Prepared-envelope conflict checks remain strict. A GitHub redelivery rebuilding changed issue/review
-context after a failed claim can conflict with its unpublished prepared envelope. This repair leaves
-that recovery policy unchanged. Prompt/interrupt replacement publication also remains nontransactional;
-this repair does not add cross-command recovery guarantees.
+context after a failed claim can conflict with its unpublished prepared envelope; that recovery-policy
+limitation is tracked in [#110](https://github.com/DF-wu/lilac-mono/issues/110). The fixed cancellation
+envelope does not need that policy change. Prompt/interrupt replacement publication also remains
+nontransactional; this repair does not add cross-command recovery guarantees.
 
 ### GitHub acknowledgements and bounded media failures
 
@@ -1024,8 +1132,9 @@ schema when a catalog cache is seeded. Docker builds use these committed bytes a
 models.dev. Refresh the snapshot explicitly with `bun run codegen:model-catalog`, review the JSON
 change, and commit it. `bun run build:model-catalog` remains an alias for that command.
 
-The SQLite catalog cache keeps schema version 1 and its existing daily refresh policy. Existing
-caches and deployments need no data rewrite. Deployments can roll back without migrating the cache.
+The SQLite catalog cache keeps schema version 1. Core checks for updates on catalog reads at most
+hourly after a successful fetch and waits 15 minutes after a failed check before trying again.
+Existing caches need no data rewrite. Rollback can reuse the cache and applies the older cadence.
 
 ## Native client cache projection and receipt correlation
 
@@ -1078,3 +1187,19 @@ and tool exchanges.
 
 Drain active runs before downgrading. Older strict checkpoint readers may reject the new field
 and resume from accepted input instead of the repaired checkpoint.
+
+## Native queued withdrawal recovery
+
+The browser draft store keeps one pending withdrawal request per installation, signed-in account,
+and conversation. Its rows have a separate key and scope so older clients still read ordinary
+drafts. The IndexedDB version stays at 1. Finish any interrupted withdrawal in the updated client
+before rolling back, or reopen that conversation after upgrading again to retry. Core keeps using
+the existing withdrawal command and receipt. Draft rows accept the same skill and command
+identifiers as Native input. Older Web builds may skip a draft containing an identifier outside
+their narrower character and length limits.
+When attachment links would exceed the editor or send limit, the draft stores those files with
+an optional `separate: true` field on each attachment reference. Older Web builds may skip those
+drafts. Save or send them from the updated Web client before rolling back.
+Withdrawn drafts may also store `withdrawnInput` with the original message text and structured
+command arguments. Editing the text or choosing a different command clears this optional field.
+Older Web builds may skip drafts with this field.

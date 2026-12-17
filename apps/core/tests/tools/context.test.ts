@@ -428,57 +428,66 @@ describe("context tool", () => {
     ).rejects.toThrow(/no linked discord account/u);
   });
 
-  it("lets a Discord run read only the native threads that relayed into its channel", async () => {
-    const reads: unknown[] = [];
-    const nativePort: SurfaceThreadControlPort = {
-      read: async (caller, threadId) => {
-        reads.push({ caller, threadId });
-        return Result.ok({ threadId, title: "Web", activeRunId: null, items: [], hasMore: false });
-      },
-      send: async () => Result.ok({ disposition: "posted", messageId: "m" }),
-      interrupt: async () => Result.ok({ status: "idle" }),
-    };
-    const discordPort: SurfaceThreadControlPort = {
-      read: async (_caller, threadId) =>
-        Result.ok({ threadId, title: "#dev", activeRunId: null, items: [], hasMore: false }),
-      send: async () => Result.ok({ disposition: "posted", messageId: "m" }),
-      interrupt: async () => Result.ok({ status: "idle" }),
-      relaySources: (channelId) =>
-        channelId === "111"
-          ? [{ platform: "native", threadId: "web-thread", userId: "owner" }]
-          : [],
-    };
-    const threadControl = {
-      resolve: (platform: string) => {
-        if (platform === "native") return nativePort;
-        return platform === "discord" ? discordPort : null;
-      },
-    };
-    const discordRun = build({
-      threadControl,
-      requestContext: primaryContext({
-        requestId: "discord:111:5",
-        sessionId: "111",
-        requestClient: "discord",
-        serverOwnedRequest: undefined,
-        requestInitiator: undefined,
-        requestInitiatorSessionId: undefined,
-      }),
-    });
+  it.each([false, true])(
+    "does not grant Native access through relay records (verified: %s)",
+    async (verified) => {
+      let relayLookups = 0;
+      const reads: unknown[] = [];
+      const nativePort: SurfaceThreadControlPort = {
+        read: async (caller, threadId) => {
+          reads.push({ caller, threadId });
+          return Result.ok({
+            threadId,
+            title: "Web",
+            activeRunId: null,
+            items: [],
+            hasMore: false,
+          });
+        },
+        send: async () => Result.ok({ disposition: "posted", messageId: "m" }),
+        interrupt: async () => Result.ok({ status: "idle" }),
+      };
+      const discordPort: SurfaceThreadControlPort = {
+        read: async (_caller, threadId) =>
+          Result.ok({ threadId, title: "#dev", activeRunId: null, items: [], hasMore: false }),
+        send: async () => Result.ok({ disposition: "posted", messageId: "m" }),
+        interrupt: async () => Result.ok({ status: "idle" }),
+        relaySources: (channelId) => {
+          relayLookups += 1;
+          return channelId === "111"
+            ? [{ platform: "native", threadId: "web-thread", userId: "owner" }]
+            : [];
+        },
+      };
+      const threadControl = {
+        resolve: (platform: string) => {
+          if (platform === "native") return nativePort;
+          return platform === "discord" ? discordPort : null;
+        },
+      };
+      const discordRun = build({
+        threadControl,
+        requestContext: primaryContext({
+          requestId: "discord:111:5",
+          sessionId: "111",
+          requestClient: "discord",
+          serverOwnedRequest: verified ? true : undefined,
+          requestInitiator: verified
+            ? { platform: "discord", userId: "different-user" }
+            : undefined,
+          requestInitiatorSessionId: undefined,
+        }),
+      });
 
-    expect(
-      await call(discordRun, { action: "read", ref: "native:web-thread", view: "activity" }),
-    ).toMatchObject({ kind: "thread", ref: "native:web-thread" });
-    expect(reads).toEqual([
-      {
-        caller: { userId: "owner", sourceThreadId: "web-thread", relayed: true },
-        threadId: "web-thread",
-      },
-    ]);
-    await expect(call(discordRun, { action: "read", ref: "native:other-thread" })).rejects.toThrow(
-      /cannot read native:other-thread/u,
-    );
-  });
+      for (const view of ["messages", "activity"]) {
+        await expect(
+          call(discordRun, { action: "read", ref: "native:web-thread", view }),
+        ).rejects.toThrow(/cannot read native:web-thread/u);
+      }
+      expect(reads).toEqual([]);
+      expect(relayLookups).toBe(0);
+    },
+  );
 
   it("lists subagents that a scripted workflow's agent step delegated from this conversation", async () => {
     const workflow = seedRun({ id: "flow", createdAt: 1_000 });
@@ -740,19 +749,20 @@ describe("context tool", () => {
         threadControl: ports(reads),
         directory: directory({ linked: true }),
       });
-      await call(linked, { action: "read", ref: "discord:111:222", view: "activity" });
+      await call(linked, { action: "read", ref: "discord:111#222", view: "activity" });
       expect(reads).toMatchObject([
         {
           port: "discord",
-          threadId: "discord:111:222",
+          threadId: "111",
+          input: { around: "222" },
           caller: {
             userId: "d-owner",
             sourceThreadId: PARENT_SESSION,
-            source: { platform: "native", userId: "owner" },
           },
         },
       ]);
 
+      expect(reads[0]?.caller).not.toHaveProperty("source");
       const unlinked = build({ threadControl: ports(reads), directory: directory() });
       await expect(call(unlinked, { action: "read", ref: "discord:111" })).rejects.toThrow(
         /cannot read discord:111/u,
@@ -826,7 +836,7 @@ describe("context tool", () => {
     } as typeof CONFIG;
 
     function topic(input: {
-      surface: "native" | "discord";
+      surface: "native" | "discord" | "telegram";
       channelId: string;
       title: string;
       brief: string;
@@ -902,6 +912,12 @@ describe("context tool", () => {
                   title: "Auth refactor",
                   brief: "Moved sessions to JWT",
                   subjectMessageId: "m2",
+                }),
+                topic({
+                  surface: "telegram",
+                  channelId: "-100:7",
+                  title: "Telegram",
+                  brief: "topic",
                 }),
                 topic({ surface: "discord", channelId: "999", title: "Hidden", brief: "secret" }),
               ],

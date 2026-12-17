@@ -209,10 +209,16 @@ export class NativeSurfaceStore {
           })),
         },
       };
-      return this.store.updateSurfaceMessage(actorId, threadId, message.id, {
-        ...message,
-        parts: [...message.parts.filter((item) => item.type !== "data-reactions"), part],
-      });
+      return this.store.updateSurfaceMessage(
+        actorId,
+        threadId,
+        message.id,
+        {
+          ...message,
+          parts: [...message.parts.filter((item) => item.type !== "data-reactions"), part],
+        },
+        "reactions",
+      );
     }, this);
   }
 

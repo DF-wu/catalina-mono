@@ -126,6 +126,39 @@ describe("workflow trigger scheduler", () => {
     expect(JSON.stringify(projected)).not.toContain("secret-scheduler-token");
   });
 
+  it("keeps workflow error logging total for hostile Error values", () => {
+    const hostileMessage = new Error("unused");
+    Object.defineProperty(hostileMessage, "message", {
+      get() {
+        throw new Panic({ message: "message getter must stay contained" });
+      },
+    });
+    expect(formatWorkflowErrorForLog(hostileMessage)).toEqual({
+      errorMessage: "Unknown workflow failure",
+    });
+
+    const hostileTagged = new Proxy(
+      new SchedulerLogFailure({ cause: undefined, message: "unused" }),
+      {
+        get() {
+          throw new Error("tagged property trap must stay contained");
+        },
+        getPrototypeOf() {
+          throw new Error("tagged prototype trap must stay contained");
+        },
+      },
+    );
+    expect(formatWorkflowErrorForLog(hostileTagged)).toEqual({
+      errorMessage: "Unknown workflow failure",
+    });
+
+    const revoked = Proxy.revocable(new Error("unused"), {});
+    revoked.revoke();
+    expect(formatWorkflowErrorForLog(revoked.proxy)).toEqual({
+      errorMessage: "Unknown workflow failure",
+    });
+  });
+
   it("keeps cron compatibility output and returns invalid schedules as values", () => {
     const now = Date.UTC(2026, 0, 1, 12, 0, 0);
     const computed = computeNextCronAtMsResult({ expr: "*/5 * * * *" }, now);
@@ -214,6 +247,34 @@ describe("workflow trigger scheduler", () => {
       store.close();
       await f.close();
     }
+  }, 20_000);
+  it("preserves scheduler Panic instead of logging and swallowing it", async () => {
+    const file = join(tmpdir(), `workflow-scheduler-panic-${crypto.randomUUID()}.sqlite`);
+    const store = new DurableWorkflowStore(file);
+    const bus = createLilacBus(new CapturingRawBus());
+    const panic = new Panic({ message: "scheduler capacity defect" });
+    try {
+      createRevision(store);
+      store.createTrigger(trigger());
+      const scheduler = new WorkflowTriggerScheduler({
+        bus,
+        store,
+        now: () => 100,
+        getMaxActiveRuns: () => {
+          throw panic;
+        },
+      });
+      await expect(scheduler.tick()).rejects.toBe(panic);
+      expect(workflowStoreValue(store.getTrigger("trigger-1"))).toMatchObject({
+        state: "active",
+        nextFireAt: 100,
+        lastRunId: null,
+      });
+    } finally {
+      await bus.close();
+      store.close();
+      rmSync(file, { force: true });
+    }
   });
   it("preserves progress-card Panic after atomically firing the trigger", async () => {
     const file = join(tmpdir(), `workflow-scheduler-card-panic-${crypto.randomUUID()}.sqlite`);
@@ -299,6 +360,34 @@ describe("workflow trigger scheduler", () => {
       rmSync(file, { force: true });
     }
   });
+  it("reports detached timer Panic to the fatal supervisor", async () => {
+    const file = join(tmpdir(), `workflow-scheduler-detached-panic-${crypto.randomUUID()}.sqlite`);
+    const store = new DurableWorkflowStore(file);
+    const bus = createLilacBus(new CapturingRawBus());
+    const panic = new Panic({ message: "detached scheduler defect" });
+    const reported = Promise.withResolvers<Panic>();
+    let failClock = false;
+    const scheduler = new WorkflowTriggerScheduler({
+      bus,
+      store,
+      pollMs: 1,
+      now: () => {
+        if (failClock) throw panic;
+        return 0;
+      },
+      reportFatalPanic: reported.resolve,
+    });
+    try {
+      await scheduler.start();
+      failClock = true;
+      await expect(reported.promise).resolves.toBe(panic);
+    } finally {
+      await scheduler.stop();
+      await bus.close();
+      store.close();
+      rmSync(file, { force: true });
+    }
+  });
   it("defers a timestamp trigger at global capacity and fires after capacity is released", async () => {
     const file = join(tmpdir(), `workflow-scheduler-cap-${crypto.randomUUID()}.sqlite`);
     const store = new DurableWorkflowStore(file);
@@ -354,6 +443,112 @@ describe("workflow trigger scheduler", () => {
       expect(storedTrigger).toMatchObject({ state: "active", nextFireAt: null });
       expect(storedTrigger?.lastRunId).toBeTruthy();
       expect(store.countActiveRuns()).toBe(1);
+    } finally {
+      await bus.close();
+      store.close();
+      rmSync(file, { force: true });
+    }
+  });
+
+  it("does not fire a scheduled workflow after its Telegram target is revoked", async () => {
+    const file = join(
+      tmpdir(),
+      `workflow-scheduler-revoked-telegram-${crypto.randomUUID()}.sqlite`,
+    );
+    const store = new DurableWorkflowStore(file);
+    const raw = new CapturingRawBus();
+    const bus = createLilacBus(raw);
+    const progressCards: WorkflowProgressCardService = {
+      resolveTarget: (platform) => (platform === "telegram" ? "telegram" : null),
+      ensureInitialCard: async () => {
+        throw new Error("must not create a card for a revoked target");
+      },
+      requestProjection: () => {},
+      isTargetAuthorized: async () => false,
+    };
+    try {
+      createRevision(store);
+      store.createTrigger({
+        ...trigger(),
+        origin: { ...trigger().origin, client: "telegram", sessionId: "-100123" },
+        progressTarget: {
+          platform: "telegram",
+          channelId: "-100123",
+          replyToMessageId: "7",
+        },
+      });
+      const scheduler = new WorkflowTriggerScheduler({
+        bus,
+        store,
+        progressCards,
+        now: () => 100,
+      });
+
+      await scheduler.tick();
+
+      expect(workflowStoreValue(store.getTrigger("trigger-1"))).toMatchObject({
+        state: "active",
+        nextFireAt: 100,
+        lastFireAt: null,
+        lastRunId: null,
+        claimedBy: null,
+      });
+      expect(workflowStoreValue(store.listRuns())).toHaveLength(0);
+      expect(raw.messages).toHaveLength(0);
+    } finally {
+      await bus.close();
+      store.close();
+      rmSync(file, { force: true });
+    }
+  });
+
+  it("rechecks Telegram target authorization after claiming and before firing", async () => {
+    const file = join(
+      tmpdir(),
+      `workflow-scheduler-telegram-fire-race-${crypto.randomUUID()}.sqlite`,
+    );
+    const store = new DurableWorkflowStore(file);
+    const raw = new CapturingRawBus();
+    const bus = createLilacBus(raw);
+    let authorizationChecks = 0;
+    const progressCards: WorkflowProgressCardService = {
+      resolveTarget: (platform) => (platform === "telegram" ? "telegram" : null),
+      ensureInitialCard: async () => {
+        throw new Error("must not create a card for a revoked target");
+      },
+      requestProjection: () => {},
+      isTargetAuthorized: async () => ++authorizationChecks === 1,
+    };
+    try {
+      createRevision(store);
+      store.createTrigger({
+        ...trigger(),
+        origin: { ...trigger().origin, client: "telegram", sessionId: "-100123" },
+        progressTarget: {
+          platform: "telegram",
+          channelId: "-100123",
+          replyToMessageId: "7",
+        },
+      });
+      const scheduler = new WorkflowTriggerScheduler({
+        bus,
+        store,
+        progressCards,
+        now: () => 100,
+      });
+
+      await scheduler.tick();
+
+      expect(authorizationChecks).toBe(2);
+      expect(workflowStoreValue(store.getTrigger("trigger-1"))).toMatchObject({
+        state: "active",
+        nextFireAt: 100,
+        lastRunId: null,
+        claimedBy: null,
+        claimedAt: null,
+      });
+      expect(workflowStoreValue(store.listRuns())).toHaveLength(0);
+      expect(raw.messages).toHaveLength(0);
     } finally {
       await bus.close();
       store.close();

@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterAll, beforeAll } from "bun:test";
+import { afterAll, beforeAll, expect } from "bun:test";
 
 import { sshExecBash } from "../../src/ssh/ssh-exec";
 
@@ -137,6 +137,14 @@ export function isAlive(pid: number): boolean {
   if (!stat) return false;
   const state = stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3);
   return state !== "Z";
+}
+
+export async function expectProcessExited(pid: number): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (isAlive(pid) && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  expect(isAlive(pid)).toBeFalse();
 }
 
 // macOS has no `setsid` command.

@@ -1,13 +1,17 @@
-# Lilac Architecture And Ownership Guide
+# Catalina Mono Architecture and Ownership Guide
 
-This is the durable map of the current Lilac monorepo: product boundaries, terminology, ownership, trust boundaries, persistence categories, and the best places to make changes. It intentionally omits route inventories, configuration field catalogs, startup call order, and implementation-plan history.
+This is the durable map of the Catalina Mono repository: product boundaries, terminology, ownership, trust boundaries, persistence categories, and the best places to make changes. It intentionally omits route inventories, configuration field catalogs, startup call order, and implementation-plan history.
+
+Catalina Mono extends Core with a Telegram surface, an OpenAI-compatible provider for `generate.image` scripts, and an OpenAI `web.search` provider while preserving these upstream ownership boundaries.
 
 ## Documentation Authority
 
 Current behavior is authoritative in production source, wire schemas, persisted codecs, `scripts/architecture/manifest.ts`, and root `package.json` scripts. This guide summarizes those contracts; it does not replace them.
 
 - `README.md` covers installation, personalization, everyday use, and documentation routing.
-- `DEVELOPMENT.md` covers source setup, development commands, builds, and checks.
+- `DEVELOPMENT.md` covers source setup, development commands, builds, checks, and PR/branch/tag closeout.
+- `CHANGELOG.md` indexes change outcomes, their PR/commit references, and durable documentation;
+  historical entries do not define current behavior.
 - `PROJECT.md` is the durable current-system and ownership guide.
 - `AGENTS.md` defines repository-wide working constraints.
 - `docs/core-config.md` explains schema-backed Core configuration documentation, and
@@ -31,10 +35,10 @@ Current Core configuration uses schema-backed editor documentation described in
 `docs/core-config.md`; manual version upgrades are in
 `docs/core-config-migrations.md`.
 
-1. Authenticated Discord gateway ingress publishes normalized adapter events to the typed bus. Verified GitHub webhooks can create request messages directly.
-2. The Discord router converts eligible adapter events into `cmd.request.message` commands. Visible Discord attachments become structured `resource://` parts before publication. A request is the unit of agent work; `prompt`, `steer`, `followUp`, and `interrupt` describe admission into a session's active work.
+1. Authenticated Discord and Telegram ingress publish normalized adapter events to the typed bus. Verified GitHub webhooks can create request messages directly.
+2. The Discord and Telegram routers convert eligible adapter events into `cmd.request.message` commands. Visible Discord attachments become structured `resource://` parts before publication. A request is the unit of agent work; `prompt`, `steer`, `followUp`, and `interrupt` describe admission into a session's active work.
 3. The request-delivery store durably accepts each prompt or control. The bus agent runner serializes accepted work per session, checkpoints every active primary or subagent run in the agent-run WAL, publishes request lifecycle events, and streams output on `out.req.<request_id>`.
-4. A registered surface relay consumes the request output stream and renders it to Discord or GitHub. Relay state is live and process-local. The relay durably links each created output message. A recovered Discord run edits the latest linked message when it still exists and remains editable, otherwise it publishes a fresh continuation. Stale partial output or duplicate terminal output is still possible after a crash.
+4. A registered surface relay consumes the request output stream and renders it to Discord, Telegram, or GitHub. Relay state is live and process-local. The relay durably links each created output message. A recovered Discord run edits the latest linked message when it still exists and remains editable, otherwise it publishes a fresh continuation. Stale partial output or duplicate terminal output is still possible after a crash.
 5. The durable workflow engine uses the same request-delivery and agent-runner path for child-agent operations. Workflow journals, triggers, waits, receipts, and progress remain owned by the workflow engine.
 
 `packages/event-bus/lilac-spec.ts` is the canonical event catalog and payload schema. `request_id`, `session_id`, and `request_client` are the correlation headers; request and output contracts require a request ID where specified by that catalog.
@@ -88,11 +92,22 @@ The fail-closed workspace inventory is `ACTIVE_WORKSPACES` in `scripts/architect
 - `packages/client`: framework-independent native socket, replay, receipt and cache coordination.
 - `apps/web`: React/Vite native chat UI. Core serves its built assets from the native gateway.
 
+The optional Native Discord mirror observes committed human/Lilac display messages without historical
+backfill. `LILAC_NATIVE_DISCORD_ROUTING=threaded` selects public child threads in a normal text parent,
+using existing Discord bot credential resolution. `NativeStore` owns destination-scoped durable routing
+reservations; webhook message/edit correspondence stays bounded and process-local. See
+[mirror setup and recovery](docs/native-discord-mirror.md).
+
 Native surface ownership is in `apps/core/src/surface/native`: `store.ts` owns native SQLite state,
 `execution.ts` bridges accepted input to existing request delivery, and `runtime.ts` composes auth,
 resources, search, semantic output projection and the HTTP/WebSocket gateway. The surface uses
 starter-owned authority and a separate user directory, with `lilac` as its service user. The web app
 uses the shared client and a principal-scoped IndexedDB cache. See [native setup](docs/native-surface.md).
+
+Core voice uses the authenticated Native HTTP gateway for recording bytes and the Native RPC router
+for status and transcript cleanup. `voice.ts` resolves operator-configured models and credentials.
+Recordings sent as attachments use the existing Native resource path. Native read aloud contacts
+its user-configured speech service directly. [Native voice data flow](docs/native-surface.md#core-voice-input)
 
 Native web and TUI share the deployment transport policy: Auto tries WebSocket and falls back to
 HTTP RPC with SSE subscriptions after a failed upgrade or handshake deadline. Forced WebSocket and
@@ -104,6 +119,11 @@ admits execution. Stable delivery identities bridge these stores; the native sur
 second model-execution queue. Each human user also has one permanent native DM, with gap-based
 context sessions and manual compaction through the shared agent engine. DM display history
 is retained, and search/read authority remains restricted to its starter. Starter authority and history generation are rechecked at admission.
+
+Native Web Send Now claims an eligible follow-up in `store.ts` and binds it to the named active
+run. `execution.ts` publishes it through the existing steer delivery path and returns confirmed
+unread steers to the queue when the input is still valid. [Native queue RPCs](docs/native-surface.md#send-now-rpc)
+
 Each native primary transcript row holds one turn; `execution.ts` rebuilds a thread's model context by joining
 the rows of its canonical turns from the selected start, beginning at the newest full row (a compaction checkpoint
 or a row written before turn rows). See [native turn transcripts](MIGRATIONS.md#native-turn-transcripts).
@@ -175,12 +195,18 @@ before the reader reaches it.
 Three concepts must remain distinct:
 
 - The event bus `AdapterPlatform` is a compatibility wire enum and includes values that Core does not implement.
-- `BUILTIN_SURFACE_PROTOCOLS` in `apps/core/src/surface/builtin-surface-protocols.ts` is the exhaustive static catalog for the closed `SessionRef`/`MsgRef` platforms, currently Discord, GitHub and native. It owns protocol-specific ref construction, request-ID interpretation, and tool target projection. Catalog membership does not enable a surface or grant trust.
+- `BUILTIN_SURFACE_PROTOCOLS` in `apps/core/src/surface/builtin-surface-protocols.ts` is the exhaustive static catalog for the closed `SessionRef`/`MsgRef` platforms, currently Discord, GitHub, Telegram, and native. It owns protocol-specific ref construction, request-ID interpretation, and tool target projection. Catalog membership does not enable a surface or grant trust.
 - `SurfaceRuntimeRegistry` in `apps/core/src/surface/runtime-descriptor.ts` contains the executable descriptors installed in one Core process. A descriptor explicitly contributes an adapter and optional adapter ingress, request ingress, relay, workflow-progress, question, thread-control, and health ports. Resolution is exact; it is not inferred from the wire enum or static catalog.
 
 The registry binds one produced-ref-guarded adapter facade and passes that facade to descriptor ports. Caller refs and adapter-produced refs are checked before shared publication, persistence, or workflow progress. Workflow progress additionally gates exact target, binding, and ref correlation and persists permanent-versus-retryable operation policy. The registry is internal composition, not a dynamic surface plugin API.
 
-Discord owns its gateway ingress, allowlists, mention/active router, local message cache/search, and Discord rendering. `discord-allowlist.ts` holds the allowlist rule for ingress, tools, and conversation memory, whose search repeats it in SQL: a channel is allowed by its own id, its server, or, for a thread, its parent channel. `apps/core/src/conversation` owns shared Discord/native conversation-memory indexing, summarization, embeddings, search, and automatic recall. A thread holds one summary entry per distinct subject, and search and recall return entries that point back at their thread. The native DM is indexed as one thread per context window. Agent memory reads include all retained native threads and allowlisted Discord threads; native UI permissions and modification authority remain surface-owned. GitHub owns webhook verification, trigger parsing, API authentication, acknowledgement state, pagination, and GitHub rendering. Shared code must not infer that a wire-valid platform has those capabilities.
+Discord owns its gateway ingress, allowlists, mention/active router, local message cache/search, and Discord rendering. `discord-allowlist.ts` shares the channel, parent channel, and guild allowlist rule across ingress, tools, and conversation memory. Telegram owns long-polling ingress, chat/user admission, command targeting and menus, its local history index, and Telegram rendering. `apps/core/src/conversation` owns shared Discord/native/Telegram conversation-memory indexing, summarization, embeddings, search, and automatic recall; the Telegram source projection lives in `apps/core/src/surface/telegram/telegram-conversation-source.ts`. A thread holds one summary entry per distinct subject, and search and recall return entries that point back at their thread. The native DM is indexed as one thread per context window. Agent memory reads include all retained native threads, allowlisted Discord threads, and Telegram threads whose chat is in `allowedChatIds`; native UI permissions and modification authority remain surface-owned. GitHub owns webhook verification, trigger parsing, API authentication, acknowledgement state, pagination, and GitHub rendering. Shared code must not infer that a wire-valid platform has those capabilities.
+
+Telegram's shared adapter connection initializes its history store and bot identity before request
+and relay consumers can replay retained events. The agent runner subscribes while paused; these
+consumers are installed before Telegram starts polling or replaying its ingress outbox. Unexpected
+router subscription termination withdraws readiness and reports a fatal runtime failure; normal
+shutdown stops supervision with the router.
 
 Discord conversation materialization is reactive. Startup, worker recovery, and configuration reload
 leave inactive channels untouched. The first channel activity after startup or invalidation repairs
@@ -201,7 +227,11 @@ modes and streaming previews. Image cells support bold, italic, inline code, str
 `__underline__`, and nested combinations. Links display their labels. The default style remains
 `unicode`; `ascii` also stays text-only.
 
-Trust admission starts at authenticated Discord or native ingress, or verified GitHub webhook ingress. A `SurfacePrincipal` is created only from correlated normalized identity carried through the trusted request path. Protocol catalog membership, descriptor registration, a request header, or a claimed platform cannot create authority; conflicting or missing correlation falls back to restricted behavior.
+Trust admission starts at authenticated Discord, Telegram, or native ingress, or verified GitHub webhook ingress. A `SurfacePrincipal` is created only from correlated normalized identity carried through the trusted request path. Protocol catalog membership, descriptor registration, a request header, or a claimed platform cannot create authority; conflicting or missing correlation falls back to restricted behavior.
+
+The Discord adapter maintains `discord-surface.db` as a local read-history cache. Telegram maintains
+`telegram-surface.db` as its authoritative local history index because the Bot API cannot fetch past
+messages. See `docs/telegram-surface.md` for the downstream surface contract.
 
 ## Event Delivery
 
@@ -258,9 +288,9 @@ The agent hears about exits, time limits, and Core restarts, which report a job 
 
 ### Context and orchestration
 
-Two Level 1 tools work on conversations, subagents, and workflow runs. `context` (`search`, `read`, `list`) finds and reads them and changes nothing. `orchestrate` (`send`, `interrupt`, `create`) acts on them. Both are built from existing owners; only Discord relays keep records of their own. `apps/core/src/tools/agent-targets.ts` holds the identity and authorization checks they share.
+Two Level 1 tools work on conversations, subagents, and workflow runs. `context` (`search`, `read`, `list`) finds and reads them and changes nothing. `orchestrate` (`send`, `interrupt`, `create`) acts on them. `apps/core/src/tools/agent-targets.ts` holds the identity and authorization checks they share.
 
-Both tools name targets with one ref format, parsed in `apps/core/src/surface/thread-ref.ts`: `native:<threadId>`, `discord:<channelId or alias>`, `discord:<channelId>:<messageId>` for the Lilac thread a reply to that message continues, and `wfrun:…` for a subagent or workflow run. `#<item id>` names a place in a thread or subagent transcript, or an operation of a scripted workflow run, and `wfrun:…#result` names a run's result. Conversation links, search results, automatic recall, and a subagent's system prompt all map to these refs. `orchestrate` ignores the place, except that it rejects a channel message ref, which could mean either the channel or the message's reply chain.
+Both tools name targets with one ref format, parsed in `apps/core/src/surface/thread-ref.ts`: `native:<threadId>`, `discord:<channelId or alias>`, and `wfrun:…` for a subagent or workflow run. `#<item id>` names a place in a thread or subagent transcript, or an operation of a scripted workflow run, and `wfrun:…#result` names a run's result. Use `discord:<channelId>#<messageId>` to open a page around a posted message. Both views and item continuations return posted text only. The fork rejects internal transcript reads through `discord:<channelId>:<messageId>`. Telegram stays in conversation memory. Recall batches containing Telegram use `conversation.thread.read` with thread IDs and optional offsets for all entries.
 
 `context` reads:
 
@@ -271,8 +301,8 @@ Both tools name targets with one ref format, parsed in `apps/core/src/surface/th
 What a run may read:
 
 - Trusted native, Discord, and heartbeat runs, and their subagents whose profile includes `context`, may search and read what conversation memory covers: all retained native threads and allowlisted Discord channels. Deleted and ephemeral native threads, rewound turns, and threads with a pending mutation are excluded. This needs `conversation.thread` to be enabled; without it, native runs read what their user can see, and Discord runs read allowlisted channels.
-- `view: activity`, which adds tool calls, needs the caller's own access: native read access for the run's user, a linked Discord account, or a relay. A read through memory alone passes the thread-control port no caller, and the port returns messages only.
-- A native thread read rewrites a message's web file links to `resource://r1_…` URIs and adds a line for each file the text does not link. A read through memory alone shows file names and types instead, because outside native runs a URI is enough to open the file. A read through a relay gets URIs only for files of the relayed thread.
+- `view: activity`, which adds tool calls, needs the caller's own access: native read access for the run's user, or a linked Discord account for Discord. A read through memory alone passes the thread-control port no caller, and the port returns messages only.
+- A native thread read rewrites a message's web file links to `resource://r1_…` URIs and adds a line for each file the text does not link. A read through memory alone shows file names and types instead, because outside native runs a URI is enough to open the file.
 - A native user whose Clerk profile has a verified Discord account also reaches Discord threads as that account. The link is looked up on each call, so unlinking takes effect within a run. `list` with `scope: user` needs a verified initiator, so Discord primary runs cannot use it.
 - A run in restricted safety mode may search and read only the conversation it works for, and cannot `list`. Automatic recall in such a run keeps to the same conversation.
 - Subagent and scripted workflow reads keep the workflow store's checks: the caller's root conversation or user for subagents, the caller's project for workflows.
@@ -281,10 +311,10 @@ What a run may read:
 
 - A subagent run id (`wfrun:subagent:…`) names one assignment. `send` steers the run while the runner holds it as the child session's active run, or starts a deferred follow-up run on the same child session that reports back as a `subagent_result`. An `auto` steer carries the sending request and tool call as `autoFollowUp`; when it misses the child's run, because it arrives after the run ended or the run ends without consuming it, the runner starts the follow-up itself from the child's durable records and reports it to that call. If that dispatch fails, the delivery ends as `follow-up-failed` and the message is lost, because replaying it under the ended child request would run without dispatch authority. The runner never requeues a workflow request's other unconsumed steers as a new prompt, because a child request may run only under its dispatch authority; they end with the run as abandoned deliveries. A follow-up reuses the profile from the completion target and the model settings from the previous agent operation's dispatch policy. An explicit `send` may change them with `model`, `reasoning`, and `options`; such a send never steers, so it waits for any current run. Omitted settings carry over through `followUpRunSettings`: the model always, reasoning while the model is unchanged, and options while the model still resolves to the same provider option namespace. Sent options replace the earlier ones, and `{}` clears them. `steer` on a subagent that is not running starts a follow-up, as `auto` does. `interrupt` cancels that exact run, so an old id cannot stop a newer follow-up; on a run that already ended it names the child's running run, or else its newest queued run, as `liveRunId`. Only the session that launched a child may send to or interrupt it. `subagent_delegate` always starts a new child; it no longer accepts a session name.
 - A scripted workflow run id accepts `interrupt` from primary runs within the caller's project. It never accepts messages.
-- A `native:` or `discord:` ref is a thread, reached through that surface's thread-control port, which also serves `context read`. Only primary runs act on threads. The Discord port accepts a channel id, mention, or configured alias, applies the same channel allowlist as the surface message tools, and returns posted messages oldest first, with the author of each user message, for both views. Discord primary runs carry no verified initiator, so only native users with a linked Discord account can act through the Discord port. The native port acts as the run's authenticated user, requires the source thread to be theirs, and applies native read and edit access. A send always posts the message; the deployment `crossThreadSend.triggerRun` setting decides whether it also starts, queues, or steers the target's agent. An `auto` send carries the `agent-auto-` command prefix: when its run ends before the steer lands, either at admission or because the runner abandons it, the native store moves its message out of the ended turn and queues it as a follow-up. A person's native steer is requeued the same way when the runner certainly never read it: the runner abandoned its delivery, or rejected it as stale because the run had ended. A `commandId` makes retries idempotent for posts, runs, subagent steers, and subagent follow-ups. A keyed retry returns the first attempt's outcome even after the child changed state. A thread `read` reports each message's input state when it is not simply admitted, so a steer that missed its run and could not be requeued, such as one whose delivery state is unknown at admission, shows as `target-ended`.
+- Only a primary run can act on another thread on its own surface. Discord thread control is read-only in the composed runtime. The native port acts as the run's authenticated user, requires the source thread to be theirs, and applies native read and edit access. A send always posts the message; the deployment `crossThreadSend.triggerRun` setting decides whether it also starts, queues, or steers the target's agent. An `auto` send carries the `agent-auto-` command prefix: when its run ends before the steer lands, either at admission or because the runner abandons it, the native store moves its message out of the ended turn and queues it as a follow-up. A person's native steer is requeued the same way when the runner certainly never read it: the runner abandoned its delivery, or rejected it as stale because the run had ended. A `commandId` makes retries idempotent for posts, runs, subagent steers, and subagent follow-ups. A keyed retry returns the first attempt's outcome even after the child changed state. A thread `read` reports each message's input state when it is not simply admitted, so a steer that missed its run and could not be requeued, such as one whose delivery state is unknown at admission, shows as `target-ended`.
 - `create` takes no ref and is native only. A native primary run with a verified user starts a thread owned by that user through the native port's `create`, then delivers its first message through the port's `send`, and returns the new thread's ref. Temporary operator conversations cannot create threads, matching `threads.create`. A `commandId` scoped to the source thread makes the thread idempotent, and the first message's key includes the new thread id so the same key from another source thread does not collide. When the first message fails, the error names the created thread.
 
-A Discord `send` comes from a native run whose user has a linked Discord account. The Discord port posts a relay message: a bot mention, a `-# ↪ Sent from Lilac web for <user>` line, then the text. Discord thread identity follows request composition. A channel id names the channel, and `discord:<channelId>:<messageId>` names the Lilac thread that a reply to that message continues. A send to a channel id posts a plain mention: in a mention-mode channel it starts a new thread, queued behind any running request, and in an active-mode channel or DM it joins the channel conversation as a person's mention would. A send to a message posts the relay as a reply to it: a reply to the running request's output steers it, and any other reply starts a request from that message's reply chain, except where the router already joins a person's mention to the running request: in a busy active-mode channel a reply to a user's message steers, and in a busy DM it follows up. A session runs one request at a time, so a relay sent with `mode: steer` while one runs steers that request whichever id the caller named: the router routes it as a steer from its record, and the relay replies to the request's latest output, usually its transient preview, when one exists. The router's `relayAdmission` applies the same rules, from the session mode it last routed under, to report `steered`, `queued`, or `started`. A Discord `read` of a message target expands it with the request composer's reply-chain walk, without admitting projections or registering resources: it starts at the newest reachable compaction checkpoint, shows user messages with their `LILAC_META` line, and replaces bot messages with their request transcripts, so the `activity` view includes tool calls. Item ids start with the Discord message they came from. Channel reads report the running request as `activeRunId`. `mode: queue` is rejected because no message shape waits behind a Discord run. `interrupt` from such a run stops the channel's running request by emitting the Cancel button's `adapter.request.cancel` event with source `orchestrate`; it posts nothing and reports `idle` or `ended` when that request is not running. `discord_relay_messages` in the Discord surface store records each relay under its Discord nonce before the send, because the gateway can deliver the message before the send returns its id; a `commandId` scoped to the sending user, native thread, and channel derives the nonce, so a retry posts once and two runs never share a relay. `discord_relay_results` keeps what the first keyed send reported, and a retry returns it before looking at the channel again. Only a bot message with such a row is a relay. The adapter admits it as the linked user, without the mention and source lines, and request composition writes the real provenance into its `LILAC_META` line: the bot as the author and `relay.source` naming the native thread and user. `discord_relay_refs` links the relay message and the consuming request's output messages, including those it had already posted when a relay joined it, back to the relay. A Discord run reads a native thread that has a relay ref in its own channel as that thread's user, tool calls included.
+The fork leaves Discord relay control unbound. A linked account grants no cross-surface send or interrupt authority. Historical relay records grant no Native read or activity authority. Enabling either path requires an explicit owner decision and current actor and target authorization. The Native Discord webhook mirror is independent.
 
 Agents set provider options with `options` on `subagent_delegate`, `orchestrate send`, and workflow `agent()`. `scripts/generate-provider-option-schema.ts` emits JSON Schema per provider namespace from the AI SDK option types and, for `claude-code`, a pick of the Agent SDK `Options` and `Settings` that the bridge forwards. Config validation reads the same schema and warns on unknown keys. `packages/utils/model-provider-agent-option-schema.ts` hides the keys Core owns or derives from `reasoning`, rejects invalid agent options with their paths, and namespaces the rest for the selected model's provider. Model resolution merges them over alias options on the head model only, so a fallback model runs with its own options. The policy stores them as `options`, and `model_catalog` returns the agent-visible schema on exact lookups.
 
@@ -295,6 +325,8 @@ The `builtin-context` plugin enables `context` on native, Discord, and heartbeat
 ### Level 2: Core Tool Server
 
 Level 2 is Core's Elysia tool service in `apps/core/src/tool-server`, consumed by `apps/tool-bridge/client.ts` and commonly reached by an agent through Level 1 Bash. The same Core plugin manager owns Level 1 and Level 2 registration. Built-ins are composed from `apps/core/src/plugins/builtin`; external plugins are trusted process code discovered under `${DATA_DIR}/plugins` through `packages/plugin-runtime`.
+
+The fork's optional `speech` plugin in `examples/plugins/speech` owns the `speech.transcribe` and `speech.synthesize` callables and their independent OpenAI-compatible services. Core's existing resource and attachment tools own request-scoped file materialization and delivery. Native Web owns its read-aloud settings. [Core speech operator guide](docs/core-speech.md)
 
 The plugin manager retains each generation while Level 1 toolsets or Level 2 calls hold it. Reload
 publishes a new generation and retires the old one; destruction waits for its final holder to release.
@@ -314,6 +346,9 @@ script's `providers` global supplies resolved endpoints and credentials. The bui
 skill owns the default model catalog and native request recipes. Scripts save images and print paths;
 the tool returns bounded stdout/stderr, exit status, and truncation state. This is trusted native
 execution and is unavailable to restricted sessions. `generate.video` retains its model-based interface.
+The fork adds the OpenAI-compatible endpoint as `providers.openaiCompatible` when
+`OPENAI_COMPATIBLE_BASE_URL` is set (`tools/image-script-openai-compatible.ts`), with a gateway recipe
+in the skill.
 
 Request capabilities bind request context, cwd, profile, callable authority, and expiry. They constrain agent calls but are not general public HTTP authentication. The Core tool server belongs on a trusted host/network. Core also owns configured MCP clients process-wide; MCP tools join the run-scoped catalog only through the Core manager and profile policy.
 
@@ -347,7 +382,7 @@ Core has one current programmatic workflow runtime, `lilac-workflow-js-v4`, unde
 - Agent cwd is free-form, absolute or relative to the invocation project, and may address any path available to the service UID. Native Bash remains host-authority execution.
 - The immutable resource policy bounds agent concurrency and count, nesting, allowed wait kinds, and per-operation idle time; separate limits bound source, input, operation output, and final result sizes.
 - The deterministic program child is a plain `bun --smol` subprocess with deterministic-global lockdown and an NDJSON host protocol. It is not an OS security sandbox. The host owns cancellation, operation-idle, output-size, and protocol limits. A workflow has no total wall-time limit.
-- Current host operations are agent orchestration, phase/parallel/pipeline composition, Discord-only `waitForReply`, and `sleep`. Reply waits are limited to the authenticated originating Discord session and user.
+- Current host operations are agent orchestration, phase/parallel/pipeline composition, Discord or Telegram `waitForReply`, and `sleep`. Reply waits are limited to the authenticated originating platform, session, and user. Telegram progress targets are restricted to the originating session and rechecked against the live `allowedChatIds` before schedule fire and each send, edit, or recreation.
 - Journals, dispatch epochs, owner fencing, pinned resolved-model identity, waits, triggers, cancellation, terminal receipts, generated subagent runs, and progress actions are durable. Replay reuses operation identity rather than rerunning completed effects.
 - Operation cancellation and its outbox intent commit together. The engine publishes the normalized delivery UUID through the same durable request bus as other producers, then deletes the original stored intent key after success. Pending legacy keys need no database rewrite.
 - Recurring reconciliation selects expired running claims before applying its page limit and takes them over through the same atomic claim fence used for startup recovery. Live owners renew their claims through heartbeats.
@@ -434,6 +469,11 @@ Runtime startup does not open `graceful-restart.db`. Existing files are inert. T
 migration keeps a frozen graceful-snapshot decoder only so it can classify and discard supported legacy
 blob-bearing snapshots; runtime code has no graceful-snapshot import path.
 
+Legacy blob migration is an explicit offline operation at historical upstream commit
+`f2c90667ac5616796c992602ca5fb5be726cf40d`; the current Docker entrypoint does not migrate or
+create a backup. `runtime/main.ts` and `startCoreRuntime` own typed Core startup settlement.
+See [the supported cutover and rollback procedure](docs/fork-integration-20261111/migration.md).
+
 Redis Streams is separate durable bus state. Project workflow source lives in each project's `.lilac/workflows`, outside `DATA_DIR`. The workspace operated on by tools is user data, not Lilac metadata.
 
 ### Computer use
@@ -456,6 +496,12 @@ Core selects native OpenAI and Codex adapters for WebSocket execution. Codex own
 stateless request normalization, backend event repairs, and its SSE fallback. Codex steering remains at
 turn boundaries. The OpenAI adapter gates native steering to exactly `gpt-6-astra` in compatible
 single-agent settings. Conversation binding and automatic compaction use boundary delivery.
+
+`packages/agent/auto-compaction.ts` owns local compaction selection. It validates the protected
+current-input boundary before threshold preflight and skips the soft trigger when no older prefix
+can be summarized. Existing history can still compact while current input remains verbatim; actual
+context overflow continues through the existing recovery/failure path. A skipped trigger does not
+reduce input size or guarantee that the next model request fits.
 
 Native tool discovery uses client-executed OpenAI `tool_search` on the official OpenAI API and
 Codex native paths for the supported GPT-5.4, GPT-5.5, GPT-5.6, and GPT-6 Astra model families.
@@ -510,7 +556,7 @@ Persisted formats are trust boundaries. Their codecs distinguish current, migrat
 
 - External HTTP, Redis, SDK, MCP, SSH, filesystem, subprocess, and persistence values are decoded or projected at registered boundaries before entering domain code.
 - Open protocol values are normalized into closed local unions with explicit fallbacks. Internal services should not carry domain-bearing `unknown`.
-- Expected failures use domain-owned `Result` error unions, including terminal errors for fallible streams. Production code composes Results declaratively rather than reading their branch discriminants. A positive `isErr()` guard may settle only an immutable local produced directly by object-form `Result.try` or `Result.tryPromise`; the registered SQLite rollback adapter separately owns its direct Err check required before driver commit. `Panic` is reserved for registered hard invariants and defects and must not be converted into an ordinary error.
+- Expected failures use domain-owned `Result` error unions, including terminal errors for fallible streams. Production code composes Results declaratively rather than reading their branch discriminants. A positive `isErr()` guard may be the complete `if` condition for a `const` local declared earlier in the same block, or for an unreassigned parameter when the `if` is directly in that function's body; the initializer need not be a direct capture. See the [architecture guide](scripts/architecture/README.md#permanent-rules) for the exact conditions. The registered SQLite rollback adapter separately owns its direct Err check required before driver commit. `Panic` is reserved for registered hard invariants and defects and retains its identity until a registered containment boundary. The tool server's call boundary logs defects and returns opaque tool failures; direct lifecycle operations retain their registered Panic behavior.
 - Object-form `Result.try` and `Result.tryPromise` are the intrinsic external-exception capture boundaries; their catch functions return closed data and never throw, reject, or signal a host. Production `TryStatement` syntax is forbidden. Framework signaling, rollback sentinels, compatibility output, and defect supervision remain allowed only at exact registrations in `scripts/architecture/manifest.ts`. Cleanup uses lexical disposal when its suppression semantics are valid, or explicit Result settlement when failure precedence matters. The manifest also registers event delivery, persisted codecs, SQLite transactions, tool codecs, and cross-workspace consumers.
 - Presentation receives closed render-ready projections, not raw SDK/tool payloads or ad hoc parsers.
 - Core's Level 2 server has no public authentication contract and must remain on a trusted network.
@@ -551,6 +597,7 @@ These invariants matter more than a fragile numbered list. Update this section o
 - Core process composition or lifecycle: `apps/core/src/runtime/create-core-runtime.ts`, `compose-builtin-surface-runtimes.ts`, and `surface-runtime-lifecycle.ts`.
 - Surface ref semantics versus executable participation: `apps/core/src/surface/builtin-surface-protocols.ts`, protocol modules, `runtime-descriptor.ts`, and the platform's runtime descriptor.
 - Discord request admission and queue selection: `apps/core/src/surface/discord/discord-request-router.ts`.
+- Telegram ingress, admission, command menus, history, and rendering: `apps/core/src/surface/telegram` and `docs/telegram-surface.md`. Core builds its runtime descriptor through `telegram-surface-runtime.ts` and starts ingress after the shared consumers; its configuration lives in `packages/utils/core-config/telegram-surface.ts` and `telegram-runtime.ts`. See `docs/fork-differences.md#fork-code-layout` for the fork/upstream ownership map.
 - Core resource URI, origin, cache, classification, access, and materialization behavior:
   `apps/core/src/resource`; Discord origin refresh belongs in
   `apps/core/src/surface/discord/discord-resource-origin.ts`.

@@ -18,9 +18,11 @@ import { createLogger } from "./logging";
 import {
   configureOpenAICompatibleServers,
   getActiveOpenAICompatibleServers,
+  selectOpenAICompatibleServer,
   type OpenAICompatibleServers,
 } from "./openai-compatible-servers";
 import { withOpenAIImageEditFilenamesFetch } from "./openai-image-edit-fetch";
+import { withOpenAICompatibleToolImages } from "./openai-compatible-tool-images";
 import { createOpenAIResponsesWebSocketFetch } from "./openai-responses-websocket-fetch";
 import { withLlmWireDebugFetch } from "./llm-wire-debug";
 import { captureResultOutcome, isPanic, isRecord } from "./runtime-utils";
@@ -485,12 +487,14 @@ function createOpenAICompatibleServer(
 
 function createOpenAICompatibleClient(baseURL: string, apiKey: string | undefined) {
   // Every server shares the `openaiCompatible` options namespace that rules and aliases target.
-  return loadOpenAICompatible().createOpenAICompatible({
-    name: "openaiCompatible",
-    baseURL,
-    apiKey,
-    includeUsage: true,
-  });
+  return withOpenAICompatibleToolImages(
+    loadOpenAICompatible().createOpenAICompatible({
+      name: "openaiCompatible",
+      baseURL,
+      apiKey,
+      includeUsage: true,
+    }),
+  );
 }
 
 export type OpenAICompatibleRoute = { provider: OpenAICompatibleProvider; modelId: string };
@@ -505,10 +509,10 @@ export function routeOpenAICompatibleModel(
   modelId: string,
   servers: OpenAICompatibleServers = getActiveOpenAICompatibleServers(),
 ): ResultType<OpenAICompatibleRoute, OpenAICompatibleModelUnrouted> {
-  const slash = modelId.indexOf("/");
-  const name = slash > 0 ? modelId.slice(0, slash) : "";
-  const server = Object.hasOwn(servers, name) ? servers[name] : undefined;
-  const serverModelId = modelId.slice(slash + 1);
+  const selected = selectOpenAICompatibleServer(modelId, servers);
+  const server = selected?.server;
+  const name = selected?.name ?? "";
+  const serverModelId = selected?.modelId ?? modelId;
   if (server && !serverModelId) {
     return Result.err(
       new OpenAICompatibleModelUnrouted({

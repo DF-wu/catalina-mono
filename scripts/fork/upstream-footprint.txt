@@ -170,7 +170,11 @@ apps/core/src/surface/native/execution.test.ts  # guards revoked automatic-steer
 apps/installer/tests/runtime-contract.test.ts  # resolves existing fork Docker ARG defaults without weakening runtime environment assertions
 apps/core/scripts/generate-client-protocol-compat.ts  # stages historical schema export before replacing frozen fixtures
 apps/core/src/github/github-state.ts  # preserves unfinished interrupt retry after durable prompt publication
-apps/core/src/tools/orchestrate.ts  # stable keyed follow-up identity across parent request retries
+apps/core/src/tools/agent-targets.ts  # relay records cannot authorize access to Native threads
+apps/core/src/tools/context-directory.ts  # exclude Telegram memory hits from the Native and Discord ref directory
+apps/core/src/tools/context.ts  # preserve posted Discord reads and independent Native authorization
+apps/core/src/tools/orchestrate.ts  # same-surface thread control and stable keyed follow-up identity across parent request retries
+apps/core/tests/tools/context.test.ts  # cover Telegram filtering and denied relay-derived access
 apps/core/src/workflow/workflow-subagent-dispatcher.ts  # reuses existing transactional invocation receipts and stored run handles
 apps/core/src/workflow/subagent-follow-up.ts  # derives missed-steer child identity from the existing durable delivery
 apps/core/tests/e2e/conversation.e2e.ts  # quotes synthetic FIFO paths

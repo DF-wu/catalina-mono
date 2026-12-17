@@ -50,9 +50,11 @@ import {
 import { startDiscordSearchIndexer } from "../../../src/surface/bridge/discord-search-indexer";
 import { composeRequestMessages } from "../../../src/surface/bridge/request-composition";
 import type { CustomCommandManager } from "../../../src/custom-commands/manager";
+import { buildCancelCustomId } from "../../../src/surface/discord/discord-cancel";
 import { buildDiscordActionCustomIdResult } from "../../../src/surface/discord/discord-actions";
 import {
   buildDiscordQuestionCustomActionId,
+  buildDiscordQuestionModalCustomId,
   buildDiscordQuestionOptionActionId,
 } from "../../../src/surface/discord/discord-question-interactions";
 import { DISCORD_QUESTION_ANSWERED_COLOR } from "../../../src/surface/discord/discord-question-port";
@@ -215,6 +217,78 @@ describe("Discord bot output indexing", () => {
     } finally {
       await indexer.stop();
       searchStore.close();
+      store.close();
+    }
+  });
+});
+
+describe("Discord thread allowlist", () => {
+  it("accepts threads of an allowlisted channel, cached or not", async () => {
+    const store = new DiscordSurfaceStore(":memory:");
+    const adapter = createTestDiscordAdapter();
+    const state = adapter as unknown as {
+      onMessageCreate(message: Message): Promise<void>;
+      onMessageUpdate(message: Message): Promise<void>;
+      onReactionAdd(message: Message, reaction: string): Promise<void>;
+    };
+    Object.assign(adapter, {
+      cfg: testConfigWithStatusMessage(),
+      store,
+      client: { user: { id: "bot" } },
+      reloadCoreConfigIfNeeded: async () => {},
+    });
+    const events: AdapterEvent[] = [];
+    await adapter.subscribe((event) => {
+      events.push(event);
+    });
+    const inThread = (channelId: string, parentId: string) =>
+      ({
+        id: `m-${channelId}`,
+        channelId,
+        guildId: "g1",
+        channel: { name: "topic", parentId, isThread: () => true, isDMBased: () => false },
+        author: { id: "user", bot: false, username: "user" },
+        system: false,
+        type: MessageType.Default,
+        content: "Hello",
+        embeds: [],
+        attachments: new Collection(),
+        mentions: { users: new Collection(), roles: new Collection(), channels: new Collection() },
+        reference: null,
+        createdTimestamp: 1,
+      }) as unknown as Message;
+    try {
+      await state.onMessageCreate(inThread("t-other", "c2"));
+      const inCategory = inThread("channel-in-category", "c1");
+      Object.assign(inCategory.channel, { isThread: () => false });
+      await state.onMessageCreate(inCategory);
+      expect(events).toEqual([]);
+      await state.onMessageCreate(inThread("t1", "c1"));
+      expect(events).toMatchObject([
+        {
+          type: "adapter.message.created",
+          message: { session: { channelId: "t1", parentChannelId: "c1" } },
+        },
+      ]);
+
+      // Discord.js has no channel object for a thread it has not cached.
+      const uncached = { ...inThread("t1", "c1"), channel: null } as unknown as Message;
+      await state.onReactionAdd(uncached, "👍");
+      const unknown = { ...inThread("t2", "c1"), channel: null } as unknown as Message;
+      await state.onReactionAdd(unknown, "👍");
+      expect(events.slice(1)).toMatchObject([
+        { type: "adapter.reaction.added", session: { channelId: "t1" } },
+      ]);
+
+      const withoutParent = inThread("t1", "c1");
+      Object.assign(withoutParent.channel, { parentId: null });
+      await state.onMessageUpdate(withoutParent);
+      expect(events.at(-1)).toMatchObject({
+        type: "adapter.message.updated",
+        message: { session: { channelId: "t1", parentChannelId: "c1" } },
+      });
+      expect(store.getSession("t1")).toMatchObject({ parent_channel_id: "c1", type: "thread" });
+    } finally {
       store.close();
     }
   });
@@ -715,6 +789,45 @@ describe("DiscordAdapter context command", () => {
       embeds: [{ data: { color: 0x5865f2, description: "**Resting context**" } }],
     });
   });
+
+  it.each([
+    ["no channel", null],
+    ["a thread without its parent", { parentId: null, isThread: () => true }],
+  ])("uses the stored parent when Discord gives %s", async (_label, channel) => {
+    const config = testConfigWithStatusMessage();
+    const requests: unknown[] = [];
+    const store = new DiscordSurfaceStore(":memory:");
+    const adapter = createTestDiscordAdapter({
+      config,
+      contextReport: async (request) => {
+        requests.push(request);
+        return Result.ok({ text: "**Resting context**", accentColor: 0x5865f2 });
+      },
+    });
+    Object.assign(adapter, {
+      client: {},
+      cfg: config,
+      store,
+      self: { platform: "discord", userId: "bot", userName: "lilac" },
+    });
+    store.upsertSession({ channelId: "t1", parentChannelId: "c1", type: "thread", updatedTs: 1 });
+    const onChatInputCommand = Reflect.get(adapter, "onChatInputCommand") as (
+      interaction: unknown,
+    ) => Promise<void>;
+    try {
+      await onChatInputCommand.call(adapter, {
+        commandName: "context",
+        channelId: "t1",
+        guildId: "g1",
+        channel,
+        deferReply: async () => undefined,
+        editReply: async () => undefined,
+      });
+      expect(requests).toMatchObject([{ sessionId: "t1", parentChannelId: "c1" }]);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("DiscordAdapter.sendMsg content validation", () => {
@@ -860,8 +973,13 @@ describe("DiscordAdapter.sendMsg content validation", () => {
 });
 
 describe("Discord question interactions", () => {
+  function questionAdapter(): DiscordAdapter {
+    const config = testConfigWithStatusMessage();
+    return Object.assign(createTestDiscordAdapter({ config }), { cfg: config });
+  }
+
   it("renders an accepted option summary through the interaction response", async () => {
-    const adapter = createTestDiscordAdapter();
+    const adapter = questionAdapter();
     const actionId = buildDiscordActionCustomIdResult(
       buildDiscordQuestionOptionActionId("question-token", 2),
     );
@@ -880,9 +998,9 @@ describe("Discord question interactions", () => {
       async (answer, updateInteraction) => {
         sequence.push("handle");
         expect(answer).toMatchObject({
-          channelId: "channel-1",
+          channelId: "c1",
           messageRef: {
-            channelId: "channel-1",
+            channelId: "c1",
             messageId: "message-1",
           },
           principal: { userId: "user-1" },
@@ -909,7 +1027,7 @@ describe("Discord question interactions", () => {
       deferred: false,
       replied: false,
       customId: actionId.value,
-      channelId: "channel-1",
+      channelId: "c1",
       message: { id: "message-1" },
       user: { id: "user-1" },
       isChatInputCommand: () => false,
@@ -946,7 +1064,7 @@ describe("Discord question interactions", () => {
   });
 
   it("records custom-input activity before opening the modal", async () => {
-    const adapter = createTestDiscordAdapter();
+    const adapter = questionAdapter();
     const actionId = buildDiscordActionCustomIdResult(
       buildDiscordQuestionCustomActionId("custom-token"),
     );
@@ -958,7 +1076,7 @@ describe("Discord question interactions", () => {
       async (activity) => {
         sequence.push("activity");
         expect(activity).toMatchObject({
-          channelId: "channel-1",
+          channelId: "c1",
           messageRef: { messageId: "message-1" },
           principal: { userId: "user-1" },
           token: "custom-token",
@@ -968,7 +1086,7 @@ describe("Discord question interactions", () => {
     );
     const interaction = {
       customId: actionId.value,
-      channelId: "channel-1",
+      channelId: "c1",
       message: { id: "message-1" },
       user: { id: "user-1" },
       isChatInputCommand: () => false,
@@ -990,7 +1108,7 @@ describe("Discord question interactions", () => {
   });
 
   it("renders an accepted modal summary through the interaction response", async () => {
-    const adapter = createTestDiscordAdapter();
+    const adapter = questionAdapter();
     const sequence: string[] = [];
     let updatedDescription: string | undefined;
     let replyCount = 0;
@@ -999,9 +1117,9 @@ describe("Discord question interactions", () => {
       async (answer, updateInteraction) => {
         sequence.push("handle");
         expect(answer).toMatchObject({
-          channelId: "channel-1",
+          channelId: "c1",
           messageRef: {
-            channelId: "channel-1",
+            channelId: "c1",
             messageId: "message-1",
           },
           principal: { userId: "user-1" },
@@ -1022,7 +1140,7 @@ describe("Discord question interactions", () => {
     const interaction = {
       deferred: false,
       replied: false,
-      channelId: "channel-1",
+      channelId: "c1",
       message: { id: "message-1" },
       user: { id: "user-1" },
       isFromMessage: () => true,
@@ -1054,6 +1172,78 @@ describe("Discord question interactions", () => {
     expect(updatedDescription).toBe("**Answers**\n\n1. **Notes:** Custom response submitted");
     expect(replyCount).toBe(0);
     expect(followUpCount).toBe(0);
+  });
+
+  it("ignores buttons, forms, and autocomplete outside the allowlist", async () => {
+    const adapter = questionAdapter();
+    const handled: string[] = [];
+    await adapter.subscribe((event) => {
+      handled.push(event.type);
+    });
+    await adapter.subscribeQuestionAnswers(
+      async () => {
+        handled.push("answer");
+        return Result.ok("accepted");
+      },
+      async () => {
+        handled.push("activity");
+        return Result.ok("accepted");
+      },
+    );
+    const customId = (actionId: string) =>
+      buildDiscordActionCustomIdResult(actionId).match({
+        ok: (value) => value,
+        err: (error) => error.message,
+      });
+    const replies: unknown[] = [];
+    const choices: unknown[] = [];
+    const interaction = (kind: "button" | "modal" | "autocomplete", id: string) => ({
+      customId: id,
+      commandName: "model",
+      channelId: "c2",
+      guildId: "g1",
+      channel: { isThread: () => false },
+      message: { id: "message-1" },
+      user: { id: "user-1" },
+      isChatInputCommand: () => false,
+      isAutocomplete: () => kind === "autocomplete",
+      isMessageContextMenuCommand: () => false,
+      isModalSubmit: () => kind === "modal",
+      isButton: () => kind === "button",
+      isFromMessage: () => true,
+      options: { getFocused: () => ({ name: "model", value: "" }) },
+      fields: { getTextInputValue: () => "Answer" },
+      respond: async (value: unknown) => {
+        choices.push(value);
+      },
+      reply: async (value: unknown) => {
+        replies.push(value);
+      },
+    });
+    const onInteractionCreate = Reflect.get(adapter, "onInteractionCreate") as (
+      interaction: unknown,
+    ) => Promise<void>;
+
+    for (const denied of [
+      interaction("button", customId(buildDiscordQuestionOptionActionId("token", 1))),
+      interaction("button", customId(buildDiscordQuestionCustomActionId("token"))),
+      interaction("button", customId("workflow-action")),
+      interaction(
+        "button",
+        buildCancelCustomId({ sessionId: "c2", requestId: "discord:c2:m1" }) ?? "",
+      ),
+      interaction("modal", buildDiscordQuestionModalCustomId("token")),
+      interaction("autocomplete", ""),
+    ])
+      await onInteractionCreate.call(adapter, denied);
+
+    expect(handled).toEqual([]);
+    expect(replies).toEqual(
+      Array.from({ length: 5 }, () =>
+        expect.objectContaining({ content: "Not allowed in this channel." }),
+      ),
+    );
+    expect(choices).toEqual([[]]);
   });
 });
 
@@ -1708,6 +1898,7 @@ describe("DiscordAdapter.listSessionParticipants", () => {
       channels: {
         fetch: async () => ({
           guildId: "g1",
+          parentId: "parent",
           isThread: () => true,
           members: {
             fetch: async (options: unknown) => {

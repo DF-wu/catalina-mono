@@ -69,6 +69,7 @@ import {
   appendDiscordAttachmentsToUserContent,
   createDiscordAttachmentState,
 } from "../surface/bridge/request-composition/attachments";
+import { isDiscordChannelAllowed } from "../surface/discord/discord-allowlist";
 import { stripLeadingContinueDirective } from "../surface/discord/discord-request-router/common";
 import { isSqliteBusyError } from "../shared/sqlite";
 import { convertHeifForModel, isHeifMediaType } from "../resource/heif-model-image";
@@ -321,6 +322,8 @@ export type ConversationThreadSearchResult = {
     anchors?: {
       startMessageId: string;
       endMessageId: string;
+      /** The message where this entry's subject starts. */
+      subjectMessageId?: string;
     };
     derivedState?: {
       summarized: boolean;
@@ -1609,19 +1612,6 @@ function resolveAutoInjectPlannerModel(cfg: CoreConfig, content?: UserContent) {
   return resolveModelRefResult(cfg, { model }, selected.source);
 }
 
-function shouldAllowDiscordThread(
-  cfg: CoreConfig,
-  input: { channelId: string; parentChannelId?: string | null; guildId?: string | null },
-): boolean {
-  const allowedChannelIds = new Set(cfg.surface.discord.allowedChannelIds);
-  const allowedGuildIds = new Set(cfg.surface.discord.allowedGuildIds);
-
-  if (allowedChannelIds.size === 0 && allowedGuildIds.size === 0) return false;
-  if (allowedChannelIds.has(input.channelId)) return true;
-  if (input.parentChannelId && allowedChannelIds.has(input.parentChannelId)) return true;
-  return !!input.guildId && allowedGuildIds.has(input.guildId);
-}
-
 /**
  * Telegram threads are gated by the live chat allowlist; the session id's
  * chat part is the key, so every topic of a chat follows the chat's access.
@@ -1646,7 +1636,7 @@ function shouldAllowThread(
     case "telegram":
       return shouldAllowTelegramThread(cfg, thread.channelId);
     case "discord":
-      return shouldAllowDiscordThread(cfg, thread);
+      return isDiscordChannelAllowed(cfg, thread);
   }
 }
 
@@ -3562,6 +3552,7 @@ export class ConversationThreadService {
             anchors: {
               startMessageId: hit.startMessageId,
               endMessageId: hit.endMessageId,
+              ...(hit.anchorMessageId ? { subjectMessageId: hit.anchorMessageId } : {}),
             },
             derivedState: {
               summarized: hit.summarized,

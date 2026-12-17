@@ -442,7 +442,6 @@ describe("workflow subagent convergence", () => {
         config: parseCoreConfigV3ToUniversal({ configVersion: 3 }),
         cwd: f.projectRoot,
         runProfile: "primary",
-        canControl: true,
         idleTimeoutMs: 2000,
         maxDepth: 1,
         workflows: store,
@@ -467,7 +466,7 @@ describe("workflow subagent convergence", () => {
       built.execute!(
         {
           action: "send",
-          id: f.handle.runId,
+          ref: f.handle.runId,
           mode: "queue",
           message: "Next",
           commandId: "stable-command",
@@ -502,7 +501,6 @@ describe("workflow subagent convergence", () => {
       config: parseCoreConfigV3ToUniversal({ configVersion: 3 }),
       cwd: projectRoot,
       runProfile: "primary",
-      canControl: true,
       idleTimeoutMs: 2000,
       maxDepth: 1,
       workflows: store,
@@ -524,7 +522,7 @@ describe("workflow subagent convergence", () => {
     });
 
     const sent = (await tool.execute!(
-      { action: "send", id: handle.runId, message: "Now check the session cookies" } as never,
+      { action: "send", ref: handle.runId, message: "Now check the session cookies" } as never,
       { toolCallId: "tool:follow-up", messages: [] } as never,
     )) as { disposition: string; runId: string };
 

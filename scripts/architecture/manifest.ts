@@ -1415,6 +1415,10 @@ const INTEGRATED_BOUNDARY_DECODERS = new Map<string, readonly BoundaryDecoder[]>
         identity: { module: "src/tools/orchestrate.ts", exportName: "formatOrchestrateToolArgs" },
         category: "request",
       },
+      {
+        identity: { module: "src/tools/context.ts", exportName: "formatContextToolArgs" },
+        category: "request",
+      },
       ...[
         ["src/transcript/transcript-persistence-codec.ts", "normalizeStoredMessagesV1"],
         ["src/surface/bridge/agent-run-journal/index.ts", "deserialize.andThen.<callback@1>"],
@@ -1947,6 +1951,14 @@ const INTEGRATED_BOUNDARY_DECODERS = new Map<string, readonly BoundaryDecoder[]>
         category: "persistence",
       },
       {
+        identity: { module: "oauth-refresh.ts", exportName: "isNetworkFailure" },
+        category: "projection",
+      },
+      {
+        identity: { module: "oauth-refresh.ts", exportName: "requestOAuthRefresh" },
+        category: "wire",
+      },
+      {
         identity: { module: "codex-oauth.ts", exportName: "parseJwtClaims" },
         category: "wire",
       },
@@ -1959,9 +1971,9 @@ const INTEGRATED_BOUNDARY_DECODERS = new Map<string, readonly BoundaryDecoder[]>
       },
       ...[
         "decodeCodexTokens",
-        "writeCodexTokensResult",
+        "writeValidatedCodexTokens",
         "exchangeCodeForTokensResult",
-        "refreshAccessTokenResult",
+        "exchangeRefreshToken",
       ].map((exportName) => ({
         identity: { module: "codex-oauth.ts", exportName },
         category: "wire" as const,
@@ -4451,10 +4463,10 @@ const ARCHITECTURE_WORKSPACES = ACTIVE_WORKSPACES.map(([root, packageName]) => {
             {
               identity: {
                 module: "src/surface/adapter.ts",
-                exportName: "hasSurfaceGuildIdResolver",
+                exportName: "hasSurfaceChannelScopeResolver",
               },
               reason:
-                "Checks the exact optional Discord guild lookup capability preserved by the descriptor-bound facade.",
+                "Checks the exact optional Discord channel scope lookup capability preserved by the descriptor-bound facade.",
             },
             ...["requiredString", "requiredTimestamp"].map((exportName) => ({
               identity: {
@@ -5454,7 +5466,7 @@ function approvedExceptionAdapterCatalogSha256(
 }
 
 export const APPROVED_EXCEPTION_ADAPTER_CATALOG_SHA256 =
-  "dcf7a17723c086f069b2def6cd3993fb93e6297d5d00e8601be4975b2ca36f8f";
+  "82ac319fc567d0fcce7e14a6d992a2cd943af34268e5cbc4ce99a416625007dd";
 
 export const architectureManifest = {
   version: 1,

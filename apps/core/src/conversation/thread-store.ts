@@ -225,6 +225,8 @@ export type ConversationThreadSearchHit = {
   threadId: string;
   entryOrdinal: number;
   anchorOrdinal?: number;
+  /** The message where the entry's subject starts, while the thread still has it. */
+  anchorMessageId?: string;
   /** When the entry was written. A re-summary replaces every entry, so it detects stale hits. */
   summaryUpdatedAt: number;
   channelId: string;
@@ -304,6 +306,7 @@ type SummaryEntryRow = PersistedConversationThreadSummaryRow & {
   entry_ordinal: number;
   summary_updated_at: number;
   anchor_ordinal: number | null;
+  anchor_message_id: string | null;
 };
 
 type ThreadSearchRow = ThreadEntryRow & {
@@ -342,7 +345,8 @@ const SUMMARY_ENTRY_COLUMNS = `
           s.summary_format_version,
           s.entry_ordinal,
           s.updated_at AS summary_updated_at,
-          am.ordinal AS anchor_ordinal`;
+          am.ordinal AS anchor_ordinal,
+          am.message_id AS anchor_message_id`;
 
 const SUMMARY_ENTRY_ANCHOR_JOIN = `
         LEFT JOIN conversation_thread_messages am
@@ -2607,6 +2611,7 @@ export class ConversationThreadStore {
         threadId: row.thread_id,
         entryOrdinal: row.entry_ordinal,
         ...(row.anchor_ordinal !== null ? { anchorOrdinal: row.anchor_ordinal } : {}),
+        ...(row.anchor_message_id !== null ? { anchorMessageId: row.anchor_message_id } : {}),
         summaryUpdatedAt: row.summary_updated_at,
         channelId: row.channel_id,
         guildId: row.guild_id ?? undefined,
@@ -2704,6 +2709,7 @@ export class ConversationThreadStore {
         threadId: row.thread_id,
         entryOrdinal: row.entry_ordinal,
         ...(row.anchor_ordinal !== null ? { anchorOrdinal: row.anchor_ordinal } : {}),
+        ...(row.anchor_message_id !== null ? { anchorMessageId: row.anchor_message_id } : {}),
         summaryUpdatedAt: row.summary_updated_at,
         channelId: row.channel_id,
         guildId: row.guild_id ?? undefined,
@@ -2868,6 +2874,7 @@ export class ConversationThreadStore {
         threadId: row.thread_id,
         entryOrdinal: row.entry_ordinal,
         ...(row.anchor_ordinal !== null ? { anchorOrdinal: row.anchor_ordinal } : {}),
+        ...(row.anchor_message_id !== null ? { anchorMessageId: row.anchor_message_id } : {}),
         summaryUpdatedAt: row.summary_updated_at,
         channelId: row.channel_id,
         guildId: row.guild_id ?? undefined,

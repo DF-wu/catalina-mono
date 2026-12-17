@@ -6,13 +6,21 @@ import { describe, expect, it } from "bun:test";
 import { sshExecBash } from "../../src/ssh/ssh-exec";
 import {
   TEST_TIMEOUT_MS,
-  expectProcessExited,
   isAlive,
   runUntilReady,
   useRemoteRunnerHosts,
 } from "./remote-runner-hosts";
 
 const hosts = useRemoteRunnerHosts("shell-fallback");
+
+async function waitForExit(pid: number): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (isAlive(pid)) {
+    if (Date.now() > deadline) throw new Error(`Process ${pid} is still alive`);
+    // test-wait-justification: the process is not a child of this one, so its exit sends no event
+    await Bun.sleep(20);
+  }
+}
 
 describe("remote runner shell fallback", () => {
   it(
@@ -52,9 +60,10 @@ describe("remote runner shell fallback", () => {
       });
       expect(cancelled.aborted).toBeTrue();
       const pid = Number((await readFile(pidFile, "utf8")).trim());
-      // Output drain can finish before the remote watcher delivers SIGKILL.
+      // Core stops reading output two seconds after the client exits, which is also when the remote
+      // watcher sends SIGKILL, so the call can return just before the child dies.
       try {
-        await expectProcessExited(pid);
+        await waitForExit(pid);
       } finally {
         if (isAlive(pid)) process.kill(pid, "SIGKILL");
       }

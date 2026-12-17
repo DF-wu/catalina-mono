@@ -148,6 +148,44 @@ Config files need `configVersion: 3` to configure permission profiles; see
 parsing. There is no database migration. Deploy Core and web together so the web client accepts
 profile names other than the three former roles.
 
+### Context tool and orchestrate actions
+
+The Level 1 `context` tool takes over the `list`, `search`, and `read` actions of `orchestrate`, which
+keeps `send`, `interrupt`, and `create`. Both tools name targets with `ref` (`native:<threadId>`,
+`discord:<channelId>`, `wfrun:…`) in place of `id` and `client`. The change is one step: there are no
+aliases for the old arguments, and stored transcripts keep the old calls as history.
+
+- A custom subagent profile whose `level1.tools` lists `orchestrate` but not `context` loses those
+  reads. Add `context` to `level1.tools`, and `builtin-context` to `level1.plugins` if that list is
+  explicit.
+- The v3 `restricted` profile, and custom profiles that omit the matching `level1` fields, gain
+  `context`. A custom profile that sets both lists and may delegate needs `context` before it can
+  delegate to `restricted`, because a caller cannot grant a tool it lacks. Frozen v1 and v2 defaults
+  do not change.
+- Runs in restricted safety mode gain `context` for their own conversation only. Automatic recall in
+  those runs no longer brings in other conversations.
+- Automatic recall uses refs when the run has `context` and every entry has a supported ref.
+  Batches containing Telegram use `conversation.thread.read` with each original thread ID and
+  optional offset. Telegram chat permissions are checked again on read.
+- Use `discord:<channelId>#<messageId>` to open a posted message. Discord transcript expansion
+  and cross-surface thread control remain unavailable. A relay record grants no Native access.
+- A customized `TOOLS.md` in the data directory is not rewritten. Update any text that tells agents to
+  read or search with `orchestrate`.
+- The telemetry proxy Worker drops the `context` tool name and its argument keys until it is
+  redeployed.
+
+### Discord threads inherit the channel allowlist
+
+A channel in `surface.discord.allowedChannelIds` now also admits its threads and forum posts for
+messages, slash commands, and tools, as conversation memory already did. Those used to need the thread
+itself or its server allowlisted. After the upgrade Lilac can respond and read in every such thread it
+can see, private ones included; the router settings still decide when it responds. There is no setting to
+exclude a single thread; limit what the bot can see with Discord permissions. Servers in
+`allowedGuildIds` behave as before.
+
+Buttons, question forms, and `/model` autocomplete now check the allowlist too. Old buttons in a channel
+you have since removed from it answer "Not allowed in this channel."
+
 ### Config v3 retired tools and settings
 
 `content.inspect`, `surface.messages.search`, and `attachment.download` are removed without aliases
@@ -590,7 +628,7 @@ options finish or cancel them, or restore the pre-upgrade workflow database.
 ### Workflow schema 29: runs by origin user
 
 Core upgrades workflow schema 28 to 29 online. It adds an index on
-`(origin_client, origin_user_id, created_at DESC, run_id DESC)` so `orchestrate list` can page the
+`(origin_client, origin_user_id, created_at DESC, run_id DESC)` so `context list` can page the
 runs one surface user started. Existing records are unchanged. Older builds reject schema 29; restore
 the pre-upgrade workflow database to roll back.
 

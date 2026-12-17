@@ -6,6 +6,7 @@ import {
   turnPreviewText,
   type ModelReasoning,
   type ThreadOutline,
+  type ReferenceTurn,
   type TurnPreview,
 } from "@stanley2058/lilac-client-protocol";
 import { outlineContextWindows } from "./outline";
@@ -1597,14 +1598,25 @@ export class NativeStore {
           "SELECT * FROM native_records WHERE kind='thread' AND json_extract(data_json,'$.value.kind')='dm' AND json_extract(data_json,'$.value.starterId')=?",
           [actorId],
         );
+        const agent = yield* this.readRecord("user", NATIVE_SERVICE_USER_ID);
+        const title = `${agent?.kind === "user" ? agent.value.displayName : "Lilac"} DM`;
         const record = existing[0];
-        if (record?.kind === "thread") return this.getThread(actorId, record.value.id);
+        if (record?.kind === "thread") {
+          // Follows the agent's name without counting as activity in the conversation.
+          if (record.value.title !== title)
+            this.db
+              .query(
+                "UPDATE native_records SET data_json=json_set(data_json,'$.value.title',?) WHERE kind='thread' AND id=?",
+              )
+              .run(title, record.value.id);
+          return this.getThread(actorId, record.value.id);
+        }
         const id = randomUUID();
         this.bump(
           {
             id,
             kind: "dm",
-            title: "Chat with Lilac",
+            title,
             starterId: actorId,
             archived: false,
             deleted: false,
@@ -2884,6 +2896,32 @@ export class NativeStore {
               },
             ]),
           })),
+        );
+      }, this),
+    );
+  }
+
+  /** Turn state and timing without messages, for readers that already hold the messages. */
+  listTurns(
+    actorId: string,
+    threadId: string,
+    positions: readonly number[],
+  ): NativeStoreResult<ReferenceTurn[]> {
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        yield* this.authorizeThread(actorId, threadId);
+        if (positions.length === 0) return Result.ok([]);
+        // Dropping message bodies and projection state keeps long turns cheap to decode.
+        const records = yield* this.readRows(
+          `SELECT id,position,format_version,json_remove(json_set(data_json,'$.value.messages',json('[]')),'$.projection') AS data_json FROM native_records INDEXED BY native_records_thread_position WHERE kind='turn' AND thread_id=? AND position IN (${positions.map(() => "?").join(",")}) ORDER BY position`,
+          [threadId, ...positions],
+        );
+        return Result.ok(
+          records.flatMap((record) => {
+            if (record.kind !== "turn") return [];
+            const { turnId, position, state, startedAt, settledAt } = record.value;
+            return [{ turnId, position, state, startedAt, settledAt }];
+          }),
         );
       }, this),
     );

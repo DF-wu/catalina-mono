@@ -100,9 +100,34 @@ test("TTS validates aliases and speed", () => {
   expect(synthesizeInput.safeParse({ input: "example", speed: 4 }).success).toBe(true);
 });
 
-test("TTS returns nonempty whole PCM16 samples", async () => {
+test.each(["audio", "sse"] as const)("TTS rejects WAV returned as PCM via %s", async (stream) => {
   await using temporary = await temporaryDirectory();
-  let bytes = Buffer.from([1, 0, 255, 127]);
+  expect(wave.length).toBe(46);
+  const events =
+    `data: {"type":"speech.audio.delta","audio":"${wave.toString("base64")}"}\n\n` +
+    'data: {"type":"speech.audio.done"}\n\n';
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      stream === "sse"
+        ? new Response(events, { headers: { "content-type": "text/event-stream" } })
+        : new Response(wave, { headers: { "content-type": "application/octet-stream" } }),
+  });
+  const result = await synthesize(
+    { input: "example", response_format: "pcm", stream_format: stream },
+    { baseUrl: server.url.href, model: "tts", voice: "voice" },
+    { context: { cwd: temporary.path } },
+  );
+  expect(result).toMatchObject({ status: "error", error: { code: "speech_invalid_audio" } });
+  expect(await fs.readdir(temporary.path)).toEqual([]);
+});
+
+test.each([-7169, -3585])("TTS accepts whole PCM16 samples starting with %i", async (sample) => {
+  await using temporary = await temporaryDirectory();
+  // Little-endian FF E3 and FF F1 can also begin MP3 and AAC frames.
+  let bytes = Buffer.from([0, 0, 0, 0, 1, 0, 255, 127]);
+  bytes.writeInt16LE(sample);
   using server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,

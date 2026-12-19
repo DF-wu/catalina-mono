@@ -114,9 +114,16 @@ def main():
   const wrongHelper = await synthesize(input);
   expect(wrongHelper).toMatchObject({ status: "error", error: { code: "speech_fish_failed" } });
   expect(await readdir(cwd)).toEqual([]);
-  await writeFile(script, 'MODEL = "s3-pro-free"\n' + fixture);
+  const freeHelper = 'MODEL = "s3-pro-free"\n' + fixture;
+  await writeFile(script, freeHelper + "    return 1\n");
+  expect(await synthesize(input)).toMatchObject({
+    status: "error",
+    error: { code: "speech_fish_failed" },
+  });
+  expect(await readdir(cwd)).toEqual([]);
+  await writeFile(script, freeHelper);
   const spoken = await synthesize(input);
   expect(spoken).toMatchObject({ status: "ok", value: { mimeType: "audio/wav" } });
   expect(await readFile(spoken.value.path)).toEqual(wave);
-  expect(intercept).toHaveBeenCalledTimes(2);
+  expect(intercept).toHaveBeenCalledTimes(3);
 });

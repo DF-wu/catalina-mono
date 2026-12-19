@@ -41,7 +41,7 @@ export async function requestFishSpeech(
         "sys.argv = sys.argv[1:]",
         "script = runpy.run_path(sys.argv[0])",
         'if script.get("MODEL") != "s3-pro-free": sys.exit(1)',
-        'script["main"]()',
+        'sys.exit(script["main"]())',
       ].join("\n");
       const child = Bun.spawn(
         [

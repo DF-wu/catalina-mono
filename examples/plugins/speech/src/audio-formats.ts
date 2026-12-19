@@ -13,7 +13,7 @@ export const audioFiles = {
 } satisfies Record<SpeechFormat, { ext: string; mime: string; aliases: string[] }>;
 
 // Identify containers, including common browser recordings, without decoding the audio.
-function container(bytes: Uint8Array): string | undefined {
+function container(bytes: Uint8Array, allowFrameSync = true): string | undefined {
   const header = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.length, 320));
   const marker = header.toString("latin1", 0, 4);
   if (marker === "OggS") {
@@ -27,10 +27,17 @@ function container(bytes: Uint8Array): string | undefined {
     return "wav";
   if (marker === "fLaC") return "flac";
   if (marker === "ADIF") return "aac";
-  if (header.length >= 7 && header[0] === 0xff && ((header[1] ?? 0) & 0xf6) === 0xf0) return "aac";
+  if (
+    allowFrameSync &&
+    header.length >= 7 &&
+    header[0] === 0xff &&
+    ((header[1] ?? 0) & 0xf6) === 0xf0
+  )
+    return "aac";
   if (header.length >= 10 && header.toString("latin1", 0, 3) === "ID3") return "mp3";
   const sync = header[1] ?? 0;
   if (
+    allowFrameSync &&
     header.length >= 4 &&
     header[0] === 0xff &&
     (sync & 0xe0) === 0xe0 &&
@@ -83,6 +90,8 @@ export function matchesSpeechFormat(
     !file.aliases.includes(type)
   )
     return false;
-  if (format === "pcm") return bytes.byteLength > 0 && bytes.byteLength % 2 === 0;
+  // A single PCM16 sample can match an MP3 or AAC frame sync word.
+  if (format === "pcm")
+    return bytes.byteLength > 0 && bytes.byteLength % 2 === 0 && !container(bytes, false);
   return container(bytes) === format;
 }

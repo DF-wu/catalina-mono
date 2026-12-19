@@ -8,6 +8,7 @@ import {
 import { Result } from "better-result";
 
 import type { RequestDeliveryCoordinator } from "./coordinator";
+import type { SqliteRequestDeliveryStore } from "./sqlite-store";
 import {
   collectCoreRequestInputHandles,
   corePreparedRequestEnvelopeSchema,
@@ -22,6 +23,69 @@ type CoreRequestDeliveryCoordinator = RequestDeliveryCoordinator<
   CoreAcceptedRequestWork,
   CoreRequestOutputMetadata
 >;
+
+export type NativeDeliveryState =
+  | "missing"
+  | "pruned"
+  | "prepared"
+  | "owned"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "abandoned";
+
+export function nativeDeliveryState(
+  store: SqliteRequestDeliveryStore<
+    CorePreparedRequestEnvelope,
+    CoreAcceptedRequestWork,
+    CoreRequestOutputMetadata
+  >,
+  deliveryId: string,
+) {
+  return store
+    .load(deliveryId)
+    .map((record): NativeDeliveryState => {
+      if (record.state === "prepared") return "prepared";
+      if (record.state !== "terminal") return "owned";
+      const kind = record.outcome.kind;
+      if (kind === "completed" || kind === "cancelled" || kind === "abandoned") return kind;
+      return "failed";
+    })
+    .tryRecover((error) => {
+      if (error._tag !== "RequestDeliveryNotFound") return Result.err(error);
+      return store
+        .hasReceipt(deliveryId)
+        .map((published): NativeDeliveryState => (published ? "pruned" : "missing"));
+    });
+}
+
+export function recoverPreparedNativeSteers(
+  coordinator: CoreRequestDeliveryCoordinator,
+  publisher: RequestDeliveryPublisher<CorePreparedRequestEnvelope>,
+  shouldContinue?: () => boolean,
+) {
+  return coordinator.recoverPreparedPublications(publisher, {
+    include: ({ headers, data }) => headers.request_client === "native" && data.queue === "steer",
+    shouldContinue,
+  });
+}
+
+export async function abandonPublishedNativeSteer(
+  coordinator: CoreRequestDeliveryCoordinator,
+  requestDeliveryId: string,
+) {
+  const result = await coordinator.terminalize({
+    requestDeliveryId,
+    outcome: { kind: "abandoned", code: "native-steer-target-ended" },
+    requirePublishedPrepared: true,
+  });
+  return result
+    .map(() => undefined)
+    .tryRecover((error) => {
+      if (error._tag === "RequestDeliveryInvalidTransition") return Result.ok(undefined);
+      return Result.err(error);
+    });
+}
 
 /**
  * Routes every Core-owned cmd.request publication through the durable prepared

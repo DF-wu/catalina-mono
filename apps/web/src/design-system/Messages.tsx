@@ -202,6 +202,7 @@ export function Messages() {
               state="queued"
               label="Follow-up"
               onReturnToDraft={noop}
+              onSendNow={noop}
               removeLabel="Remove queued message"
               onRemove={noop}
             />

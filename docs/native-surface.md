@@ -342,6 +342,43 @@ run. A dash means the provider did not report that field. Older replies may have
 Under Settings > Thread, turn off **Show token usage** to hide the icon. The preference defaults to
 on and is saved for your account in the current browser.
 
+### Send Now
+
+On desktop and touch, select **Send Now** next to **Return to draft** below your queued follow-up.
+Core sends that message as a steer to the active run using its full text, attachments, and skill
+selections. The run keeps its model and reasoning settings, the other queue entries keep their
+order, and your composer draft stays in place.
+
+The action requires edit access, a follow-up you authored in this conversation, and ready
+attachments. Commands go through their normal queue, and question replies use the question
+controls. The button is available in Native Web.
+
+If another tab claims or withdraws the entry first, Core reports a conflict and Web refreshes the
+queue. If the run has already changed, the entry follows its normal queue. After acceptance, a
+confirmed unread steer can return to its original queue position while the entry and permissions
+remain valid. Maintenance retries a steer that failed before durable preparation under its
+original delivery ID while its target is active. After the target ends, a steer with no
+publication or delivery record can return to its queue position, even if Native preparation
+already assigned it a turn. Maintenance retries prepared publications and stops starting new
+retries when Core begins shutting down. The agent drain can proceed while a publication is in
+flight. Core waits for those publications before closing the request bus and Native storage.
+After the target ends, Core can close a published steer that the runner has yet to accept and
+return the input to its queue position. A later full turn waits for an earlier unresolved steer
+to settle. The active run can finish while the runner is still handling that steer.
+Core retains terminal records and publication receipts while the Native steer is unresolved,
+including when Native is disabled on the same data directory.
+A remaining receipt identifies a pruned delivery and prevents replay.
+The runner records unread outcomes when it can verify the input was never applied, including
+when a clean shutdown leaves a newly accepted steer before projection. After an abrupt stop,
+an accepted steer with an ended target and no durable unread evidence is never sent again.
+
+If an attachment is deleted before a queued follow-up runs, Send Now becomes unavailable for
+that entry. Core marks the affected follow-up failed at admission and continues processing the
+queue. A separate upload can still complete when another attachment in the follow-up disappears.
+
+Deploy Core and its Web bundle together. [Send Now RPC](#send-now-rpc) ·
+[Upgrade compatibility](../MIGRATIONS.md#native-queue-send-now)
+
 ## Conversation links
 
 Use **Copy link** in a native conversation card's context menu, or right-click a native or Discord
@@ -646,6 +683,21 @@ bootstrap duration, replay kind/resets, queue pressure and handoff failures. Req
 correlate output commits with socket enqueue timing. This timing ends at the server's socket send,
 not at client rendering. Byte counters exclude TLS and WebSocket framing overhead. Metric fields
 omit credentials and conversation bodies.
+
+### Send Now RPC
+
+An authenticated client can call `runs.queue({ threadId, includeSendNow: true })` to receive
+optional `canSendNow: true` on eligible entries. Eligibility reflects the queue snapshot. Core
+checks ownership, edit access, attachment access, history generation, and the active run again
+when it claims the entry.
+
+Call `runs.sendQueuedNow({ threadId, inputId, runId, historyGeneration })` with the queued entry's
+`inputId`, the current active `runId`, and the thread's current history generation. The request
+contains identifiers only. Core takes the payload from the stored entry. `{ ok: true }` acknowledges
+acceptance. A competing claim, withdrawal, natural dequeue, or stale run or generation can return
+`CONFLICT`. Refresh the queue after a conflict or an uncertain response.
+When an older Core rejects the opt-in query, Web retries the ordinary queue read. Send Now is
+available once Core supports the RPC.
 
 ## Design system
 

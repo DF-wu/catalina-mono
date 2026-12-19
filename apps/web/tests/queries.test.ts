@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ORPCError } from "@orpc/client";
 import { InfiniteQueryObserver, QueryObserver, QueryClient } from "@tanstack/react-query";
 import { NativeClient, type CacheScope } from "@stanley2058/lilac-client";
 import type { NativeRpcOutputs } from "@stanley2058/lilac-client-protocol";
@@ -169,6 +170,38 @@ test("queue events during initial loading replace the obsolete request", async (
   await pending.promise;
   expect(requests).toBe(2);
   stop();
+  queries.clear();
+});
+
+test("the queue remains visible when older Core rejects the Send Now opt-in", async () => {
+  const calls: unknown[] = [];
+  const items: NativeRpcOutputs["runs"]["queue"]["items"] = [
+    {
+      inputId: "input",
+      messageId: "message",
+      authorId: "owner",
+      text: "Follow-up",
+      mode: "followup",
+      state: "queued",
+      createdAt: 1,
+      canWithdraw: true,
+    },
+  ];
+  const client = clientWith({
+    runs: {
+      queue: async (input) => {
+        calls.push(input);
+        if (input.includeSendNow)
+          throw new ORPCError("BAD_REQUEST", {
+            message: "Input validation failed",
+          });
+        return { items };
+      },
+    },
+  });
+  const queries = cache();
+  expect(await queries.fetchQuery(queueOptions(client, "thread"))).toEqual({ items });
+  expect(calls).toEqual([{ threadId: "thread", includeSendNow: true }, { threadId: "thread" }]);
   queries.clear();
 });
 

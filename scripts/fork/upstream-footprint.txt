@@ -38,10 +38,15 @@ apps/core/src/surface/bridge/bus-agent-runner.ts  # Telegram recall and authorit
 apps/core/src/surface/bridge/bus-agent-runner/auto-inject-thread-search.ts  # F01–F08/F14/F15: Surface registration/origin/resource seams on current upstream shared owners
 apps/core/src/surface/bridge/request-composition/attachments.ts  # resolves Telegram attachment refs during composition
 apps/core/src/surface/bridge/request-ids.ts  # telegram:<session>:<message> request-id form
+apps/core/src/surface/bridge/request-delivery/coordinator.ts  # filters the existing prepared publication retry pass for Native steers
+apps/core/src/surface/bridge/request-delivery/durable-request-bus.ts  # retries prepared Native steers from their stored envelopes during runtime maintenance
+apps/core/src/surface/bridge/request-delivery/sqlite-store.ts  # preserves terminal delivery evidence while a Native steer remains unresolved
 apps/core/src/surface/bridge/subscribe-from-bus.ts  # platform-generic relay refs
 apps/core/src/surface/builtin-surface-protocols.ts  # registers telegramSurfaceProtocol in the closed catalog
 apps/core/src/surface/native/adapter.ts  # identifies text replacement edits for checkpoint provenance
 apps/core/src/surface/native/conversation-attachments.ts  # reads HEIF uploads that the browser labels as generic binary files
+apps/core/src/surface/native/execution.ts  # returns a missed Send Now steer to its queue position only when delivery is known unread
+apps/core/src/surface/native/installation.ts  # reads unresolved steer delivery IDs from existing Native storage when the surface is disabled
 apps/core/src/surface/native/runtime.ts  # composes the opt-in fork-owned Discord recorder at native ingress and shutdown
 apps/core/src/surface/native/store-surface.ts  # remaps checkpoint provenance when a reaction refresh moves display parts
 apps/core/src/surface/native/store.ts  # committed display notifications, durable Discord child routing, revoked-steer admission, assistant attribution, and provenance updates for surface edits
@@ -85,7 +90,10 @@ apps/core/tests/surface/authenticated-request.test.ts  # Telegram principals
 apps/core/tests/surface/bridge/adapter-event-projection.test.ts  # Telegram adapter events
 apps/core/tests/surface/bridge/bus-agent-runner-auto-inject.test.ts  # F01–F08/F14/F15: Surface registration/origin/resource seams on current upstream shared owners
 apps/core/tests/surface/bridge/bus-agent-runner.test.ts  # Telegram authority
+apps/core/tests/surface/bridge/request-delivery.test.ts  # covers disabled Native steer retention and stopping publication retries at shutdown
 apps/core/tests/surface/bridge/subscribe-from-bus.test.ts  # platform-generic relay refs
+apps/core/tests/surface/native/browser-fixture.ts  # holds an active turn on a synchronous question for Send Now browser verification
+apps/core/tests/surface/native/integration-fixture.ts  # exposes prepared delivery state for Native Send Now regressions
 apps/core/tests/surface/native/operator-integration.test.ts  # Inherited verification: Real operator gateway fixture uses an ephemeral listener, preserving production port
 apps/core/tests/surface/native/resources-live.test.ts  # verifies exclusive concurrent saves without assuming asynchronous authorization order
 apps/core/tests/surface/native/resources.test.ts  # covers generic binary HEIC uploads through summary hydration
@@ -111,7 +119,10 @@ apps/tool-bridge/client.ts  # forwards the origin session header
 apps/tool-bridge/index.ts  # preserves lazy runtime configuration for content.inspect in the standalone bridge
 apps/web/src/cache.ts  # issue #111: transaction-derived persistent cache recency across clock ties
 apps/web/src/generated/tool-activities.ts  # generated from fork tool definitions and workflow progress content
+apps/web/src/queries.ts  # requests Send Now eligibility for the Native Web message queue
 apps/web/tests/cache.test.ts  # issue #111: recache, cross-instance ordering, capacity and safe-integer regressions
+apps/web/tests/draft-store.test.ts  # checks that Send Now operations remain scoped to their conversation
+apps/web/tests/queries.test.ts  # covers queue read fallback when older Core rejects Send Now eligibility
 bun.lock  # Catalina Mono private workspace name and grammY dependency
 compose.yaml  # container identity variants, native surface port and optional native Discord webhook forwarding
 docker/direct-entrypoint.sh  # restores configured image identity/home and preserves the direct-launch contract

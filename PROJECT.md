@@ -119,6 +119,11 @@ admits execution. Stable delivery identities bridge these stores; the native sur
 second model-execution queue. Each human user also has one permanent native DM, with gap-based
 context sessions and manual compaction through the shared agent engine. DM display history
 is retained, and search/read authority remains restricted to its starter. Starter authority and history generation are rechecked at admission.
+
+Native Web Send Now claims an eligible follow-up in `store.ts` and binds it to the named active
+run. `execution.ts` publishes it through the existing steer delivery path and returns confirmed
+unread steers to the queue when the input is still valid. [Native queue RPCs](docs/native-surface.md#send-now-rpc)
+
 Each native primary transcript row holds one turn; `execution.ts` rebuilds a thread's model context by joining
 the rows of its canonical turns from the selected start, beginning at the newest full row (a compaction checkpoint
 or a row written before turn rows). See [native turn transcripts](MIGRATIONS.md#native-turn-transcripts).

@@ -32,6 +32,8 @@ import {
   coreRequestDeliveryCodecs,
   createCoreRequestDeliveryAdmission,
   createDurableCoreRequestBus,
+  abandonPublishedNativeSteer,
+  nativeDeliveryState,
   type RequestDeliveryPublisher,
   type CorePreparedRequestEnvelope,
 } from "../../../src/surface/bridge/request-delivery";
@@ -136,6 +138,9 @@ function fixtureQuestions(
 export async function createNativeIntegrationFixture(
   options: {
     realBus?: boolean;
+    projectAuthenticatedRequest?: Parameters<
+      typeof startBusAgentRunner
+    >[0]["projectAuthenticatedRequest"];
     mcpRegistry?: NativeRuntimeOptions["mcpRegistry"];
     mcpOAuth?: NativeRuntimeOptions["mcpOAuth"];
     mcpOAuthCallback?: NativeRuntimeOptions["mcpOAuthCallback"];
@@ -378,15 +383,8 @@ export async function createNativeIntegrationFixture(
       conversationThreads: () => undefined,
       runner: () => runner,
       workflows: subagentWorkflows,
-      deliveryState: (id) =>
-        deliveryStore.load(id).map((record) => {
-          if (!record) return "missing" as const;
-          if (record.state !== "terminal") return "owned" as const;
-          if (record.outcome.kind === "completed") return "completed" as const;
-          if (record.outcome.kind === "cancelled") return "cancelled" as const;
-          if (record.outcome.kind === "abandoned") return "abandoned" as const;
-          return "failed" as const;
-        }),
+      deliveryState: (id) => nativeDeliveryState(deliveryStore, id),
+      abandonPublishedSteer: (id) => abandonPublishedNativeSteer(coordinator, id),
       operatorTokenSha256: options.operatorTokenSha256,
       ...(options.mcpOAuth ? { mcpOAuth: options.mcpOAuth } : {}),
       ...(options.mcpOAuthCallback ? { mcpOAuthCallback: options.mcpOAuthCallback } : {}),
@@ -407,6 +405,7 @@ export async function createNativeIntegrationFixture(
   const pluginManager = fixturePluginManager(questions);
   runner = await startBusAgentRunner({
     questions,
+    projectAuthenticatedRequest: options.projectAuthenticatedRequest,
     ...(options.jobs ? { jobs: options.jobs } : {}),
     bus,
     blobStore: blobs,
@@ -512,6 +511,7 @@ export async function createNativeIntegrationFixture(
   async function close() {
     for (const socket of sockets) socket.close();
     await runtime.stopIngress();
+    await runtime.stopPublications();
     await runner?.stop();
     await questions?.stop();
     questionStore?.close();
@@ -546,6 +546,7 @@ export async function createNativeIntegrationFixture(
     bus,
     transcript,
     journal,
+    realBus,
     connect,
     loginAs,
     close,

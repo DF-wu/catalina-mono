@@ -134,6 +134,7 @@ async function fixtureStream({ prompt }: Parameters<MockLanguageModelV4["doStrea
             toolCallId: `ask_${crypto.randomUUID()}`,
             toolName: "question",
             input: JSON.stringify({
+              ...(/ask me synchronously/iu.test(request) ? { mode: "sync" } : {}),
               questions: /one question/iu.test(request)
                 ? fixtureQuestions.slice(0, 1)
                 : fixtureQuestions,

@@ -3,7 +3,7 @@ import type { ServerToolFailure, ServerToolResult } from "@stanley2058/lilac-plu
 import { Result } from "better-result";
 import type { CoreToolPluginRuntime } from "../../../../apps/core/src/plugins/types";
 import type { CoreConfig, ResolvedTranscriptionModel } from "../../../../packages/utils";
-import { httpFailure, speechTimeoutMs, transportFailure } from "./provider";
+import { httpFailure, speechConfigSchema, speechTimeoutMs, transportFailure } from "./provider";
 
 export type SpeechRuntime = Pick<CoreToolPluginRuntime, "config" | "getConfig">;
 
@@ -56,20 +56,32 @@ export async function transcribeWithCore(
   if (settings.isErr()) return Result.err(settings.error);
   const config = settings.value;
   if (!config?.voice?.transcription.model) return Result.err(unavailable);
+  // A retained generation must check override precedence in the same snapshot as voice.
+  const speech = speechConfigSchema.safeParse(config.plugins?.config?.speech ?? {});
+  if (!speech.success || speech.data.asr || config.plugins?.disabled?.includes("speech"))
+    return Result.err(unavailable);
   const resolved = await Result.tryPromise({
-    try: async () => utils.resolveTranscriptionModelResult(withHints(config, hints)),
+    try: async () => {
+      const route = utils.resolveTranscriptionModelResult(withHints(config, hints)).unwrapOr(null);
+      if (!route) return undefined;
+      const model = await transcriptionTransport(
+        config,
+        route,
+        utils.env.providers.openaiCompatible,
+      );
+      if (!model) return undefined;
+      return { model, providerOptions: route.providerOptions };
+    },
     catch: () => unavailable,
   });
-  if (resolved.isErr()) return Result.err(resolved.error);
-  const model = resolved.value.unwrapOr(null);
-  if (!model || missingNamedServerKey(config, model.spec)) return Result.err(unavailable);
+  const transcription = resolved.unwrapOr(undefined);
+  if (!transcription) return Result.err(unavailable);
   if (signal.aborted) return Result.err(transportFailure(caller, timeout));
   const result = await Result.tryPromise({
     try: async () =>
       sdk.transcribe({
-        model: model.model,
+        ...transcription,
         audio: new Uint8Array(await file.arrayBuffer()),
-        providerOptions: model.providerOptions,
         maxRetries: 1,
         abortSignal: signal,
       }),
@@ -83,13 +95,38 @@ export async function transcribeWithCore(
   return result.map(({ text }) => ({ text: text.trim().slice(0, 50_000) }));
 }
 
-function missingNamedServerKey(config: CoreConfig, spec: string): boolean {
+// The SDK accepts fetch at client creation. Keep Core's resolved model ID and
+// options and scope the redirect policy to this compatible client.
+async function transcriptionTransport(
+  config: CoreConfig,
+  { spec, model }: ResolvedTranscriptionModel,
+  fallback: { baseUrl?: string; apiKey?: string },
+) {
+  if (!spec.startsWith("openai-compatible/")) return model;
+  if (typeof model === "string") return undefined;
   const name = /^openai-compatible\/([^/]+)\//u.exec(spec)?.[1];
   const servers = config.models.providers?.openaiCompatible;
-  if (!name || !servers || !Object.hasOwn(servers, name)) return false;
-  const variable = servers[name]?.apiKeyEnv;
-  // Core allows keyless servers. A named credential on this tool must be present before upload.
-  return variable ? !process.env[variable]?.trim() : false;
+  const server = name && servers && Object.hasOwn(servers, name) ? servers[name] : undefined;
+  if (spec !== `openai-compatible/${server ? name + "/" : ""}${model.modelId}`) return undefined;
+  const baseURL = server ? server.baseUrl : fallback.baseUrl;
+  const variable = server?.apiKeyEnv;
+  const apiKey = server ? variable && process.env[variable]?.trim() : fallback.apiKey;
+  if (!baseURL || (variable && !apiKey)) return undefined;
+  const fromUtils = createRequire(host.resolve("@stanley2058/lilac-utils"));
+  const {
+    createOpenAI,
+  }: {
+    createOpenAI(options: {
+      baseURL: string;
+      apiKey: string;
+      fetch: (...args: Parameters<typeof fetch>) => Promise<Response>;
+    }): { transcription(id: string): ResolvedTranscriptionModel["model"] };
+  } = await import(fromUtils.resolve("@ai-sdk/openai"));
+  return createOpenAI({
+    baseURL,
+    apiKey: apiKey ?? "",
+    fetch: (url, init) => fetch(url, { ...init, redirect: "manual" }),
+  }).transcription(model.modelId);
 }
 
 function withHints(

@@ -16,13 +16,13 @@ bun run fork:footprint --strict
 | 需求 | 測試操作 | 通過條件與證據 |
 | --- | --- | --- |
 | R1 安裝與目錄 | 安裝打包產物，測試兩個 callable、個別啟用、空設定、無效設定與 Core 設定重載。 | Core 可查詢並執行已啟用的 callable。重載後更新目錄。無效設定回傳固定診斷。[安裝與目錄測試](../examples/plugins/speech/tests/integration.test.ts) |
-| R2 轉錄 | 以本機服務檢查 Core 路由與金鑰重載、預設和單次提示、上傳位元組與逐字稿。另測舊版 ASR 的空逐字稿、格式錯誤和輸入限制。 | Core 路徑回傳逐字稿，無額外清理呼叫。停用或缺少已設定的金鑰時拒絕上傳。舊版路徑維持既有回應。[Core ASR 驗收](../examples/plugins/speech/tests/core-asr.fixture.ts) · [檔案與逐字稿](../examples/plugins/speech/tests/operations.test.ts) |
+| R2 轉錄 | 以本機服務檢查 Core 路由與金鑰重載、預設和單次提示、上傳位元組與逐字稿。另測舊版 ASR 的空逐字稿、格式錯誤和輸入限制。 | Core 路徑回傳逐字稿，無額外清理呼叫。停用或缺少已設定的金鑰時拒絕上傳。舊一代工具遇到新的 ASR 覆寫設定時不會上傳，新一代使用指定的舊版服務。具名與備援端點回傳 307 或 308 時，目標伺服器收到零次請求。OpenAI 原生 SDK 測試驗證模型、路徑、憑證和提示。[Core ASR 驗收](../examples/plugins/speech/tests/core-asr.fixture.ts) · [檔案與逐字稿](../examples/plugins/speech/tests/operations.test.ts) |
 | R3 合成 | 測試六種格式、標準欄位、模型驗證、自訂聲音、完整與不完整的 SSE、錯誤 MIME、同時寫檔與取消。另以安裝成品查驗 `input` 原文和舊有 `text` 的頭尾空白處理。 | 成功回傳可讀的路徑、MIME 與實際大小，並行產物各自存在且權限為 0600。中止或無效的回應不發布成品。[合成測試](../examples/plugins/speech/tests/operations.test.ts) · [安裝測試](../examples/plugins/speech/tests/integration.test.ts) |
 | R4 附件來回 | 在 Native 請求上傳 WAV，將 materialize 的音檔轉錄，合成回覆後用附件工具交付。刪除合成工作檔，再從該對話讀回附件。 | 轉錄端收到原錄音位元組，助理訊息有可取回的音訊附件，讀回的 MIME 與內容符合合成結果。[Native 附件驗收](../examples/plugins/speech/tests/native-attachments.test.ts) |
-| R5 權限與服務失敗 | 測試受限請求、遺漏金鑰、重新導向、429、過大回應、逾時和取消。Fish 測試以 Core 核發的主代理請求權杖呼叫安裝成品，由本機 Python 腳本模擬供應服務。 | 一般受信任主代理確認傳送和條款後可取得免費模型 WAV。受限請求、憑證無效、未確認或使用不支援的選項時拒絕執行腳本。[Core 權限測試](../examples/plugins/speech/tests/integration.test.ts) · [HTTP 行為](../examples/plugins/speech/tests/provider.test.ts) · [Fish 驗收](../examples/plugins/speech/tests/fish.test.ts) |
+| R5 權限與服務失敗 | 測試受限請求、遺漏金鑰、重新導向、429、過大回應、逾時和取消。Fish 測試以 Core 核發的主代理請求權杖呼叫安裝成品，由本機 Python 腳本模擬供應服務。 | 受信任主代理提供逐次傳送授權與免費條款確認的聲明後可取得免費模型 WAV。這項測試只驗證呼叫端聲明，無法證明使用者已同意。受限請求、憑證無效、未確認或使用不支援的選項時拒絕執行腳本。[Core 權限測試](../examples/plugins/speech/tests/integration.test.ts) · [HTTP 行為](../examples/plugins/speech/tests/provider.test.ts) · [Fish 驗收](../examples/plugins/speech/tests/fish.test.ts) |
 | R6 交付與文件 | 執行外掛建置、型別檢查和測試，並以程式讀取中英文指南的設定與工具輸入範例。 | 兩份指南的範例都通過實作用的 schema，外掛測試已註冊在本機與 CI 共用的檢查群組。[文件範例](../examples/plugins/speech/tests/documentation.test.ts) · [CI 註冊測試](../__tests__/run-gates.test.ts) |
 
-以部署版 `bf5014d` 為相容基準的變更通過 34 項外掛測試及 10 項 Core 語音與重載測試。轉錄與合成使用本機服務，Fish 使用本機 Python 測試腳本。正式服務實測另行驗收。[PR #167](https://github.com/DF-wu/catalina-mono/pull/167)
+以部署版 `9bb08331` 為相容基準的變更通過 37 項外掛測試及 10 項 Core 語音與重載測試。轉錄與合成使用本機服務，Fish 使用本機 Python 測試腳本。正式服務實測另行驗收。[PR #167](https://github.com/DF-wu/catalina-mono/pull/167)
 
 ## 正式服務與對話介面驗收
 

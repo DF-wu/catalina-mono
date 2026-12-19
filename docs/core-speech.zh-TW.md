@@ -53,7 +53,9 @@ plugins:
         apiKeyEnv: SPEECH_TTS_KEY
 ```
 
-`baseUrl` 需能從 Core 或其容器連線。服務若使用 `/v1`，請一併填入。合成工具會接上 `/audio/speech`。`apiKeyEnv` 是 Core 程序可讀取的環境變數名稱。允許匿名請求的服務可省略此欄。原有的 `plugins.config.speech.asr` 設定可繼續使用，存在時會優先採用。設定重新載入時，工具清單會依啟用的服務更新。
+`baseUrl` 需能從 Core 或其容器連線。服務若使用 `/v1`，請一併填入。合成工具會接上 `/audio/speech`。`apiKeyEnv` 是 Core 程序可讀取的環境變數名稱。允許匿名請求的服務可省略此欄。原有的 `plugins.config.speech.asr` 設定可繼續使用，存在時會優先採用。設定重新載入時，工具清單會依啟用的服務更新。若同時新增舊版 ASR 設定並更換 Core 語音服務，沿用舊版工具的請求讀到新設定時會在上傳前停止。重載後再試即可使用指定的 ASR 服務。
+
+Core 的 `openai-compatible/` 模型使用具名伺服器或 `OPENAI_COMPATIBLE_BASE_URL` 時，外掛會拒絕 HTTP 重新導向，請直接設定最終網址。OpenRouter 與各供應商的原生 SDK 沿用原有傳輸政策。Native 語音輸入維持原有行為。
 
 複製套件後，在受信任的 Core 工具工作階段重新載入外掛，查閱已設定的工具。子代理需要 `speech` 外掛對應工具的 Level 2 權限。若要停用整個外掛，把 `speech` 加入 `plugins.disabled`。儲存庫的 `TOOLS.md` 範本收錄查詢與附件操作範例，Core 提示工作區中的自訂內容由管理者維護。[工具指南範本](../packages/utils/prompt-templates/TOOLS.md#optional-speech-plugin)
 
@@ -100,7 +102,9 @@ tools speech.synthesize '會議下午三點開始。' --format=wav
 
 外掛收齊並驗證音訊後，才在請求工作目錄發布只有檔案擁有者可讀寫的成品。SSE 須收到音訊結束事件。成功會回傳絕對路徑 `path`、媒體類型 `mimeType` 和檔案大小 `bytes`。要在目前回覆送出音檔，將回傳值交給 `attachment.add_files`。輸入若是 `resource://` 附件，先用 `resource.materialize` 取得這個請求可讀取的檔案，再把回傳的絕對路徑交給 `speech.transcribe`。[讀取對話附件](./core-speech.md#transcribe-a-recording) · [附上合成音檔](./core-speech.md#speak-and-attach-a-reply)
 
-管理者啟用 Fish Audio 後，有合成工具權限的主代理可在受信任的 Core 請求中使用免費模型與明確指定的 WAV 格式。每次呼叫前須取得傳送該段文字的明確授權，並確認當前免費條款。Core 管理者 CLI 也支援這項操作。[Fish Audio 設定與呼叫](./core-speech.md#optional-fish-audio-free-synthesis)
+管理者啟用 Fish Audio 後，有合成工具權限的主代理可在受信任的 Core 請求中使用免費模型與明確指定的 WAV 格式。Core 管理者 CLI 也支援這項操作。
+
+每次呼叫前，須取得使用者明確授權，允許將本次的完整文字傳給 Fish，並確認目前的免費條款。兩項都確認後，呼叫端才能將 `authorize_external` 和 `confirm_free_terms` 設為 `true`。這兩個欄位是呼叫端的聲明。外掛會檢查欄位，無法獨立驗證使用者是否同意，也不會另行詢問。缺少任一確認時，請勿傳送文字。[Fish Audio 設定與呼叫](./core-speech.md#optional-fish-audio-free-synthesis)
 
 | 遇到的情況 | 可以怎麼處理 |
 | --- | --- |

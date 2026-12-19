@@ -51,8 +51,9 @@ plugins:
         apiKeyEnv: SPEECH_TTS_KEY
 ```
 
-- The tool uses Core's voice model aliases, provider routing, credentials and hints. The source-based Core image at `bf5014d` supplies the resolver and SDK at runtime. Core config reload refreshes the callable catalog. [Core voice configuration](./core-config.md#native-voice-input)
-- An explicit legacy `plugins.config.speech.asr` with `baseUrl`, `model` and optional `apiKeyEnv` takes precedence. Its endpoint suffix is `/audio/transcriptions`. The OpenAI-compatible TTS suffix is `/audio/speech`. Include the API prefix such as `/v1` in each base URL and use an address reachable from Core.
+- The tool uses Core's voice model aliases, provider routing, credentials and hints. The source-based Core image at `9bb08331` supplies the resolver and SDK at runtime. Core config reload refreshes the callable catalog. [Core voice configuration](./core-config.md#native-voice-input)
+- For Core models under `openai-compatible/`, the plugin refuses HTTP redirects on named servers and the `OPENAI_COMPATIBLE_BASE_URL` fallback. Configure the final URL directly. OpenRouter and native provider SDKs retain their own transport policies. Native voice input is unchanged.
+- An explicit legacy `plugins.config.speech.asr` with `baseUrl`, `model` and optional `apiKeyEnv` takes precedence. If a reload adds this override and changes the voice provider together, an older Core-backed call that reads the new settings fails before upload. Retry after reload to use the override. Its endpoint suffix is `/audio/transcriptions`. The OpenAI-compatible TTS suffix is `/audio/speech`. Include the API prefix such as `/v1` in each base URL and use an address reachable from Core.
 - `apiKeyEnv` names an environment variable that Core reads for the bearer token. Omit it for an endpoint that accepts unauthenticated requests. Make the named variables available to the Core service, for example through the container's `environment` or `env_file`. Recreate the container after changing its environment. URL credentials, query strings, fragments and literal key fields are rejected.
 - A valid Core config change reloads plugins. After copying a new bundle, run the reload explicitly in a trusted Core tool session, then inspect the catalog. To turn the plugin off, add `speech` to the existing `plugins.disabled` list. A subagent needs Level 2 access to the corresponding callable under the `speech` plugin. [Plugin loading and permissions](../PLUGIN_AUTHORING.md#config)
 - The repository's `TOOLS.md` template includes discovery and attachment examples for agents. Manage any local edits in your Core prompt workspace. [Tool guide template](../packages/utils/prompt-templates/TOOLS.md#optional-speech-plugin)
@@ -136,7 +137,7 @@ Native stores a delivered file as a managed attachment. The Telegram reply relay
 
 ## Optional Fish Audio free synthesis
 
-To select Fish, set `plugins.config.speech.tts` to the configuration below. The Core service account needs Python 3 at `/usr/bin/python3`, the operator-owned script at `~/.agents/skills/fish-audio-free-api/scripts/speak.py` in its own environment, and `FISH_API_KEY` in the service environment. The script checks the published free-tier terms before sending text.
+To select Fish, set `plugins.config.speech.tts` to the configuration below. The Core service account needs Python 3 at `/usr/bin/python3`, the operator-owned script at `~/.agents/skills/fish-audio-free-api/scripts/speak.py` in its own environment, and `FISH_API_KEY` in the service environment. The script checks the published model and price before sending text.
 
 ```yaml
 plugins:
@@ -148,7 +149,11 @@ plugins:
         voice: natsume
 ```
 
-Once the operator configures Fish, a trusted primary agent with access to `speech.synthesize` can use it through its normal Core request. The Core operator CLI is also supported. Before each call, obtain explicit authorization to send the specific text to Fish and confirmation of the current free terms. Set both flags only after receiving those confirmations. Fish requires explicit WAV and supports `natsume` or `kanna` through this script. Leave out speaking instructions, speed overrides, and SSE.
+Once the operator configures Fish, a trusted primary agent with access to `speech.synthesize` can use it through its normal Core request. The Core operator CLI is also supported. Before each call, obtain explicit authorization to send that exact text to Fish and confirmation of the current free terms.
+
+Set `authorize_external` and `confirm_free_terms` to `true` only after both confirmations. These flags are the caller’s attestations. The plugin checks both flags but cannot independently verify the user’s consent. It does not prompt for approval. If either confirmation is missing, do not send the text.
+
+Fish requires explicit WAV and supports `natsume` or `kanna` through this script. Leave out speaking instructions, speed overrides, and SSE.
 
 ```bash
 tools speech.synthesize --stdin <<'JSON'

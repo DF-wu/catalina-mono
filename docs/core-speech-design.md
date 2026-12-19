@@ -8,7 +8,7 @@ Home Assistant Assist 將語音辨識、意圖處理與語音合成設為獨立�
 
 Core 從 `DATA_DIR/plugins/speech/package.json` 的 `lilac.plugin` 找到已打包的入口。外掛的 `create(context)` 驗證 `pluginConfig`，按已設定的服務建立 callable 對照表。`defineServerTool` 依同一張表產生說明、列出工具及分派呼叫。省略服務會直接省略對應的 callable。設定格式錯誤會使外掛建立失敗，診斷訊息指向設定位置。[外掛入口](../examples/plugins/speech/src/index.ts) · [Level 2 契約](../PLUGIN_AUTHORING.md#entrypoint-contract)
 
-Core 載入或重新載入時會重新執行 `create`。更換 Level 2 目錄前，Core 先等進行中的呼叫結束，再發布新一代工具。已明確設定的 `plugins.config.speech.asr` 優先，否則依 `voice.transcription.model` 啟用轉錄。Core 路徑在呼叫時用現有 `getConfig()` 取得最新設定，從 Core 入口載入模型解析器與 SDK。解析器處理別名、路由、金鑰及提供者提示。舊版 ASR 與 OpenAI 相容 TTS 各自從 `apiKeyEnv` 取得金鑰。TTS 設定取自 `plugins.config.speech.tts`。[外掛生命週期](../PLUGIN_AUTHORING.md#lifecycle) · [Core ASR 實作](../examples/plugins/speech/src/core-asr.ts) · [服務設定](../examples/plugins/speech/src/provider.ts)
+Core 載入或重新載入時會重新執行 `create`。Core 發布新一代工具後，既有呼叫仍可持有舊一代工具。已明確設定的 `plugins.config.speech.asr` 優先，否則依 `voice.transcription.model` 啟用轉錄。Core 路徑在呼叫時透過 `getConfig()` 讀取同一份設定，檢查外掛是否停用、舊版 ASR 是否優先，再解析語音模型。舊一代工具若讀到新的 ASR 覆寫設定，就會在上傳前停止。解析器處理別名、路由、金鑰及提供者提示。舊版 ASR 與 OpenAI 相容 TTS 各自從 `apiKeyEnv` 取得金鑰。TTS 設定取自 `plugins.config.speech.tts`。[外掛生命週期](../PLUGIN_AUTHORING.md#lifecycle) · [Core ASR 實作](../examples/plugins/speech/src/core-asr.ts) · [服務設定](../examples/plugins/speech/src/provider.ts)
 
 ## 一個語音回合的資料流（R2–R4）
 
@@ -36,9 +36,9 @@ flowchart LR
 
 Core 查核請求授權、執行者可用的 Level 2 工具，以及伺服器認定的安全模式。受限請求在分派語音工具前遭拒，外掛也檢查呼叫情境的 `safetyMode`。外掛與 Core 在同一程序執行，受信任呼叫可讀取 Core 服務帳號有權讀取的本機路徑。工具參數的嚴格 schema 只接受已列出的欄位。目的網址、模型及金鑰來源由管理者設定。[Core 工具伺服器](../apps/core/src/tool-server/create-tool-server.ts) · [外掛部署權限](../PLUGIN_AUTHORING.md)
 
-`provider.ts` 對明確設定的舊版 ASR 與 OpenAI 相容 TTS 保留 API 前綴，接上固定路徑並拒絕重新導向。這條路徑限制舊版 ASR JSON 為 1 MiB，二進位合成回應為 25 MiB，SSE 傳輸為 50 MiB 且解碼後音訊為 25 MiB。Core ASR 的傳輸交由 SDK，回傳文字最多 50,000 個 UTF-16 碼元。外掛合併呼叫端的取消訊號與 120 秒期限。錯誤採用結構化分類，HTTP 診斷可帶狀態碼，供應端錯誤本文省略。[服務傳輸](../examples/plugins/speech/src/provider.ts) · [SSE 驗證](../examples/plugins/speech/src/speech-events.ts)
+`provider.ts` 對明確設定的舊版 ASR 與 OpenAI 相容 TTS 保留 API 前綴，接上固定路徑並拒絕重新導向。這條路徑限制舊版 ASR JSON 為 1 MiB，二進位合成回應為 25 MiB，SSE 傳輸為 50 MiB 且解碼後音訊為 25 MiB。Core ASR 使用 SDK。僅對 `openai-compatible/` 的具名伺服器與環境變數備援端點，外掛以 SDK 的 `fetch` 選項拒絕重新導向，沿用 Core 解析的模型 ID 與提示。OpenRouter、原生供應商 SDK 和 Native 語音輸入的傳輸政策維持不變。Core ASR 回傳文字最多 50,000 個 UTF-16 碼元。外掛合併呼叫端的取消訊號與 120 秒期限。錯誤採用結構化分類，HTTP 診斷可帶狀態碼，供應端錯誤本文省略。[服務傳輸](../examples/plugins/speech/src/provider.ts) · [SSE 驗證](../examples/plugins/speech/src/speech-events.ts)
 
-Fish 選項使用固定位置的管理者 Python 腳本。Core 已驗證且具工具權限的受信任主代理請求可使用，管理者 CLI 也可呼叫。外掛從 Core 提供的請求情境判定身分，並檢查 WAV 格式、本次文字傳送授權與當前免費條款確認。腳本須宣告 `s3-pro-free`，金鑰來自服務程序的 `FISH_API_KEY` 環境變數。文字透過標準輸入傳入，WAV 暫存檔受大小限制，逾時或取消會終止子程序。[Fish 轉接實作](../examples/plugins/speech/src/fish.ts)
+Fish 選項使用固定位置的管理者 Python 腳本。Core 已驗證且具工具權限的受信任主代理請求可使用，管理者 CLI 也可呼叫。外掛從 Core 提供的請求情境判定身分，並檢查 WAV 格式和兩項逐次聲明。呼叫端須先取得傳送該段文字的明確授權，並確認當前免費條款。外掛無法從這些聲明獨立驗證使用者同意，也不會另行請求核准。腳本須宣告 `s3-pro-free`，金鑰來自服務程序的 `FISH_API_KEY` 環境變數。文字透過標準輸入傳入，WAV 暫存檔受大小限制，逾時或取消會終止子程序。[Fish 轉接實作](../examples/plugins/speech/src/fish.ts)
 
 外掛透過 `Result.ok` 或 `Result.err` 完成一次呼叫。Core 負責將結果編碼為 `{ status: "ok", value }` 或 `{ status: "error", error }`。錯誤含 `kind`、`code`、`message` 與 `retryable`。語音內容經由受設定的供應端與既有附件流程傳遞。[工具回傳契約](../PLUGIN_AUTHORING.md#entrypoint-contract)
 

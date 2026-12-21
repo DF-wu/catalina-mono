@@ -67,6 +67,9 @@ describe("remote runner shell fallback", () => {
       } finally {
         if (isAlive(pid)) process.kill(pid, "SIGKILL");
       }
+      // The fake host cuts exactly this wait, so check that the script still asks for two seconds.
+      const sleeps = await readFile(path.join(hosts.remoteHome, host, "sleeps"), "utf8");
+      expect(sleeps.split("\n")).toContain("2");
     },
     TEST_TIMEOUT_MS,
   );

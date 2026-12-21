@@ -11,6 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — upstream integration through `5ab58c15`.** Adopt loopback tool access, authenticated
+  reload and detailed health, stricter review and web permissions, and Clerk device sessions. Keep
+  Discord mirror reservations on schema 8 and enforce Catalina's Result rules in the Rust analyzer.
+  [Upgrade notes](MIGRATIONS.md#tool-server-login-and-review-hardening) ·
+  [Fork differences](docs/fork-differences.md) · [#168](https://github.com/DF-wu/catalina-mono/pull/168)
 - **Changed — conversation tools.** Use `context` for search, reads and lists, and `orchestrate`
   for actions. Discord reads stay limited to posted messages. Telegram recall keeps its thread IDs
   and offsets. [Upgrade notes](MIGRATIONS.md#context-tool-and-orchestrate-actions) ·

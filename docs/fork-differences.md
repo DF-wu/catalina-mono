@@ -11,6 +11,12 @@ through [Catalina #163](https://github.com/DF-wu/catalina-mono/pull/163). The tw
 501 paths, including tests, generated files, and historical documentation. The tables group changes
 by behavior. [Compare the pinned trees](https://github.com/stanley2058/lilac-mono/compare/c59da0ee362b4896f37f2b65333917327237fda0...DF-wu:catalina-mono:bf5014d6253e3f5626bcd3975b64036128dbbea0).
 
+After this snapshot, [Catalina #168](https://github.com/DF-wu/catalina-mono/pull/168) incorporates
+Lilac `5ab58c15` and its [entry-point hardening and Clerk device sessions](../MIGRATIONS.md#tool-server-login-and-review-hardening).
+Schema 8 keeps Discord mirror reservations alongside web sessions. Discord reads remain posted-only,
+relay control stays disabled, and Telegram recall rechecks chat access. The upstream Rust analyzer
+checks wrapped Result handlers and distinguishes reassigned values without relaxing the CI gates.
+
 ## Roadmap summary
 
 - **Upstream PRs** · 8 merged, 4 closed unmerged, and 0 open from this fork. [Verified PR history](#upstream-contributions)

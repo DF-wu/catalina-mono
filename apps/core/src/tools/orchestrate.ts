@@ -178,7 +178,6 @@ function changesModelSettings(input: OrchestrateInput): boolean {
   return input.model !== undefined || input.reasoning !== undefined || input.options !== undefined;
 }
 
-/** What an action did: how a message was delivered, or how an interrupt ended. */
 type OrchestrateOutcome = {
   readonly kind: "subagent" | "workflow" | "thread";
   readonly ref?: string;
@@ -291,8 +290,8 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
   }
 
   /**
-   * The run a subagent is working on, other than `runId`: its running run, or else its newest
-   * queued one. Follow-ups on one child run one at a time, so at most one is running.
+   * Its running run, or else its newest queued one. Follow-ups on one child run one at a time, so
+   * at most one is running.
    */
   function liveSuccessor(
     childSessionId: string,
@@ -490,7 +489,6 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
     });
   }
 
-  /** Subagents control only their own children; other threads belong to primary runs. */
   async function threadTarget(
     ref: SurfaceThreadRef,
   ): Promise<ResultType<ThreadAccess, TargetError>> {
@@ -620,7 +618,7 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
     });
   }
 
-  /** The thread or run an action applies to; the position in a ref does not change it. */
+  /** The position in a ref does not change the target. */
   function parseTarget(ref: string | undefined): ResultType<ThreadRef, TargetError> {
     if (!ref) return invalid("send and interrupt require ref");
     return parseThreadRef(ref)

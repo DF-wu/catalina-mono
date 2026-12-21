@@ -42,6 +42,7 @@ import { createToolResultArtifactStore } from "../../src/artifacts/tool-result-a
 import { parseCoreConfigV3ToUniversal } from "@stanley2058/lilac-utils";
 import { createOrchestrateTool } from "../../src/tools/orchestrate";
 import { createRealCoreBusFixture, requireBusOk, withBusDeadline } from "../helpers/real-core-bus";
+import { migratedWorkflowDb } from "../helpers/migrated-workflow-db";
 
 const blobStore = await createWorkflowTestBlobStore();
 const roots: string[] = [];
@@ -128,7 +129,7 @@ async function setup(maxActiveRuns?: number, now?: () => number) {
     mkdir(projectRoot, { recursive: true }),
     mkdir(dataDir, { recursive: true }),
   ]);
-  const store = new DurableWorkflowStore(dbPath);
+  const store = new DurableWorkflowStore(migratedWorkflowDb(dbPath));
   const dispatcher = await WorkflowSubagentDispatcher.create({
     store,
     blobStore,
@@ -402,7 +403,7 @@ describe("workflow subagent convergence", () => {
     store.close();
   });
   it("creates an immutable run under the project root when the tool workspace differs", async () => {
-    const { workspaceRoot, projectRoot, store, handle, run } = await createRun();
+    const { root, workspaceRoot, projectRoot, store, dispatcher, handle, run } = await createRun();
     const revision = workflowStoreValue(store.getRevision(run.revisionId));
     expect(run.state).toBe("queued");
     expect(run.origin).toMatchObject({ client: "discord", userId: "user-1" });
@@ -413,6 +414,7 @@ describe("workflow subagent convergence", () => {
       childSessionId: "sub:channel:1:named:audit",
       profile: "explore",
       sessionName: "audit",
+      stableNamedContinuation: true,
     });
     expect(revision?.name).toBe("subagent-delegate");
     expect(revision?.canonicalWorkspaceRoot).toBe(projectRoot);
@@ -428,6 +430,16 @@ describe("workflow subagent convergence", () => {
       pendingCompletionCount: 0,
       outstandingRunCount: 1,
     });
+
+    const otherProjectRoot = path.join(root, "unrelated-project");
+    await mkdir(otherProjectRoot);
+    const other = await dispatcher.delegate(registration(otherProjectRoot, "parent:other-root"));
+    const otherRun = workflowStoreValue(store.getRun(other.runId));
+    const otherRevision = otherRun
+      ? workflowStoreValue(store.getRevision(otherRun.revisionId))
+      : null;
+    expect(otherRevision?.canonicalWorkspaceRoot).toBe(otherProjectRoot);
+    expect(otherRevision?.canonicalProjectId).not.toBe(revision?.canonicalProjectId);
     store.close();
   });
   it("deduplicates keyed tool calls across parent requests and dispatcher restart", async () => {
@@ -543,16 +555,6 @@ describe("workflow subagent convergence", () => {
     });
     store.close();
   });
-  it("persists stable named eligibility for every generated delegation", async () => {
-    const { projectRoot, store, dispatcher } = await setup();
-    const generated = await dispatcher.delegate(registration(projectRoot, "parent:generated"));
-    expect(workflowStoreValue(store.getRun(generated.runId))?.completionTarget).toMatchObject({
-      kind: "live_parent",
-      childSessionId: "sub:channel:1:named:audit",
-      stableNamedContinuation: true,
-    });
-    store.close();
-  });
   it("persists completion materialization failures across store restarts", async () => {
     const { store, dbPath, run } = await createRun("parent:materialization-retry");
     expect(
@@ -563,7 +565,7 @@ describe("workflow subagent convergence", () => {
       }),
     ).toBe(1);
     store.close();
-    const reopened = new DurableWorkflowStore(dbPath);
+    const reopened = new DurableWorkflowStore(migratedWorkflowDb(dbPath));
     expect(
       reopened.recordLiveParentCompletionMaterializationFailure({
         runId: run.runId,
@@ -580,25 +582,6 @@ describe("workflow subagent convergence", () => {
       }),
     ).toBe(1);
     reopened.close();
-  });
-  it("creates and caches generated definitions independently for multiple project roots", async () => {
-    const { root, projectRoot, store, dispatcher } = await setup();
-    const otherProjectRoot = path.join(root, "unrelated-project");
-    await mkdir(otherProjectRoot);
-    const direct = await dispatcher.delegate(registration(projectRoot, "parent:direct-root"));
-    const nested = await dispatcher.delegate(registration(otherProjectRoot, "parent:nested-root"));
-    const directRun = workflowStoreValue(store.getRun(direct.runId));
-    const nestedRun = workflowStoreValue(store.getRun(nested.runId));
-    const directRevision = directRun
-      ? workflowStoreValue(store.getRevision(directRun.revisionId))
-      : null;
-    const nestedRevision = nestedRun
-      ? workflowStoreValue(store.getRevision(nestedRun.revisionId))
-      : null;
-    expect(directRevision?.canonicalWorkspaceRoot).toBe(projectRoot);
-    expect(nestedRevision?.canonicalWorkspaceRoot).toBe(otherProjectRoot);
-    expect(nestedRevision?.canonicalProjectId).not.toBe(directRevision?.canonicalProjectId);
-    store.close();
   });
   it("retains the authoritative Discord origin without a nested surface fallback", async () => {
     const { projectRoot, store, dispatcher } = await setup();
@@ -628,6 +611,7 @@ describe("workflow subagent convergence", () => {
     });
     store.close();
   });
+
   it("preserves a self profile in the generated workflow", async () => {
     const { projectRoot, store, dispatcher } = await setup();
     const handle = await dispatcher.delegate({
@@ -1162,7 +1146,7 @@ describe("workflow subagent convergence", () => {
       const setupResult = await createRun("parent:1", heartbeat);
       const { run } = setupResult;
       setupResult.store.close();
-      const store = new DurableWorkflowStore(setupResult.dbPath);
+      const store = new DurableWorkflowStore(migratedWorkflowDb(setupResult.dbPath));
       expect(workflowStoreValue(store.getRun(run.runId))?.origin).toEqual(run.origin);
       store.transitionRun({ runId: run.runId, from: "queued", to: "running", now: 10 });
       store.transitionRun({
@@ -1196,7 +1180,7 @@ describe("workflow subagent convergence", () => {
         status: "resolved",
         finalText: "done",
       });
-      parent.acknowledge([run.runId]);
+      void parent.acknowledge([run.runId]);
       expect(parent.snapshot().hasPendingCompletions).toBe(false);
       expect(store.getLiveParentDeliverySnapshot("parent:1")).toEqual({
         pendingCompletionCount: 0,
@@ -1544,48 +1528,6 @@ describe("workflow subagent convergence", () => {
     await bus.close();
     setupResult.store.close();
   }, 20000);
-  it("suppresses an orphaned terminal completion instead of falling back to the surface", async () => {
-    const { store, run } = await createRun();
-    store.transitionRun({ runId: run.runId, from: "queued", to: "running", now: 10 });
-    store.transitionRun({
-      runId: run.runId,
-      from: "running",
-      to: "succeeded",
-      now: 20,
-      result: "orphaned result",
-    });
-    const raw = createInMemoryRawBus();
-    const bus = createLilacBus(raw);
-    const userVisibleEvents: string[] = [];
-    await startResultForTest(
-      bus.subscribeTopic(
-        "evt.workflow",
-        { mode: "tail", offset: { type: "begin" } },
-        async (message) => {
-          if (message.type === lilacEventTypes.EvtWorkflowProgressRequested) {
-            userVisibleEvents.push(message.data.runId);
-          }
-          return okResultForTest();
-        },
-        () => "commit",
-      ),
-    );
-    const bridge = new WorkflowLiveParentBridge({
-      bus,
-      blobStore,
-      store,
-      subscriptionId: "test-live-parent-orphan",
-    });
-    await bridge.enableOrphanHandling();
-    expect(workflowStoreValue(store.getRun(run.runId))?.state).toBe("succeeded");
-    expect(workflowStoreValue(store.getRun(run.runId))?.progressTarget).toBeNull();
-    expect(store.getLiveParentDeliveryState(run.runId)).toBe("orphaned");
-    expect(workflowStoreValue(store.getSurfaceBinding(run.runId))).toBeNull();
-    expect(userVisibleEvents).toEqual([]);
-    await bridge.stop();
-    await bus.close();
-    store.close();
-  });
   it("does not orphan a completion while a restored parent is reattaching", async () => {
     const { store, run } = await createRun("parent:restored");
     store.transitionRun({ runId: run.runId, from: "queued", to: "running", now: 10 });
@@ -1627,6 +1569,49 @@ describe("workflow subagent convergence", () => {
         jest.useRealTimers();
       }
     }
+  });
+
+  it("suppresses an orphaned terminal completion instead of falling back to the surface", async () => {
+    const { store, run } = await createRun();
+    store.transitionRun({ runId: run.runId, from: "queued", to: "running", now: 10 });
+    store.transitionRun({
+      runId: run.runId,
+      from: "running",
+      to: "succeeded",
+      now: 20,
+      result: "orphaned result",
+    });
+    const raw = createInMemoryRawBus();
+    const bus = createLilacBus(raw);
+    const userVisibleEvents: string[] = [];
+    await startResultForTest(
+      bus.subscribeTopic(
+        "evt.workflow",
+        { mode: "tail", offset: { type: "begin" } },
+        async (message) => {
+          if (message.type === lilacEventTypes.EvtWorkflowProgressRequested) {
+            userVisibleEvents.push(message.data.runId);
+          }
+          return okResultForTest();
+        },
+        () => "commit",
+      ),
+    );
+    const bridge = new WorkflowLiveParentBridge({
+      bus,
+      blobStore,
+      store,
+      subscriptionId: "test-live-parent-orphan",
+    });
+    await bridge.enableOrphanHandling();
+    expect(workflowStoreValue(store.getRun(run.runId))?.state).toBe("succeeded");
+    expect(workflowStoreValue(store.getRun(run.runId))?.progressTarget).toBeNull();
+    expect(store.getLiveParentDeliveryState(run.runId)).toBe("orphaned");
+    expect(workflowStoreValue(store.getSurfaceBinding(run.runId))).toBeNull();
+    expect(userVisibleEvents).toEqual([]);
+    await bridge.stop();
+    await bus.close();
+    store.close();
   });
 });
 

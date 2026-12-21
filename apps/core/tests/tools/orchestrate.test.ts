@@ -520,7 +520,6 @@ describe("orchestrate tool", () => {
       call(unverified, { action: "interrupt", ref: "native:other-thread" }),
     ).rejects.toThrow(/cannot reach native threads/u);
 
-    // A delegating subagent cannot message or stop threads outside its own children.
     const fromChild = build({
       runProfile: "full",
       threadControl: { resolve: () => port },
@@ -598,6 +597,14 @@ describe("orchestrate tool", () => {
       }),
     });
     await expect(call(fromChild, { action: "create", message: "Hi" })).rejects.toThrow(
+      /Only a native primary run can start a thread/u,
+    );
+
+    const fromDiscord = build({
+      threadControl: { resolve: () => port },
+      requestContext: primaryContext({ requestClient: "discord", sessionId: "111" }),
+    });
+    await expect(call(fromDiscord, { action: "create", message: "Hi" })).rejects.toThrow(
       /Only a native primary run can start a thread/u,
     );
 

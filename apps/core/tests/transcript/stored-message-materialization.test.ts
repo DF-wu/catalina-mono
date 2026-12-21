@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
+import { mkdtempDisposable, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import type { ModelMessage } from "ai";
 import { createMemoryBlobStore, type BlobStore } from "@stanley2058/lilac-blob-storage";
@@ -605,25 +608,26 @@ describe("stored message materialization", () => {
 
   it("does not retain an uploaded provider file after persistence is abandoned", async () => {
     const baseBlobStore = resultValue(await createMemoryBlobStore());
-    const uploadStarted = Promise.withResolvers<void>();
-    const releaseUpload = Promise.withResolvers<void>();
-    let abandoned = false;
     let retainCalls = 0;
+    let uploadedBlob: Parameters<BlobStore["delete"]>[0] | undefined;
+    let deletedTarget: Parameters<BlobStore["delete"]>[0] | undefined;
     const blobStore: Pick<BlobStore, "startUpload" | "delete"> = {
-      startUpload: async (input) => {
-        const started = await baseBlobStore.startUpload(input);
-        return started.map((upload) => ({
+      startUpload: async (input) =>
+        (await baseBlobStore.startUpload(input)).map((upload) => ({
           ...upload,
-          completion: (async () => {
-            uploadStarted.resolve();
-            await releaseUpload.promise;
-            return await upload.completion;
-          })(),
-        }));
+          get completion() {
+            return upload.completion.then((completed) => {
+              uploadedBlob = resultValue(completed);
+              return completed;
+            });
+          },
+        })),
+      delete: (target) => {
+        deletedTarget = target;
+        return baseBlobStore.delete(target);
       },
-      delete: (target) => baseBlobStore.delete(target),
     };
-    const projection = createStoredMessageIdentityProjectionV1().projectForPersistence({
+    const projected = await createStoredMessageIdentityProjectionV1().projectForPersistence({
       providerMessages: [
         {
           role: "user",
@@ -638,19 +642,17 @@ describe("stored message materialization", () => {
         },
       ],
       blobStore,
-      shouldAbandon: () => abandoned,
+      shouldAbandon: () => uploadedBlob !== undefined,
       retainUploadedFile: () => {
         retainCalls += 1;
         return Result.ok(undefined);
       },
     });
 
-    await uploadStarted.promise;
-    abandoned = true;
-    releaseUpload.resolve();
-
-    expect((await projection).status).toBe("error");
+    expect(projected.status).toBe("error");
     expect(retainCalls).toBe(0);
+    expect(uploadedBlob).toBeDefined();
+    expect(deletedTarget).toEqual(uploadedBlob);
     resultValue(await baseBlobStore.close({ deadlineAtMs: Date.now() + 1_000 }));
   });
 
@@ -940,50 +942,46 @@ describe("stored message materialization", () => {
           { type: "file", mediaType: `audio/${format}` },
         ]);
     }
-    for (const variant of ["webm", "mp4", "m4a", "ogg"]) {
-      const format = variant === "m4a" ? "mp4" : variant;
-      let audio: Uint8Array | undefined;
-      for (const video of [false, true]) {
-        const bytes = new Uint8Array(
-          execFileSync("ffmpeg", [
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=duration=0.2",
-            ...(video ? ["-f", "lavfi", "-i", "color=s=32x32:d=0.2"] : []),
-            ...(format === "mp4" ? ["-movflags", "frag_keyframe+empty_moov", "-c:v", "mpeg4"] : []),
-            ...(variant === "m4a" ? ["-brand", "M4A "] : []),
-            ...(format === "ogg"
-              ? [
-                  "-map",
-                  "0:a",
-                  ...(video ? ["-map", "1:v"] : []),
-                  "-c:a",
-                  "libvorbis",
-                  "-c:v",
-                  "libtheora",
-                ]
-              : []),
-            "-f",
-            format,
-            "pipe:1",
-          ]),
-        );
-        await checkContainer(variant, bytes, video);
-        if (variant === "ogg" && audio)
-          await checkContainer(variant, Buffer.concat([audio, bytes]), true);
-        audio = bytes;
-      }
-    }
+    await using directory = await mkdtempDisposable(join(tmpdir(), "lilac-containers-"));
+    const fragmented = "-movflags frag_keyframe+empty_moov -c:v mpeg4 -f mp4".split(" ");
+    const encodings = [
+      ["webm", ["-f", "webm"]],
+      ["mp4", fragmented],
+      ["m4a", [...fragmented, "-brand", "M4A "]],
+      ["ogg", "-c:a libvorbis -c:v libtheora -f ogg".split(" ")],
+    ] as const;
+    // One process writes every container. `-seekable 0` keeps the headers a piped recording has.
+    execFileSync(
+      "ffmpeg",
+      [
+        ..."-v error -f lavfi -i sine=duration=0.2 -f lavfi -i color=s=32x32:d=0.2".split(" "),
+        ...encodings.flatMap(([variant, encoding]) => [
+          ..."-map 0:a -seekable 0".split(" "),
+          ...encoding,
+          `${variant}-audio`,
+          ..."-map 0:a -map 1:v -seekable 0".split(" "),
+          ...encoding,
+          `${variant}-video`,
+        ]),
+      ],
+      { cwd: directory.path },
+    );
+    await Promise.all(
+      encodings.map(async ([variant]) => {
+        const audio = await readFile(join(directory.path, `${variant}-audio`));
+        const video = await readFile(join(directory.path, `${variant}-video`));
+        await checkContainer(variant, audio, false);
+        await checkContainer(variant, video, true);
+        if (variant === "ogg") await checkContainer(variant, Buffer.concat([audio, video]), true);
+      }),
+    );
     resultValue(await blobStore.close({ deadlineAtMs: Date.now() + 1000 }));
   });
 
   it("keeps audio and video as markers for providers without those modalities", async () => {
     const blobStore = resultValue(await createMemoryBlobStore());
-    const materialized = resultValue(
-      await materializeStoredMessagesV1({
+    const project = async (filename: string, mediaType: string) => {
+      const materialized = await materializeStoredMessagesV1({
         messages: [
           {
             role: "user",
@@ -991,8 +989,8 @@ describe("stored message materialization", () => {
               {
                 type: "resource",
                 uri: "resource://r1_00000000000000000000000000000001",
-                filename: "clip.mp4",
-                mediaType: "video/mp4",
+                filename,
+                mediaType,
               },
             ],
           },
@@ -1001,51 +999,21 @@ describe("stored message materialization", () => {
         identityProjection: createStoredMessageIdentityProjectionV1(),
         resourceAccess: resourceAccess({
           bytes: new Uint8Array([0x00]),
-          mediaType: "video/mp4",
-          classification: { kind: "binary", mediaType: "video/mp4" },
+          mediaType,
+          classification: { kind: "binary", mediaType },
         }),
         resourceTarget: { family: "ai-sdk", supportsImage: true, supportsPdf: true },
-      }),
-    );
+      });
+      return resultValue(materialized)[0]?.content;
+    };
 
-    expect(materialized[0]?.content).toEqual([
+    expect(await project("clip.mp4", "video/mp4")).toEqual([
       {
         type: "text",
         text: '[attachment uri="resource://r1_00000000000000000000000000000001" filename="clip.mp4" mime="video/mp4"]',
       },
     ]);
-    resultValue(await blobStore.close({ deadlineAtMs: Date.now() + 1_000 }));
-  });
-
-  it("points providers without audio input at resource.materialize for audio", async () => {
-    const blobStore = resultValue(await createMemoryBlobStore());
-    const materialized = resultValue(
-      await materializeStoredMessagesV1({
-        messages: [
-          {
-            role: "user",
-            content: [
-              {
-                type: "resource",
-                uri: "resource://r1_00000000000000000000000000000001",
-                filename: "voice.wav",
-                mediaType: "audio/wav",
-              },
-            ],
-          },
-        ],
-        blobStore,
-        identityProjection: createStoredMessageIdentityProjectionV1(),
-        resourceAccess: resourceAccess({
-          bytes: new Uint8Array([0x00]),
-          mediaType: "audio/wav",
-          classification: { kind: "binary", mediaType: "audio/wav" },
-        }),
-        resourceTarget: { family: "ai-sdk", supportsImage: true, supportsPdf: true },
-      }),
-    );
-
-    expect(materialized[0]?.content).toEqual([
+    expect(await project("voice.wav", "audio/wav")).toEqual([
       {
         type: "text",
         text: '[attachment uri="resource://r1_00000000000000000000000000000001" filename="voice.wav" mime="audio/wav"]',
@@ -1285,69 +1253,6 @@ describe("stored message materialization", () => {
         text: "Use resource.materialize to write this resource into the working directory, transform it to a supported size or format, and then consume the transformed file.",
       },
     ]);
-
-    resultValue(await blobStore.close({ deadlineAtMs: Date.now() + 1_000 }));
-  });
-
-  it("supports AI SDK PDFs and Claude images", async () => {
-    const blobStore = resultValue(await createMemoryBlobStore());
-    const pdfBytes = new TextEncoder().encode("%PDF-1.7");
-    const pdfMessages = [
-      {
-        role: "user",
-        content: [
-          {
-            type: "resource",
-            uri: "resource://r1_00000000000000000000000000000001",
-            mediaType: "application/pdf",
-          },
-        ],
-      },
-    ] satisfies StoredMessageV1[];
-    const aiSdkPdf = resultValue(
-      await materializeStoredMessagesV1({
-        messages: pdfMessages,
-        blobStore,
-        resourceAccess: resourceAccess({
-          bytes: pdfBytes,
-          mediaType: "application/pdf",
-          classification: { kind: "pdf", mediaType: "application/pdf" },
-        }),
-        resourceTarget: {
-          family: "ai-sdk",
-          supportsImage: true,
-          supportsPdf: true,
-        },
-      }),
-    );
-    const claudeImage = resultValue(
-      await materializeStoredMessagesV1({
-        messages: storedImageResource,
-        blobStore,
-        resourceAccess: resourceAccess({
-          bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
-          mediaType: "image/png",
-          classification: { kind: "image", mediaType: "image/png" },
-        }),
-        resourceTarget: {
-          family: "claude-code",
-          supportsImage: true,
-          supportsPdf: false,
-        },
-      }),
-    );
-
-    expect(aiSdkPdf[0]?.content).toContainEqual({
-      type: "file",
-      data: pdfBytes,
-      mediaType: "application/pdf",
-    });
-    expect(claudeImage[0]?.content).toContainEqual({
-      type: "file",
-      data: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
-      mediaType: "image/png",
-      filename: "image.png",
-    });
 
     resultValue(await blobStore.close({ deadlineAtMs: Date.now() + 1_000 }));
   });

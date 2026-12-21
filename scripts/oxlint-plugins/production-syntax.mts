@@ -17,12 +17,14 @@ import {
   type SyntacticPolicy,
 } from "./syntax-policy.mts";
 import {
+  containingSymbol,
   createFinding,
   isExcludedProductionFile,
   normalizeFilePath,
-  scriptKindFor,
+  parseSyntaxSource,
   type SyntacticFinding,
   sourceIdentity,
+  syntaxNodes,
 } from "./syntax-rule-utils.mts";
 
 export type LocalRecordGuardKind = "local-record-guard";
@@ -45,14 +47,15 @@ export type BlobStorageSeamKind =
   | "legacy-blob-decoder-import"
   | "s3-storage-import";
 
-export function parseProductionSyntaxSource(sourceText: string, filePath: string): ts.SourceFile {
-  return ts.createSourceFile(
-    filePath,
-    sourceText,
-    ts.ScriptTarget.Latest,
-    true,
-    scriptKindFor(filePath),
-  );
+function perSourceFile<T>(compute: (sourceFile: ts.SourceFile) => T) {
+  const cache = new WeakMap<ts.SourceFile, { readonly value: T }>();
+  return (sourceFile: ts.SourceFile): T => {
+    const cached = cache.get(sourceFile);
+    if (cached) return cached.value;
+    const value = compute(sourceFile);
+    cache.set(sourceFile, { value });
+    return value;
+  };
 }
 
 function propertyAccessParts(
@@ -71,6 +74,17 @@ function propertyAccessParts(
   }
   return undefined;
 }
+
+interface SyntaxCall {
+  readonly node: ts.CallExpression;
+  readonly member: readonly [ts.Expression, string] | undefined;
+}
+
+const syntaxCalls = perSourceFile((sourceFile): readonly SyntaxCall[] =>
+  syntaxNodes(sourceFile)
+    .filter(ts.isCallExpression)
+    .map((node) => ({ node, member: propertyAccessParts(node.expression) })),
+);
 
 function unwrappedExpression(expression: ts.Expression): ts.Expression {
   let current = expression;
@@ -97,14 +111,16 @@ function registrationOwnsSourceSymbol(
   );
 }
 
-function findingOwnedByRegistration<Kind extends string>(
-  finding: SyntacticFinding<Kind>,
+function ownedByRegistration(
+  module: string,
+  node: ts.Node,
   registrations: readonly {
     readonly identity: { readonly module: string; readonly exportName: string };
   }[],
 ): boolean {
+  const symbol = containingSymbol(node);
   return registrations.some((registration) =>
-    registrationOwnsSourceSymbol(finding.module, finding.symbol, registration.identity),
+    registrationOwnsSourceSymbol(module, symbol, registration.identity),
   );
 }
 
@@ -127,7 +143,7 @@ function isGlobalPromiseExpression(
   return !!parts && isGlobalThis(parts[0]) && parts[1] === "Promise";
 }
 
-function collectBindingNameCounts(sourceFile: ts.SourceFile): Map<string, number> {
+const collectBindingNameCounts = perSourceFile((sourceFile): ReadonlyMap<string, number> => {
   const counts = new Map<string, number>();
   const add = (name: ts.BindingName): void => {
     if (ts.isIdentifier(name)) {
@@ -138,7 +154,7 @@ function collectBindingNameCounts(sourceFile: ts.SourceFile): Map<string, number
       if (!ts.isOmittedExpression(element)) add(element.name);
     }
   };
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isVariableDeclaration(node) || ts.isParameter(node)) add(node.name);
     if (ts.isFunctionDeclaration(node) && node.name) add(node.name);
     if (ts.isImportClause(node) && node.name) add(node.name);
@@ -149,11 +165,9 @@ function collectBindingNameCounts(sourceFile: ts.SourceFile): Map<string, number
     ) {
       add(node.name);
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return counts;
-}
+});
 
 function setProvenance(
   provenance: Map<string, number>,
@@ -267,7 +281,7 @@ function isKnownPromiseExpression(
   );
 }
 
-function collectPromiseProvenance(sourceFile: ts.SourceFile): PromiseProvenance {
+const collectPromiseProvenance = perSourceFile((sourceFile): PromiseProvenance => {
   const counts = collectBindingNameCounts(sourceFile);
   const constructors = new Map<string, number>();
   const rejectFunctions = new Map<string, number>();
@@ -307,7 +321,7 @@ function collectPromiseProvenance(sourceFile: ts.SourceFile): PromiseProvenance 
     }
   }
 
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (
       ts.isFunctionDeclaration(node) &&
       node.name &&
@@ -332,9 +346,7 @@ function collectPromiseProvenance(sourceFile: ts.SourceFile): PromiseProvenance 
     ) {
       assignments.push(node);
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
 
   let changed = true;
   while (changed) {
@@ -399,20 +411,31 @@ function collectPromiseProvenance(sourceFile: ts.SourceFile): PromiseProvenance 
     promiseValues,
     rejectFunctions,
   };
-}
+});
 
-function promiseRejectCall(call: ts.CallExpression, provenance: PromiseProvenance): boolean {
-  const callee = unwrappedExpression(call.expression);
-  if (ts.isIdentifier(callee)) {
-    const availableAt = provenance.rejectFunctions.get(callee.text);
+/** Only a declaration initialized from a `reject` member can put a name in `rejectFunctions`. */
+const declaresRejectAlias = perSourceFile((sourceFile): boolean =>
+  syntaxNodes(sourceFile).some(
+    (node) =>
+      ts.isVariableDeclaration(node) &&
+      node.initializer !== undefined &&
+      propertyAccessParts(node.initializer)?.[1] === "reject",
+  ),
+);
+
+function promiseRejectCall(
+  { node: call, member: parts }: SyntaxCall,
+  sourceFile: ts.SourceFile,
+): boolean {
+  if (!parts) {
+    const callee = unwrappedExpression(call.expression);
+    if (!ts.isIdentifier(callee) || !declaresRejectAlias(sourceFile)) return false;
+    const availableAt = collectPromiseProvenance(sourceFile).rejectFunctions.get(callee.text);
     return availableAt !== undefined && availableAt <= call.getStart();
   }
-  const parts = propertyAccessParts(callee);
-  return (
-    !!parts &&
-    parts[1] === "reject" &&
-    isGlobalPromiseExpression(parts[0], provenance.constructors, call.getStart())
-  );
+  if (parts[1] !== "reject") return false;
+  const { constructors } = collectPromiseProvenance(sourceFile);
+  return isGlobalPromiseExpression(parts[0], constructors, call.getStart());
 }
 
 function isNullishCallback(expression: ts.Expression): boolean {
@@ -437,7 +460,7 @@ function possibleThenRejectionArgument(call: ts.CallExpression): ts.Expression |
   return undefined;
 }
 
-function collectNamedCallbackBodies(sourceFile: ts.SourceFile): ReadonlyMap<string, ts.Node> {
+const collectNamedCallbackBodies = perSourceFile((sourceFile): ReadonlyMap<string, ts.Node> => {
   const bodies = new Map<string, ts.Node>();
   const duplicates = new Set<string>();
   const add = (name: string, body: ts.Node): void => {
@@ -448,7 +471,7 @@ function collectNamedCallbackBodies(sourceFile: ts.SourceFile): ReadonlyMap<stri
     }
     if (!duplicates.has(name)) bodies.set(name, body);
   };
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isFunctionDeclaration(node) && node.name && node.body) {
       add(node.name.text, node.body);
     } else if (
@@ -459,11 +482,9 @@ function collectNamedCallbackBodies(sourceFile: ts.SourceFile): ReadonlyMap<stri
     ) {
       add(node.name.text, node.initializer.body);
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return bodies;
-}
+});
 
 function rejectionCallbackOwner(
   callback: ts.Expression,
@@ -477,14 +498,14 @@ function rejectionCallbackOwner(
 
 function usedExecutorRejectCalls(
   node: ts.NewExpression,
-  provenance: PromiseProvenance,
+  sourceFile: ts.SourceFile,
 ): ts.CallExpression[] {
-  if (!isGlobalPromiseExpression(node.expression, provenance.constructors, node.getStart()))
-    return [];
   const executor = node.arguments?.[0];
   if (!executor || (!ts.isArrowFunction(executor) && !ts.isFunctionExpression(executor))) return [];
   const rejectParameter = executor.parameters[1]?.name;
   if (!rejectParameter || !ts.isIdentifier(rejectParameter)) return [];
+  const { constructors } = collectPromiseProvenance(sourceFile);
+  if (!isGlobalPromiseExpression(node.expression, constructors, node.getStart())) return [];
   const aliases = new Set([rejectParameter.text]);
   let changed = true;
   while (changed) {
@@ -520,12 +541,13 @@ function usedExecutorRejectCalls(
   return calls;
 }
 
-function collectStreamControllers(sourceFile: ts.SourceFile): Set<string> {
+const collectStreamControllers = perSourceFile((sourceFile): Set<string> => {
   const controllers = new Set<string>();
+  if (!sourceFile.text.includes("Stream")) return controllers;
   const addParameter = (parameter: ts.ParameterDeclaration | undefined): void => {
     if (parameter && ts.isIdentifier(parameter.name)) controllers.add(parameter.name.text);
   };
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isParameter(node) && node.type && /Stream.*Controller/u.test(node.type.getText())) {
       addParameter(node);
     }
@@ -548,11 +570,9 @@ function collectStreamControllers(sourceFile: ts.SourceFile): Set<string> {
         }
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return controllers;
-}
+});
 
 function looksLikeErrorValue(expression: ts.Expression): boolean {
   const unwrapped = unwrappedExpression(expression);
@@ -561,10 +581,9 @@ function looksLikeErrorValue(expression: ts.Expression): boolean {
 }
 
 function isExplicitHostErrorSignal(
-  call: ts.CallExpression,
-  streamControllers: ReadonlySet<string>,
+  { node: call, member: parts }: SyntaxCall,
+  sourceFile: ts.SourceFile,
 ): boolean {
-  const parts = propertyAccessParts(call.expression);
   if (!parts) return false;
   const [receiver, method] = parts;
   if (method === "emit") {
@@ -575,7 +594,11 @@ function isExplicitHostErrorSignal(
     const error = call.arguments[0];
     return !!error && !ts.isSpreadElement(error) && looksLikeErrorValue(error);
   }
-  return method === "error" && ts.isIdentifier(receiver) && streamControllers.has(receiver.text);
+  return (
+    method === "error" &&
+    ts.isIdentifier(receiver) &&
+    collectStreamControllers(sourceFile).has(receiver.text)
+  );
 }
 
 const DIRECTION_KINDS = {
@@ -607,10 +630,10 @@ function mutationRootIdentifier(expression: ts.Expression): ts.Identifier | unde
   return ts.isIdentifier(current) ? current : undefined;
 }
 
-function collectMutatedBindings(sourceFile: ts.SourceFile): ReadonlySet<string> {
+const collectMutatedBindings = perSourceFile((sourceFile): ReadonlySet<string> => {
   const mutated = new Set<string>();
   const aliases: [string, string][] = [];
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       const source = mutationRootIdentifier(node.initializer);
       if (source) aliases.push([node.name.text, source.text]);
@@ -643,9 +666,7 @@ function collectMutatedBindings(sourceFile: ts.SourceFile): ReadonlySet<string> 
         if (root) mutated.add(root.text);
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   let changed = true;
   while (changed) {
     changed = false;
@@ -657,20 +678,18 @@ function collectMutatedBindings(sourceFile: ts.SourceFile): ReadonlySet<string> 
     }
   }
   return mutated;
-}
+});
 
-function collectBetterResultProvenance(sourceFile: ts.SourceFile): BetterResultProvenance {
+const collectBetterResultProvenance = perSourceFile((sourceFile): BetterResultProvenance => {
   const counts = collectBindingNameCounts(sourceFile);
   const captureFunctions = new Map<string, number>();
   const moduleNamespaces = new Map<string, number>();
   const resultNamespaces = new Map<string, number>();
   const declarations: ts.VariableDeclaration[] = [];
   const mutated = collectMutatedBindings(sourceFile);
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isVariableDeclaration(node)) declarations.push(node);
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
 
   for (const statement of sourceFile.statements) {
     if (
@@ -743,7 +762,7 @@ function collectBetterResultProvenance(sourceFile: ts.SourceFile): BetterResultP
     }
   }
   return { captureFunctions, moduleNamespaces, resultNamespaces };
-}
+});
 
 function isBetterResultCaptureCall(
   call: ts.CallExpression,
@@ -788,7 +807,7 @@ function resultCaptureObjectForProperty(
 
 function throwIsCapturedByObjectResult(
   node: ts.ThrowStatement,
-  provenance: BetterResultProvenance,
+  sourceFile: ts.SourceFile,
 ): boolean {
   for (let current: ts.Node | undefined = node.parent; current; current = current.parent) {
     if (!ts.isFunctionLike(current)) continue;
@@ -796,7 +815,7 @@ function throwIsCapturedByObjectResult(
     if (
       ts.isPropertyAssignment(property) &&
       propertyStringName(property.name) === "try" &&
-      resultCaptureObjectForProperty(property, provenance)
+      resultCaptureObjectForProperty(property, collectBetterResultProvenance(sourceFile))
     ) {
       return true;
     }
@@ -814,18 +833,27 @@ function normalizedAdapterModule(workspaceRoot: string, module: string): string 
   return relative.replace(/\.(?:[cm]?[jt]sx?)$/iu, "");
 }
 
-function adapterAllows(
-  finding: SyntacticFinding<ExceptionFlowKind>,
+type ExceptionAdapters = ArchitectureManifest["workspaces"][number]["exceptionAdapters"];
+
+const adaptersByManifest = new WeakMap<ArchitectureManifest, Map<string, ExceptionAdapters>>();
+
+function moduleExceptionAdapters(
+  filePath: string,
   manifest: ArchitectureManifest,
-): boolean {
-  const workspace = manifest.workspaces.find((candidate) => candidate.root === finding.workspace);
-  if (!workspace) return false;
-  return workspace.exceptionAdapters.some(
-    (adapter) =>
-      normalizedAdapterModule(workspace.root, adapter.identity.module) === finding.module &&
-      adapter.identity.exportName === finding.symbol &&
-      DIRECTION_KINDS[adapter.direction].some((kind) => kind === finding.kind),
-  );
+): ExceptionAdapters {
+  let byModule = adaptersByManifest.get(manifest);
+  if (!byModule) {
+    byModule = new Map();
+    for (const { root, exceptionAdapters } of manifest.workspaces) {
+      for (const adapter of exceptionAdapters) {
+        const key = `${root}/${normalizedAdapterModule(root, adapter.identity.module)}`;
+        byModule.set(key, [...(byModule.get(key) ?? []), adapter]);
+      }
+    }
+    adaptersByManifest.set(manifest, byModule);
+  }
+  const identity = sourceIdentity(filePath);
+  return byModule.get(`${identity.workspace}/${identity.module}`) ?? [];
 }
 
 export function findExceptionFlowViolations(
@@ -836,7 +864,7 @@ export function findExceptionFlowViolations(
 ): SyntacticFinding<ExceptionFlowKind>[] {
   if (isExcludedProductionFile(filePath, policy.productionExclusions)) return [];
   return findExceptionFlowViolationsInSourceFile(
-    parseProductionSyntaxSource(sourceText, filePath),
+    parseSyntaxSource(sourceText, filePath),
     filePath,
     manifest,
   );
@@ -847,21 +875,22 @@ export function findExceptionFlowViolationsInSourceFile(
   filePath: string,
   manifest: ArchitectureManifest = architectureManifest,
 ): SyntacticFinding<ExceptionFlowKind>[] {
-  const provenance = collectPromiseProvenance(sourceFile);
-  const betterResultProvenance = collectBetterResultProvenance(sourceFile);
-  const namedCallbackBodies = collectNamedCallbackBodies(sourceFile);
-  const streamControllers = collectStreamControllers(sourceFile);
   const findings: SyntacticFinding<ExceptionFlowKind>[] = [];
+  const adapters = moduleExceptionAdapters(filePath, manifest);
   const add = (
     node: ts.Node,
     kind: ExceptionFlowKind,
     message: string,
     owner: ts.Node = node,
   ): void => {
-    const finding = createFinding(sourceFile, filePath, node, kind, message, owner);
-    if (!adapterAllows(finding, manifest)) findings.push(finding);
+    const allowed = adapters.some(
+      (adapter) =>
+        adapter.identity.exportName === containingSymbol(owner) &&
+        DIRECTION_KINDS[adapter.direction].some((allowedKind) => allowedKind === kind),
+    );
+    if (!allowed) findings.push(createFinding(sourceFile, filePath, node, kind, message, owner));
   };
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isTryStatement(node)) {
       findings.push(
         createFinding(
@@ -874,7 +903,7 @@ export function findExceptionFlowViolationsInSourceFile(
         ),
       );
     } else if (ts.isThrowStatement(node)) {
-      if (!throwIsCapturedByObjectResult(node, betterResultProvenance)) {
+      if (!throwIsCapturedByObjectResult(node, sourceFile)) {
         add(
           node,
           "throw",
@@ -882,7 +911,7 @@ export function findExceptionFlowViolationsInSourceFile(
         );
       }
     } else if (ts.isNewExpression(node)) {
-      for (const call of usedExecutorRejectCalls(node, provenance)) {
+      for (const call of usedExecutorRejectCalls(node, sourceFile)) {
         add(
           call,
           "rejection-callback",
@@ -890,10 +919,11 @@ export function findExceptionFlowViolationsInSourceFile(
         );
       }
     } else if (ts.isCallExpression(node)) {
-      if (promiseRejectCall(node, provenance)) {
+      const parts = propertyAccessParts(node.expression);
+      const call = { node, member: parts };
+      if (promiseRejectCall(call, sourceFile)) {
         add(node, "promise-reject", "Return Result.err instead of Promise.reject");
       } else {
-        const parts = propertyAccessParts(node.expression);
         if (parts && parts[1] === "catch") {
           const callback = node.arguments[0];
           add(
@@ -901,7 +931,7 @@ export function findExceptionFlowViolationsInSourceFile(
             "promise-catch",
             "Use Result.tryPromise for ordinary rejection capture; reserve .catch for an exact host signal contract",
             callback && !ts.isSpreadElement(callback)
-              ? rejectionCallbackOwner(callback, namedCallbackBodies)
+              ? rejectionCallbackOwner(callback, collectNamedCallbackBodies(sourceFile))
               : node,
           );
         } else if (parts && parts[1] === "then") {
@@ -911,10 +941,10 @@ export function findExceptionFlowViolationsInSourceFile(
               rejection,
               "rejection-callback",
               "Capture rejection in a named Result-returning adapter before composition",
-              rejectionCallbackOwner(rejection, namedCallbackBodies),
+              rejectionCallbackOwner(rejection, collectNamedCallbackBodies(sourceFile)),
             );
           }
-        } else if (isExplicitHostErrorSignal(node, streamControllers)) {
+        } else if (isExplicitHostErrorSignal(call, sourceFile)) {
           add(
             node,
             "stream-error-signal",
@@ -923,9 +953,7 @@ export function findExceptionFlowViolationsInSourceFile(
         }
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return findings;
 }
 
@@ -1184,16 +1212,20 @@ function hasCanonicalRecordGuardSemantics(node: ts.Node): boolean {
   return hasCanonicalRecordGuardControlFlow(functionLike, parameterName);
 }
 
+/** Every record guard calls `Array.isArray`, possibly spelled with a character escape. */
+const ARRAY_CHECK_NAME = /isArray|\\/u;
+
 export function findLocalRecordGuardViolations(
   sourceText: string,
   filePath = "apps/example/src/example.ts",
   policy: SyntacticPolicy = SYNTACTIC_POLICY,
 ): SyntacticFinding<LocalRecordGuardKind>[] {
   if (isExcludedProductionFile(filePath, policy.productionExclusions)) return [];
-  const sourceFile = parseProductionSyntaxSource(sourceText, filePath);
+  if (!ARRAY_CHECK_NAME.test(sourceText)) return [];
+  const sourceFile = parseSyntaxSource(sourceText, filePath);
   const identity = sourceIdentity(filePath);
   const findings: SyntacticFinding<LocalRecordGuardKind>[] = [];
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     const name = declarationName(node);
     if (name && hasCanonicalRecordGuardSemantics(node)) {
       const canonical = policy.canonicalRecordGuards.some(
@@ -1214,9 +1246,7 @@ export function findLocalRecordGuardViolations(
         );
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return findings;
 }
 
@@ -1331,7 +1361,7 @@ export function findBlobStorageSeamViolations(
 ): SyntacticFinding<BlobStorageSeamKind>[] {
   if (isExcludedProductionFile(filePath, policy.productionExclusions)) return [];
   return findBlobStorageSeamViolationsInSourceFile(
-    parseProductionSyntaxSource(sourceText, filePath),
+    parseSyntaxSource(sourceText, filePath),
     filePath,
     manifest,
     blobPolicy,
@@ -1375,28 +1405,28 @@ export function findBlobStorageSeamViolationsInSourceFile(
       }
     }
 
-    const target = importedWorkspaceModule(
-      `${identity.module}.ts`,
-      identity.workspace,
-      specifier,
-      manifest,
-    );
-    const relativeImportEscapesStorage =
-      identity.workspace === blobPolicy.storageWorkspace &&
-      specifier.startsWith(".") &&
-      path.posix
-        .normalize(path.posix.join(path.posix.dirname(identity.module), specifier))
-        .startsWith("../");
-    if (
-      identity.workspace === blobPolicy.storageWorkspace &&
-      ((target && target.workspace.name !== blobPolicy.storageWorkspace) ||
-        relativeImportEscapesStorage)
-    ) {
-      add(
-        statement,
-        "blob-domain-import",
-        "The blob-storage package cannot import another Lilac workspace domain",
+    if (identity.workspace === blobPolicy.storageWorkspace) {
+      const target = importedWorkspaceModule(
+        `${identity.module}.ts`,
+        identity.workspace,
+        specifier,
+        manifest,
       );
+      const relativeImportEscapesStorage =
+        specifier.startsWith(".") &&
+        path.posix
+          .normalize(path.posix.join(path.posix.dirname(identity.module), specifier))
+          .startsWith("../");
+      if (
+        (target && target.workspace.name !== blobPolicy.storageWorkspace) ||
+        relativeImportEscapesStorage
+      ) {
+        add(
+          statement,
+          "blob-domain-import",
+          "The blob-storage package cannot import another Lilac workspace domain",
+        );
+      }
     }
 
     if (specifier === blobPolicy.storagePackage) {
@@ -1441,7 +1471,7 @@ export function findBlobStorageSeamViolationsInSourceFile(
   const typeMentionsBlobStore = (type: ts.TypeNode | undefined): boolean =>
     !!type &&
     [...blobStoreTypeNames].some((name) => new RegExp(`\\b${name}\\b`, "u").test(type.getText()));
-  const collectBlobStoreBindings = (node: ts.Node): void => {
+  for (const node of blobStoreTypeNames.size > 0 ? syntaxNodes(sourceFile) : []) {
     if (
       (ts.isParameter(node) || ts.isVariableDeclaration(node)) &&
       typeMentionsBlobStore(node.type)
@@ -1454,9 +1484,7 @@ export function findBlobStorageSeamViolationsInSourceFile(
       const name = staticPropertyName(node.name);
       if (name) blobStoreValueNames.add(name);
     }
-    ts.forEachChild(node, collectBlobStoreBindings);
-  };
-  collectBlobStoreBindings(sourceFile);
+  }
 
   const eventSchemaModule = registeredPackageModule(
     identity.workspace,
@@ -1464,8 +1492,12 @@ export function findBlobStorageSeamViolationsInSourceFile(
     blobPolicy.eventSchemaModules,
   );
   const allowedBlobColumns = new Set(blobPolicy.allowedCoreBlobColumns);
+  const usesBlobStore = blobStoreValueNames.size > 0 || blobPackageNamespaces.size > 0;
   const managedFieldNames = new Set(["bytes", "content", "data", "payload"]);
-  const visit = (node: ts.Node): void => {
+  const corePersistenceModule =
+    identity.workspace === blobPolicy.coreWorkspace &&
+    /(?:^|\/)(?:[^/]*persistence-codec|[^/]*store|migrations?)(?:$|\/)/u.test(identity.module);
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isNewExpression(node)) {
       const constructed = unwrappedExpression(node.expression);
       const directS3 = ts.isIdentifier(constructed) && s3ValueNames.has(constructed.text);
@@ -1527,11 +1559,7 @@ export function findBlobStorageSeamViolationsInSourceFile(
       }
     }
 
-    if (
-      identity.workspace === blobPolicy.coreWorkspace &&
-      /(?:^|\/)(?:[^/]*persistence-codec|[^/]*store|migrations?)(?:$|\/)/u.test(identity.module) &&
-      ts.isPropertyAssignment(node)
-    ) {
+    if (corePersistenceModule && ts.isPropertyAssignment(node)) {
       const name = staticPropertyName(node.name);
       const text = node.initializer.getText();
       if (
@@ -1549,7 +1577,7 @@ export function findBlobStorageSeamViolationsInSourceFile(
       }
     }
 
-    if (ts.isCallExpression(node)) {
+    if (usesBlobStore && ts.isCallExpression(node)) {
       const called = propertyAccessParts(node.expression);
       if (
         called &&
@@ -1602,9 +1630,7 @@ export function findBlobStorageSeamViolationsInSourceFile(
         }
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return findings;
 }
 
@@ -1616,7 +1642,7 @@ export function findPresentationDecoderImportViolations(
 ): SyntacticFinding<PresentationDecoderImportKind>[] {
   if (isExcludedProductionFile(filePath, policy.productionExclusions)) return [];
   return findPresentationDecoderImportViolationsInSourceFile(
-    parseProductionSyntaxSource(sourceText, filePath),
+    parseSyntaxSource(sourceText, filePath),
     filePath,
     manifest,
   );
@@ -1727,7 +1753,7 @@ export function findPresentationDecoderImportViolationsInSourceFile(
 
   const bindingCounts = collectBindingNameCounts(sourceFile);
   const aliases: { readonly name: string; readonly value: ts.Expression }[] = [];
-  const collectAliases = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (
       ts.isVariableDeclaration(node) &&
       ts.isIdentifier(node.name) &&
@@ -1743,9 +1769,7 @@ export function findPresentationDecoderImportViolationsInSourceFile(
     ) {
       aliases.push({ name: node.left.text, value: node.right });
     }
-    ts.forEachChild(node, collectAliases);
-  };
-  collectAliases(sourceFile);
+  }
   let changed = true;
   while (changed) {
     changed = false;
@@ -1757,7 +1781,7 @@ export function findPresentationDecoderImportViolationsInSourceFile(
     }
   }
 
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isCallExpression(node) && isForbiddenValue(node.expression)) {
       findings.push(
         createFinding(
@@ -1769,9 +1793,7 @@ export function findPresentationDecoderImportViolationsInSourceFile(
         ),
       );
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return findings;
 }
 
@@ -1861,7 +1883,7 @@ function typeIsImportedResult(
   return false;
 }
 
-function collectResultProvenance(sourceFile: ts.SourceFile): ResultProvenance {
+const collectResultProvenance = perSourceFile((sourceFile): ResultProvenance => {
   const counts = collectBindingNameCounts(sourceFile);
   const mutated = collectMutatedBindings(sourceFile);
   const moduleNamespaces = new Set<string>();
@@ -1913,7 +1935,7 @@ function collectResultProvenance(sourceFile: ts.SourceFile): ResultProvenance {
     }
   }
 
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isVariableDeclaration(node)) declarations.push(node);
     if (
       ts.isVariableDeclaration(node) &&
@@ -1938,9 +1960,7 @@ function collectResultProvenance(sourceFile: ts.SourceFile): ResultProvenance {
     ) {
       assignments.push(node);
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
 
   let changed = true;
   while (changed) {
@@ -1978,7 +1998,7 @@ function collectResultProvenance(sourceFile: ts.SourceFile): ResultProvenance {
     }
   }
   return { moduleNamespaces, resultFactories, resultNamespaces, resultValues };
-}
+});
 
 function inlineAsyncCallbacks(node: ts.Node): ts.FunctionLikeDeclaration[] {
   if (
@@ -2009,7 +2029,7 @@ export function findInlineAsyncResultCallbackViolations(
 ): SyntacticFinding<ResultCallbackKind>[] {
   if (isExcludedProductionFile(filePath, policy.productionExclusions)) return [];
   return findInlineAsyncResultCallbackViolationsInSourceFile(
-    parseProductionSyntaxSource(sourceText, filePath),
+    parseSyntaxSource(sourceText, filePath),
     filePath,
   );
 }
@@ -2018,40 +2038,38 @@ export function findInlineAsyncResultCallbackViolationsInSourceFile(
   sourceFile: ts.SourceFile,
   filePath: string,
 ): SyntacticFinding<ResultCallbackKind>[] {
-  const provenance = collectResultProvenance(sourceFile);
   const findings: SyntacticFinding<ResultCallbackKind>[] = [];
-  const visit = (node: ts.Node): void => {
-    if (ts.isCallExpression(node)) {
-      const parts = propertyAccessParts(node.expression);
-      if (parts && RESULT_COMBINATORS.has(parts[1])) {
-        const isStatic = isResultNamespaceExpression(
-          parts[0],
-          provenance,
-          node.getStart(sourceFile),
-        );
-        const isInstance = isKnownResultExpression(parts[0], provenance, node.getStart(sourceFile));
-        if (isStatic || isInstance) {
-          for (const argument of node.arguments) {
-            for (const callback of inlineAsyncCallbacks(argument)) {
-              findings.push(
-                createFinding(
-                  sourceFile,
-                  filePath,
-                  callback,
-                  "inline-async-result-callback",
-                  "Use a named Result-returning adapter or declarative Result.gen workflow",
-                ),
-              );
-            }
-          }
-        }
-      }
+  for (const { node, member: parts } of syntaxCalls(sourceFile)) {
+    if (!parts || !RESULT_COMBINATORS.has(parts[1])) continue;
+    const callbacks = node.arguments.flatMap(inlineAsyncCallbacks);
+    if (callbacks.length === 0) continue;
+    const provenance = collectResultProvenance(sourceFile);
+    const at = node.getStart(sourceFile);
+    if (
+      !isResultNamespaceExpression(parts[0], provenance, at) &&
+      !isKnownResultExpression(parts[0], provenance, at)
+    ) {
+      continue;
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+    for (const callback of callbacks) {
+      findings.push(
+        createFinding(
+          sourceFile,
+          filePath,
+          callback,
+          "inline-async-result-callback",
+          "Use a named Result-returning adapter or declarative Result.gen workflow",
+        ),
+      );
+    }
+  }
   return findings;
 }
+
+/** Text that every decoder member name has, possibly spelled with a character escape. */
+const DECODER_NAME = /parse|\\/iu;
+/** Text that every finding about transactions has, possibly spelled with a character escape. */
+const TRANSACTION_TEXT = /transaction|begin|commit|rollback|\\/iu;
 
 const STORE_SCHEMA_DECODER_MEMBERS = new Set([
   "parse",
@@ -2066,7 +2084,7 @@ function collectMemberFunctionAliases(
 ): ReadonlyMap<string, string> {
   const counts = collectBindingNameCounts(sourceFile);
   const aliases = new Map<string, string>();
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (
       ts.isVariableDeclaration(node) &&
       ts.isIdentifier(node.name) &&
@@ -2114,9 +2132,7 @@ function collectMemberFunctionAliases(
         aliases.set(node.name.text, member);
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return aliases;
 }
 
@@ -2128,7 +2144,7 @@ export function findStoreInlineDecodingViolations(
 ): SyntacticFinding<StoreInlineDecodingKind>[] {
   if (isExcludedProductionFile(filePath, policy.productionExclusions)) return [];
   return findStoreInlineDecodingViolationsInSourceFile(
-    parseProductionSyntaxSource(sourceText, filePath),
+    parseSyntaxSource(sourceText, filePath),
     filePath,
     manifest,
   );
@@ -2143,56 +2159,50 @@ export function findStoreInlineDecodingViolationsInSourceFile(
   const registrations =
     manifest.workspaces.find((workspace) => workspace.name === identity.workspace)
       ?.persistedStoreConsumers ?? [];
-  if (registrations.length === 0) return [];
+  if (registrations.length === 0 || !DECODER_NAME.test(sourceFile.text)) return [];
   const decoderAliases = collectMemberFunctionAliases(
     sourceFile,
     new Set(["parse", ...STORE_SCHEMA_DECODER_MEMBERS]),
   );
   const findings: SyntacticFinding<StoreInlineDecodingKind>[] = [];
   const add = (node: ts.Node, kind: StoreInlineDecodingKind, message: string): void => {
-    const finding = createFinding(sourceFile, filePath, node, kind, message);
-    if (findingOwnedByRegistration(finding, registrations)) findings.push(finding);
+    if (!ownedByRegistration(identity.module, node, registrations)) return;
+    findings.push(createFinding(sourceFile, filePath, node, kind, message));
   };
-  const visit = (node: ts.Node): void => {
-    if (ts.isCallExpression(node)) {
-      const callee = unwrappedExpression(node.expression);
-      if (ts.isIdentifier(callee)) {
-        const aliasedMember = decoderAliases.get(callee.text);
-        if (aliasedMember === "JSON.parse") {
-          add(
-            node,
-            "store-inline-json-decoding",
-            "Call the registered persisted codec instead of an aliased JSON parser inside this registered store scope",
-          );
-        } else if (aliasedMember && STORE_SCHEMA_DECODER_MEMBERS.has(aliasedMember)) {
-          add(
-            node,
-            "store-inline-schema-decoding",
-            "Call the registered persisted codec instead of an aliased schema decoder inside this registered store scope",
-          );
-        }
-      }
-      const parts = propertyAccessParts(node.expression);
-      if (parts) {
-        const receiver = unwrappedExpression(parts[0]);
-        if (parts[1] === "parse" && ts.isIdentifier(receiver) && receiver.text === "JSON") {
-          add(
-            node,
-            "store-inline-json-decoding",
-            "Call the registered persisted codec instead of JSON.parse inside this registered store scope",
-          );
-        } else if (STORE_SCHEMA_DECODER_MEMBERS.has(parts[1])) {
-          add(
-            node,
-            "store-inline-schema-decoding",
-            "Call the registered persisted codec instead of invoking a schema decoder inside this registered store scope",
-          );
-        }
+  for (const { node, member: parts } of syntaxCalls(sourceFile)) {
+    const callee = parts ? undefined : unwrappedExpression(node.expression);
+    if (callee && ts.isIdentifier(callee)) {
+      const aliasedMember = decoderAliases.get(callee.text);
+      if (aliasedMember === "JSON.parse") {
+        add(
+          node,
+          "store-inline-json-decoding",
+          "Call the registered persisted codec instead of an aliased JSON parser inside this registered store scope",
+        );
+      } else if (aliasedMember && STORE_SCHEMA_DECODER_MEMBERS.has(aliasedMember)) {
+        add(
+          node,
+          "store-inline-schema-decoding",
+          "Call the registered persisted codec instead of an aliased schema decoder inside this registered store scope",
+        );
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+    if (!parts) continue;
+    const receiver = unwrappedExpression(parts[0]);
+    if (parts[1] === "parse" && ts.isIdentifier(receiver) && receiver.text === "JSON") {
+      add(
+        node,
+        "store-inline-json-decoding",
+        "Call the registered persisted codec instead of JSON.parse inside this registered store scope",
+      );
+    } else if (STORE_SCHEMA_DECODER_MEMBERS.has(parts[1])) {
+      add(
+        node,
+        "store-inline-schema-decoding",
+        "Call the registered persisted codec instead of invoking a schema decoder inside this registered store scope",
+      );
+    }
+  }
   return findings;
 }
 
@@ -2200,13 +2210,11 @@ function collectStaticStrings(sourceFile: ts.SourceFile): ReadonlyMap<string, st
   const counts = collectBindingNameCounts(sourceFile);
   const values = new Map<string, string>();
   const declarations: ts.VariableDeclaration[] = [];
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       declarations.push(node);
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   let changed = true;
   while (changed) {
     changed = false;
@@ -2249,7 +2257,7 @@ export function findDirectSqliteTransactionViolations(
 ): SyntacticFinding<DirectSqliteTransactionKind>[] {
   if (isExcludedProductionFile(filePath, policy.productionExclusions)) return [];
   return findDirectSqliteTransactionViolationsInSourceFile(
-    parseProductionSyntaxSource(sourceText, filePath),
+    parseSyntaxSource(sourceText, filePath),
     filePath,
     manifest,
   );
@@ -2264,47 +2272,42 @@ export function findDirectSqliteTransactionViolationsInSourceFile(
   const registrations =
     manifest.workspaces.find((workspace) => workspace.name === identity.workspace)
       ?.sqliteTransactionConsumers ?? [];
-  if (registrations.length === 0) return [];
+  if (registrations.length === 0 || !TRANSACTION_TEXT.test(sourceFile.text)) return [];
   const transactionAliases = collectMemberFunctionAliases(sourceFile, new Set(["transaction"]));
   const staticStrings = collectStaticStrings(sourceFile);
   const findings: SyntacticFinding<DirectSqliteTransactionKind>[] = [];
   const add = (node: ts.Node, kind: DirectSqliteTransactionKind, message: string): void => {
-    const finding = createFinding(sourceFile, filePath, node, kind, message);
-    if (findingOwnedByRegistration(finding, registrations)) findings.push(finding);
+    if (!ownedByRegistration(identity.module, node, registrations)) return;
+    findings.push(createFinding(sourceFile, filePath, node, kind, message));
   };
-  const visit = (node: ts.Node): void => {
-    if (ts.isCallExpression(node)) {
-      const callee = unwrappedExpression(node.expression);
-      if (ts.isIdentifier(callee) && transactionAliases.get(callee.text) === "transaction") {
+  for (const { node, member } of syntaxCalls(sourceFile)) {
+    const callee = member ? undefined : unwrappedExpression(node.expression);
+    if (callee && ts.isIdentifier(callee) && transactionAliases.has(callee.text)) {
+      add(
+        node,
+        "direct-sqlite-transaction",
+        "Call the registered SQLite Result adapter instead of an aliased Database.transaction",
+      );
+    }
+    if (member?.[1] === "transaction") {
+      add(
+        node,
+        "direct-sqlite-transaction",
+        "Call the registered SQLite Result adapter instead of Database.transaction in this registered consumer",
+      );
+    }
+    for (const argument of node.arguments) {
+      if (ts.isSpreadElement(argument)) continue;
+      const sql = staticSqlText(argument, staticStrings);
+      if (sql && /(?:^\s*|[;\n]\s*)(?:BEGIN|COMMIT|ROLLBACK)\b/iu.test(sql)) {
         add(
-          node,
-          "direct-sqlite-transaction",
-          "Call the registered SQLite Result adapter instead of an aliased Database.transaction",
+          argument,
+          "manual-sqlite-transaction-control",
+          "Use the registered SQLite Result adapter instead of manual BEGIN, COMMIT, or ROLLBACK",
         );
-      }
-      const parts = propertyAccessParts(node.expression);
-      if (parts?.[1] === "transaction") {
-        add(
-          node,
-          "direct-sqlite-transaction",
-          "Call the registered SQLite Result adapter instead of Database.transaction in this registered consumer",
-        );
-      }
-      for (const argument of node.arguments) {
-        if (ts.isSpreadElement(argument)) continue;
-        const sql = staticSqlText(argument, staticStrings);
-        if (sql && /(?:^\s*|[;\n]\s*)(?:BEGIN|COMMIT|ROLLBACK)\b/iu.test(sql)) {
-          add(
-            argument,
-            "manual-sqlite-transaction-control",
-            "Use the registered SQLite Result adapter instead of manual BEGIN, COMMIT, or ROLLBACK",
-          );
-        }
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return findings;
 }
 
@@ -2343,7 +2346,7 @@ export function findPreferSwitchTrueChainViolations(
 ): SyntacticFinding<PreferSwitchTrueChainKind>[] {
   if (isExcludedProductionFile(filePath, policy.productionExclusions)) return [];
   return findPreferSwitchTrueChainViolationsInSourceFile(
-    parseProductionSyntaxSource(sourceText, filePath),
+    parseSyntaxSource(sourceText, filePath),
     filePath,
   );
 }
@@ -2353,7 +2356,7 @@ export function findPreferSwitchTrueChainViolationsInSourceFile(
   filePath: string,
 ): SyntacticFinding<PreferSwitchTrueChainKind>[] {
   const findings: SyntacticFinding<PreferSwitchTrueChainKind>[] = [];
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isIfStatement(node) && isConditionalChainRoot(node)) {
       const expressions = conditionalChainExpressions(node);
       const disjunctiveArms = expressions.filter(
@@ -2371,9 +2374,7 @@ export function findPreferSwitchTrueChainViolationsInSourceFile(
         );
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return findings;
 }
 
@@ -2405,7 +2406,7 @@ export function findElseAfterTerminalViolations(
 ): SyntacticFinding<ElseAfterTerminalKind>[] {
   if (isExcludedProductionFile(filePath, policy.productionExclusions)) return [];
   return findElseAfterTerminalViolationsInSourceFile(
-    parseProductionSyntaxSource(sourceText, filePath),
+    parseSyntaxSource(sourceText, filePath),
     filePath,
   );
 }
@@ -2415,7 +2416,7 @@ export function findElseAfterTerminalViolationsInSourceFile(
   filePath: string,
 ): SyntacticFinding<ElseAfterTerminalKind>[] {
   const findings: SyntacticFinding<ElseAfterTerminalKind>[] = [];
-  const visit = (node: ts.Node): void => {
+  for (const node of syntaxNodes(sourceFile)) {
     if (ts.isIfStatement(node) && node.elseStatement) {
       const terminal = terminalBranchStatement(node.thenStatement);
       if (terminal) {
@@ -2430,13 +2431,14 @@ export function findElseAfterTerminalViolationsInSourceFile(
         );
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return findings;
 }
 
-/** Token sequence of a node, so formatting and comments do not matter but literal contents do. */
+const COMMENT_START = /\/[*/]/u;
+const WHITE_SPACE = /\s+/gu;
+
+/** Formatting and comments do not matter but literal contents do. */
 function normalizedNodeText(node: ts.Node, sourceFile: ts.SourceFile): string {
   const tokens: string[] = [];
   const visit = (current: ts.Node): void => {
@@ -2449,6 +2451,20 @@ function normalizedNodeText(node: ts.Node, sourceFile: ts.SourceFile): string {
   };
   visit(node);
   return tokens.join("\u0000");
+}
+
+/** By their text alone where no comment can matter. */
+function hasSameTokens(left: ts.Node, right: ts.Node, sourceFile: ts.SourceFile): boolean {
+  const leftText = left.getFullText(sourceFile);
+  const rightText = right.getFullText(sourceFile);
+  if (
+    !COMMENT_START.test(leftText) &&
+    !COMMENT_START.test(rightText) &&
+    leftText.replaceAll(WHITE_SPACE, "") !== rightText.replaceAll(WHITE_SPACE, "")
+  ) {
+    return false;
+  }
+  return normalizedNodeText(left, sourceFile) === normalizedNodeText(right, sourceFile);
 }
 
 function chainBranches(root: ts.IfStatement): ts.Statement[] {
@@ -2563,7 +2579,6 @@ function writtenRootNames(statement: ts.Statement): Set<string> {
   return names;
 }
 
-/** Whether `name` resolves to a `const` binding in a scope enclosing `node`. */
 function isConstBinding(name: string, node: ts.Node): boolean {
   for (let scope: ts.Node | undefined = node.parent; scope; scope = scope.parent) {
     if (
@@ -2594,12 +2609,7 @@ function isConstBinding(name: string, node: ts.Node): boolean {
  */
 function repeatsUnchangedCondition(previous: ts.IfStatement, next: ts.IfStatement): boolean {
   const sourceFile = previous.getSourceFile();
-  if (
-    normalizedNodeText(previous.expression, sourceFile) !==
-    normalizedNodeText(next.expression, sourceFile)
-  ) {
-    return false;
-  }
+  if (!hasSameTokens(previous.expression, next.expression, sourceFile)) return false;
   if (
     hasEffect(previous.expression) ||
     readsMember(previous.expression) ||
@@ -2652,7 +2662,7 @@ export function findRedundantBranchViolations(
 ): SyntacticFinding<RedundantBranchKind>[] {
   if (isExcludedProductionFile(filePath, policy.productionExclusions)) return [];
   return findRedundantBranchViolationsInSourceFile(
-    parseProductionSyntaxSource(sourceText, filePath),
+    parseSyntaxSource(sourceText, filePath),
     filePath,
   );
 }
@@ -2662,15 +2672,12 @@ export function findRedundantBranchViolationsInSourceFile(
   filePath: string,
 ): SyntacticFinding<RedundantBranchKind>[] {
   const findings: SyntacticFinding<RedundantBranchKind>[] = [];
-  const visit = (node: ts.Node): void => {
-    if (ts.isIfStatement(node) && isConditionalChainRoot(node)) {
-      const seen = new Set<string>();
-      const duplicate = chainBranches(node).find((branch) => {
-        const text = normalizedNodeText(branch, sourceFile);
-        if (seen.has(text)) return true;
-        seen.add(text);
-        return false;
-      });
+  for (const node of syntaxNodes(sourceFile)) {
+    if (ts.isIfStatement(node) && node.elseStatement && isConditionalChainRoot(node)) {
+      const branches = chainBranches(node);
+      const duplicate = branches.find((branch, index) =>
+        branches.slice(0, index).some((earlier) => hasSameTokens(earlier, branch, sourceFile)),
+      );
       if (duplicate) {
         findings.push(
           createFinding(
@@ -2684,9 +2691,10 @@ export function findRedundantBranchViolationsInSourceFile(
       }
     }
     const statements = adjacentStatementLists(node) ?? [];
-    for (const [index, statement] of statements.entries()) {
-      const previous = statements[index - 1];
-      if (!previous || !ts.isIfStatement(previous) || !ts.isIfStatement(statement)) continue;
+    for (let index = 1; index < statements.length; index += 1) {
+      const previous = statements[index - 1]!;
+      const statement = statements[index]!;
+      if (!ts.isIfStatement(previous) || !ts.isIfStatement(statement)) continue;
       if (previous.elseStatement || statement.elseStatement) continue;
       if (!repeatsUnchangedCondition(previous, statement)) continue;
       findings.push(
@@ -2699,9 +2707,7 @@ export function findRedundantBranchViolationsInSourceFile(
         ),
       );
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  }
   return findings;
 }
 
@@ -2712,16 +2718,14 @@ function ruleFromFinder<Kind extends string>(
   return defineRule({
     meta: { type: "problem", docs: { description }, schema: [] },
     create(context) {
-      return {
-        Program() {
-          for (const violation of finder(context.sourceCode.text, context.filename)) {
-            context.report({
-              loc: { line: violation.line, column: violation.column - 1 },
-              message: violation.message,
-            });
-          }
-        },
-      };
+      // The finders read text, so report here and return no visitors: Oxlint then skips building its AST.
+      for (const violation of finder(context.sourceCode.text, context.filename)) {
+        context.report({
+          loc: { line: violation.line, column: violation.column - 1 },
+          message: violation.message,
+        });
+      }
+      return {};
     },
   });
 }

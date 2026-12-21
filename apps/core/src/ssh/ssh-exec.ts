@@ -31,10 +31,7 @@ export type SshBashStdinMode = "error" | "eof";
 export type SshExecOptions = {
   timeoutMs?: number;
   signal?: AbortSignal;
-  /**
-   * Maximum stdout/stderr characters to capture per stream.
-   * If output exceeds this cap, it is truncated and `capped=true`.
-   */
+  /** Per stream. */
   maxOutputChars: number;
   overflowOutputPath?: string;
 };
@@ -382,7 +379,7 @@ async function disableOverflowCapture(
   });
 }
 
-/** Closes an open overflow sink and reports whether the overflow file is complete. */
+/** Returns whether the overflow file is complete. */
 async function closeOverflowCapture(capture: OverflowCapture): Promise<boolean> {
   const sink = capture.sink;
   if (!sink) return false;
@@ -667,9 +664,9 @@ function inferTransportError(
 
 /**
  * Shell fallback for hosts the native runner does not support. Core keeps stdin open while the call
- * runs and closes it to cancel, so the command gets `/dev/null` as stdin in both stdin modes, as it
- * did when the script itself was stdin. The whole script is one brace group: bash reads all of it
- * before running anything, which leaves nothing on stdin for the watcher to consume.
+ * runs and closes it to cancel, so the command gets `/dev/null` as stdin in both stdin modes. The
+ * whole script is one brace group: bash reads all of it before running anything, which leaves
+ * nothing on stdin for the watcher to consume.
  */
 export function buildRemoteScript(params: { cmd: string; cwd?: string }) {
   const fields = [params.cwd ?? "", params.cmd];
@@ -814,10 +811,7 @@ export type SshRunnerCallOutcome =
   | { readonly kind: "unsupported"; readonly reason: string }
   | { readonly kind: "rejected"; readonly message: string };
 
-/**
- * Sends one request to the native runner and returns its raw output. Unlike `sshExecBash`, it
- * has no shell fallback: hosts without a runner report `unsupported`.
- */
+/** Unlike `sshExecBash`, it has no shell fallback: hosts without a runner report `unsupported`. */
 export async function sshCallRunner(params: {
   readonly host: string;
   readonly request: Readonly<Record<string, unknown>>;
@@ -1041,7 +1035,7 @@ async function runRemoteJob(
   const terminate = (reason: "timeout" | "aborted" | "failed") => {
     if (termination) return;
     termination = reason;
-    closeStdin();
+    void closeStdin();
     scheduleGroupCleanup(LOCAL_TERM_DELAY_MS, () => {
       signalLocalClient("SIGTERM");
       scheduleGroupCleanup(HARD_KILL_DELAY_MS, () => signalLocalClient("SIGKILL"));
@@ -1107,7 +1101,7 @@ async function runRemoteJob(
         env: buildSshChildEnv(),
       });
       checkDeadline();
-      if (termination) closeStdin();
+      if (termination) void closeStdin();
       const requestWrite = termination
         ? Promise.resolve()
         : writeJobRequest(child, invocation.stdin).then((written) => {

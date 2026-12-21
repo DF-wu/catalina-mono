@@ -7,7 +7,7 @@ import type { ResponsesDiagnostics, ResponsesDiagnosticFields } from "./diagnost
 
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
 afterEach(() => {
-  for (const server of servers.splice(0)) server.stop(true);
+  for (const server of servers.splice(0)) void server.stop(true);
 });
 
 function serve(handler: (ws: Bun.ServerWebSocket<undefined>, message: string | Buffer) => void) {
@@ -156,30 +156,6 @@ for (const frame of ["invalid JSON", new Uint8Array([1])]) {
     expect((await events.next()).done).toBe(true);
   });
 }
-
-test("server error payload remains available to adapter projection", async () => {
-  const harness = serve((ws) => {
-    ws.send(
-      JSON.stringify({
-        type: "error",
-        error: {
-          type: "invalid_request_error",
-          code: "bad_request",
-          message: "invalid",
-          param: null,
-        },
-      }),
-    );
-  });
-  const socket = (await harness.connect(new AbortController().signal)).unwrap();
-  socket.send({ type: "response.create", input: [] });
-  const events = socket.events[Symbol.asyncIterator]();
-  expect((await events.next()).value?.unwrap()).toMatchObject({
-    type: "error",
-    error: { message: "invalid" },
-  });
-  socket.close();
-});
 
 test("aborted connection is safe before any SDK submission", async () => {
   const harness = serve(() => {});
@@ -421,12 +397,14 @@ test("native close Panic wins over closing diagnostic Panic and still closes the
   const harness = serve(() => {});
   const socket = (await harness.connect(new AbortController().signal, diagnostics)).unwrap();
   const originalClose = NodeWebSocket.prototype.close;
-  const close = spyOn(NodeWebSocket.prototype, "close").mockImplementation(
-    function (this: NodeWebSocket, code, reason) {
-      originalClose.call(this, code, reason);
-      throw native;
-    },
-  );
+  const close = spyOn(NodeWebSocket.prototype, "close").mockImplementation(function (
+    this: NodeWebSocket,
+    code,
+    reason,
+  ) {
+    originalClose.call(this, code, reason);
+    throw native;
+  });
   try {
     expect(() => socket.close()).toThrow(native);
   } finally {

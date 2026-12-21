@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it, jest } from "bun:test";
 import { createLogger } from "@stanley2058/lilac-utils";
 import type { OpenAICompatibleServers } from "@stanley2058/lilac-utils/openai-compatible-servers";
 import type { ServerToolResult } from "@stanley2058/lilac-plugin-runtime";
-import { Panic } from "better-result";
+import { Panic, Result } from "better-result";
 
+import { fetchPublicUrl, resolvePublicAddress } from "../../src/surface/native/public-resource";
 import { Web, type WebDependencies } from "../../src/tool-server/tools/web";
 import {
   createDefaultWebSearchProviders,
@@ -84,6 +85,7 @@ const baseWebDependencies: WebDependencies = {
   createProviderPageExtractor,
   firecrawlFetchPermits: new FirecrawlPermitPool("fetch"),
   firecrawlSearchPermits: new FirecrawlPermitPool("search"),
+  resolvePublicAddress,
 };
 
 function createTool(
@@ -98,6 +100,7 @@ function createTool(
     firecrawlPolicy?: { maxConcurrency: number; queueTtlMs: number };
     loadWebToolConfig?: WebDependencies["loadWebToolConfig"];
     getProviderEnvironment?: WebDependencies["getProviderEnvironment"];
+    resolvePublicAddress?: WebDependencies["resolvePublicAddress"];
   } = {},
 ): Web {
   const providers = params.providers ?? [];
@@ -131,6 +134,7 @@ function createTool(
     }),
     firecrawlFetchPermits: params.fetchPermits ?? new FirecrawlPermitPool("fetch"),
     firecrawlSearchPermits: params.searchPermits ?? new FirecrawlPermitPool("search"),
+    resolvePublicAddress: params.resolvePublicAddress ?? resolvePublicAddress,
   };
   return new Web(dependencies);
 }
@@ -142,27 +146,31 @@ function configuredProvider(
   return { id, isConfigured: () => true, search };
 }
 
-function mockFetch(run: () => Promise<Response>): typeof fetch {
+function mockFetch(run: (...args: Parameters<typeof fetch>) => Promise<Response>): typeof fetch {
   return Object.assign(run, { preconnect: fetch.preconnect });
 }
 
 describe("web tool direct fetch", () => {
   it("propagates abort signals through fetch mode", async () => {
-    const server = startServer(async () => {
-      // test-wait-justification: keeps the real local HTTP response pending so abort propagation wins the race
-      await Bun.sleep(200);
-      return new Response("hello", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    const started = deferred();
+    const direct = createDirectHttpPageAcquisition({
+      pageContent: new PageContent(),
+      fetch: mockFetch((_url, init) => {
+        const { promise, reject } = deferred<Response>();
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        started.resolve();
+        return promise;
+      }),
     });
-    const pageContent = new PageContent();
-    const direct = createDirectHttpPageAcquisition({ pageContent });
     const tool = createTool({ mode: "fetch", direct: direct.acquire.bind(direct) });
     const controller = new AbortController();
     const pending = tool.call(
       "fetch",
-      { url: `http://127.0.0.1:${server.port}/slow`, mode: "fetch" },
+      { url: "https://example.com/slow", mode: "fetch" },
       { signal: controller.signal },
     );
-    setTimeout(() => controller.abort(), 10);
+    await started.promise;
+    controller.abort();
 
     await expect(pending).rejects.toThrow(/abort/i);
   });
@@ -188,9 +196,10 @@ describe("web tool direct fetch", () => {
     const direct = createDirectHttpPageAcquisition({
       pageContent: new PageContent(),
     });
-    const browser = jest.fn(
-      async (): Promise<PageContentResult> => ({ isError: true, error: "browser ran" }),
-    );
+    const browser = jest.fn(async (): Promise<PageContentResult> => ({
+      isError: true,
+      error: "browser ran",
+    }));
     const tool = createTool({ direct: direct.acquire.bind(direct), browser });
 
     await expect(
@@ -448,18 +457,14 @@ describe("web tool mode orchestration", () => {
   });
 
   it("uses the configured mode when mode is omitted", async () => {
-    const direct = jest.fn(
-      async (): Promise<PageContentResult> => ({
-        isError: false,
-        content: content("direct"),
-      }),
-    );
-    const extract = jest.fn(
-      async (): Promise<PageContentResult> => ({
-        isError: false,
-        content: content("Configured extract content", { title: "Configured Extract" }),
-      }),
-    );
+    const direct = jest.fn(async (): Promise<PageContentResult> => ({
+      isError: false,
+      content: content("direct"),
+    }));
+    const extract = jest.fn(async (): Promise<PageContentResult> => ({
+      isError: false,
+      content: content("Configured extract content", { title: "Configured Extract" }),
+    }));
     const tool = createTool({
       mode: "extract",
       providers: [configuredProvider("exa")],
@@ -478,12 +483,10 @@ describe("web tool mode orchestration", () => {
   });
 
   it("provider-only returns provider errors without browser fallback", async () => {
-    const browser = jest.fn(
-      async (): Promise<PageContentResult> => ({
-        isError: true,
-        error: "browser fallback ran",
-      }),
-    );
+    const browser = jest.fn(async (): Promise<PageContentResult> => ({
+      isError: true,
+      error: "browser fallback ran",
+    }));
     const tool = createTool({
       providers: [configuredProvider("exa")],
       browser,
@@ -1268,14 +1271,14 @@ describe("web search and permits", () => {
 
   it("does not invoke providers for an aborted Firecrawl search waiter", async () => {
     const pool = new FirecrawlPermitPool("search");
-    pool.configure({ maxConcurrency: 1, queueTtlMs: 3_000 });
+    pool.configure({ maxConcurrency: 1, queueTtlMs: 60_000 });
     const firstStarted = deferred();
     const releaseFirst = deferred();
     let firecrawlCalls = 0;
     let fallbackCalls = 0;
     const tool = createTool({
       searchPermits: pool,
-      firecrawlPolicy: { maxConcurrency: 1, queueTtlMs: 3_000 },
+      firecrawlPolicy: { maxConcurrency: 1, queueTtlMs: 60_000 },
       providers: [
         configuredProvider("firecrawl", async () => {
           firecrawlCalls += 1;
@@ -1379,9 +1382,10 @@ describe("web search and permits", () => {
       }),
       firecrawlPermits: pool,
     });
-    const browser = jest.fn(
-      async (): Promise<PageContentResult> => ({ isError: true, error: "browser ran" }),
-    );
+    const browser = jest.fn(async (): Promise<PageContentResult> => ({
+      isError: true,
+      error: "browser ran",
+    }));
     const tool = createTool({
       fetchPermits: pool,
       firecrawlPolicy: { maxConcurrency: 1, queueTtlMs: 3_000 },
@@ -1475,6 +1479,141 @@ describe("web search and permits", () => {
     expect(extractors).toHaveLength(2);
     expect(extractors[0]).not.toBe(extractors[1]);
     expect(observedPools).toEqual([sharedFetchPermits, sharedFetchPermits]);
+  });
+});
+
+describe("restricted fetch addresses", () => {
+  const restricted = { context: { safetyMode: "restricted" as const } };
+  const publicAddress: WebDependencies["resolvePublicAddress"] = async () =>
+    Result.ok({ address: "93.184.215.14", family: 4 });
+  const page = (text: string): PageContentResult => ({
+    isError: false,
+    content: { url: "https://example.com", title: "Page", markdown: text, text, raw: text },
+  });
+
+  it("denies private hosts in every mode before acquiring anything", async () => {
+    const acquired: string[] = [];
+    const acquire = async ({ url }: { url: string }): Promise<PageContentResult> => {
+      acquired.push(url);
+      return page("private");
+    };
+    const web = createTool({ direct: acquire, browser: acquire });
+    for (const mode of ["auto", "fetch", "browser", "extract", "provider-only"])
+      for (const url of ["http://127.0.0.1:8080/", "http://[::1]/", "http://169.254.169.254/"]) {
+        const result = await web.call("fetch", { url, mode }, restricted);
+        expect(result.match({ ok: () => "ok", err: (error) => error.kind })).toBe("denied");
+      }
+    expect(acquired).toEqual([]);
+  });
+
+  it("reports an aborted address check as cancelled", async () => {
+    const web = createTool();
+    const result = await web.call(
+      "fetch",
+      { url: "https://example.com" },
+      { ...restricted, signal: AbortSignal.abort() },
+    );
+    expect(result.match({ ok: () => "ok", err: (error) => error.kind })).toBe("cancelled");
+  });
+
+  it("keeps private hosts reachable for trusted requests", async () => {
+    const web = createTool({ mode: "fetch", direct: async () => page("intranet") });
+    const result = await web.call(
+      "fetch",
+      { url: "http://127.0.0.1:8080/" },
+      { context: { safetyMode: "trusted" } },
+    );
+    expect(result.isOk()).toBe(true);
+  });
+
+  it("never starts the browser for a public page", async () => {
+    let browsed = 0;
+    for (const mode of ["auto", "browser", "extract"] as const) {
+      const web = createTool({
+        mode,
+        resolvePublicAddress: publicAddress,
+        direct: async (_input, opts) => {
+          expect(opts?.publicOnly).toBe(true);
+          return { ...page("Loading"), rawHtml: '<div id="root"></div>' };
+        },
+        browser: async () => {
+          browsed += 1;
+          return page("browser");
+        },
+      });
+      await web.call("fetch", { url: "https://example.com" }, restricted);
+    }
+    expect(browsed).toBe(0);
+  });
+
+  it("rejects encoded, unsupported and stalled bodies", async () => {
+    const closed = Promise.withResolvers<void>();
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(request) {
+        if (new URL(request.url).pathname === "/gzip")
+          return new Response(Bun.gzipSync("hello"), {
+            headers: { "content-encoding": "gzip", "content-type": "text/plain" },
+          });
+        const binary = new URL(request.url).pathname === "/binary";
+        if (binary)
+          request.signal.addEventListener("abort", () => closed.resolve(), { once: true });
+        const body = new ReadableStream({ start: (c) => c.enqueue(new Uint8Array(1024)) });
+        return new Response(body, {
+          headers: { "content-type": binary ? "application/octet-stream" : "text/plain" },
+        });
+      },
+    });
+    const direct = createDirectHttpPageAcquisition({
+      pageContent: new PageContent(),
+      fetchPublic: (href, init) =>
+        fetchPublicUrl(href, init, async () => Result.ok({ address: "127.0.0.1", family: 4 })),
+    });
+    const acquire = (path: string) =>
+      direct.acquire(
+        { url: `http://one.example:${server.port}${path}`, timeout: path === "/slow" ? 100 : 5000 },
+        { publicOnly: true },
+      );
+    expect((await acquire("/gzip")).isError).toBe(true);
+    expect((await acquire("/binary")).isError).toBe(true);
+    await closed.promise;
+    expect(await acquire("/slow")).toEqual({ isError: true, error: "timeout fetching page" });
+  });
+
+  it("checks the address of every redirect and connects to the checked address", async () => {
+    const requests: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(request) {
+        const url = new URL(request.url);
+        requests.push(`${request.headers.get("host")}${url.pathname}`);
+        if (url.pathname === "/private") return new Response("secret");
+        if (url.pathname === "/page") return new Response("public page");
+        const host = url.pathname === "/to-page" ? "two.example" : "private.example";
+        const target = url.pathname === "/to-page" ? "/page" : "/private";
+        return Response.redirect(`http://${host}:${url.port}${target}`);
+      },
+    });
+    const resolveAddress: typeof resolvePublicAddress = async (url, signal) =>
+      url.hostname === "private.example"
+        ? resolvePublicAddress(new URL("http://127.0.0.1"), signal)
+        : Result.ok({ address: "127.0.0.1", family: 4 });
+    const fetchFrom = (path: string) =>
+      fetchPublicUrl(
+        `http://one.example:${server.port}${path}`,
+        { accept: "text/plain", signal: AbortSignal.timeout(5000) },
+        resolveAddress,
+      );
+    const followed = await fetchFrom("/to-page");
+    expect(await followed.unwrap().text()).toBe("public page");
+    expect((await fetchFrom("/to-private")).isErr()).toBe(true);
+    expect(requests).toEqual([
+      `one.example:${server.port}/to-page`,
+      `two.example:${server.port}/page`,
+      `one.example:${server.port}/to-private`,
+    ]);
   });
 });
 

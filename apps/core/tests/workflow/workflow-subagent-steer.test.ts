@@ -24,6 +24,7 @@ import { WorkflowSubagentDispatcher } from "../../src/workflow/workflow-subagent
 import { createInMemoryDeliveryBus } from "../helpers/in-memory-delivery-bus";
 import { workflowStoreValue } from "./workflow-store-test-helpers";
 import { createWorkflowTestBlobStore } from "./workflow-test-blob-store";
+import { migratedWorkflowDb } from "../helpers/migrated-workflow-db";
 
 const blobStore = await createWorkflowTestBlobStore();
 const roots: string[] = [];
@@ -68,7 +69,7 @@ it("steers a running subagent, and sends an automatic steer that misses it as a 
   const dataDir = path.join(root, "data");
   await fs.mkdir(projectRoot, { recursive: true });
   await fs.mkdir(dataDir, { recursive: true });
-  const store = new DurableWorkflowStore(path.join(root, "workflow.sqlite"));
+  const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.sqlite")));
   const bus = createLilacBus(createInMemoryDeliveryBus());
   const config = parseCoreConfigV1ToUniversal({});
   config.models.main = { model: "openai/subagent-steer" };
@@ -192,7 +193,6 @@ it("steers a running subagent, and sends an automatic steer that misses it as a 
       "Checked the cookies too.",
     );
 
-    // A steer that reaches the child after its run ended continues as a follow-up.
     const ended = workflowStoreValue(store.listOperations(handle.runId)).find(
       (operation) => operation.kind === "agent",
     );

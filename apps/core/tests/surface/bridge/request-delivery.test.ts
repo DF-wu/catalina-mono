@@ -25,6 +25,7 @@ import {
 } from "@stanley2058/lilac-event-bus";
 import { Result, type Result as ResultType } from "better-result";
 
+import { TemporaryTranscriptStore } from "../../helpers/migrated-native-dbs";
 import {
   REQUEST_DELIVERY_RECEIPT_RETENTION_MS,
   REQUEST_DELIVERY_RESOLVE_TIMEOUT_MS,
@@ -45,7 +46,6 @@ import {
   type RequestDeliveryPublisher,
 } from "../../../src/surface/bridge/request-delivery";
 
-import { SqliteTranscriptStore } from "../../../src/transcript/transcript-store";
 import { readRetainedNativeSteerDeliveryIds } from "../../../src/surface/native/installation";
 import { NativeStore } from "../../../src/surface/native/store";
 
@@ -156,7 +156,7 @@ function publicationClaimMethods() {
 describe("durable request delivery", () => {
   test("hands retained input blobs to transcript ownership when the request ends", async () => {
     const store = createStore();
-    const transcripts = new SqliteTranscriptStore(":memory:");
+    const transcripts = new TemporaryTranscriptStore();
     const blobs = await memoryBlobStore();
     try {
       const upload = value(

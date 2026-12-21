@@ -144,7 +144,7 @@ function invalid(
 ): SurfaceOperationError {
   return new SurfaceInvalidInput({ platform: "native", operation, field, message });
 }
-/** Native messages may carry a structured workflow card that the web renders in place of the text. */
+/** The web renders `workflow` in place of the text. */
 export type NativeContentOpts = ContentOpts & { readonly workflow?: WorkflowCard };
 
 export function isValidNativeDisplayMessage(message: DisplayMessage): boolean {
@@ -823,18 +823,6 @@ export class NativeSurfaceAdapter implements SurfaceAdapter {
     return (await this.listReactionDetails(msgRef)).map((details) =>
       details.map((detail) => detail.emoji),
     );
-  }
-  async getUnRead(sessionRef: SessionRef): Promise<SurfaceOperationResult<SurfaceMessage[]>> {
-    return Result.gen(function* () {
-      const ref = yield* nativeSession("get-unread", sessionRef);
-      const request = yield* this.principal("get-unread");
-      const rows = yield* this.dependencies.surface
-        .unread(request.principalId, ref.channelId, this.serviceUserId)
-        .mapError((error) => nativeSurfaceError("get-unread", error));
-      return Result.ok(
-        rows.map((row) => this.projectMessage(request.principalId, ref.channelId, row)),
-      );
-    }, this);
   }
   async markRead(
     sessionRef: SessionRef,

@@ -54,7 +54,6 @@ apps/core/src/surface/native/rpc-services.ts  # exposes Native queue withdrawal 
 apps/core/src/surface/native/rpc.ts  # binds the authenticated queue-withdrawal RPC
 apps/core/src/surface/native/store-review.test.ts  # verifies persisted and replayed checkpoint rollback across the text chunk boundary
 apps/core/src/surface/native/store.test.ts  # covers queue withdrawal racing preparation and checks its scope and receipt
-apps/core/src/surface/native/push.test.ts  # updates the native schema upgrade regression for durable Discord child routing
 
 apps/core/src/surface/types.ts  # adds "telegram" to the closed SessionRef/MsgRef unions
 apps/core/src/tool-server/create-tool-server.ts  # x-lilac-origin-session-id header and initiator-scoped restricted calls
@@ -89,7 +88,8 @@ apps/core/tests/runtime/config-schemas.test.ts  # verifies fork editor schema ac
 apps/core/tests/surface/authenticated-request.test.ts  # Telegram principals
 apps/core/tests/surface/bridge/adapter-event-projection.test.ts  # Telegram adapter events
 apps/core/tests/surface/bridge/bus-agent-runner-auto-inject.test.ts  # F01–F08/F14/F15: Surface registration/origin/resource seams on current upstream shared owners
-apps/core/tests/surface/bridge/bus-agent-runner.test.ts  # Telegram authority
+apps/core/tests/surface/bridge/bus-agent-runner-intake.test.ts  # preserves media on ambiguous provider rejection instead of replaying stripped input
+apps/core/tests/surface/bridge/bus-agent-runner.test.ts  # covers expiry at the configured idle interval
 apps/core/tests/surface/bridge/request-delivery.test.ts  # covers disabled Native steer retention and stopping publication retries at shutdown
 apps/core/tests/surface/bridge/subscribe-from-bus.test.ts  # platform-generic relay refs
 apps/core/tests/surface/native/browser-fixture.ts  # holds an active turn on a synchronous question for Send Now browser verification
@@ -109,7 +109,8 @@ apps/core/tests/tools/subagent.test.ts  # origin session context
 apps/core/tests/tools/web.test.ts  # covers search-only provider skipping
 apps/core/tests/transcript/transcript-store.test.ts  # Telegram platform filters
 apps/core/tests/workflow/durable-workflow-store.test.ts  # Telegram authorization and real cancellation outbox/engine/durable delivery regression (#108)
-apps/core/tests/workflow/workflow-engine.test.ts  # Telegram workflow targets
+apps/core/tests/workflow/workflow-engine-fixtures.ts  # supports authenticated Telegram origins in the shared workflow fixture
+apps/core/tests/workflow/workflow-engine-recovery.test.ts  # checks Telegram reply waits against the originating session
 apps/core/tests/workflow/workflow-progress-projector.test.ts  # target authorization
 apps/core/tests/workflow/workflow-trigger-scheduler.test.ts  # target rechecks
 apps/core/tests/workflow/workflow-wait-resolver.test.ts  # Telegram reply waits
@@ -236,7 +237,7 @@ apps/remote-runner/src/glob.rs  # PR119: preserves matched paths independently o
 apps/web/src/main.tsx  # Catalina Mono sign-in wordmark and PR119 auth settings reload
 packages/utils/builtin-skills/visualize/SKILL.md  # PR119: documents run-scoped preview paths and required asset prebundling
 packages/utils/builtin-skills/visualize/scripts/build.ts  # PR119: decodes HTML asset URLs and rejects unsupported document bases
-scripts/architecture/analyzer.ts  # PR119: recognizes wrapped named Result continuation handlers
+scripts/architecture/native/src/result_matches.rs  # PR119: checks wrapped Result continuations and distinguishes reassigned values after evaluating the RHS
 scripts/architecture/fixtures/real-libraries/result-continuation.ts  # PR119: fixtures for parenthesized and satisfies-wrapped handlers
 scripts/build-remote-runner.ts  # PR119: aligns Cargo output and copy paths and keeps macOS linker inputs stable in the target cache
 scripts/oxlint-plugins/production-syntax.mts  # PR119: avoids redundant-condition false positives for initialized var and getter reads
@@ -271,7 +272,7 @@ apps/web/src/design-system/Messages.tsx  # includes the production speech settin
 __tests__/run-gates.test.ts  # preserves explicit custom-media and fork typecheck coverage under the upstream split gate runner
 apps/core/src/generated/config-schemas/config-fields.ts  # derives typed editor paths for retained Telegram and OpenAI search configuration
 apps/core/tests/runtime/config-files.test.ts  # proves the shared patch path preserves fork settings and disabled opt-in defaults
-apps/core/tests/ssh/remote-runner-hosts.ts  # shares the fork's bounded process-exit assertion with upstream's relocated SSH tests
+apps/core/tests/ssh/remote-runner-drain.test.ts  # asserts the fork's additional bounded termination wait during SSH cleanup
 apps/core/tests/ssh/remote-runner-shell-fallback.test.ts  # retains PID-before-readiness and bounded cleanup assertions after upstream relocation
 apps/web/src/config-ui/core-manifest.ts  # retains fork configuration in the YAML editor alongside upstream structured forms
 
@@ -300,7 +301,8 @@ apps/core/src/surface/native/output-projection.test.ts  # verifies compaction pr
 apps/core/src/surface/native/output.ts  # publish optional Native reply usage in terminal output
 apps/core/src/surface/native/store-client.test.ts  # cover persisted and replayed Native reply usage
 apps/core/tests/surface/bridge/bus-agent-runner-recovery.test.ts  # verify terminal usage while preserving Native silent replies
-apps/core/tests/surface/native/integration.test.ts  # cover Native reply usage through the production runtime
+apps/core/tests/surface/native/integration-history.test.ts  # covers competing queued withdrawal from two sockets
+apps/core/tests/surface/native/integration.test.ts  # covers Native reply usage, Send Now and queued steer recovery through the production runtime
 apps/web/src/agent-work-fixtures.ts  # show complete and partial reply usage in the design-system conversation
 apps/web/src/components/TimelineTurn.tsx  # attaches Native usage to replies or terminal status and mounts read aloud in the message toolbar
 apps/web/tests/agent-work-demo.test.tsx  # cover reply usage controls and silent turns in the conversation renderer

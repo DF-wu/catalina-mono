@@ -14,6 +14,7 @@ import {
 import {
   getGithubUserLoginOrNull as getGithubUserLoginFromAuth,
   getGithubViewerLoginOrNull as getGithubViewerLoginByTokenOrNull,
+  getGithubUserAuthOrNull,
   getPreferredGithubAuthOrNull,
   getPreferredGithubAuthResult,
   getGithubAppAuthOrNull,
@@ -555,9 +556,8 @@ export async function getPreferredGithubActorLoginOrNull(): Promise<string | nul
 }
 
 /**
- * Web origin of the configured GitHub host, for links in agent replies. Reads the stored auth
- * secrets (user token first, then GitHub App) without minting a token; an unreadable secret
- * falls back to github.com.
+ * Reads the stored auth secrets without minting a token; an unreadable secret falls back to
+ * github.com.
  */
 export async function getGithubWebBaseUrl(): Promise<string> {
   const user = await readGithubUserTokenSecretResult(env.dataDir);
@@ -625,7 +625,9 @@ export async function hasGithubCollaboratorPermission(input: {
   repo: string;
   login: string;
 }): Promise<boolean> {
-  const auth = await getGithubAppAuthOrNull({ dataDir: env.dataDir });
+  const auth =
+    (await getGithubAppAuthOrNull({ dataDir: env.dataDir })) ??
+    (await getGithubUserAuthOrNull({ dataDir: env.dataDir }));
   if (!auth) return false;
   const permission = await githubFetchJsonResult({
     apiBaseUrl: auth.apiBaseUrl,

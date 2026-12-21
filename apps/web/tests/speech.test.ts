@@ -256,14 +256,14 @@ test("prefetches the next audio file and plays it only after the current file en
   expect(audio.play).toHaveBeenCalledTimes(1);
   const url = audio.src;
   const nextPlaying = whenPhase("playing");
-  audio.onended?.();
+  await audio.onended?.();
   await nextPlaying;
   expect(AudioDouble.last).toBe(audio);
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(spokenText(fetcher.mock.calls[1]![1])).toBe(second);
   expect(revoke).toHaveBeenCalledWith(url);
   const nextUrl = audio.src;
-  audio.onended?.();
+  await audio.onended?.();
   expect(player.getState()).toBeUndefined();
   expect(revoke).toHaveBeenCalledWith(nextUrl);
 });
@@ -281,7 +281,7 @@ test("keeps short replies together and starts long replies with the first senten
   expect(spokenText(fetcher.mock.calls[1]![1])).toBe(first);
   expect(fetcher).toHaveBeenCalledTimes(3);
   const playing = whenPhase("playing");
-  AudioDouble.last.onended?.();
+  await AudioDouble.last.onended?.();
   await playing;
   expect(fetcher).toHaveBeenCalledTimes(4);
   expect(
@@ -310,7 +310,7 @@ test("a failed prefetch is reported only when playback reaches that segment", as
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(player.getState()?.phase).toBe("playing");
   const failed = whenPhase("error");
-  AudioDouble.last.onended?.();
+  await AudioDouble.last.onended?.();
   await failed;
   expect(player.getState()?.error).toContain("429");
   expect(fetcher).toHaveBeenCalledTimes(2);
@@ -359,7 +359,7 @@ test("keeps astral characters intact when a long uninterrupted input needs a har
   await player.toggle("reply", first + second, config);
   expect(spokenText(fetcher.mock.calls[0]![1])).toBe(first);
   const nextPlaying = whenPhase("playing");
-  AudioDouble.last.onended?.();
+  await AudioDouble.last.onended?.();
   await nextPlaying;
   expect(spokenText(fetcher.mock.calls[1]![1])).toBe(second);
 });

@@ -2,7 +2,6 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { Panic, Result, type Result as ResultType } from "better-result";
 import Redis from "ioredis";
 import SuperJSON from "superjson";
-import { env } from "@stanley2058/lilac-utils";
 
 import {
   computeCoreLineagePrefixDigestV2,
@@ -28,8 +27,7 @@ import {
 } from "../index";
 import { RedisConnectionPool } from "../redis-connection-pool";
 import { COMMIT_SCRIPT, HEARTBEAT_SCRIPT } from "../redis-managed-delivery/lua";
-
-const TEST_REDIS_URL = env.redisUrl || "redis://127.0.0.1:6379";
+import { removeBusKeys, TEST_REDIS_URL } from "./helpers/test-redis";
 
 function randomId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(16).slice(2)}`;
@@ -190,7 +188,7 @@ describe("RedisStreamsBus", () => {
     } finally {
       warn.mockRestore();
       await raw.close();
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       redis.disconnect();
     }
   });
@@ -198,7 +196,6 @@ describe("RedisStreamsBus", () => {
   it("warns with aggregate PEL health when a delivery is parked", async () => {
     const redis = new Redis(TEST_REDIS_URL);
     const keyPrefix = `test:lilac-event-bus:${randomId("pending-park-observability")}`;
-    const streamKey = `${keyPrefix}:topic`;
     const subscriptionId = "pending-park-observability";
     const physicalGroup = managedRedisPhysicalGroup("work", subscriptionId);
     const raw = createRedisStreamsBus({ redis, keyPrefix });
@@ -245,7 +242,7 @@ describe("RedisStreamsBus", () => {
     } finally {
       warn.mockRestore();
       await raw.close();
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       redis.disconnect();
     }
   });
@@ -356,7 +353,7 @@ describe("RedisStreamsBus", () => {
       expect(subscriberPoolStats(raw).inUse).toBe(0);
     } finally {
       await raw.close();
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       redis.disconnect();
     }
   });
@@ -408,7 +405,7 @@ describe("RedisStreamsBus", () => {
       expect(ephemeralGroupNames(await redis.xinfo("GROUPS", streamKey))).toEqual([]);
     } finally {
       await raw.close();
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       redis.disconnect();
     }
   });
@@ -682,7 +679,6 @@ describe("RedisStreamsBus", () => {
   it("awaits an in-flight heartbeat failure before committing handler success", async () => {
     const redis = new Redis(TEST_REDIS_URL);
     const keyPrefix = `test:lilac-event-bus:${randomId("heartbeat-close-race")}`;
-    const streamKey = `${keyPrefix}:topic`;
     const duplicate = redis.duplicate.bind(redis);
     const heartbeat = Promise.withResolvers<unknown>();
     const heartbeatStarted = Promise.withResolvers<void>();
@@ -774,7 +770,7 @@ describe("RedisStreamsBus", () => {
       heartbeatTimers.restore();
       if (subscription) await subscription.stop().catch(() => undefined);
       await raw.close();
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await redis.quit();
     }
   });
@@ -859,7 +855,7 @@ describe("RedisStreamsBus", () => {
       heartbeatTimers.restore();
       if (subscription) await subscription.stop().catch(() => undefined);
       await raw.close().catch(() => undefined);
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await redis.quit();
     }
   });
@@ -960,7 +956,7 @@ describe("RedisStreamsBus", () => {
       heartbeatTimers.restore();
       if (subscription) await subscription.stop().catch(() => undefined);
       await raw.close().catch(() => undefined);
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await redis.quit();
     }
   });
@@ -968,7 +964,6 @@ describe("RedisStreamsBus", () => {
   it("close aborts an active durable handler and settles every dedicated client", async () => {
     const redis = new Redis(TEST_REDIS_URL);
     const keyPrefix = `test:lilac-event-bus:${randomId("close-active-durable")}`;
-    const streamKey = `${keyPrefix}:topic`;
     const duplicates: Redis[] = [];
     const duplicate = redis.duplicate.bind(redis);
     Reflect.set(redis, "duplicate", () => {
@@ -1062,7 +1057,7 @@ describe("RedisStreamsBus", () => {
       requireOk(await subscription.stop());
     } finally {
       await raw.close().catch(() => undefined);
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await redis.quit();
     }
   });
@@ -1154,7 +1149,7 @@ describe("RedisStreamsBus", () => {
       Reflect.set(redis, "xgroup", originalXgroup);
       if (subscription) await subscription.stop().catch(() => undefined);
       await raw.close().catch(() => undefined);
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await redis.quit();
     }
   });
@@ -1227,7 +1222,7 @@ describe("RedisStreamsBus", () => {
       Reflect.set(redis, "scan", originalScan);
       if (subscription && !stopSettled) await subscription.stop().catch(() => undefined);
       await raw.close().catch(() => undefined);
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await redis.quit();
     }
   });
@@ -1361,7 +1356,7 @@ describe("RedisStreamsBus", () => {
       if (firstSubscription) await firstSubscription.stop().catch(() => undefined);
       if (secondSubscription) await secondSubscription.stop().catch(() => undefined);
       await raw.close().catch(() => undefined);
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await redis.quit();
     }
   });
@@ -1406,7 +1401,7 @@ describe("RedisStreamsBus", () => {
         charLength: "{not-superjson".length,
       });
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -1452,7 +1447,7 @@ describe("RedisStreamsBus", () => {
       expect("type" in invalid).toBe(false);
       expect("ts" in invalid).toBe(false);
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -1482,7 +1477,7 @@ describe("RedisStreamsBus", () => {
       const failure = requireDecodeFailure(fetched.messages[0]!.msg);
       expect(failure.error.issues).toEqual([{ field: "headers", reason: "not_string_record" }]);
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -1515,7 +1510,7 @@ describe("RedisStreamsBus", () => {
       expect(decoded.data).toEqual(data);
       expect(decoded.headers).toEqual(headers);
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -1552,7 +1547,7 @@ describe("RedisStreamsBus", () => {
       });
       expect(JSON.stringify(failure.error.evidence)).not.toContain(oversizedData.slice(0, 64));
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -1620,7 +1615,7 @@ describe("RedisStreamsBus", () => {
       expect(retained).not.toContain(dataUrlSentinel);
       expect(retained).not.toContain("data:text/plain;base64");
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -1657,10 +1652,11 @@ describe("RedisStreamsBus", () => {
     );
     const publishMs = Date.now() - startedAt;
 
-    // On the old single-connection implementation, this would be ~BLOCK ms.
+    // On a single connection, this would be ~BLOCK ms.
     expect(publishMs).toBeLessThan(600);
 
     requireOk(await sub.stop());
+    await removeBusKeys(redis, keyPrefix);
     await raw.close();
   });
 
@@ -1698,9 +1694,10 @@ describe("RedisStreamsBus", () => {
 
   it("exposes tail subscription loop failures through done", async () => {
     const redis = new Redis(TEST_REDIS_URL);
+    const keyPrefix = `test:lilac-event-bus:${randomId("done-failure")}`;
     const raw = createRedisStreamsBus({
       redis,
-      keyPrefix: `test:lilac-event-bus:${randomId("done-failure")}`,
+      keyPrefix,
       ownsRedis: true,
     });
     const sub = requireOk(
@@ -1719,6 +1716,7 @@ describe("RedisStreamsBus", () => {
       );
       await expect(sub.done).rejects.toThrow("tail handler failed");
     } finally {
+      await removeBusKeys(redis, keyPrefix);
       await sub.stop().catch(() => undefined);
       await raw.close();
     }
@@ -1765,7 +1763,7 @@ describe("RedisStreamsBus", () => {
     } finally {
       debug.mockRestore();
       await bus.close();
-      await redis.del(`${keyPrefix}:v2:${outReqTopic(requestId)}`);
+      await removeBusKeys(redis, keyPrefix);
       redis.disconnect();
     }
   });
@@ -1804,7 +1802,7 @@ describe("RedisStreamsBus", () => {
       expect(uncertain.error.reason).toBe("expiry-uncertain");
     }
 
-    await redis.del(streamKey);
+    await removeBusKeys(redis, keyPrefix);
     expect(await bus.getOutputStreamExpiry(requestId)).toEqual(Result.ok({ kind: "absent" }));
     await bus.close();
     await redis.quit();
@@ -1877,7 +1875,7 @@ describe("RedisStreamsBus", () => {
 
     requireOk(await subA.stop());
     requireOk(await subB.stop());
-    await redis.del(streamKey);
+    await removeBusKeys(redis, keyPrefix);
     await raw.close();
     await redis.quit();
   });
@@ -1919,7 +1917,7 @@ describe("RedisStreamsBus", () => {
     expect(await redis.xlen(streamKey)).toBe(2);
 
     requireOk(await sub.stop());
-    await redis.del(streamKey);
+    await removeBusKeys(redis, keyPrefix);
     await raw.close();
     await redis.quit();
   });
@@ -1943,7 +1941,7 @@ describe("RedisStreamsBus", () => {
       expect(await redis.xrange(streamKey, cursors[129]!, cursors[129]!)).toHaveLength(0);
       expect(await redis.xrange(streamKey, cursors[130]!, cursors[130]!)).toHaveLength(1);
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -1986,7 +1984,7 @@ describe("RedisStreamsBus", () => {
       expect(await redis.xrange(streamKey, cursors[69]!, cursors[69]!)).toHaveLength(0);
       expect(await redis.xrange(streamKey, cursors[100]!, cursors[100]!)).toHaveLength(1);
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -2049,7 +2047,7 @@ describe("RedisStreamsBus", () => {
       expect(await redis.xrange(streamKey, source.id, source.id)).toEqual([]);
     } finally {
       await subscription.stop().catch(() => undefined);
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -2078,7 +2076,7 @@ describe("RedisStreamsBus", () => {
       expect(await raw.trimBeforeCheckpoint("evt.adapter", second.cursor, 1)).toBe(1);
       expect(await redis.xlen(streamKey)).toBe(1);
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -2113,7 +2111,7 @@ describe("RedisStreamsBus", () => {
         "destroyed",
       );
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -2136,7 +2134,7 @@ describe("RedisStreamsBus", () => {
       expect(await redis.xlen(streamKey)).toBe(2);
       expect(await redis.xrange(streamKey, first.cursor, first.cursor)).toHaveLength(1);
     } finally {
-      await redis.del(streamKey);
+      await removeBusKeys(redis, keyPrefix);
       await raw.close();
       await redis.quit();
     }
@@ -2153,12 +2151,14 @@ describe("RedisStreamsBus", () => {
     const recovered = Promise.withResolvers<void>();
     const send = Redis.prototype.sendCommand;
     let watchReads = false;
-    const spy = spyOn(Redis.prototype, "sendCommand").mockImplementation(
-      function (this: Redis, command, stream) {
-        if (watchReads && command.name === "xreadgroup") firstReadHandled ??= handled;
-        return send.call(this, command, stream);
-      },
-    );
+    const spy = spyOn(Redis.prototype, "sendCommand").mockImplementation(function (
+      this: Redis,
+      command,
+      stream,
+    ) {
+      if (watchReads && command.name === "xreadgroup") firstReadHandled ??= handled;
+      return send.call(this, command, stream);
+    });
     try {
       for (let i = 0; i < 3; i++)
         await raw.publish(
@@ -2180,8 +2180,7 @@ describe("RedisStreamsBus", () => {
     } finally {
       spy.mockRestore();
       await raw.close();
-      const keys = await redis.keys(`${keyPrefix}:*`);
-      if (keys.length) await redis.del(...keys);
+      await removeBusKeys(redis, keyPrefix);
       await redis.quit();
     }
   });
@@ -2265,8 +2264,7 @@ describe("RedisStreamsBus", () => {
         release.resolve();
         timer.mockRestore();
         await raw.close();
-        const keys = await redis.keys(`${keyPrefix}:*`);
-        if (keys.length) await redis.del(...keys);
+        await removeBusKeys(redis, keyPrefix);
         await redis.quit();
       }
     });
@@ -2335,8 +2333,7 @@ describe("RedisStreamsBus", () => {
       await redis.del(liveOwner);
     } finally {
       await raw.close();
-      const keys = await redis.keys(`${keyPrefix}:*`);
-      if (keys.length) await redis.del(...keys);
+      await removeBusKeys(redis, keyPrefix);
       await redis.quit();
     }
   });
@@ -2366,7 +2363,7 @@ describe("RedisStreamsBus", () => {
     requireOk(await sub.stop());
     expect(consumerGroupNames(await redis.xinfo("GROUPS", streamKey))).not.toContain(physicalGroup);
 
-    await redis.del(streamKey);
+    await removeBusKeys(redis, keyPrefix);
     await raw.close();
     await redis.quit();
   });
@@ -2422,7 +2419,7 @@ describe("RedisStreamsBus", () => {
     expect(consumerGroupNames(await redis.xinfo("GROUPS", streamKey))).toEqual([durableGroup]);
     requireOk(await durable.stop());
 
-    await redis.del(streamKey);
+    await removeBusKeys(redis, keyPrefix);
     await raw.close();
     await redis.quit();
   });
@@ -2473,7 +2470,7 @@ describe("RedisStreamsBus", () => {
     expect(receipt.duplicate).toBe(false);
     expect(await redis.xlen(`${keyPrefix}:v2:cmd.request`)).toBe(1);
 
-    await redis.del(`${keyPrefix}:v2:cmd.request`, claimKey);
+    await removeBusKeys(redis, keyPrefix);
     await secondBus.close();
     await bus.close();
     await secondRedis.quit();
@@ -2523,7 +2520,7 @@ describe("RedisStreamsBus", () => {
       Result.ok("fenced"),
     );
 
-    await redis.del(`${keyPrefix}:v2:cmd.request`);
+    await removeBusKeys(redis, keyPrefix);
     await secondBus.close();
     await bus.close();
     await secondRedis.quit();
@@ -2582,7 +2579,7 @@ describe("RedisStreamsBus", () => {
     );
     expect(await redis.exists(markerKey, claimKey)).toBe(0);
 
-    await redis.del(`${keyPrefix}:v2:cmd.request`);
+    await removeBusKeys(redis, keyPrefix);
     await bus.close();
     await redis.quit();
   });
@@ -2636,7 +2633,7 @@ describe("RedisStreamsBus", () => {
     expect(await pendingCount(redis, `${keyPrefix}:v2:cmd.request`, group)).toBe(0);
 
     requireOk(await started.stop());
-    await redis.del(`${keyPrefix}:v2:cmd.request`);
+    await removeBusKeys(redis, keyPrefix);
     await bus.close();
     await redis.quit();
   });
@@ -2651,7 +2648,6 @@ describe("RedisStreamsBus", () => {
 
     const requestId = randomId("req");
 
-    // Create complex object with URL and special types
     const complexData = {
       requestDeliveryId: crypto.randomUUID(),
       queue: "prompt" as const,
@@ -2718,6 +2714,7 @@ describe("RedisStreamsBus", () => {
 
     expect(received).toEqual(complexData);
     requireOk(await sub.stop());
+    await removeBusKeys(redis, keyPrefix);
     await bus.close();
   });
 
@@ -2769,6 +2766,7 @@ describe("RedisStreamsBus", () => {
       messages,
       corePrimaryLineage,
     });
+    await removeBusKeys(redis, keyPrefix);
     await bus.close();
   });
 
@@ -2858,6 +2856,7 @@ describe("RedisStreamsBus", () => {
     ).toBe(0);
 
     requireOk(await sub.stop());
+    await removeBusKeys(redis, keyPrefix);
     await bus.close();
   });
 });
@@ -2932,7 +2931,7 @@ it("stops a durable read without invoking a newly returned entry after managed s
     release.resolve();
     await subscription.stop();
     await raw.close();
-    await redis.del(`${keyPrefix}:topic`);
+    await removeBusKeys(redis, keyPrefix);
     await redis.quit();
   }
 });

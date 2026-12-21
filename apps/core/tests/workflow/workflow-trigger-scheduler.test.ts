@@ -29,6 +29,7 @@ import { WorkflowTriggerScheduler } from "../../src/workflow/workflow-trigger-sc
 import { workflowArtifactReferenceForTest } from "./workflow-test-blob-store";
 
 import { createRealCoreBusFixture, requireBusOk, withBusDeadline } from "../helpers/real-core-bus";
+import { migratedWorkflowDb } from "../helpers/migrated-workflow-db";
 
 class SchedulerLogFailure extends TaggedError("SchedulerLogFailure")<{
   readonly cause: unknown;
@@ -173,7 +174,7 @@ describe("workflow trigger scheduler", () => {
 
   it("fires the immutable trusted owner snapshot directly into the queue", async () => {
     const file = join(tmpdir(), `workflow-scheduler-${crypto.randomUUID()}.sqlite`);
-    const store = new DurableWorkflowStore(file);
+    const store = new DurableWorkflowStore(migratedWorkflowDb(file));
     const raw = new CapturingRawBus();
     const bus = createLilacBus(raw);
     try {
@@ -201,7 +202,9 @@ describe("workflow trigger scheduler", () => {
   });
   it("delivers scheduled run and progress events through Redis exactly once across repeated ticks", async () => {
     const f = await createRealCoreBusFixture();
-    const store = new DurableWorkflowStore(join(f.directory, "workflow.sqlite"));
+    const store = new DurableWorkflowStore(
+      migratedWorkflowDb(join(f.directory, "workflow.sqlite")),
+    );
     const received: LilacMessageForTopic<"evt.workflow">[] = [];
     const delivered = Promise.withResolvers<void>();
     const subscription = requireBusOk(
@@ -278,7 +281,7 @@ describe("workflow trigger scheduler", () => {
   });
   it("preserves progress-card Panic after atomically firing the trigger", async () => {
     const file = join(tmpdir(), `workflow-scheduler-card-panic-${crypto.randomUUID()}.sqlite`);
-    const store = new DurableWorkflowStore(file);
+    const store = new DurableWorkflowStore(migratedWorkflowDb(file));
     const bus = createLilacBus(new CapturingRawBus());
     const panic = new Panic({ message: "progress card defect" });
     const progressCards: WorkflowProgressCardService = {
@@ -318,7 +321,7 @@ describe("workflow trigger scheduler", () => {
   });
   it("logs scheduled progress-card failures with run context and redaction", async () => {
     const file = join(tmpdir(), `workflow-scheduler-card-log-${crypto.randomUUID()}.sqlite`);
-    const store = new DurableWorkflowStore(file);
+    const store = new DurableWorkflowStore(migratedWorkflowDb(file));
     const bus = createLilacBus(new CapturingRawBus());
     const warning = spyOn(Logger.prototype, "warn").mockImplementation(() => {});
     const progressCards: WorkflowProgressCardService = {
@@ -390,7 +393,7 @@ describe("workflow trigger scheduler", () => {
   });
   it("defers a timestamp trigger at global capacity and fires after capacity is released", async () => {
     const file = join(tmpdir(), `workflow-scheduler-cap-${crypto.randomUUID()}.sqlite`);
-    const store = new DurableWorkflowStore(file);
+    const store = new DurableWorkflowStore(migratedWorkflowDb(file));
     const raw = new CapturingRawBus();
     const bus = createLilacBus(raw);
     try {
@@ -558,7 +561,7 @@ describe("workflow trigger scheduler", () => {
 });
 
 it("awaits an active trigger tick during stop", async () => {
-  const store = new DurableWorkflowStore(":memory:");
+  const store = new DurableWorkflowStore(migratedWorkflowDb());
   const bus = createLilacBus(new CapturingRawBus());
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<number>();
@@ -590,7 +593,7 @@ it("awaits an active trigger tick during stop", async () => {
 });
 
 it("lists only timestamp triggers awaiting completion", async () => {
-  const store = new DurableWorkflowStore(":memory:");
+  const store = new DurableWorkflowStore(migratedWorkflowDb());
   createRevision(store);
   const bus = createLilacBus(new CapturingRawBus());
   try {

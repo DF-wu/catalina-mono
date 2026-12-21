@@ -111,7 +111,6 @@ const DEFAULT_ADAPTER = {
   removeReaction: async () => Result.ok(undefined),
   listReactions: async () => Result.ok([]),
   listReactionDetails: async () => Result.ok([]),
-  getUnRead: async () => Result.ok([]),
   markRead: async () => Result.ok(undefined),
 } satisfies SurfaceAdapter;
 
@@ -183,14 +182,6 @@ describe("descriptor-bound produced ref guard", () => {
               getReplyContext: async () => Result.ok([message(WRONG_PLATFORM_REF)]),
             }),
           ).getReplyContext(DISCORD_REF),
-      },
-      {
-        name: "getUnRead",
-        run: () =>
-          createDescriptorBoundSurfaceAdapter(
-            "discord",
-            faultyAdapter({ getUnRead: async () => Result.ok([message(WRONG_SESSION_REF)]) }),
-          ).getUnRead(DISCORD_SESSION),
       },
       {
         name: "planReplyChain",
@@ -423,26 +414,19 @@ describe("descriptor-bound produced ref guard", () => {
       }),
     );
     expect(persisted).toBe(false);
-  });
 
-  it("rejects a workflow send ref with the selected platform and channel correlation", async () => {
-    const descriptorPlatform = ((): RegisteredSurfacePlatform => "discord")();
-    const port: SurfaceWorkflowProgressPort<RegisteredSurfacePlatform> = {
-      configurationRevision: "test-v1",
-      checkMessage: async () => Result.ok("found"),
-      send: async () => Result.ok(WRONG_PLATFORM_REF),
-      edit: async () => Result.ok(undefined),
-    };
-    const guarded = createDescriptorBoundWorkflowProgressPort(descriptorPlatform, port);
-    let persisted = false;
-
-    await expectPanic(() =>
-      guarded.send({ channelId: "channel", content: { text: "send" } }).then((result) => {
-        persisted = result.status === "ok";
-        return result;
-      }),
+    const wrongPlatform = createDescriptorBoundWorkflowProgressPort<RegisteredSurfacePlatform>(
+      "discord",
+      { ...port, send: async () => Result.ok(WRONG_PLATFORM_REF) },
     );
-    expect(persisted).toBe(false);
+    await expectPanic(() =>
+      wrongPlatform.send({ channelId: "channel", content: { text: "send" } }),
+    );
+    const wrongChannel = createDescriptorBoundWorkflowProgressPort<RegisteredSurfacePlatform>(
+      "github",
+      { ...port, send: async () => Result.ok(WRONG_PLATFORM_REF) },
+    );
+    await expectPanic(() => wrongChannel.send({ channelId: "other", content: { text: "send" } }));
   });
 
   it("rejects a forged workflow failure disposition and reason pair", async () => {

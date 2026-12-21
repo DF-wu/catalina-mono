@@ -10,6 +10,12 @@
 兩端共 501 個路徑有差異，涵蓋測試、產生的檔案及歷史文件。以下依實際行為整理。
 [比較固定版本](https://github.com/stanley2058/lilac-mono/compare/c59da0ee362b4896f37f2b65333917327237fda0...DF-wu:catalina-mono:bf5014d6253e3f5626bcd3975b64036128dbbea0)。
 
+固定版本之後，[Catalina #168](https://github.com/DF-wu/catalina-mono/pull/168) 同步至 Lilac `5ab58c15`，
+納入[入口權限強化與 Clerk 裝置工作階段](../MIGRATIONS.md#tool-server-login-and-review-hardening)。
+資料庫版本 8 同時保留 Discord 鏡像討論串的預留紀錄與網頁工作階段。Discord 仍只允許讀取已發佈的訊息，
+不開放跨平台轉送控制；讀取 Telegram 對話記憶時會再次檢查聊天室權限。上游 Rust 分析器會檢查經過包裝的
+Result 處理函式，並區分重新賦值前後的結果，保留原有 CI 檢查。
+
 ## 路線圖摘要
 
 - **上游 PR** · 本 fork 有 8 個已合併、4 個未合併即關閉、0 個仍開啟。[已查證的 PR 紀錄](#上游貢獻)

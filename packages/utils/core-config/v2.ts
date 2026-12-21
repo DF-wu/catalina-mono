@@ -281,7 +281,6 @@ function subagentProfileSchemaV2(defaults: SubagentProfileConfigV2) {
         .describe(
           "Legacy profile model setting accepted for configuration compatibility. The current runtime ignores per-profile model selection, reasoning, options, and fallback fields. Select models per delegation or through models.main.",
         ),
-      /** Optional direct model ref (provider/model or alias from models.def). */
       model: z
         .string()
         .min(1)
@@ -289,19 +288,16 @@ function subagentProfileSchemaV2(defaults: SubagentProfileConfigV2) {
         .describe(
           "Legacy profile model setting accepted for configuration compatibility. The current runtime ignores per-profile model selection, reasoning, options, and fallback fields. Select models per delegation or through models.main.",
         ),
-      /** Optional portable AI SDK reasoning effort. */
       reasoning: modelReasoningEffortSchema
         .optional()
         .describe(
           "Legacy profile model setting accepted for configuration compatibility. The current runtime ignores per-profile model selection, reasoning, options, and fallback fields. Select models per delegation or through models.main.",
         ),
-      /** Optional providerOptions override merged onto models.def.<alias>.options. */
       options: jsonObjectSchema
         .optional()
         .describe(
           "Legacy profile model setting accepted for configuration compatibility. The current runtime ignores per-profile model selection, reasoning, options, and fallback fields. Select models per delegation or through models.main. Legacy validation still requires model when options is supplied.",
         ),
-      /** Optional ordered model fallback chain. */
       fallback: modelFallbackSchemaV2.describe(
         "Legacy profile model setting accepted for configuration compatibility. The current runtime ignores per-profile model selection, reasoning, options, and fallback fields. Select models per delegation or through models.main.",
       ),
@@ -360,7 +356,6 @@ function subagentProfileSchemaV2(defaults: SubagentProfileConfigV2) {
 
 const modelCapabilityOverrideSchemaV2 = z
   .object({
-    /** Optional base model capability spec to inherit from (provider/model). */
     inherit: z
       .string()
       .trim()
@@ -370,7 +365,6 @@ const modelCapabilityOverrideSchemaV2 = z
       .describe(
         "Base capability reference in provider/model format. Omit to merge onto upstream metadata for this model. When no base is available, the override must supply limit.context and complete any cost or modality definitions.",
       ),
-    /** Optional partial cost patch merged onto inherited/base cost. */
     cost: modelCapabilityCostPatchSchema
       .extend({
         context_over_200k: modelCapabilityCostPatchSchema.shape.context_over_200k
@@ -383,15 +377,12 @@ const modelCapabilityOverrideSchemaV2 = z
       .describe(
         "Partial token-price overrides merged onto inherited/base costs. Used for estimation; does not change provider billing.",
       ),
-    /** Optional partial limit patch merged onto inherited/base limits. */
     limit: modelCapabilityLimitPatchSchema
       .optional()
       .describe(
         "Token-limit overrides merged onto inherited/base limits. When no upstream or inherited base is available, the definition must include context.",
       ),
-    /** Optional attachment input support patch merged onto inherited/base capability. */
     attachment: z.boolean().optional().describe("Override attachment input support."),
-    /** Optional partial modalities patch merged onto inherited/base modalities. */
     modalities: modelCapabilityModalitiesPatchSchema
       .optional()
       .describe(
@@ -416,14 +407,12 @@ const modelCapabilityOverrideSchemaV2 = z
 
 const modelCapabilitySchemaV2 = z
   .object({
-    /** Providers to always treat as unknown/unresolved capability. */
     forceUnknownProviders: z
       .array(z.string().trim().min(1))
       .default(["openai-compatible"])
       .describe(
         "Provider IDs whose models.dev capability metadata should always be treated as unresolved. Default: [openai-compatible], useful for upstreams with unstable metadata.",
       ),
-    /** Optional capability overrides keyed by provider/model spec. */
     overrides: z
       .record(z.string().trim().min(1), modelCapabilityOverrideSchemaV2)
       .default({})
@@ -1335,35 +1324,29 @@ const workflowsSchemaV2 = z
 
 const modelsSchemaV2 = z
   .object({
-    /** Optional registry of reusable model presets, referenced by alias. */
     def: z
       .record(
         z.string().min(1),
         z.object({
-          /** Canonical model spec in provider/model format. */
           model: z
             .string()
             .min(1)
             .describe(
               "Canonical provider/model reference. An alias cannot point to another alias. Example: openai/gpt-4o.",
             ),
-          /** Portable AI SDK reasoning effort. */
           reasoning: modelReasoningEffortSchema
             .optional()
             .describe(
               "Portable reasoning effort. `provider-default` leaves the choice to the provider. Supported effort levels depend on the selected model.",
             ),
-          /** AI SDK providerOptions-style object (nested JSON allowed). */
           options: jsonObjectSchema
             .optional()
             .describe(
               "Provider-specific options merged onto inherited model settings. Accepts shorthand such as `{temperature: 0.2}` or nested provider namespaces such as `{openai: {parallelToolCalls: false}}`. OpenAI-compatible options use `openaiCompatible`.\n\nLilac options include `response_commentary` for direct OpenAI/Codex channel guidance, `openai_server_compaction` to opt into server compaction, and `anthropic_prompt_cache` to control Claude prompt caching. Core agent calls to the first-party Anthropic API default to automatic 5-minute caching. Set `anthropic_prompt_cache` to `auto` or `true` to select the route default, `false` to opt out of Lilac's cache injection, or `legacy` to use explicit system/latest-user breakpoints. If you previously set `true` for explicit breakpoints, change it to `legacy`. An explicit `anthropic.cacheControl` provider option configures request-level caching directly. Cache writes can increase cost and interact poorly with tool-result pruning.",
             ),
-          /** Optional ordered model fallback chain. */
           fallback: modelFallbackSchemaV2.describe(
             "Ordered fallback models, each a model reference/alias or `{model, reasoning, options}`. A model-slot chain takes precedence over the selected alias chain. Automatic fallback stays within the head model's provider family and is disabled for a `claude-code` head.",
           ),
-          /** Optional parent-agent guidance shown alongside this model alias. */
           comment: z
             .string()
             .trim()
@@ -1373,7 +1356,6 @@ const modelsSchemaV2 = z
             .describe(
               "Guidance shown to agents choosing this model alias. Describe the tasks it suits or relevant cost/latency tradeoffs.",
             ),
-          /** Whether subagent_delegate may dynamically select this alias. */
           agentCanSelect: z
             .boolean()
             .default(false)
@@ -1389,7 +1371,6 @@ const modelsSchemaV2 = z
 
     main: z
       .object({
-        /** Model spec in provider/model format OR an alias from models.def. */
         model: z
           .string()
           .meta(configUi({ kind: "model" }))
@@ -1398,19 +1379,16 @@ const modelsSchemaV2 = z
           .describe(
             'Model reference in `provider/model` format or an alias from `models.def`. For example, `openai/gpt-4o`.\n\nDefault: `"openrouter/openai/gpt-4o"`.',
           ),
-        /** Portable AI SDK reasoning effort. */
         reasoning: modelReasoningEffortSchema
           .optional()
           .describe(
             "Portable reasoning effort. `provider-default` leaves the choice to the provider. Supported effort levels depend on the selected model.",
           ),
-        /** Provider-specific model options. */
         options: jsonObjectSchema
           .optional()
           .describe(
             "Provider-specific options merged onto inherited model settings. Accepts shorthand such as `{temperature: 0.2}` or nested provider namespaces such as `{openai: {parallelToolCalls: false}}`. OpenAI-compatible options use `openaiCompatible`.\n\nLilac options include `response_commentary` for direct OpenAI/Codex channel guidance, `openai_server_compaction` to opt into server compaction, and `anthropic_prompt_cache` to control Claude prompt caching. Core agent calls to the first-party Anthropic API default to automatic 5-minute caching. Set `anthropic_prompt_cache` to `auto` or `true` to select the route default, `false` to opt out of Lilac's cache injection, or `legacy` to use explicit system/latest-user breakpoints. If you previously set `true` for explicit breakpoints, change it to `legacy`. An explicit `anthropic.cacheControl` provider option configures request-level caching directly. Cache writes can increase cost and interact poorly with tool-result pruning.",
           ),
-        /** Optional ordered model fallback chain. */
         fallback: modelFallbackSchemaV2.describe(
           "Ordered fallback models, each a model reference/alias or `{model, reasoning, options}`. A model-slot chain takes precedence over the selected alias chain. Automatic fallback stays within the head model's provider family and is disabled for a `claude-code` head.",
         ),
@@ -1422,7 +1400,6 @@ const modelsSchemaV2 = z
         "Primary request model and optional reasoning, options, and fallback overrides. Defaults to openrouter/openai/gpt-4o.",
       ),
 
-    /** Fast/cheap model for lightweight features (router gate, etc.). */
     fast: z
       .object({
         model: z
@@ -1859,7 +1836,6 @@ export function parseCoreConfigV2(raw: unknown): ParsedCoreConfigV2 {
 
 type UniversalSubagentsConfig = UniversalCoreConfig["agent"]["subagents"];
 
-/** Shared v2-shaped conversion; each version supplies its own subagent mapping. */
 export function coreConfigV2ShapeToUniversal<
   T extends Omit<ParsedCoreConfigV2, "configVersion" | "agent" | "models" | "tools"> & {
     tools: Omit<ParsedCoreConfigV2["tools"], "inspect"> & { inspect?: { model: string } };

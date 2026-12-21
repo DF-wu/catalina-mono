@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ThreadOutline, TurnSlot } from "@stanley2058/lilac-client-protocol";
 import {
+  loadTurnAt,
   mergeOutlinePages,
   railCurrentIndex,
   railLayout,
@@ -79,7 +80,6 @@ describe("timeline outline", () => {
       positions: [7, 8, 9, 10, 11, 12, 14, 15, 16],
       windows: [window(5, 7), window(7, 13), window(13, 17)],
     });
-    // A refresh that changed nothing but the last turn's state replaces the page in place.
     expect(spliceNewestOutlinePage(pages, { ...fresh, earlierBefore: 10 })).toEqual([
       { ...fresh, earlierBefore: 10 },
       older,
@@ -173,7 +173,6 @@ describe("timeline outline", () => {
     // A gap between turns reads as the end of the turn before it.
     expect(railFocusIndex(items, 3.5)).toBe(3);
     expect(railFocusIndex(items, 9.5)).toBe(4.5);
-    // The item being read sits in the middle until the window reaches either end.
     expect(railTrackStart(150.5, 300, 9)).toBe(146);
     expect(railTrackStart(150.75, 300, 9)).toBe(146.25);
     expect(railTrackStart(2, 300, 9)).toBe(0);
@@ -193,5 +192,31 @@ describe("timeline outline", () => {
     expect(railPageStart(3, -1, 300, 9)).toBe(0);
     expect(railPageStart(288, 1, 300, 9)).toBe(291);
     expect(railPageStart(0, 1, 6, 9)).toBe(0);
+  });
+
+  test("a jump into history that failed to load earlier loads it again", async () => {
+    const range = { slotId: "range_0_0_200", position: 0, endPosition: 200 };
+    const loaded: TurnSlot[] = [
+      { kind: "deferred", slotId: "range_0_0_12", position: 0, endPosition: 12 },
+      { kind: "ready", slotId: "slot_12", turnId: "turn_12", position: 12, messages: [] },
+      { kind: "deferred", slotId: "range_0_13_200", position: 13, endPosition: 200 },
+    ];
+    let slots: TurnSlot[] = [
+      { ...range, kind: "failed", retryable: true, message: "History changed before hydration" },
+    ];
+    const store = {
+      get size() {
+        return slots.length;
+      },
+      at: (index: number) => slots[index],
+    };
+    const requested: string[] = [];
+    const load = async (slotId: string) => {
+      requested.push(slotId);
+      if (requested.length === 4) slots = loaded;
+    };
+    const slot = await loadTurnAt({ store, position: 12, load, superseded: () => false });
+    expect(slot?.slotId).toBe("slot_12");
+    expect(requested).toEqual(Array(4).fill(range.slotId));
   });
 });

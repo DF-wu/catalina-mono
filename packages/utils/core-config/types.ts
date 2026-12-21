@@ -39,7 +39,7 @@ export type DecisionAutoInjectProbabilities = {
 
 export type OpenAICompatibleServerConfig = {
   baseUrl: string;
-  /** Environment variable holding the API key; omitted for unauthenticated servers. */
+  /** Omitted for unauthenticated servers. */
   apiKeyEnv?: string;
 };
 
@@ -58,9 +58,7 @@ export type DiscordSessionAliasConfig =
 export type ConfiguredModelRef = {
   /** Model ref in provider/model format or alias from models.def. */
   model: string;
-  /** Optional portable AI SDK reasoning effort. */
   reasoning?: ModelReasoningEffort;
-  /** Optional providerOptions override. */
   options?: JSONObject;
 };
 
@@ -68,7 +66,7 @@ export type ConfiguredModelChainEntry = string | ConfiguredModelRef;
 
 export type SubagentExecution = false | "restricted" | "native";
 
-/** Authority granted to a subagent run. Model choice is per delegation, not per profile. */
+/** Model choice is per delegation, not per profile. */
 export type SubagentPermissionProfileConfig = {
   promptOverlay?: string;
   level1: {
@@ -79,9 +77,9 @@ export type SubagentPermissionProfileConfig = {
     callables: string[];
     plugins: string[];
   };
-  /** Network behavior/tool-surface setting; not a trusted-Bash network boundary. */
+  /** Not a trusted-Bash network boundary. */
   network: boolean;
-  /** Write behavior/edit-tool setting; not a trusted-Bash filesystem boundary. */
+  /** Not a trusted-Bash filesystem boundary. */
   workspaceWrites: boolean;
   execution: SubagentExecution;
   delegation: boolean;
@@ -387,9 +385,8 @@ export type UniversalCoreConfig = {
       enabled: boolean;
       maxDepth: number;
       delegatePromptOverlay?: string;
-      /** Version-owned profile used when a primary run delegates without naming one. */
+      /** Used when a primary run delegates without naming one. */
       defaultPermissions: string;
-      /** Named permission profiles. `full` and `restricted` are always present. */
       permissions: Record<string, SubagentPermissionProfileConfig> & {
         full: SubagentPermissionProfileConfig;
         restricted: SubagentPermissionProfileConfig;

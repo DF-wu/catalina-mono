@@ -31,7 +31,7 @@ async function fixture() {
     localUsername: "owner",
     localPasswordHash: await Bun.password.hash("fixture-password", {
       algorithm: "argon2id",
-      memoryCost: 4096,
+      memoryCost: 8,
       timeCost: 1,
     }),
     sessionSecret: "fixture-session-key-at-least-32-bytes",
@@ -54,7 +54,7 @@ test("installation creates fixed owner and service user, and canonical HTTPS aut
       "x-forwarded-proto": "http",
     },
   });
-  const login = (await installation.login!(request, "loopback")).unwrap();
+  const login = (await installation.login!(request, { address: "127.0.0.1" })).unwrap();
   expect(login.setCookie).toContain("; Secure");
   const resource = new Request("http://127.0.0.1:8787/api/resources/file", {
     headers: { cookie: login.setCookie.split(";")[0]! },
@@ -66,7 +66,7 @@ test("installation creates fixed owner and service user, and canonical HTTPS aut
       origin: "https://attacker.example",
     },
   });
-  expect((await installation.login!(wrongOrigin, "loopback")).isErr()).toBe(true);
+  expect((await installation.login!(wrongOrigin, { address: "127.0.0.1" })).isErr()).toBe(true);
 });
 
 test("canonical auth URL uses installation URL and preserves actual Origin while dropping forwarded headers", () => {

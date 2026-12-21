@@ -1,8 +1,6 @@
-import type { CorePrimaryLineageV2 } from "@stanley2058/lilac-event-bus";
-
+import type { RunCorePrimaryLineage } from "../../../shared/core-primary-lineage";
 import type { TranscriptStore } from "../../../transcript/transcript-store";
 
-/** Ordered, cumulative deferred-tool authority for one conversation prefix. */
 export class LineageToolAuthority {
   readonly #catalogIds: Set<string>;
 
@@ -20,11 +18,11 @@ export class LineageToolAuthority {
 }
 
 /**
- * Return reachable request snapshots from newest to oldest. The current input
- * segment is excluded because its terminal transcript does not exist yet.
+ * Newest to oldest. The current input segment is excluded because its terminal transcript does not
+ * exist yet.
  */
 export function historicalToolSnapshotRequestIds(
-  lineage: CorePrimaryLineageV2 | undefined,
+  lineage: RunCorePrimaryLineage | undefined,
 ): string[] {
   if (!lineage || lineage.state === "fresh-only") return [];
 
@@ -43,9 +41,12 @@ export function historicalToolSnapshotRequestIds(
 }
 
 export function resolveCorePrimaryLoadedCatalogIds(input: {
-  lineage?: CorePrimaryLineageV2;
+  lineage?: RunCorePrimaryLineage;
   transcriptStore?: TranscriptStore;
 }): string[] {
+  if (input.lineage?.state === "fresh-only") {
+    return [...(input.lineage.verifiedHistory?.loadedCatalogIds ?? [])];
+  }
   for (const requestId of historicalToolSnapshotRequestIds(input.lineage)) {
     const transcript = input.transcriptStore?.getRequestTranscript?.({ requestId });
     const loadedCatalogIds = transcript?.match({

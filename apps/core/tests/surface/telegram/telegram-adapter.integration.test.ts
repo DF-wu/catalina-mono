@@ -174,7 +174,7 @@ describe("telegram adapter against a fake Bot API", () => {
       allowedChatIds: ["2002"],
     });
 
-    expect(created.refreshCoreConfig()).resolves.toEqual({
+    await expect(created.refreshCoreConfig()).resolves.toEqual({
       restartRequiredFor: ["enabled", "token", "apiRoot", "dbPath", "commandMenu"],
     });
     expect(created.getHealthSnapshot().isReady).toBe(true);

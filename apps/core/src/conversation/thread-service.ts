@@ -1599,7 +1599,7 @@ export function selectAutoInjectPlannerModel(
     : null;
 }
 
-function resolveAutoInjectPlannerModel(cfg: CoreConfig, content?: UserContent) {
+function resolveSearchPlannerModel(cfg: CoreConfig, content?: UserContent) {
   const selected = selectAutoInjectPlannerModel(cfg, content);
   if (!selected) return resolveSummarizationModel(cfg);
 
@@ -1852,7 +1852,7 @@ async function defaultQueryAboutnessSummarizer(input: {
   cfg: CoreConfig;
   queries: readonly string[];
 }): Promise<ResultType<ConversationThreadQueryAboutness, ConversationThreadGenerationError>> {
-  const resolvedResult = resolveSummarizationModel(input.cfg);
+  const resolvedResult = resolveSearchPlannerModel(input.cfg);
   const resolvedError = resultErrorOrNull(resolvedResult);
   if (resolvedError) return Result.err(resolvedError);
   const resolved = selectResultValue(resolvedResult);
@@ -1916,7 +1916,7 @@ async function defaultAutoInjectQueryPlanner(input: {
   content?: UserContent;
   autoInjectUsage?: ConversationThreadAutoInjectUsageAccumulator;
 }): Promise<ResultType<ConversationThreadAutoInjectQueryPlan, ConversationThreadGenerationError>> {
-  const resolvedResult = resolveAutoInjectPlannerModel(input.cfg, input.content);
+  const resolvedResult = resolveSearchPlannerModel(input.cfg, input.content);
   const resolvedError = resultErrorOrNull(resolvedResult);
   if (resolvedError) return Result.err(resolvedError);
   const resolved = selectResultValue(resolvedResult);
@@ -2156,6 +2156,8 @@ export class ConversationThreadService {
     surface?: ConversationSurface;
     participantSurface?: ConversationSurface;
     query: string | readonly string[];
+    /** A sentence on the conversation sought. */
+    about?: string;
     limit?: number;
     sessionId?: string;
     participantId?: string;
@@ -2193,8 +2195,12 @@ export class ConversationThreadService {
       mode !== "lexical" && embeddingAdapter && this.params.store.isVectorSearchAvailable()
         ? this.prepareSearchScope(filters, allowlist, input.autoInjectUsage)
         : undefined;
+    const describedQueries = input.about
+      ? normalizeSearchQueries([...queries, input.about])
+      : queries;
     const recallHits = await this.searchHitsForQueries({
-      queries,
+      queries: describedQueries,
+      about: input.about,
       limit: recallLimit,
       mode,
       cfg,
@@ -2205,7 +2211,7 @@ export class ConversationThreadService {
       onEmbeddingUsage: usage.record,
     });
     const recalledResult = recallHits.mapError((error) => {
-      usage.log({ status: "failed", mode, queryCount: queries.length });
+      usage.log({ status: "failed", mode, queryCount: describedQueries.length });
       return error;
     });
     const recallError = resultErrorOrNull(recalledResult);
@@ -2214,7 +2220,7 @@ export class ConversationThreadService {
     const { aboutness: queryAboutness, error: queryAboutnessError } = input.queryAboutness
       ? { aboutness: normalizeQueryAboutness(input.queryAboutness), error: undefined }
       : await this.captureQueryAboutness({
-          queries,
+          queries: describedQueries,
           cfg,
           mode,
           candidateCount: recalled.length,
@@ -2254,7 +2260,7 @@ export class ConversationThreadService {
       },
       results: hits.map((hit) => this.formatSearchHit(hit, input.verbose ?? false)),
     } satisfies ConversationThreadSearchResult;
-    usage.log({ status: "completed", mode, queryCount: queries.length });
+    usage.log({ status: "completed", mode, queryCount: describedQueries.length });
     return Result.ok(result);
   }
 
@@ -3408,6 +3414,7 @@ export class ConversationThreadService {
 
   private async searchHitsForQueries(input: {
     queries: readonly string[];
+    about?: string;
     limit: number;
     mode: "hybrid" | "semantic" | "lexical";
     cfg: CoreConfig;
@@ -3449,13 +3456,19 @@ export class ConversationThreadService {
       })),
     );
 
-    const queryCount = input.queries.length;
+    // Lexical search needs every word of the sentence, so without semantic hits it says nothing.
+    const rankedResults = queryResults.filter(
+      ({ query, hits }) =>
+        query !== input.about ||
+        hits.match({ ok: (found) => found.some((hit) => hit.semanticScore > 0), err: () => true }),
+    );
+    const queryCount = rankedResults.length;
     const candidates = new Map<
       string,
       ConversationThreadSearchHitWithAttribution & { bestSelfScore: number }
     >();
 
-    for (const { query, hits } of queryResults) {
+    for (const { query, hits } of rankedResults) {
       const hitError = resultErrorOrNull(hits);
       if (hitError) return Result.err(hitError);
       const values = selectResultValue(hits);

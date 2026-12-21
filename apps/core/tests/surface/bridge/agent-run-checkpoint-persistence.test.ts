@@ -9,6 +9,7 @@ import { createMemoryBlobStore, type BlobRefV1 } from "@stanley2058/lilac-blob-s
 import type { StoredMessageV1 } from "@stanley2058/lilac-event-bus";
 import { Result, type Result as ResultType } from "better-result";
 
+import { migratedTranscriptDb } from "../../helpers/migrated-native-dbs";
 import { persistBlobBackedAgentRunCheckpoint } from "../../../src/surface/bridge/agent-run-checkpoint-persistence";
 import {
   agentRunCheckpointV1Schema,
@@ -103,7 +104,7 @@ async function checkpointFixture() {
   const transcriptDbPath = join(directory, "transcripts.db");
   const journalDbPath = join(directory, "request-delivery.db");
   const blobStore = resultValue(await createMemoryBlobStore());
-  const transcriptStore = new SqliteTranscriptStore(transcriptDbPath);
+  const transcriptStore = new SqliteTranscriptStore(migratedTranscriptDb(transcriptDbPath));
   const owner = {
     requestDeliveryId: "11111111-1111-4111-8111-111111111111",
     requestId: "request-1",
@@ -187,12 +188,10 @@ describe("blob-backed agent run checkpoints", () => {
       },
     ] satisfies StoredMessageV1[];
     resultValue(identityProjection.remember(providerMessages, storedMessages));
-    const agentClone = providerMessages.map(
-      (message): ModelMessage => ({
-        ...message,
-        content: message.content.map((part) => ({ ...part })),
-      }),
-    );
+    const agentClone = providerMessages.map((message): ModelMessage => ({
+      ...message,
+      content: message.content.map((part) => ({ ...part })),
+    }));
 
     const persisted = resultValue(
       await persistBlobBackedAgentRunCheckpoint({
@@ -237,12 +236,10 @@ describe("blob-backed agent run checkpoints", () => {
       },
     ] satisfies StoredMessageV1[];
     resultValue(identityProjection.remember(providerMessages, storedMessages));
-    const agentClone = providerMessages.map(
-      (message): ModelMessage => ({
-        ...message,
-        content: message.content.map((part) => ({ ...part })),
-      }),
-    );
+    const agentClone = providerMessages.map((message): ModelMessage => ({
+      ...message,
+      content: message.content.map((part) => ({ ...part })),
+    }));
     const cropRead = localImageRead({
       toolCallId: "read-crop",
       path: "/tmp/crop.png",

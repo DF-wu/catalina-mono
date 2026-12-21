@@ -23,7 +23,8 @@ import {
 } from "../thread-control";
 import { nativeSurfaceError } from "./adapter";
 import { nativeThreadId } from "./native-protocol";
-import { NativeStoreFailure } from "./errors";
+import { nativeFailure, NativeStoreFailure } from "./errors";
+import { withReadableFiles } from "./readable-files";
 import { NATIVE_AUTO_STEER_COMMAND_PREFIX, type NativeStore } from "./store";
 import type { NativeSurfaceStore } from "./store-surface";
 
@@ -31,7 +32,6 @@ export type NativeThreadControlDependencies = {
   readonly store: NativeStore;
   readonly surface: NativeSurfaceStore;
   readonly serviceUserId?: string;
-  /** The deployment's cross-thread setting: whether an agent's message also runs the thread. */
   readonly shouldTriggerRun: () => boolean;
   readonly resolveModel: (
     modelId?: string,
@@ -104,7 +104,56 @@ export function createNativeThreadControl(
       );
   }
 
-  /** Reports a message's input outcome unless it was simply admitted. */
+  /** Without a caller the read is agent memory's: any retained thread, and only its messages. */
+  function openForRead(caller: ThreadControlCaller | null, id: string, input: ThreadReadInput) {
+    return Result.gen(function* () {
+      if (caller) {
+        yield* authorizeCaller(caller, "list-messages");
+        const thread = yield* store
+          .authorizeThread(caller.userId, id)
+          .mapError((error) => nativeSurfaceError("list-messages", error));
+        return Result.ok({ thread, userId: caller.userId });
+      }
+      const namesActivity = input.item && timelineItemMessageId(input.item.id) !== input.item.id;
+      if (input.view === "activity" || namesActivity)
+        return Result.err(
+          new SurfacePermissionDenied({
+            platform: "native",
+            operation: "list-messages",
+            message: "Agent memory holds only the messages of a thread, not its tool calls",
+          }),
+        );
+      const thread = yield* store
+        .getThreadRecord(id)
+        .mapError((error) => nativeSurfaceError("list-messages", error));
+      if (thread.deleted || thread.ephemeral || thread.mutationPending)
+        return Result.err(
+          nativeSurfaceError("list-messages", nativeFailure("not-found", "Thread is unavailable")),
+        );
+      return Result.ok({ thread, userId: thread.starterId });
+    });
+  }
+
+  /**
+   * Only a read with a user's own access gets URIs; agent memory's shows names and types. A relayed
+   * read covers one thread, so it gets URIs for that thread's files alone.
+   */
+  function readableBy(caller: ThreadControlCaller | null, threadId: string) {
+    const resourceUri = caller
+      ? (uploadId: string) =>
+          store.readUpload(caller.userId, uploadId).match({
+            ok: (upload) => {
+              // Files no message sent expire, though their records stay ready.
+              if (upload.state !== "ready" || !upload.published) return undefined;
+              if (caller.relayed && upload.threadId !== threadId) return undefined;
+              return upload.resourceUri;
+            },
+            err: () => undefined,
+          })
+      : null;
+    return (message: DisplayMessage) => withReadableFiles(message, resourceUri);
+  }
+
   function inputStateOf(message: DisplayMessage): string | undefined {
     const inputId = message.metadata?.inputId;
     if (!inputId) return undefined;
@@ -114,22 +163,84 @@ export function createNativeThreadControl(
     });
   }
 
-  /** One item of a message, from its text offset, for continuing a truncated item. */
   function readItem(
     userId: string,
     header: Pick<ThreadReadResult, "threadId" | "title" | "activeRunId">,
     item: NonNullable<ThreadReadInput["item"]>,
     maxChars: number,
+    readable: (message: DisplayMessage) => DisplayMessage,
   ) {
     return surface
       .readMessage(userId, header.threadId, timelineItemMessageId(item.id))
       .mapError((error) => nativeSurfaceError("list-messages", error))
       .map((row) => {
         const full = row
-          ? projectThreadTimeline([row.message], "activity", Number.MAX_SAFE_INTEGER, inputStateOf)
+          ? projectThreadTimeline(
+              [readable(row.message)],
+              "activity",
+              Number.MAX_SAFE_INTEGER,
+              inputStateOf,
+            )
           : [];
         return { ...header, items: sliceTimelineItem(full, item, maxChars), hasMore: false };
       });
+  }
+
+  function listAround(
+    userId: string,
+    threadId: string,
+    itemId: string,
+    { limit, view }: Pick<ThreadReadInput, "limit" | "view">,
+  ) {
+    return Result.gen(function* () {
+      const messageId = timelineItemMessageId(itemId);
+      const anchor = yield* surface.readMessage(userId, threadId, messageId);
+      if (!anchor)
+        return Result.err(nativeFailure("not-found", `No message ${messageId} in this thread`));
+      // A place in a tool call still opens the page there when the view hides the call itself.
+      const shown = yield* surface.readMessage(userId, threadId, messageId, view);
+      const target = shown ? [shown] : [];
+      const room = limit - target.length;
+      // One more than the page can hold shows whether older messages remain.
+      const before = yield* surface.listMessages(userId, threadId, {
+        beforeMessageId: messageId,
+        limit: room + 1,
+        view,
+      });
+      const after = room
+        ? yield* surface.listMessages(userId, threadId, {
+            afterMessageId: messageId,
+            limit: room,
+            view,
+          })
+        : [];
+      // Each side gets half the room, and whatever the other side cannot fill.
+      const olderCount = Math.min(
+        before.length,
+        Math.max(Math.floor(room / 2), room - after.length),
+      );
+      const older = before.slice(before.length - olderCount);
+      const newer = after.slice(0, room - olderCount);
+      return Result.ok({
+        rows: [...older, ...target, ...newer],
+        hasMore: before.length > olderCount,
+      });
+    });
+  }
+
+  function listPage(userId: string, threadId: string, input: ThreadReadInput) {
+    if (input.around) return listAround(userId, threadId, input.around, input);
+    return (
+      surface
+        .listMessages(userId, threadId, {
+          limit: input.limit,
+          view: input.view,
+          ...(input.before ? { beforeMessageId: input.before } : {}),
+          ...(input.after ? { afterMessageId: input.after } : {}),
+        })
+        // The message an `after` cursor names is itself older than the page.
+        .map((rows) => ({ rows, hasMore: Boolean(input.after) || rows.length >= input.limit }))
+    );
   }
 
   function otherThread(caller: ThreadControlCaller, threadId: string, operation: SurfaceOperation) {
@@ -142,36 +253,31 @@ export function createNativeThreadControl(
   return {
     async read(caller, threadId, input) {
       return Result.gen(function* () {
-        yield* authorizeCaller(caller, "list-messages");
         const id = nativeThreadId(threadId);
-        const thread = yield* store
-          .authorizeThread(caller.userId, id)
-          .mapError((error) => nativeSurfaceError("list-messages", error));
+        const { thread, userId } = yield* openForRead(caller, id, input);
         const header = {
           threadId: id,
           title: thread.title,
           activeRunId: thread.activeRunId ?? null,
         };
-        if (input.item) return readItem(caller.userId, header, input.item, input.maxCharsPerItem);
-        const rows = yield* surface
-          .listMessages(caller.userId, id, {
-            limit: input.limit,
-            ...(input.before ? { beforeMessageId: input.before } : {}),
-            ...(input.after ? { afterMessageId: input.after } : {}),
-          })
-          .mapError((error) => nativeSurfaceError("list-messages", error));
+        const readable = readableBy(caller, id);
+        if (input.item)
+          return readItem(userId, header, input.item, input.maxCharsPerItem, readable);
+        const { rows, hasMore } = yield* listPage(userId, id, input).mapError((error) =>
+          nativeSurfaceError("list-messages", error),
+        );
         const first = rows[0]?.message.id;
         const last = rows.at(-1)?.message.id ?? input.after;
         return Result.ok({
           ...header,
           items: projectThreadTimeline(
-            rows.map((row) => row.message),
+            rows.map((row) => readable(row.message)),
             input.view,
             input.maxCharsPerItem,
             inputStateOf,
           ),
-          hasMore: Boolean(first && rows.length >= input.limit),
-          ...(first && rows.length >= input.limit ? { before: first } : {}),
+          hasMore: Boolean(first && hasMore),
+          ...(first && hasMore ? { before: first } : {}),
           ...(last ? { after: last } : {}),
         });
       });

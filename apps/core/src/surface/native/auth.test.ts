@@ -1,9 +1,18 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Result } from "better-result";
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
-import { createNativeLocalAuthenticator } from "./auth-local";
+import {
+  createNativeLocalAuthenticator,
+  nativeLoginClient,
+  type NativeLoginClient,
+} from "./auth-local";
 import { createNativeClerkAuthenticator, providerProfile } from "./auth-clerk";
-import { authFailure, checkNativeRequestOrigin, sameNativePrincipal } from "./auth";
+import {
+  authFailure,
+  checkNativeRequestOrigin,
+  sameNativePrincipal,
+  type NativePrincipal,
+} from "./auth";
 
 const origin = "https://lilac.example";
 const issuer = "https://fixture.clerk.accounts.dev";
@@ -23,7 +32,7 @@ describe("native local authentication", () => {
         username: usernameValue,
         passwordHash: await Bun.password.hash(passwordValue, {
           algorithm: "argon2id",
-          memoryCost: 4096,
+          memoryCost: 8,
           timeCost: 1,
         }),
         signingKey: crypto.getRandomValues(new Uint8Array(32)),
@@ -33,7 +42,10 @@ describe("native local authentication", () => {
       },
       () => clock,
     );
-    const login = (password = passwordValue, key = "client") =>
+    const login = (
+      password = passwordValue,
+      client: NativeLoginClient = { address: "203.0.113.1" },
+    ) =>
       auth.login(
         new Request(`${origin}/login`, {
           method: "POST",
@@ -42,7 +54,7 @@ describe("native local authentication", () => {
             origin,
           },
         }),
-        key,
+        client,
       );
     return {
       auth,
@@ -88,7 +100,7 @@ describe("native local authentication", () => {
       method: "POST",
       headers: { authorization: `Basic ${btoa("\xff:password")}`, origin },
     });
-    expect((await auth.login(invalid, "invalid-client")).isErr()).toBe(true);
+    expect((await auth.login(invalid, { address: "203.0.113.2" })).isErr()).toBe(true);
   });
 
   test("rejects expiry, wrong credential, foreign origin, cross-provider tokens and identity swaps", async () => {
@@ -143,6 +155,83 @@ describe("native local authentication", () => {
     ).toBe("rate_limited");
   });
 
+  const outcome = (result: Awaited<ReturnType<Awaited<ReturnType<typeof setup>>["login"]>>) =>
+    result.match({ ok: () => "ok", err: (error) => error.code });
+
+  test("one client's failures behind a proxy do not lock out another client", async () => {
+    const { login } = await setup();
+    const proxy = "172.18.0.1";
+    const attacker = { address: "203.0.113.1", proxy };
+    for (let i = 0; i < 5; i++)
+      expect(outcome(await login("wrong", attacker))).toBe("unauthorized");
+    expect(outcome(await login(undefined, attacker))).toBe("rate_limited");
+    expect(outcome(await login(undefined, { address: "203.0.113.2", proxy }))).toBe("ok");
+  });
+
+  test("successful logins do not use up attempts", async () => {
+    const { login } = await setup();
+    for (let i = 0; i < 8; i++) expect(outcome(await login())).toBe("ok");
+  });
+
+  test("a login that finishes late does not forgive a newer window", async () => {
+    const { login, advance } = await setup();
+    const verify = Bun.password.verify;
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const spy = spyOn(Bun.password, "verify").mockImplementationOnce(async (password, hash) => {
+      started.resolve();
+      await gate.promise;
+      return verify(password, hash);
+    });
+    const late = login();
+    await started.promise;
+    advance();
+    for (let i = 0; i < 5; i++) expect(outcome(await login("wrong"))).toBe("unauthorized");
+    gate.resolve();
+    expect(outcome(await late)).toBe("ok");
+    expect(outcome(await login("wrong"))).toBe("rate_limited");
+    spy.mockRestore();
+  });
+
+  test("a proxy that passes on forged addresses still has a guess limit", async () => {
+    const { login } = await setup();
+    const proxy = "172.18.0.1";
+    for (let i = 0; i < 100; i++)
+      expect(outcome(await login("wrong", { address: `198.51.100.${i}`, proxy }))).toBe(
+        "unauthorized",
+      );
+    expect(outcome(await login("wrong", { address: "203.0.113.9", proxy }))).toBe("rate_limited");
+  });
+
+  test("many clients cannot exhaust login tracking", async () => {
+    const { login } = await setup();
+    for (let i = 0; i < 1030; i++) await login("wrong", { address: `client-${i}` });
+    expect(outcome(await login(undefined, { address: "203.0.113.9" }))).toBe("ok");
+  });
+
+  test("only a private peer's last forwarded address identifies a login client", () => {
+    const client = (peer: string | undefined, forwarded?: string) =>
+      nativeLoginClient(
+        new Request(origin, forwarded ? { headers: { "x-forwarded-for": forwarded } } : {}),
+        peer,
+      );
+    expect(client("8.8.8.8", "1.1.1.1")).toEqual({ address: "8.8.8.8" });
+    expect(client("::ffff:8.8.8.8", "1.1.1.1")).toEqual({ address: "8.8.8.8" });
+    expect(client("172.18.0.1", "9.9.9.9, 1.1.1.1")).toEqual({
+      address: "1.1.1.1",
+      proxy: "172.18.0.1",
+    });
+    expect(client("172.18.0.1", "not-an-address")).toEqual({ address: "172.18.0.1" });
+    expect(client("127.0.0.1")).toEqual({ address: "127.0.0.1" });
+    expect(client(undefined, "1.1.1.1")).toEqual({ address: "unknown" });
+    expect(client("172.18.0.1", "::ffff:1.1.1.1").address).toBe("1.1.1.1");
+    expect(client("172.18.0.1", "::ffff:101:101")).not.toEqual(
+      client("172.18.0.1", "::ffff:102:102"),
+    );
+    expect(client("2606:4700:1:2:3::1")).toEqual(client("2606:4700:0001:2::9"));
+    expect(client("2606:4700:1:2::1")).not.toEqual(client("2606:4700:1:3::1"));
+  });
+
   test("cookie mutations require an allowed origin even when GET reads work", () => {
     const cookie = new Request(`${origin}/native`, {
       headers: { cookie: "lilac_native_session=x" },
@@ -165,8 +254,9 @@ describe("native local authentication", () => {
 });
 
 describe("native Clerk authentication with real SDK and signed fixtures", () => {
+  let signingKeys: ReturnType<typeof generateKeyPair> | undefined;
   async function setup(oauthClientId: string | null = "client_fixture") {
-    const keys = await generateKeyPair("RS256", { extractable: true });
+    const keys = await (signingKeys ??= generateKeyPair("RS256", { extractable: true }));
     const auth = (
       await createNativeClerkAuthenticator({
         secretKey: "sk_test_fixture",
@@ -207,6 +297,55 @@ describe("native Clerk authentication with real SDK and signed fixtures", () => 
         err: (error) => error.code,
       }),
     ).toBe("unauthorized");
+  });
+
+  test("ending a user's sessions reads every page and keeps the excluded ones", async () => {
+    const { auth } = await setup();
+    const active = Array.from({ length: 501 }, (_, index) => `sess_${index}`);
+    const ended: string[] = [];
+    // The SDK parses only this exact content type.
+    const headers = { "content-type": "application/json" };
+    const fetcher = spyOn(globalThis, "fetch").mockImplementation(
+      Object.assign(
+        async (input: string | URL | Request) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          const revoked = /sessions\/(\w+)\/revoke$/.exec(url.pathname)?.[1];
+          if (revoked) {
+            ended.push(revoked);
+            return Response.json({ object: "session", id: revoked }, { headers });
+          }
+          const offset = Number(url.searchParams.get("offset"));
+          const page = active.slice(offset, offset + Number(url.searchParams.get("limit")));
+          return Response.json(
+            {
+              data: page.map((id) => ({ object: "session", id })),
+              total_count: active.length,
+            },
+            { headers },
+          );
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    );
+    const principal: NativePrincipal = {
+      userId: "owner",
+      providerUserId: "user_fixture",
+      provider: "clerk",
+      expiresAt: Number.MAX_SAFE_INTEGER,
+      sessionId: "sess_0",
+    };
+    expect(auth.checkSession(principal).isOk()).toBe(true);
+    let endedInSameTurn = false;
+    const result = await auth.endUserSessions("user_fixture", () => {
+      queueMicrotask(() => {
+        endedInSameTurn = auth.checkSession(principal).isErr();
+      });
+      return Result.ok(["sess_500"]);
+    });
+    fetcher.mockRestore();
+    expect(result.isOk()).toBe(true);
+    expect(endedInSameTurn).toBe(true);
+    expect(ended.toSorted()).toEqual(active.slice(0, 500).toSorted());
   });
 
   test("without an OAuth client, browser sessions work and OAuth user tokens are rejected", async () => {

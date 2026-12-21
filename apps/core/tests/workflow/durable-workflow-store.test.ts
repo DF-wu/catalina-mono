@@ -1,4 +1,5 @@
 import { createRealCoreBusFixture, requireBusOk, withBusDeadline } from "../helpers/real-core-bus";
+import { migratedWorkflowDb } from "../helpers/migrated-workflow-db";
 import { lilacEventTypes, type LilacMessageForTopic } from "@stanley2058/lilac-event-bus";
 import { normalizeWorkflowResourcePolicy, workflowStoreValue } from "./workflow-store-test-helpers";
 import { Database } from "bun:sqlite";
@@ -16,6 +17,7 @@ import {
   type WorkflowOperation,
   type WorkflowRevision,
   type WorkflowRun,
+  type WorkflowSurfaceBinding,
 } from "../../src/workflow/workflow-domain";
 import {
   applyWorkflowBlobStorageSchema26Migration,
@@ -42,8 +44,23 @@ import {
   createLilacBusRequestDeliveryPublisher,
   type CorePreparedRequestEnvelope,
 } from "../../src/surface/bridge/request-delivery";
-function dbPath(label: string): string {
+function emptyDbPath(label: string): string {
   return join(tmpdir(), `lilac-workflow-${label}-${crypto.randomUUID()}.sqlite`);
+}
+function dbPath(label: string): string {
+  return migratedWorkflowDb(emptyDbPath(label));
+}
+/**
+ * Stopping a consumer waits for a blocking read of up to 500 ms to end. A longer read is disconnected
+ * instead, so those keep their own wait.
+ */
+function shortenIdleReads(raw: RawBus): void {
+  const subscribe = raw.subscribe.bind(raw);
+  raw.subscribe = (topic, options, ...rest) => {
+    const waitMs = options.batch?.maxWaitMs ?? 1_000;
+    const batch = { ...options.batch, maxWaitMs: waitMs > 500 ? waitMs : 10 };
+    return subscribe(topic, { ...options, batch }, ...rest);
+  };
 }
 
 function revision(id = "revision-1"): WorkflowRevision {
@@ -158,6 +175,26 @@ function operation(runId: string, operationId: string): WorkflowOperation {
     terminalAt: null,
   };
 }
+const schemaSnapshots = new Map<number, Uint8Array>();
+/**
+ * Each prefix extends the one before it, so the suite applies every historical migration once
+ * instead of once per later version. v26 starts empty, because it refuses to migrate an older
+ * database online.
+ */
+function databaseBefore(version: number): Database {
+  const previous = WORKFLOW_MIGRATION_VERSIONS.filter((candidate) => candidate < version).at(-1);
+  if (previous === undefined || version === 26) return new Database(":memory:");
+  let snapshot = schemaSnapshots.get(previous);
+  if (!snapshot) {
+    const db = databaseBefore(previous);
+    const applied = applyWorkflowSchemaMigrations(db, () => previous, previous);
+    if (applied.isErr()) throw applied.error;
+    snapshot = db.serialize();
+    db.close();
+    schemaSnapshots.set(previous, snapshot);
+  }
+  return Database.deserialize(snapshot);
+}
 function downgradeSchemaToV24(db: Database): void {
   db.run("ALTER TABLE workflow_surface_bindings DROP COLUMN permanent_failure_json");
   db.run("DELETE FROM workflow_schema_migrations WHERE version = 25");
@@ -243,7 +280,7 @@ describe("durable workflow store minimal dispatch schema", () => {
   });
 
   it("rejects absent and mismatched publication identities without discarding ownership", () => {
-    const store = new DurableWorkflowStore(":memory:");
+    const store = new DurableWorkflowStore(dbPath("publication-mismatch"));
     const reference = workflowSourceArtifactReferenceForTest("identity source");
     const mismatch = { ...reference, blobRef: { ...reference.blobRef, sha256: "c".repeat(64) } };
     try {
@@ -394,7 +431,7 @@ describe("durable workflow store minimal dispatch schema", () => {
   });
   for (const historicalVersion of WORKFLOW_MIGRATION_VERSIONS) {
     it(`opens v${historicalVersion} online only after the blob migration baseline`, () => {
-      const db = new Database(":memory:");
+      const db = databaseBefore(historicalVersion);
       try {
         const historical = applyWorkflowSchemaMigrations(
           db,
@@ -493,7 +530,7 @@ describe("durable workflow store minimal dispatch schema", () => {
     }
   });
   it("rejects workflow databases migrated by an unknown future runtime", () => {
-    const file = dbPath("future-schema");
+    const file = emptyDbPath("future-schema");
     const db = new Database(file);
     const futureVersion = WORKFLOW_SCHEMA_VERSION + 1;
     try {
@@ -589,6 +626,35 @@ describe("durable workflow store minimal dispatch schema", () => {
           (item) => item.runId,
         ),
       ).toEqual(["active-a", "active-b", "terminal"]);
+      const reconciledWithNewerBinding = (
+        permanentFailure: WorkflowSurfaceBinding["permanentFailure"],
+      ) => {
+        store.upsertSurfaceBinding({
+          runId: "terminal",
+          target: progressTarget,
+          messageRef: null,
+          lastRenderedSha256: null,
+          lastError: null,
+          retryCount: 0,
+          nextAttemptAt: null,
+          permanentFailure,
+          createdAt: 10,
+          updatedAt: 14,
+        });
+        return workflowStoreValue(store.listRunsNeedingProjectionReconciliation()).map(
+          (item) => item.runId,
+        );
+      };
+      expect(reconciledWithNewerBinding(null)).toEqual(["active-a", "active-b"]);
+      expect(
+        reconciledWithNewerBinding({
+          operation: "edit",
+          reason: "unsupported",
+          configurationRevision: "configuration-1",
+          message: "terminal edit unsupported",
+          failedAt: 14,
+        }),
+      ).toEqual(["active-a", "active-b", "terminal"]);
     } finally {
       store.close();
       rmSync(file, { force: true });
@@ -659,7 +725,7 @@ describe("durable workflow store minimal dispatch schema", () => {
     }
   });
   it("creates and claims queued invocations without approval or safety semantics", () => {
-    const file = dbPath("minimal-dispatch");
+    const file = emptyDbPath("minimal-dispatch");
     const store = new DurableWorkflowStore(file);
     try {
       const created = store.createInvocation({ revision: revision(), run: run() });
@@ -1197,7 +1263,7 @@ describe("durable workflow store minimal dispatch schema", () => {
 });
 
 it("lists bounded subagent pages for only the requested parent session, including terminal runs", () => {
-  const store = new DurableWorkflowStore(":memory:");
+  const store = new DurableWorkflowStore(dbPath("subagent-pages"));
   try {
     store.createRevision(revision());
     for (let index = 0; index < 103; index++) {
@@ -1221,7 +1287,7 @@ it("lists bounded subagent pages for only the requested parent session, includin
 });
 
 it("maps follow-up subagent runs to the first and previous runs of their child session", () => {
-  const store = new DurableWorkflowStore(":memory:");
+  const store = new DurableWorkflowStore(dbPath("subagent-sessions"));
   try {
     store.createRevision(revision());
     const session = (id: string, childSessionId: string, createdAt: number) => {
@@ -1254,18 +1320,34 @@ it("maps follow-up subagent runs to the first and previous runs of their child s
 });
 
 it("orders same-millisecond follow-ups by registration, not run ID", () => {
-  const store = new DurableWorkflowStore(":memory:");
+  const store = new DurableWorkflowStore(dbPath("subagent-follow-ups"));
   try {
     store.createRevision(revision());
-    for (const id of ["z-first", "a-second"]) {
+    const sessions = [
+      ["z-first", "child-a"],
+      ["m-lone", "child-b"],
+      ["a-second", "child-a"],
+      ["b-third", "child-a"],
+    ] as const;
+    for (const [id, childSessionId] of sessions) {
       const child = liveParentRun(id, "parent-request");
       child.createdAt = 10;
       if (child.completionTarget.kind === "live_parent")
-        child.completionTarget = { ...child.completionTarget, childSessionId: "child-a" };
+        child.completionTarget = { ...child.completionTarget, childSessionId };
       expect(store.createRun(child)).toBe(true);
     }
-    expect(workflowStoreValue(store.listSubagentFollowUps("session-1", ["a-second"]))).toEqual(
-      new Map([["a-second", { firstRunId: "z-first", previousRunId: "z-first" }]]),
+    expect(
+      workflowStoreValue(
+        store.listSubagentFollowUps(
+          "session-1",
+          sessions.map(([id]) => id),
+        ),
+      ),
+    ).toEqual(
+      new Map([
+        ["a-second", { firstRunId: "z-first", previousRunId: "z-first" }],
+        ["b-third", { firstRunId: "z-first", previousRunId: "a-second" }],
+      ]),
     );
   } finally {
     store.close();
@@ -1440,48 +1522,11 @@ describe("workflow audit recovery invariants", () => {
       rmSync(file, { force: true });
     }
   });
-
-  it("retains cancellation intent across reopen until publication is acknowledged", () => {
-    const file = dbPath("cancel-outbox");
-    let store = new DurableWorkflowStore(file);
-    const db = new Database(file);
-    try {
-      workflowStoreValue(store.createInvocation({ revision: revision(), run: run() }));
-      store.tryClaimRun({ runId: "run-1", claimerId: "worker", now: 20 });
-      store.createOperation(operation("run-1", "agent"), "worker");
-      db.run(
-        `INSERT INTO workflow_request_dispatches (request_id, run_id, operation_id, session_id, platform, policy_json, active, created_at, updated_at, dispatch_epoch) VALUES ('request', 'run-1', 'agent', 'session', 'discord', '{}', 1, 20, 20, 'epoch')`,
-      );
-      expect(
-        store.terminalizeRun({
-          runId: "run-1",
-          from: "running",
-          to: "failed",
-          ownerId: "worker",
-          now: 30,
-          detail: "failed",
-          result: null,
-          resultArtifact: null,
-        }),
-      ).toBe(true);
-      store.close();
-      store = new DurableWorkflowStore(file);
-      expect(store.pendingCancellations()).toEqual([
-        { requestId: "request", sessionId: "session", deliveryId: "workflow-cancel:request:epoch" },
-      ]);
-      store.completeCancellation("workflow-cancel:request:epoch");
-      expect(store.pendingCancellations()).toEqual([]);
-    } finally {
-      db.close();
-      store.close();
-      rmSync(file, { force: true });
-    }
-  });
 });
 
 function cancellationDeliveryFixture(requestIds = ["request-a"]) {
   const directory = mkdtempSync(join(tmpdir(), "workflow-cancellation-delivery-"));
-  const workflowPath = join(directory, "workflow.sqlite");
+  const workflowPath = migratedWorkflowDb(join(directory, "workflow.sqlite"));
   const deliveryPath = join(directory, "delivery.sqlite");
   const seed = new DurableWorkflowStore(workflowPath);
   const db = new Database(workflowPath);
@@ -1771,9 +1816,10 @@ it("uses claim, due-time and deadline indexes for maintenance scans", () => {
   }
 });
 
-it("delivers persisted cancellation intents through Redis and deduplicates replay after store reopen", async () => {
+it.concurrent("delivers persisted cancellation intents through Redis and deduplicates replay after store reopen", async () => {
   const f = await createRealCoreBusFixture();
-  const workflowPath = join(f.directory, "workflow.sqlite");
+  shortenIdleReads(f.raw);
+  const workflowPath = migratedWorkflowDb(join(f.directory, "workflow.sqlite"));
   let store = new DurableWorkflowStore(workflowPath);
   const legacyId = "workflow-cancel:request-a:epoch";
   const existingId = crypto.randomUUID();
@@ -1864,9 +1910,10 @@ it("delivers persisted cancellation intents through Redis and deduplicates repla
 }, 15_000);
 
 for (const historicalVersion of [26, 27]) {
-  it(`recovers retained waits and active requests after workflow schema ${historicalVersion} upgrade`, async () => {
+  it.concurrent(`recovers retained waits and active requests after workflow schema ${historicalVersion} upgrade`, async () => {
     const f = await createRealCoreBusFixture();
-    const file = join(f.directory, "old-workflow.sqlite");
+    shortenIdleReads(f.raw);
+    const file = migratedWorkflowDb(join(f.directory, "old-workflow.sqlite"));
     let store = new DurableWorkflowStore(file);
     let resolver: WorkflowWaitResolver | undefined;
     let engine: WorkflowEngine | undefined;

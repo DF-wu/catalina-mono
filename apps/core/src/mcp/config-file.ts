@@ -207,34 +207,32 @@ async function superviseMcpConfigFilePanicCleanup<T>(
   operation: () => Promise<T>,
   cleanup: () => Promise<void>,
 ): Promise<T> {
-  {
-    const captured = await Result.tryPromise({
-      try: async () => {
-        return await operation();
-      },
-      catch: captureError,
-    });
+  const captured = await Result.tryPromise({
+    try: async () => {
+      return await operation();
+    },
+    catch: captureError,
+  });
 
-    if (captured.isErr()) {
-      const cause = captured.error.cause;
-      if (!Panic.is(cause)) return adaptToolResultToHost(Result.err(cause));
-      {
-        const captured = await Result.tryPromise({
-          try: async () => {
-            await cleanup();
-          },
-          catch: captureError,
-        });
+  if (captured.isErr()) {
+    const cause = captured.error.cause;
+    if (!Panic.is(cause)) return adaptToolResultToHost(Result.err(cause));
+    {
+      const captured = await Result.tryPromise({
+        try: async () => {
+          await cleanup();
+        },
+        catch: captureError,
+      });
 
-        if (captured.isErr()) {
-          void captured.error.cause;
-        }
+      if (captured.isErr()) {
+        void captured.error.cause;
       }
-      rethrowPanic(cause);
-      return adaptToolResultToHost(Result.err(cause));
     }
-    return captured.value;
+    rethrowPanic(cause);
+    return adaptToolResultToHost(Result.err(cause));
   }
+  return captured.value;
 }
 
 function serializeConfig(
@@ -356,7 +354,6 @@ export async function readMcpConfigFile(configPath: string): Promise<McpConfigFi
   return Result.ok({ configPath, exists: true, config: parsed.config });
 }
 
-/** Write a complete validated config through a same-directory rename. */
 export async function writeMcpConfigFileAtomic(
   configPath: string,
   config: UniversalMcpConfig,
@@ -470,10 +467,7 @@ export async function writeMcpConfigFileAtomic(
   return Result.ok();
 }
 
-/**
- * Apply one add/replace/remove operation against the latest file contents.
- * Mutations to the same path are serialized within the Core process.
- */
+/** Mutations to the same path are serialized within the Core process. */
 export function mutateMcpConfigFile(options: {
   readonly configPath: string;
   readonly mutation: McpConfigMutation;

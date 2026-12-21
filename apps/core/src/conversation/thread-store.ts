@@ -193,7 +193,7 @@ export type ConversationThreadSummaryInput = {
   aboutness?: ConversationThreadAboutnessInput;
   importance?: ConversationThreadImportance;
   importanceReasons?: string[];
-  /** The message where this entry's subject starts. Unknown ids are dropped. */
+  /** Unknown ids are dropped. */
   anchorMessageId?: string;
 };
 
@@ -207,7 +207,6 @@ export type ConversationThreadSummary = {
   importanceReasons: string[];
 };
 
-/** One retrieval record of a thread. A thread that covers several subjects has several. */
 export type ConversationThreadSummaryEntry = ConversationThreadSummary & {
   entryOrdinal: number;
   anchorOrdinal?: number;
@@ -225,7 +224,9 @@ export type ConversationThreadSearchHit = {
   threadId: string;
   entryOrdinal: number;
   anchorOrdinal?: number;
-  /** When the entry was written. A re-summary replaces every entry, so it detects stale hits. */
+  /** Set only while the thread still has the message. */
+  anchorMessageId?: string;
+  /** A re-summary replaces every entry, so this detects stale hits. */
   summaryUpdatedAt: number;
   channelId: string;
   guildId?: string;
@@ -304,6 +305,7 @@ type SummaryEntryRow = PersistedConversationThreadSummaryRow & {
   entry_ordinal: number;
   summary_updated_at: number;
   anchor_ordinal: number | null;
+  anchor_message_id: string | null;
 };
 
 type ThreadSearchRow = ThreadEntryRow & {
@@ -317,9 +319,7 @@ type ThreadSemanticSearchRow = ThreadEntryRow & {
 type NativeDmState = { changeKey: string; windows: string };
 type NativeThreadState = { changeKey: string; hash: string };
 type NativeRefresh = {
-  /** States of the non-DM threads the scan checked. */
   threadStates: Map<string, NativeThreadState>;
-  /** States of the DMs the scan rebuilt. */
   dmStates: Map<string, NativeDmState>;
 };
 
@@ -342,7 +342,8 @@ const SUMMARY_ENTRY_COLUMNS = `
           s.summary_format_version,
           s.entry_ordinal,
           s.updated_at AS summary_updated_at,
-          am.ordinal AS anchor_ordinal`;
+          am.ordinal AS anchor_ordinal,
+          am.message_id AS anchor_message_id`;
 
 const SUMMARY_ENTRY_ANCHOR_JOIN = `
         LEFT JOIN conversation_thread_messages am
@@ -525,8 +526,8 @@ type NativeTurnTiming = {
 };
 
 /**
- * Splits a DM into context windows with the gap rule the agent uses. Turns without messages
- * still carry timing, so they can bridge a gap between two visible turns.
+ * Uses the agent's gap rule. Turns without messages still carry timing, so they can bridge a gap
+ * between two visible turns.
  */
 function splitNativeDmWindows<T extends { turn_position: number }>(
   messages: readonly T[],
@@ -1051,8 +1052,8 @@ export class ConversationThreadStore {
   }
 
   /**
-   * Indexes a DM as one thread per context window so a closed window is summarized once.
-   * Returns null when the DM is unchanged since this store last built it.
+   * One thread per context window, so a closed window is summarized once. Returns null when the DM
+   * is unchanged since this store last built it.
    */
   private materializeNativeDm(
     thread: { id: string; change_key: string; updated_at: number },
@@ -1831,7 +1832,7 @@ export class ConversationThreadStore {
       .get(threadId.slice("native:".length));
   }
 
-  /** The thread's first entry. Use `listSummaryEntries` for every subject it covers. */
+  /** First entry only. Use `listSummaryEntries` for every subject. */
   getSummary(threadId: string): ResultType<ConversationThreadSummary | null, PersistedDataError> {
     const row = this.db
       .query<ConversationThreadSummaryRow, [string]>(
@@ -2337,7 +2338,7 @@ export class ConversationThreadStore {
     );
   }
 
-  /** Replaces every entry of the thread. Pass several summaries when it covers several subjects. */
+  /** Replaces every entry of the thread. */
   upsertSummary(
     threadId: string,
     summaryInputHash: string,
@@ -2607,6 +2608,7 @@ export class ConversationThreadStore {
         threadId: row.thread_id,
         entryOrdinal: row.entry_ordinal,
         ...(row.anchor_ordinal !== null ? { anchorOrdinal: row.anchor_ordinal } : {}),
+        ...(row.anchor_message_id !== null ? { anchorMessageId: row.anchor_message_id } : {}),
         summaryUpdatedAt: row.summary_updated_at,
         channelId: row.channel_id,
         guildId: row.guild_id ?? undefined,
@@ -2636,8 +2638,8 @@ export class ConversationThreadStore {
   }
 
   /**
-   * Ranks threads matching any term of raw user text. Unlike `search`, which ANDs a planner query,
-   * this is meant for unplanned message text where most words will not appear in any summary.
+   * Unlike `search`, which ANDs a planner query, this is meant for unplanned message text where
+   * most words will not appear in any summary.
    */
   searchAnyTerm(input: {
     text: string;
@@ -2704,6 +2706,7 @@ export class ConversationThreadStore {
         threadId: row.thread_id,
         entryOrdinal: row.entry_ordinal,
         ...(row.anchor_ordinal !== null ? { anchorOrdinal: row.anchor_ordinal } : {}),
+        ...(row.anchor_message_id !== null ? { anchorMessageId: row.anchor_message_id } : {}),
         summaryUpdatedAt: row.summary_updated_at,
         channelId: row.channel_id,
         guildId: row.guild_id ?? undefined,
@@ -2868,6 +2871,7 @@ export class ConversationThreadStore {
         threadId: row.thread_id,
         entryOrdinal: row.entry_ordinal,
         ...(row.anchor_ordinal !== null ? { anchorOrdinal: row.anchor_ordinal } : {}),
+        ...(row.anchor_message_id !== null ? { anchorMessageId: row.anchor_message_id } : {}),
         summaryUpdatedAt: row.summary_updated_at,
         channelId: row.channel_id,
         guildId: row.guild_id ?? undefined,

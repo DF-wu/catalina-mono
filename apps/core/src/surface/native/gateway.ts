@@ -16,6 +16,8 @@ import { captureError } from "../../shared/error-capture";
 import { handleRemoteImage } from "./remote-image";
 import { MCP_OAUTH_NATIVE_CALLBACK_PATH } from "../../mcp/oauth-provider";
 import type { NativeAuthenticator, NativeAuthError, NativeLogin, NativePrincipal } from "./auth";
+import { nativeLoginClient, type NativeLoginClient } from "./auth-local";
+import type { NativeWebSessions } from "./auth-session";
 import {
   createNativeRouter,
   type NativeRpcContext,
@@ -36,7 +38,11 @@ export type NativeGatewayOptions = {
     issuer?: string;
     oauthClientId?: string;
   };
-  login?: (request: Request, clientKey: string) => Promise<Result<NativeLogin, NativeAuthError>>;
+  login?: (
+    request: Request,
+    client: NativeLoginClient,
+  ) => Promise<Result<NativeLogin, NativeAuthError>>;
+  webSessions?: NativeWebSessions;
   services: NativeRpcServices;
   getViewer: (userId: string) => Result<NativeUser, NativeServiceError>;
   reportFatalError: (error: Error) => void;
@@ -294,12 +300,62 @@ export function createNativeGateway(options: NativeGatewayOptions) {
   let stopPromise: Promise<void> | undefined;
   let stopFinished = false;
 
-  function closeSession(sessionId: string, except?: AbortController): void {
+  function closeConnections(
+    ended: (principal: NativePrincipal) => boolean,
+    except?: AbortController,
+  ): void {
     for (const [controller, context] of httpConnections)
-      if (controller !== except && context.principal.sessionId === sessionId) controller.abort();
+      if (controller !== except && ended(context.principal)) controller.abort();
     for (const socket of sockets)
-      if (socket.data.context.principal.sessionId === sessionId)
-        socket.close(4401, "Session ended");
+      if (ended(socket.data.context.principal)) socket.close(4401, "Session ended");
+  }
+
+  function closeSession(sessionId: string, except?: AbortController): void {
+    closeConnections((principal) => principal.sessionId === sessionId, except);
+  }
+
+  async function establishSession(request: Request): Promise<Response> {
+    if (!options.webSessions) return privateJson({ error: "Not found" }, 404);
+    return (await options.webSessions.establish(request)).match({
+      ok: (value) => {
+        if (value.replacedSessionId) closeSession(value.replacedSessionId);
+        return new Response(null, {
+          status: value.created ? 201 : 204,
+          headers: { "cache-control": "no-store", "set-cookie": value.setCookie },
+        });
+      },
+      err: httpFailure,
+    });
+  }
+
+  async function listDevices(request: Request): Promise<Response> {
+    if (!options.webSessions) return privateJson({ error: "Not found" }, 404);
+    return (await options.webSessions.listDevices(request)).match({
+      ok: (devices) => privateJson({ devices }),
+      err: httpFailure,
+    });
+  }
+
+  async function logoutDevice(request: Request, id: string): Promise<Response> {
+    if (!options.webSessions) return privateJson({ error: "Not found" }, 404);
+    return (await options.webSessions.logoutDevice(request, id)).match({
+      ok: (ended) => {
+        if (ended) closeSession(id);
+        return privateJson({ ok: true });
+      },
+      err: httpFailure,
+    });
+  }
+
+  async function logoutEverywhere(request: Request): Promise<Response> {
+    if (!options.webSessions) return privateJson({ error: "Not found" }, 404);
+    return (await options.webSessions.logoutAll(request)).match({
+      ok: (value) => {
+        closeConnections((principal) => principal.userId === value.userId);
+        return privateJson({ ok: true }, 200, { "set-cookie": value.setCookie });
+      },
+      err: httpFailure,
+    });
   }
 
   function scheduleExpiry(socket: Bun.ServerWebSocket<SocketData>): void {
@@ -508,7 +564,10 @@ export function createNativeGateway(options: NativeGatewayOptions) {
       return options.mcpOAuthCallback.handleRequest(request);
     if (url.pathname === "/api/auth/login" && request.method === "POST") {
       if (!options.login) return privateJson({ error: "Local login is disabled" }, 404);
-      const login = await options.login(request, running.requestIP(original)?.address ?? "unknown");
+      const login = await options.login(
+        request,
+        nativeLoginClient(original, running.requestIP(original)?.address),
+      );
       return login.match({
         ok: (value) =>
           privateJson({ token: value.token, expiresAt: value.principal.expiresAt }, 200, {
@@ -517,6 +576,14 @@ export function createNativeGateway(options: NativeGatewayOptions) {
         err: httpFailure,
       });
     }
+    if (url.pathname === "/api/auth/session" && request.method === "POST")
+      return establishSession(request);
+    if (url.pathname === "/api/auth/devices" && request.method === "GET")
+      return listDevices(request);
+    if (url.pathname.startsWith("/api/auth/devices/") && request.method === "DELETE")
+      return logoutDevice(request, url.pathname.slice("/api/auth/devices/".length));
+    if (url.pathname === "/api/auth/logout-all" && request.method === "POST")
+      return logoutEverywhere(request);
     if (url.pathname.startsWith("/api/")) return authenticateRequest(request, running, original);
     return staticResponse(request, options.webRoot);
   }
@@ -667,7 +734,7 @@ export function createNativeGateway(options: NativeGatewayOptions) {
             },
             message(socket, message) {
               if (socket.data.viewer) {
-                socket.data.viewer.receive(message);
+                void socket.data.viewer.receive(message);
                 return;
               }
               const operation = deliverSocketMessage(socket, message);
@@ -717,7 +784,7 @@ export function createNativeGateway(options: NativeGatewayOptions) {
     sockets.clear();
     for (const controller of httpConnections.keys()) controller.abort();
     for (const controller of requestControllers) controller.abort();
-    server?.stop(true);
+    void server?.stop(true);
     server = undefined;
     stopPromise = drainRequests();
     return stopPromise;

@@ -4,6 +4,10 @@ import { decodeCorePrimaryLineageV2 } from "@stanley2058/lilac-event-bus";
 import { parseCoreConfigV2ToUniversal, type CoreConfig } from "@stanley2058/lilac-utils";
 import { type ModelMessage } from "ai";
 import { Result } from "better-result";
+import {
+  createFreshOnlyLineage,
+  type RunCorePrimaryLineage,
+} from "../../../src/shared/core-primary-lineage";
 import type {
   ConversationThreadAutoInjectUsageAccumulator,
   ConversationThreadToolService,
@@ -21,9 +25,9 @@ import {
   measureMeaningfulTextUnits,
   shouldRunAutoInjectedThreadSearch,
 } from "../../../src/surface/bridge/bus-agent-runner";
+import { formatSurfaceMetadataLine } from "../../../src/surface/bridge/surface-metadata";
 import { projectStoredMessagesV1 } from "../../../src/transcript/stored-message-materialization";
 import { hashCanonicalStoredMessagesV2 } from "../../../src/transcript/transcript-persistence-codec";
-import { formatSurfaceMetadataLine } from "../../../src/surface/bridge/surface-metadata";
 import {
   transcriptResultValue,
   buildCoreLineageManifestV2,
@@ -34,6 +38,99 @@ import {
 import { useTestBlobStore } from "./bus-agent-runner-test-support";
 
 useTestBlobStore();
+
+type RecallInput = Parameters<typeof maybeBuildAutoInjectedThreadSearchMessages>[0];
+type ThreadSearch = Awaited<ReturnType<ConversationThreadToolService["search"]>>;
+
+function autoInjectConfig(
+  overrides: Partial<CoreConfig["conversation"]["thread"]["autoInject"]> = {},
+): CoreConfig {
+  const cfg = parseCoreConfigV2ToUniversal({
+    surface: { discord: { botName: "lilac", allowedChannelIds: ["c1"] } },
+  });
+  cfg.conversation.thread.autoInject = {
+    ...cfg.conversation.thread.autoInject,
+    enabled: true,
+    minTextUnits: 1,
+    followUpMinTextUnits: 1,
+    limit: 3,
+    minScore: 0.1,
+    expansionMinConfidence: 0.57,
+    mode: "hybrid",
+    filterCurrentParticipants: false,
+    ...overrides,
+  };
+  return cfg;
+}
+
+async function notUsed(): Promise<never> {
+  throw new Error("not used");
+}
+
+function recallThreads({
+  conversationThreads,
+  ...input
+}: Partial<Omit<RecallInput, "conversationThreads">> & {
+  conversationThreads: Partial<RecallInput["conversationThreads"]>;
+}) {
+  return maybeBuildAutoInjectedThreadSearchMessages({
+    cfg: autoInjectConfig(),
+    requestId: "request-1",
+    raw: {},
+    userMessages: [{ role: "user", content: "A sufficiently meaningful message" }],
+    conversationThreads: {
+      planAutoInjectSearch: notUsed,
+      search: notUsed,
+      metadata: notUsed,
+      read: notUsed,
+      runSummarization: notUsed,
+      ...conversationThreads,
+    },
+    publishToolStatus: async () => {},
+    onError: () => {},
+    ...input,
+  });
+}
+
+function searchResults(
+  query: string,
+  results: ThreadSearch["results"],
+  meta: Partial<ThreadSearch["meta"]> = {},
+): ThreadSearch {
+  return {
+    meta: {
+      query,
+      limit: 3,
+      mode: "hybrid",
+      minScore: 0.1,
+      count: results.length,
+      vectorAvailable: false,
+      ...meta,
+    },
+    results,
+  };
+}
+
+function threadResult(
+  threadId: string,
+  title: string,
+  overrides: Partial<ThreadSearch["results"][number]> = {},
+): ThreadSearch["results"][number] {
+  return { surface: "discord", threadId, title, brief: "", ...overrides };
+}
+
+function about(topic: string) {
+  return {
+    retrievalHints: [topic],
+    aboutness: {
+      domains: [],
+      situations: [topic],
+      complaintTargets: [topic],
+      entities: [],
+      userWouldAskForThisAs: [topic],
+    },
+  };
+}
 
 describe("buildAutoInjectedThreadSearchMessages", () => {
   it("builds slim auto-injected thread search metadata messages", () => {
@@ -98,6 +195,38 @@ describe("buildAutoInjectedThreadSearchMessages", () => {
       ]);
     },
   );
+
+  it("names entries by ref for runs with the context tool", () => {
+    const entry = {
+      surface: "discord" as const,
+      threadId: "discord:channel:1:2",
+      ref: "discord:1#5",
+      offset: 12,
+      title: "Second subject",
+    };
+    const withContext = readGeneratedPayload(
+      buildAutoInjectedThreadSearchMessages({
+        toolCallId: "auto-thread-3",
+        entries: [entry],
+        contextAvailable: true,
+      }),
+    );
+    expect(withContext.entries).toEqual([{ ref: "discord:1#5", title: "Second subject" }]);
+    expect(withContext.note).toContain("context read");
+
+    const without = readGeneratedPayload(
+      buildAutoInjectedThreadSearchMessages({ toolCallId: "auto-thread-4", entries: [entry] }),
+    );
+    expect(without.entries).toEqual([
+      {
+        surface: "discord",
+        threadId: "discord:channel:1:2",
+        offset: 12,
+        title: "Second subject",
+      },
+    ]);
+    expect(without.note).toContain("tools conversation.thread.read");
+  });
 
   it("appends one deterministic unsliceable synthetic segment after the current boundary", () => {
     const sourceMessages = [
@@ -174,11 +303,25 @@ describe("buildAutoInjectedThreadSearchMessages", () => {
     expect(decodeCorePrimaryLineageV2(first, [...sourceMessages, ...injected]).status).toBe("ok");
   });
 
+  it("keeps the verified history of a fresh-only source lineage", () => {
+    const verifiedHistory = { compatibleFamilies: ["ai-sdk" as const], loadedCatalogIds: ["tool"] };
+    expect(
+      appendGeneratedContextLineage({
+        lineage: { ...createFreshOnlyLineage("regrouped-surface-lineage"), verifiedHistory },
+        canonicalMessages: [{ role: "user", content: "current" }],
+        injectedMessages: buildAutoInjectedThreadSearchMessages({
+          toolCallId: "auto-thread-fresh",
+          entries: [{ surface: "discord", threadId: "thread-1", title: "Relevant thread" }],
+        }),
+      }),
+    ).toMatchObject({ state: "fresh-only", verifiedHistory });
+  });
+
   it("fails closed for missing, fresh-only, malformed, or unaligned source lineage", () => {
     const canonicalMessages = [{ role: "user", content: "current" }] satisfies ModelMessage[];
     const injectedMessages = buildAutoInjectedThreadSearchMessages({
       toolCallId: "auto-thread-invalid",
-      entries: [{ surface: "discord" as const, threadId: "thread-1", title: "Relevant thread" }],
+      entries: [{ surface: "discord", threadId: "thread-1", title: "Relevant thread" }],
     });
     const complete = buildCoreLineageManifestV2([
       {
@@ -194,7 +337,7 @@ describe("buildAutoInjectedThreadSearchMessages", () => {
         canonicalMessages,
       },
     ]);
-    const cases: unknown[] = [
+    const cases: (RunCorePrimaryLineage | undefined)[] = [
       undefined,
       degradeCorePrimaryLineageForMutation("already-fresh", 0),
       { ...complete, segments: [] },
@@ -225,41 +368,15 @@ describe("buildAutoInjectedThreadSearchMessages", () => {
 
 describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
   it("plans from the latest attachment-only user message without falling back to older text", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: { discord: { botName: "lilac", allowedChannelIds: ["c1"] } },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 80,
-            followUpMinTextUnits: 110,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
     const plannerInputs: Array<
       Parameters<ConversationThreadToolService["planAutoInjectSearch"]>[0]
     > = [];
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
+    const messages = await recallThreads({
+      cfg: autoInjectConfig({ minTextUnits: 80, followUpMinTextUnits: 110 }),
       requestId: "attachment-only",
-      raw: {},
       userMessages: [
-        {
-          role: "user",
-          content: "This older message must not be used for planning.",
-        },
+        { role: "user", content: "This older message must not be used for planning." },
         {
           role: "user",
           content: [
@@ -277,27 +394,9 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
           plannerInputs.push(input);
           return autoInjectPlanForQuery("diagram contents", "Find prior diagram discussions.");
         },
-        search: async () => ({
-          meta: {
-            query: "diagram contents",
-            limit: 3,
-            mode: "hybrid",
-            minScore: 0.1,
-            count: 0,
-            vectorAvailable: false,
-          },
-          results: [],
-        }),
+        search: async () => searchResults("diagram contents", []),
         metadata: async () => ({ threads: [], missing: [] }),
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
-        },
       },
-      publishToolStatus: async () => {},
-      onError: () => {},
     });
 
     expect(messages).toEqual([]);
@@ -310,28 +409,6 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
   });
 
   it("treats an empty planner result as a successful retrieval abstention", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: { discord: { botName: "lilac", allowedChannelIds: ["c1"] } },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 1,
-            followUpMinTextUnits: 1,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
     const statuses: Array<{ status: "start" | "end"; ok?: boolean; output?: string }> = [];
     let searchCalls = 0;
     const errors: string[] = [];
@@ -346,10 +423,8 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
       finish: (usage) => finishedUsage.push(usage),
     };
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
+    const messages = await recallThreads({
       requestId: "retrieval-abstention",
-      raw: {},
       userMessages: [{ role: "user", content: "A long incidental article excerpt" }],
       conversationThreads: {
         planAutoInjectSearch: async (input) => {
@@ -361,12 +436,6 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
           throw new Error("not used");
         },
         metadata: async () => ({ threads: [], missing: [] }),
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
-        },
       },
       publishToolStatus: async (status) => {
         statuses.push({
@@ -375,9 +444,7 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
           ...(status.output === undefined ? {} : { output: status.output }),
         });
       },
-      onError: (message) => {
-        errors.push(message);
-      },
+      onError: (message) => errors.push(message),
       autoInjectUsage,
     });
 
@@ -393,43 +460,13 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
   });
 
   it("includes dynamically capped brief metadata", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 1,
-            followUpMinTextUnits: 1,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
     const fullThreshold = Math.floor(AUTO_INJECTED_THREAD_BRIEF_DISPLAY_LENGTH * 1.1);
     const belowDisplayBrief = "a".repeat(AUTO_INJECTED_THREAD_BRIEF_DISPLAY_LENGTH - 1);
     const nearThresholdBrief = "b".repeat(fullThreshold);
     const overThresholdBrief = "c".repeat(fullThreshold + 1);
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
+    const messages = await recallThreads({
       requestId: "request-briefs",
-      raw: {},
-      userMessages: [{ role: "user", content: "A sufficiently meaningful message" }],
       conversationThreads: {
         planAutoInjectSearch: async () => ({
           searches: [
@@ -446,224 +483,47 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
             },
           ],
         }),
-        search: async () => ({
-          meta: {
-            query: "meaningful message",
-            limit: 3,
-            mode: "hybrid",
-            minScore: 0.1,
-            count: 3,
-            vectorAvailable: false,
-          },
-          results: [
-            {
-              surface: "discord" as const,
-              threadId: "thread-1",
-              title: "Below display",
+        search: async () =>
+          searchResults("meaningful message", [
+            threadResult("thread-1", "Below display", {
               brief: belowDisplayBrief,
-              retrievalHints: ["meaningful message"],
-              aboutness: {
-                domains: [],
-                situations: ["meaningful message"],
-                complaintTargets: ["meaningful message"],
-                entities: [],
-                userWouldAskForThisAs: ["meaningful message"],
-              },
-            },
-            {
-              surface: "discord" as const,
-              threadId: "thread-2",
-              title: "Near threshold",
+              ...about("meaningful message"),
+            }),
+            threadResult("thread-2", "Near threshold", {
               brief: nearThresholdBrief,
-              retrievalHints: ["meaningful message"],
-              aboutness: {
-                domains: [],
-                situations: ["meaningful message"],
-                complaintTargets: ["meaningful message"],
-                entities: [],
-                userWouldAskForThisAs: ["meaningful message"],
-              },
-            },
-            {
-              surface: "discord" as const,
-              threadId: "thread-3",
-              title: "Over threshold",
+              ...about("meaningful message"),
+            }),
+            threadResult("thread-3", "Over threshold", {
               brief: overThresholdBrief,
-              retrievalHints: ["meaningful message"],
-              aboutness: {
-                domains: [],
-                situations: ["meaningful message"],
-                complaintTargets: ["meaningful message"],
-                entities: [],
-                userWouldAskForThisAs: ["meaningful message"],
-              },
-            },
-          ],
-        }),
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
-        },
-      },
-      publishToolStatus: async () => {},
-      onError: () => {},
-    });
-
-    const result = {
-      output: { type: "json", value: { entries: readGeneratedPayload(messages).entries } },
-    };
-    expect(result.output).toEqual({
-      type: "json",
-      value: {
-        entries: [
-          {
-            surface: "discord" as const,
-            threadId: "thread-1",
-            title: "Below display",
-            brief: belowDisplayBrief,
-          },
-          {
-            surface: "discord" as const,
-            threadId: "thread-2",
-            title: "Near threshold",
-            brief: nearThresholdBrief,
-          },
-          {
-            surface: "discord" as const,
-            threadId: "thread-3",
-            title: "Over threshold",
-            brief: `${overThresholdBrief.slice(0, AUTO_INJECTED_THREAD_BRIEF_DISPLAY_LENGTH)} ...(${overThresholdBrief.length - AUTO_INJECTED_THREAD_BRIEF_DISPLAY_LENGTH} remaining)`,
-          },
-        ],
+              ...about("meaningful message"),
+            }),
+          ]),
       },
     });
-  });
 
-  it("ignores surface metadata when deciding whether to auto-inject", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
+    expect(readGeneratedPayload(messages).entries).toEqual([
+      {
+        surface: "discord",
+        threadId: "thread-1",
+        title: "Below display",
+        brief: belowDisplayBrief,
       },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 80,
-            followUpMinTextUnits: 110,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
+      {
+        surface: "discord",
+        threadId: "thread-2",
+        title: "Near threshold",
+        brief: nearThresholdBrief,
       },
-    };
-    let plannerCalls = 0;
-    let searchCalls = 0;
-
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
-      requestId: "request-1",
-      raw: {},
-      userMessages: [
-        {
-          role: "user",
-          content: `${formatSurfaceMetadataLine({
-            platform: "discord",
-            user_id: "u1",
-            user_name: "Alice",
-            message_id: "m1",
-            message_time: new Date(1_234).toISOString(),
-          })}\nlol`,
-        },
-      ],
-      conversationThreads: {
-        planAutoInjectSearch: async () => {
-          plannerCalls += 1;
-          return autoInjectPlanForQuery("lol", "Short message.");
-        },
-        search: async () => {
-          searchCalls += 1;
-          return {
-            meta: {
-              query: "lol",
-              limit: 3,
-              mode: "hybrid",
-              minScore: 0.1,
-              count: 1,
-              vectorAvailable: false,
-            },
-            results: [
-              {
-                surface: "discord" as const,
-                threadId: "thread-1",
-                title: "Should not appear",
-                brief: "",
-              },
-            ],
-          };
-        },
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
-        },
+      {
+        surface: "discord",
+        threadId: "thread-3",
+        title: "Over threshold",
+        brief: `${overThresholdBrief.slice(0, AUTO_INJECTED_THREAD_BRIEF_DISPLAY_LENGTH)} ...(${overThresholdBrief.length - AUTO_INJECTED_THREAD_BRIEF_DISPLAY_LENGTH} remaining)`,
       },
-      publishToolStatus: async () => {},
-      onError: () => {},
-    });
-
-    expect(messages).toEqual([]);
-    expect(plannerCalls).toBe(0);
-    expect(searchCalls).toBe(0);
+    ]);
   });
 
   it("passes stripped user text to auto-inject query planning", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 80,
-            followUpMinTextUnits: 110,
-            limit: 3,
-            minScore: 0.42,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
     const body =
       "I keep getting logged out after the OAuth callback, but only on mobile. It started after I changed the cookie settings and now Safari loops back to the login page.";
     const startTime = "2026-06-28T12:01:00.000Z";
@@ -672,10 +532,9 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
     let searchVerbose: boolean | undefined;
     let searchMinScore: number | undefined;
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
+    const messages = await recallThreads({
+      cfg: autoInjectConfig({ minTextUnits: 80, followUpMinTextUnits: 110, minScore: 0.42 }),
       requestId: "request-1",
-      raw: {},
       userMessages: [
         {
           role: "user",
@@ -710,41 +569,17 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
         search: async (input) => {
           searchVerbose = input.verbose;
           searchMinScore = input.minScore;
-          return {
-            meta: {
-              query: "OAuth callback mobile login loop",
-              limit: 3,
-              mode: "hybrid",
-              minScore: 0.42,
-              count: 1,
-              vectorAvailable: false,
-            },
-            results: [
-              {
-                surface: "discord" as const,
-                threadId: "thread-1",
-                title: "OAuth callback login loop",
-                brief: "",
-                timeRange: {
-                  start: startTime,
-                  end: endTime,
-                },
-              },
+          return searchResults(
+            "OAuth callback mobile login loop",
+            [
+              threadResult("thread-1", "OAuth callback login loop", {
+                timeRange: { start: startTime, end: endTime },
+              }),
             ],
-          };
-        },
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
+            { minScore: 0.42 },
+          );
         },
       },
-      publishToolStatus: async () => {},
-      onError: () => {},
     });
 
     expect(plannedText).toBe(body);
@@ -752,58 +587,67 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
     expect(searchVerbose).toBe(true);
     expect(searchMinScore).toBe(0.42);
     expect(messages).toHaveLength(1);
-    const result = {
-      output: { type: "json", value: { entries: readGeneratedPayload(messages).entries } },
-    };
-    expect(result.output).toEqual({
-      type: "json",
-      value: {
-        entries: [
-          {
-            surface: "discord" as const,
-            threadId: "thread-1",
-            title: "OAuth callback login loop",
-            timeRange: formatExpectedLocalThreadTimeRange(startTime, endTime),
-          },
-        ],
+    expect(readGeneratedPayload(messages).entries).toEqual([
+      {
+        surface: "discord",
+        threadId: "thread-1",
+        title: "OAuth callback login loop",
+        timeRange: formatExpectedLocalThreadTimeRange(startTime, endTime),
+      },
+    ]);
+  });
+
+  it("ignores surface metadata when deciding whether to auto-inject", async () => {
+    let plannerCalls = 0;
+    let searchCalls = 0;
+
+    const messages = await recallThreads({
+      cfg: autoInjectConfig({ minTextUnits: 80, followUpMinTextUnits: 110 }),
+      userMessages: [
+        {
+          role: "user",
+          content: `${formatSurfaceMetadataLine({
+            platform: "discord",
+            user_id: "u1",
+            user_name: "Alice",
+            message_id: "m1",
+            message_time: new Date(1_234).toISOString(),
+          })}\nlol`,
+        },
+      ],
+      conversationThreads: {
+        planAutoInjectSearch: async () => {
+          plannerCalls += 1;
+          return autoInjectPlanForQuery("lol", "Short message.");
+        },
+        search: async () => {
+          searchCalls += 1;
+          return searchResults("lol", [threadResult("thread-1", "Should not appear")]);
+        },
       },
     });
+
+    expect(messages).toEqual([]);
+    expect(plannerCalls).toBe(0);
+    expect(searchCalls).toBe(0);
   });
 
   it("ranks planned searches globally without reserving a slot per category", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 1,
-            followUpMinTextUnits: 1,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
     const searchQueries: string[] = [];
+    const resultsByQuery: Record<string, ThreadSearch["results"]> = {
+      "auth cookies": [
+        threadResult("shared", "Shared top", { score: 0.99 }),
+        threadResult("auth-second", "Auth second", { score: 0.4 }),
+      ],
+      "workplace context": [
+        threadResult("shared", "Shared top", { score: 0.98 }),
+        threadResult("work-second", "Work second", { score: 0.3 }),
+      ],
+      "project architecture": [threadResult("project-top", "Project top", { score: 0.2 })],
+    };
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
+    const messages = await recallThreads({
       requestId: "request-grouped",
-      raw: {},
       userMessages: [{ role: "user", content: "A sufficiently meaningful grouped message" }],
       conversationThreads: {
         planAutoInjectSearch: async () => ({
@@ -818,129 +662,21 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
         search: async (input) => {
           const query = String(Array.isArray(input.query) ? (input.query[0] ?? "") : input.query);
           searchQueries.push(query);
-          const resultsByQuery: Record<
-            string,
-            Array<{
-              surface: "discord" | "native";
-              threadId: string;
-              title: string;
-              brief: string;
-              score: number;
-            }>
-          > = {
-            "auth cookies": [
-              {
-                surface: "discord" as const,
-                threadId: "shared",
-                title: "Shared top",
-                brief: "",
-                score: 0.99,
-              },
-              {
-                surface: "discord" as const,
-                threadId: "auth-second",
-                title: "Auth second",
-                brief: "",
-                score: 0.4,
-              },
-            ],
-            "workplace context": [
-              {
-                surface: "discord" as const,
-                threadId: "shared",
-                title: "Shared top",
-                brief: "",
-                score: 0.98,
-              },
-              {
-                surface: "discord" as const,
-                threadId: "work-second",
-                title: "Work second",
-                brief: "",
-                score: 0.3,
-              },
-            ],
-            "project architecture": [
-              {
-                surface: "discord" as const,
-                threadId: "project-top",
-                title: "Project top",
-                brief: "",
-                score: 0.2,
-              },
-            ],
-          };
-          return {
-            meta: {
-              query,
-              limit: 3,
-              mode: "hybrid",
-              minScore: 0.1,
-              count: resultsByQuery[query]?.length ?? 0,
-              vectorAvailable: false,
-            },
-            results: resultsByQuery[query] ?? [],
-          };
-        },
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
+          return searchResults(query, resultsByQuery[query] ?? []);
         },
       },
-      publishToolStatus: async () => {},
-      onError: () => {},
     });
 
     expect(searchQueries).toEqual(["auth cookies", "workplace context", "project architecture"]);
-    const result = {
-      output: { type: "json", value: { entries: readGeneratedPayload(messages).entries } },
-    };
-    expect(result.output).toEqual({
-      type: "json",
-      value: {
-        entries: [{ surface: "discord" as const, threadId: "project-top", title: "Project top" }],
-      },
-    });
+    expect(readGeneratedPayload(messages).entries).toEqual([
+      { surface: "discord", threadId: "project-top", title: "Project top" },
+    ]);
   });
 
   it("caps globally ranked auto-injected results by the configured limit", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 1,
-            followUpMinTextUnits: 1,
-            limit: 2,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
-
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
+    const messages = await recallThreads({
+      cfg: autoInjectConfig({ limit: 2 }),
       requestId: "request-limit-two",
-      raw: {},
       userMessages: [{ role: "user", content: "A sufficiently meaningful grouped message" }],
       conversationThreads: {
         planAutoInjectSearch: async () => ({
@@ -953,97 +689,27 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
         search: async (input) => {
           const query = Array.isArray(input.query) ? input.query[0]! : input.query;
           const title = `${query} result`;
-          return {
-            meta: {
-              query,
-              limit: 2,
-              mode: "hybrid",
-              minScore: 0.1,
-              count: 1,
-              vectorAvailable: false,
-            },
-            results: [
-              {
-                surface: "discord" as const,
-                threadId: query,
-                title,
-                brief: "",
-                score: query === "third category" ? 1 : 0.1,
-              },
-            ],
-          };
-        },
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
+          return searchResults(
+            query,
+            [threadResult(query, title, { score: query === "third category" ? 1 : 0.1 })],
+            { limit: 2 },
+          );
         },
       },
-      publishToolStatus: async () => {},
-      onError: () => {},
     });
 
-    const result = {
-      output: { type: "json", value: { entries: readGeneratedPayload(messages).entries } },
-    };
-    expect(result.output).toEqual({
-      type: "json",
-      value: {
-        entries: [
-          {
-            surface: "discord" as const,
-            threadId: "third category",
-            title: "third category result",
-          },
-          {
-            surface: "discord" as const,
-            threadId: "first category",
-            title: "first category result",
-          },
-        ],
-      },
-    });
+    expect(readGeneratedPayload(messages).entries).toEqual([
+      { surface: "discord", threadId: "third category", title: "third category result" },
+      { surface: "discord", threadId: "first category", title: "first category result" },
+    ]);
   });
 
   it("overfetches one search so ranking can rescue a relevant fourth result", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 1,
-            followUpMinTextUnits: 1,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
     const requestedLimits: number[] = [];
     const highestRejectedThreadIds: string[] = [];
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
+    const messages = await recallThreads({
       requestId: "request-dedupe-recall",
-      raw: {},
       userMessages: [{ role: "user", content: "A sufficiently meaningful grouped message" }],
       conversationThreads: {
         planAutoInjectSearch: async () => ({
@@ -1056,127 +722,37 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
           const requestedLimit = input.limit ?? 5;
           requestedLimits.push(requestedLimit);
           const results = [
-            {
-              surface: "discord" as const,
-              threadId: "generic-1",
-              title: "General project notes",
-              brief: "",
-              score: 1,
-            },
-            {
-              surface: "discord" as const,
-              threadId: "generic-2",
-              title: "General status update",
-              brief: "",
-              score: 0.9,
-            },
-            {
-              surface: "discord" as const,
-              threadId: "generic-3",
-              title: "General coordination",
-              brief: "",
-              score: 0.8,
-            },
-            {
-              surface: "discord" as const,
-              threadId: "buried-target",
-              title: "Buried target incident",
-              brief: "",
+            threadResult("generic-1", "General project notes", { score: 1 }),
+            threadResult("generic-2", "General status update", { score: 0.9 }),
+            threadResult("generic-3", "General coordination", { score: 0.8 }),
+            threadResult("buried-target", "Buried target incident", {
               score: 0.7,
-              retrievalHints: ["buried target"],
-              aboutness: {
-                domains: [],
-                situations: ["buried target"],
-                complaintTargets: ["buried target"],
-                entities: [],
-                userWouldAskForThisAs: ["buried target"],
-              },
-            },
+              ...about("buried target"),
+            }),
           ].slice(0, requestedLimit);
-          return {
-            meta: {
-              query,
-              limit: requestedLimit,
-              mode: "hybrid",
-              minScore: 0.1,
-              count: results.length,
-              vectorAvailable: false,
-            },
-            results,
-          };
-        },
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
+          return searchResults(query, results, { limit: requestedLimit });
         },
       },
-      publishToolStatus: async () => {},
       onInjected: (event) => {
         if (event.highestRejectedByConfidence) {
           highestRejectedThreadIds.push(event.highestRejectedByConfidence.threadId);
         }
       },
-      onError: () => {},
     });
 
     expect(requestedLimits).toEqual([15]);
     expect(highestRejectedThreadIds).toEqual(["generic-1"]);
-    const result = {
-      output: { type: "json", value: { entries: readGeneratedPayload(messages).entries } },
-    };
-    expect(result.output).toEqual({
-      type: "json",
-      value: {
-        entries: [
-          {
-            surface: "discord" as const,
-            threadId: "buried-target",
-            title: "Buried target incident",
-          },
-        ],
-      },
-    });
+    expect(readGeneratedPayload(messages).entries).toEqual([
+      { surface: "discord", threadId: "buried-target", title: "Buried target incident" },
+    ]);
   });
 
   it("keeps successful auto-inject search groups when another group fails", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 1,
-            followUpMinTextUnits: 1,
-            limit: 2,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
     const errors: string[] = [];
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
+    const messages = await recallThreads({
+      cfg: autoInjectConfig({ limit: 2 }),
       requestId: "request-partial-search-failure",
-      raw: {},
       userMessages: [{ role: "user", content: "A sufficiently meaningful grouped message" }],
       conversationThreads: {
         planAutoInjectSearch: async () => ({
@@ -1190,269 +766,32 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
         search: async (input) => {
           const query = String(Array.isArray(input.query) ? (input.query[0] ?? "") : input.query);
           if (query === "failing category") throw new Error("vector search unavailable");
-          return {
-            meta: {
-              query,
-              limit: input.limit ?? 2,
-              mode: "hybrid",
-              minScore: 0.1,
-              count: 1,
-              vectorAvailable: false,
-            },
-            results: [
-              {
-                surface: "discord" as const,
-                threadId: "working-thread",
-                title: "Working thread",
-                brief: "",
-              },
-            ],
-          };
-        },
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
+          return searchResults(query, [threadResult("working-thread", "Working thread")], {
+            limit: input.limit ?? 2,
+          });
         },
       },
-      publishToolStatus: async () => {},
-      onError: (message) => {
-        errors.push(message);
-      },
+      onError: (message) => errors.push(message),
     });
 
     expect(errors).toEqual([
       "auto-injected thread search failed; continuing with partial metadata",
     ]);
-    const result = {
-      output: { type: "json", value: { entries: readGeneratedPayload(messages).entries } },
-    };
-    expect(result.output).toEqual({
-      type: "json",
-      value: {
-        entries: [
-          { surface: "discord" as const, threadId: "working-thread", title: "Working thread" },
-        ],
-      },
-    });
-  });
-
-  it("skips injection when all search results were already auto-injected", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 1,
-            followUpMinTextUnits: 1,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
-    const statuses: Array<"start" | "end"> = [];
-    let injectedCalls = 0;
-
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
-      requestId: "request-2",
-      raw: {},
-      previousMessages: buildAutoInjectedThreadSearchMessages({
-        toolCallId: "conversation_thread_previous",
-        entries: [
-          { surface: "discord" as const, threadId: "thread-1", title: "Previously injected" },
-        ],
-      }),
-      userMessages: [{ role: "user", content: "A sufficiently meaningful message" }],
-      conversationThreads: {
-        planAutoInjectSearch: async () =>
-          autoInjectPlanForQuery("meaningful message", "Find meaningful message threads."),
-        search: async () => ({
-          meta: {
-            query: "meaningful message",
-            limit: 3,
-            mode: "hybrid",
-            minScore: 0.1,
-            count: 1,
-            vectorAvailable: false,
-          },
-          results: [
-            {
-              surface: "discord" as const,
-              threadId: "thread-1",
-              title: "Previously injected",
-              brief: "",
-            },
-          ],
-        }),
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
-        },
-      },
-      publishToolStatus: async (update) => {
-        statuses.push(update.status);
-      },
-      onError: () => {},
-      onInjected: () => {
-        injectedCalls += 1;
-      },
-    });
-
-    expect(messages).toEqual([]);
-    expect(statuses).toEqual(["start", "end"]);
-    expect(injectedCalls).toBe(0);
-  });
-
-  it("uses the initial threshold before any previous auto-injected metadata", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 80,
-            followUpMinTextUnits: 110,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
-    let plannerCalls = 0;
-
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
-      requestId: "request-1",
-      raw: {},
-      userMessages: [
-        {
-          role: "user",
-          content:
-            "please also verify whether our current cookie domain would cover the callback subdomain before changing code",
-        },
-      ],
-      conversationThreads: {
-        planAutoInjectSearch: async () => {
-          plannerCalls += 1;
-          return autoInjectPlanForQuery(
-            "cookie callback subdomain",
-            "Find cookie callback subdomain threads.",
-          );
-        },
-        search: async () => ({
-          meta: {
-            query: "cookie callback subdomain",
-            limit: 3,
-            mode: "hybrid",
-            minScore: 0.1,
-            count: 1,
-            vectorAvailable: false,
-          },
-          results: [
-            {
-              surface: "discord" as const,
-              threadId: "thread-1",
-              title: "Cookie callback thread",
-              brief: "",
-            },
-          ],
-        }),
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
-        },
-      },
-      publishToolStatus: async () => {},
-      onError: () => {},
-    });
-
-    expect(plannerCalls).toBe(1);
-    expect(messages).toHaveLength(1);
+    expect(readGeneratedPayload(messages).entries).toEqual([
+      { surface: "discord", threadId: "working-thread", title: "Working thread" },
+    ]);
   });
 
   it("uses the follow-up threshold after previous auto-injected metadata", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 80,
-            followUpMinTextUnits: 110,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
     let plannerCalls = 0;
     let searchCalls = 0;
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
+    const messages = await recallThreads({
+      cfg: autoInjectConfig({ minTextUnits: 80, followUpMinTextUnits: 110 }),
       requestId: "request-2",
-      raw: {},
       previousMessages: buildAutoInjectedThreadSearchMessages({
         toolCallId: "conversation_thread_previous",
-        entries: [
-          { surface: "discord" as const, threadId: "thread-1", title: "Previously injected" },
-        ],
+        entries: [{ surface: "discord", threadId: "thread-1", title: "Previously injected" }],
       }),
       userMessages: [
         {
@@ -1471,37 +810,11 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
         },
         search: async () => {
           searchCalls += 1;
-          return {
-            meta: {
-              query: "cookie callback subdomain",
-              limit: 3,
-              mode: "hybrid",
-              minScore: 0.1,
-              count: 1,
-              vectorAvailable: false,
-            },
-            results: [
-              {
-                surface: "discord" as const,
-                threadId: "thread-2",
-                title: "Cookie callback thread",
-                brief: "",
-              },
-            ],
-          };
-        },
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
+          return searchResults("cookie callback subdomain", [
+            threadResult("thread-2", "Cookie callback thread"),
+          ]);
         },
       },
-      publishToolStatus: async () => {},
-      onError: () => {},
     });
 
     expect(messages).toEqual([]);
@@ -1509,45 +822,75 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
     expect(searchCalls).toBe(0);
   });
 
-  it("still injects follow-up metadata when the follow-up threshold is met", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 80,
-            followUpMinTextUnits: 110,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
-    };
-    let plannerCalls = 0;
+  it("skips injection when all search results were already auto-injected", async () => {
+    const statuses: Array<"start" | "end"> = [];
+    let injectedCalls = 0;
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
-      requestId: "request-3",
-      raw: {},
+    const messages = await recallThreads({
+      requestId: "request-2",
       previousMessages: buildAutoInjectedThreadSearchMessages({
         toolCallId: "conversation_thread_previous",
-        entries: [
-          { surface: "discord" as const, threadId: "thread-1", title: "Previously injected" },
-        ],
+        entries: [{ surface: "discord", threadId: "thread-1", title: "Previously injected" }],
+      }),
+      conversationThreads: {
+        planAutoInjectSearch: async () =>
+          autoInjectPlanForQuery("meaningful message", "Find meaningful message threads."),
+        search: async () =>
+          searchResults("meaningful message", [threadResult("thread-1", "Previously injected")]),
+      },
+      publishToolStatus: async ({ status }) => {
+        statuses.push(status);
+      },
+      onInjected: () => {
+        injectedCalls += 1;
+      },
+    });
+
+    expect(messages).toEqual([]);
+    expect(statuses).toEqual(["start", "end"]);
+    expect(injectedCalls).toBe(0);
+  });
+
+  it("uses the initial threshold before any previous auto-injected metadata", async () => {
+    let plannerCalls = 0;
+
+    const messages = await recallThreads({
+      cfg: autoInjectConfig({ minTextUnits: 80, followUpMinTextUnits: 110 }),
+      userMessages: [
+        {
+          role: "user",
+          content:
+            "please also verify whether our current cookie domain would cover the callback subdomain before changing code",
+        },
+      ],
+      conversationThreads: {
+        planAutoInjectSearch: async () => {
+          plannerCalls += 1;
+          return autoInjectPlanForQuery(
+            "cookie callback subdomain",
+            "Find cookie callback subdomain threads.",
+          );
+        },
+        search: async () =>
+          searchResults("cookie callback subdomain", [
+            threadResult("thread-1", "Cookie callback thread"),
+          ]),
+      },
+    });
+
+    expect(plannerCalls).toBe(1);
+    expect(messages).toHaveLength(1);
+  });
+
+  it("still injects follow-up metadata when the follow-up threshold is met", async () => {
+    let plannerCalls = 0;
+
+    const messages = await recallThreads({
+      cfg: autoInjectConfig({ minTextUnits: 80, followUpMinTextUnits: 110 }),
+      requestId: "request-3",
+      previousMessages: buildAutoInjectedThreadSearchMessages({
+        toolCallId: "conversation_thread_previous",
+        entries: [{ surface: "discord", threadId: "thread-1", title: "Previously injected" }],
       }),
       userMessages: [
         {
@@ -1564,36 +907,11 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
             "Find redirect host header threads.",
           );
         },
-        search: async () => ({
-          meta: {
-            query: "edge middleware redirect host header",
-            limit: 3,
-            mode: "hybrid",
-            minScore: 0.1,
-            count: 1,
-            vectorAvailable: false,
-          },
-          results: [
-            {
-              surface: "discord" as const,
-              threadId: "thread-2",
-              title: "Edge middleware host header",
-              brief: "",
-            },
-          ],
-        }),
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
-        },
+        search: async () =>
+          searchResults("edge middleware redirect host header", [
+            threadResult("thread-2", "Edge middleware host header"),
+          ]),
       },
-      publishToolStatus: async () => {},
-      onError: () => {},
     });
 
     expect(plannerCalls).toBe(1);
@@ -1601,41 +919,11 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
   });
 
   it("searches across surfaces when no comparable participant IDs are available", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 1,
-            followUpMinTextUnits: 110,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: true,
-          },
-        },
-      },
-    };
     let plannerCalls = 0;
     let searchCalls = 0;
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
-      requestId: "request-1",
-      raw: {},
-      userMessages: [{ role: "user", content: "A sufficiently meaningful message" }],
+    const messages = await recallThreads({
+      cfg: autoInjectConfig({ followUpMinTextUnits: 110, filterCurrentParticipants: true }),
       conversationThreads: {
         planAutoInjectSearch: async () => {
           plannerCalls += 1;
@@ -1643,37 +931,9 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
         },
         search: async () => {
           searchCalls += 1;
-          return {
-            meta: {
-              query: "meaningful message",
-              limit: 3,
-              mode: "hybrid",
-              minScore: 0.1,
-              count: 1,
-              vectorAvailable: false,
-            },
-            results: [
-              {
-                surface: "discord" as const,
-                threadId: "thread-1",
-                title: "Related thread",
-                brief: "",
-              },
-            ],
-          };
-        },
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
+          return searchResults("meaningful message", [threadResult("thread-1", "Related thread")]);
         },
       },
-      publishToolStatus: async () => {},
-      onError: () => {},
     });
 
     expect(messages).toHaveLength(1);
@@ -1681,34 +941,56 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
     expect(searchCalls).toBe(1);
   });
 
-  it("continues injecting metadata when optional status publishing fails", async () => {
-    const cfg = parseCoreConfigV2ToUniversal({
-      surface: {
-        discord: {
-          botName: "lilac",
-          allowedChannelIds: ["c1"],
-        },
-      },
-    });
-    const autoInjectCfg: CoreConfig = {
-      ...cfg,
-      conversation: {
-        ...cfg.conversation,
-        thread: {
-          ...cfg.conversation.thread,
-          autoInject: {
-            enabled: true,
-            minTextUnits: 1,
-            followUpMinTextUnits: 110,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.57,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          },
-        },
-      },
+  it("recalls only a restricted run's own conversation", async () => {
+    const cfg = parseCoreConfigV2ToUniversal({});
+    cfg.conversation.thread.autoInject = {
+      ...cfg.conversation.thread.autoInject,
+      enabled: true,
+      minTextUnits: 1,
+      filterCurrentParticipants: false,
     };
+    const searches: Parameters<ConversationThreadToolService["search"]>[0][] = [];
+    const recall = (input: { ownSessionOnly: boolean; sessionId?: string }) =>
+      recallThreads({
+        cfg,
+        surface: "native",
+        requestId: "request-restricted",
+        contextAvailable: true,
+        ...input,
+        conversationThreads: {
+          planAutoInjectSearch: async () =>
+            autoInjectPlanForQuery("meaningful message", "Find meaningful message threads."),
+          search: async (search) => {
+            searches.push(search);
+            return searchResults("meaningful message", [
+              {
+                surface: "native" as const,
+                threadId: "native:t1",
+                title: "Related thread",
+                brief: "",
+                session: { platform: "native" as const, channelId: "t1" },
+                anchors: { startMessageId: "m1", endMessageId: "m9", subjectMessageId: "m4" },
+              },
+            ]);
+          },
+          metadata: async () => ({ threads: [], missing: [] }),
+        },
+      });
+
+    const messages = await recall({ ownSessionOnly: true, sessionId: "native:t1" });
+    expect(searches[0]).toMatchObject({ sessionId: "native:t1", surface: "native" });
+    expect(readGeneratedPayload(messages).entries).toEqual([
+      { ref: "native:t1#m4", title: "Related thread" },
+    ]);
+
+    expect(await recall({ ownSessionOnly: true })).toEqual([]);
+    expect(searches).toHaveLength(1);
+
+    await recall({ ownSessionOnly: false, sessionId: "native:t1" });
+    expect(searches[1]).not.toHaveProperty("sessionId");
+  });
+
+  it("continues injecting metadata when optional status publishing fails", async () => {
     const errors: string[] = [];
     const injectedEvents: Array<{
       toolCallId: string;
@@ -1719,48 +1001,18 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
       entries: readonly { threadId: string; title: string }[];
     }> = [];
 
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
-      cfg: autoInjectCfg,
-      requestId: "request-1",
-      raw: {},
-      userMessages: [{ role: "user", content: "A sufficiently meaningful message" }],
+    const messages = await recallThreads({
+      cfg: autoInjectConfig({ followUpMinTextUnits: 110 }),
       conversationThreads: {
         planAutoInjectSearch: async () =>
           autoInjectPlanForQuery("meaningful message", "Find meaningful message threads."),
-        search: async () => ({
-          meta: {
-            query: "meaningful message",
-            limit: 3,
-            mode: "hybrid",
-            minScore: 0.1,
-            count: 1,
-            vectorAvailable: false,
-          },
-          results: [
-            {
-              surface: "discord" as const,
-              threadId: "thread-1",
-              title: "Related title",
-              brief: "",
-            },
-          ],
-        }),
-        metadata: async () => {
-          throw new Error("not used");
-        },
-        read: async () => {
-          throw new Error("not used");
-        },
-        runSummarization: async () => {
-          throw new Error("not used");
-        },
+        search: async () =>
+          searchResults("meaningful message", [threadResult("thread-1", "Related title")]),
       },
       publishToolStatus: async () => {
         throw new Error("status bus unavailable");
       },
-      onError: (message) => {
-        errors.push(message);
-      },
+      onError: (message) => errors.push(message),
       onInjected: (event) => {
         injectedEvents.push(event);
       },
@@ -1775,7 +1027,7 @@ describe("maybeBuildAutoInjectedThreadSearchMessages", () => {
       limit: 3,
       searches: [["meaningful message"]],
       participantFilterUserCount: 0,
-      entries: [{ surface: "discord" as const, threadId: "thread-1", title: "Related title" }],
+      entries: [{ surface: "discord", threadId: "thread-1", title: "Related title" }],
     });
     expect(errors).toEqual([
       "auto-injected thread search status publish failed; continuing",
@@ -1807,7 +1059,7 @@ describe("maybeBuildAutoInjectedThreadSearchMessages with a decision gate", () =
     const finished: unknown[] = [];
     let plannerText = "";
     let gateState: unknown;
-    const messages = await maybeBuildAutoInjectedThreadSearchMessages({
+    const messages = await recallThreads({
       cfg,
       requestId: "gate-test",
       surface: "native",
@@ -1829,35 +1081,14 @@ describe("maybeBuildAutoInjectedThreadSearchMessages with a decision gate", () =
         },
         search: async () => {
           calls.push("search");
-          return {
-            meta: {
-              query: "team blockers",
-              limit: 3,
-              mode: "hybrid",
-              minScore: 0.1,
-              count: 1,
-              vectorAvailable: false,
-            },
-            results: [
-              {
-                surface: "discord",
-                threadId: "prior",
-                title: "Team review delays",
-                brief: "Review delays",
-              },
-            ],
-          };
+          return searchResults("team blockers", [
+            threadResult("prior", "Team review delays", { brief: "Review delays" }),
+          ]);
         },
         shortlistAutoInjectCandidates: async () => {
           throw new Error("Gate must not shortlist");
         },
         metadata: async () => ({ threads: [], missing: [] }),
-        read: async () => {
-          throw new Error("unused");
-        },
-        runSummarization: async () => {
-          throw new Error("unused");
-        },
       },
       createDecisionEvaluator: () => {
         calls.push("gate");
@@ -1888,8 +1119,6 @@ describe("maybeBuildAutoInjectedThreadSearchMessages with a decision gate", () =
         finish: (event) => finished.push(event),
       },
       onDecisionEvaluated: (event) => events.push(event),
-      publishToolStatus: async () => {},
-      onError: () => {},
     });
     return { calls, events, finished, messages, plannerText, gateState };
   }
@@ -1948,14 +1177,6 @@ describe("shouldRunAutoInjectedThreadSearch", () => {
     expect(shouldRun("wtf is this")).toBe(false);
     expect(shouldRun("https://x.com/foo lmao")).toBe(false);
     expect(shouldRun("<@123> thoughts? <#456> <:blob:789> <t:1710000000:R>")).toBe(false);
-  });
-
-  it("runs for enough authored Latin text", () => {
-    expect(
-      shouldRun(
-        "I keep getting logged out after the OAuth callback, but only on mobile. It started after I changed the cookie settings and now Safari loops back to the login page.",
-      ),
-    ).toBe(true);
   });
 
   it("weights CJK text enough to trigger on shorter authored messages", () => {

@@ -63,8 +63,8 @@ async function formatBaseline(directory: string): Promise<boolean> {
 }
 
 /**
- * Writes the schemas of the newest release older than HEAD, so the baseline is what deployed
- * clients actually parse. The registry module only uses relative imports that releases share.
+ * The baseline is what deployed clients actually parse. The registry module only uses relative
+ * imports that releases share.
  */
 async function exportPreviousRelease(directory: string): Promise<boolean> {
   const { previousRelease } = await import("../tests/e2e/harness/previous-release");

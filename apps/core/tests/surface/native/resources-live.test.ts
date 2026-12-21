@@ -7,7 +7,7 @@ import { mkdtemp, mkdir, open, readFile, symlink, writeFile, rm, rename } from "
 import { join, relative as relativePath } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { FileSystem } from "@stanley2058/lilac-fs";
-import type { Result } from "better-result";
+import { Result } from "better-result";
 import { NativeStore } from "../../../src/surface/native/store";
 import {
   NativeLiveFileService,
@@ -26,6 +26,45 @@ afterEach(async () => {
   await Promise.all(
     directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
   );
+});
+
+test("a reply too costly to parse keeps its links as written", () => {
+  const text = `${">".repeat(32_000)}[Notes](/tmp/notes.txt)`;
+  const rewritten = rewriteNativePublishedFileLinks({
+    text,
+    threadId: "thread",
+    actorId: "owner",
+    cwd: "/tmp",
+    register: () => {
+      throw new Error("No path should be published");
+    },
+  });
+  expect(value(rewritten)).toBe(text);
+});
+
+test("conversation reference links stay as written", () => {
+  const text =
+    "[Earlier](/?ref=native:3f766693-90b0-4523-ac9f-1dca53e016f0&message=1c9d026d-6457-4e51-8e12-5ae56f9e9141)";
+  const rewritten = rewriteNativePublishedFileLinks({
+    text,
+    threadId: "thread",
+    actorId: "owner",
+    cwd: "/tmp",
+    register: () => {
+      throw new Error("No path should be published");
+    },
+  });
+  expect(value(rewritten)).toBe(text);
+  const path = "/tmp/..?ref=native:notes.txt";
+  const published = rewriteNativePublishedFileLinks({
+    text: `[Notes](${path})`,
+    threadId: "thread",
+    actorId: "owner",
+    cwd: "/tmp",
+    register: (_actorId, threadId, registered) =>
+      Result.ok({ id: "notes", threadId, path: registered }),
+  });
+  expect(value(published)).toBe("[Notes](/api/files/notes)");
 });
 
 test("published paths read latest bytes, reject unpublished IDs, and honor filesystem deny paths", async () => {
@@ -686,3 +725,56 @@ test.each(["replace", "grow"])(
     }
   },
 );
+test("without a thread, trusted users browse and edit the workspace and restricted users cannot", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lilac-draft-files-"));
+  directories.push(root);
+  const native = new NativeStore(new Database(":memory:"));
+  value(native.initialize());
+  for (const id of ["owner", "member", "restricted"])
+    value(
+      native.upsertUser({
+        id,
+        providerId: id,
+        role: id === "owner" ? "owner" : "participant",
+        toolMode: id === "restricted" ? "restricted" : "full",
+        displayName: id,
+      }),
+    );
+  await writeFile(join(root, "notes.txt"), "before");
+  await writeFile(join(root, "secret.txt"), "secret");
+  const service = new NativeLiveFileService({
+    native,
+    filesystem: new FileSystem(root, { denyPaths: [join(root, "secret.txt")] }),
+    toolRoot: root,
+    remoteDenyPaths: [],
+  });
+  const tree = value(await service.tree("owner", undefined));
+  expect(tree).toEqual({ root, paths: ["notes.txt"], truncated: false });
+  const document = value(await service.document("owner", undefined, "notes.txt"));
+  const saved = value(
+    await service.saveDocument("owner", {
+      path: "notes.txt",
+      text: "after",
+      expectedRevision: document.revision,
+    }),
+  );
+  const resolved = value(await service.resolve("owner", undefined, "notes.txt"));
+  const pathId = resolved.href.slice("/api/files/".length);
+  expect(new TextDecoder().decode(value(await service.read("owner", pathId)).bytes)).toBe("after");
+  expect((await service.read("member", pathId)).isErr()).toBe(true);
+  expect((await service.document("owner", undefined, "secret.txt")).isErr()).toBe(true);
+
+  for (const denied of [
+    await service.tree("restricted", undefined),
+    await service.document("restricted", undefined, "notes.txt"),
+    await service.resolve("restricted", undefined, "notes.txt"),
+    await service.saveDocument("restricted", {
+      path: "notes.txt",
+      text: "no",
+      expectedRevision: saved.revision,
+    }),
+  ])
+    expect(denied.isErr() ? denied.error : undefined).toMatchObject({ code: "forbidden" });
+  expect(await readFile(join(root, "notes.txt"), "utf8")).toBe("after");
+  native.close();
+});

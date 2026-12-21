@@ -102,12 +102,9 @@ export type PanelTab =
   | { id: string; type: "files" }
   | { id: string; type: "file"; target: FileTarget };
 export type PanelTabs = { items: PanelTab[]; activeId?: string };
-/** A subagent opened in its own tab; the title and profile label the tab before agents load. */
+/** The title and profile label the tab before agents load. */
 export type AgentTabTarget = { agentId: string; title: string; profile: string };
-export const defaultPanelTabs: PanelTabs = {
-  items: [{ id: "agents", type: "agents" }],
-  activeId: "agents",
-};
+export const defaultPanelTabs: PanelTabs = { items: [] };
 function fileKey(target: FileTarget): string {
   if (target.type === "path") return `path:${target.path}`;
   if (target.path) return `path:${target.path}`;
@@ -117,6 +114,20 @@ function fileKey(target: FileTarget): string {
 function sameFile(left: FileTarget, right: FileTarget): boolean {
   if (fileKey(left) === fileKey(right)) return true;
   return left.type === "resource" && right.type === "resource" && left.href === right.href;
+}
+function mergeTabs(moved: PanelTabs, existing: PanelTabs = defaultPanelTabs): PanelTabs {
+  const extra = existing.items.filter(
+    (tab) =>
+      !moved.items.some(
+        (item) =>
+          item.id === tab.id ||
+          (item.type === "file" && tab.type === "file" && sameFile(item.target, tab.target)),
+      ),
+  );
+  return {
+    items: [...moved.items, ...extra],
+    activeId: moved.activeId ?? extra.find((tab) => tab.id === existing.activeId)?.id,
+  };
 }
 function navigateFile(current: FileTarget, requested: FileTarget): FileTarget {
   if (current.type !== "resource") return requested;
@@ -142,7 +153,6 @@ type PanelStore = PanelLayouts & {
   openAgents: (threadId: string) => void;
   /** `aliasId` merges a tab opened under that ID, such as an activity ID, into this agent's. */
   openAgent: (threadId: string, agent: AgentTabTarget, aliasId?: string) => void;
-  /** Rekeys a tab opened by an alias, such as an activity ID, to the agent's run ID. */
   resolveAgent: (threadId: string, aliasId: string, agent: AgentTabTarget) => void;
   openFiles: (threadId: string) => void;
   focusTab: (threadId: string, id: string) => void;
@@ -156,7 +166,6 @@ type PanelStore = PanelLayouts & {
   moveThread: (from: string, to: string) => void;
 };
 
-/** Layouts and tabs kept per principal; the conversations changed longest ago drop first. */
 const PANEL_LAYOUT_LIMIT = 100;
 
 /** Moves the key to the end, so a map's order runs from least to most recently changed. */
@@ -358,7 +367,7 @@ export function createPanelStore(
         const tabs = new Map(get().tabs);
         const previous = tabs.get(from);
         tabs.delete(from);
-        if (previous) tabs.set(to, previous);
+        if (previous) tabs.set(to, mergeTabs(previous, tabs.get(to)));
         set({ threads, tabs });
         save(get());
       },

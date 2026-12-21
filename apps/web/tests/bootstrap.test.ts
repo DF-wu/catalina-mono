@@ -46,7 +46,7 @@ function setup(options: WebSessionOptions = {}) {
     websocket: { message() {} },
   });
   cleanup.push(() => {
-    server.stop(true);
+    void server.stop(true);
     cache.close();
   });
   const fetchBootstrap = options.bootstrap ?? (async () => bootstrap);
@@ -232,7 +232,7 @@ describe("WebSessionController", () => {
   });
 
   test("changing authenticated account purges the prior account's caches", async () => {
-    const cache = new WebNativeCache({ indexedDB: null });
+    const cache = new WebNativeCache({ indexedDB: null, draftWriteDelayMs: 0 });
     await cache.saveBootstrap(scope, bootstrap);
     await cache.saveDraft(scope, "selected", { text: "private draft", skillIds: [] });
     const test = setup({

@@ -70,7 +70,6 @@ function fakeAdapter(
     removeReaction: async () => Result.ok(undefined),
     listReactions: async () => Result.ok([]),
     listReactionDetails: async () => Result.ok([]),
-    getUnRead: async () => Result.ok([]),
     markRead: async () => Result.ok(undefined),
   } satisfies SurfaceAdapter;
   return { adapter, listed };
@@ -294,6 +293,16 @@ describe("Discord thread control", () => {
     });
   });
 
+  it("opens a channel around a message, even a deleted one", async () => {
+    const { port, listed } = control([]);
+    await port.read(null, "#ops", { ...READ, limit: 5, around: "100" });
+    expect(listed.map((entry) => entry.opts)).toEqual([
+      { limit: 3, beforeMessageId: "100" },
+      { limit: 5, afterMessageId: "99" },
+    ]);
+    expect((await port.read(null, "#ops", { ...READ, around: "x" })).isErr()).toBe(true);
+  });
+
   it("orders messages that share a timestamp by snowflake id", async () => {
     const { port } = control([
       message("1300000000000000002", { userId: "user-1", text: "second", ts: 50 }),
@@ -433,6 +442,21 @@ describe("Discord thread control", () => {
     expect(retry.unwrap()).toEqual(first.unwrap());
     expect(first.unwrap()).toMatchObject({ disposition: "steered", runId: "discord:111:5" });
     expect(sent).toHaveLength(1);
+
+    const otherCommand = await port.send(NATIVE_CALLER, CHANNEL_ID, {
+      ...send,
+      commandId: "cmd-10",
+    });
+    const otherThread = await port.send(
+      { ...NATIVE_CALLER, sourceThreadId: "native:other" },
+      CHANNEL_ID,
+      send,
+    );
+    expect(otherCommand.unwrap()).toMatchObject({ disposition: "started" });
+    expect(otherThread.unwrap()).toMatchObject({ disposition: "started" });
+    const nonces = sent.map((input) => input.origin.nonce);
+    expect(new Set(nonces).size).toBe(3);
+    expect(Math.max(...nonces.map((nonce) => nonce.length))).toBeLessThanOrEqual(25);
   });
 
   it("returns the first stored result to overlapping keyed sends", async () => {
@@ -558,7 +582,11 @@ describe("Discord thread control", () => {
 
     const result = await port.send(NATIVE_CALLER, CHANNEL_ID, { text: "carry on", mode: "auto" });
 
-    expect(result.unwrap()).toMatchObject({ disposition: "started" });
+    expect(result.unwrap()).toEqual({
+      disposition: "started",
+      messageId: "900",
+      runId: `discord:${CHANNEL_ID}:900`,
+    });
   });
 
   it("rejects a message target that does not exist or is outside the allowlist", async () => {

@@ -25,6 +25,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { defaultRangeExtractor, useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
+import { contentOffset, observeShiftedOffset, scrollShifted } from "./scroll-shift";
 import { bufferedRange, useReadingAnchor } from "./use-reading-anchor";
 import { useTimelineScroll } from "./use-timeline-scroll";
 import { ChevronDown } from "lucide-react";
@@ -38,7 +39,7 @@ import { WorkingText } from "./ui/working-text";
 import { AssistantSelectionToolbar } from "./AssistantSelectionToolbar";
 import { useCitationNavigation } from "./use-citation-navigation";
 import { TimelineRail } from "./TimelineRail";
-import { slotIndexForPosition, visiblePositions } from "../timeline-outline";
+import { loadTurnAt, visiblePositions } from "../timeline-outline";
 import { useEventCallback } from "../use-event-callback";
 import { useStore } from "zustand";
 import {
@@ -72,7 +73,6 @@ import { aroundTurnGap, isTurnLeadIn, loadTurnGap } from "../turn-gap";
 
 type JumpTarget = Pick<MessageTarget, "messageId" | "element">;
 
-/** Whether a partly loaded turn already shows a message, rather than holding it behind its gap. */
 function showsMessage(slot: ReadyTurnSlot, messageId: string) {
   return aroundTurnGap(slot.messages, isTurnLeadIn).some((message) => message.id === messageId);
 }
@@ -136,7 +136,8 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
     if (headerRef.current) observer.observe(headerRef.current);
     if (footerRef.current) observer.observe(footerRef.current);
     return () => observer.disconnect();
-  }, []);
+    // A draft has no header, so the old insets would misplace the thread opened after it.
+  }, [props.threadId]);
   const [awayFromEnd, setAwayFromEnd] = useState(false);
   const getItemKey = useCallback(
     (index: number) => {
@@ -161,6 +162,8 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
       return 240;
     },
     getItemKey,
+    scrollToFn: scrollShifted,
+    observeElementOffset: observeShiftedOffset,
     // Disclosures are measured during layout, before ResizeObserver delivers their new size.
     measureElement: (element, entry) =>
       Math.round(entry?.borderBoxSize?.[0]?.blockSize ?? element.offsetHeight),
@@ -277,8 +280,9 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
   useLayoutEffect(() => {
     const viewport = parent.current;
     const latest = rows.find((row) => row.index === ids.length);
-    const top = (viewport?.scrollTop ?? 0) + insets.top;
-    const bottom = (viewport?.scrollTop ?? 0) + (viewport?.clientHeight ?? 0) - insets.bottom;
+    const offset = viewport ? contentOffset(viewport) : 0;
+    const top = offset + insets.top;
+    const bottom = offset + (viewport?.clientHeight ?? 0) - insets.bottom;
     // A workflow card folded into the previous turn leaves an empty row at the very end.
     const visible =
       !!viewport &&
@@ -291,8 +295,9 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
   const visibleRange = useEventCallback(() => {
     const viewport = parent.current;
     if (!viewport) return undefined;
-    const top = viewport.scrollTop + insets.top;
-    const bottom = viewport.scrollTop + viewport.clientHeight - insets.bottom;
+    const offset = contentOffset(viewport);
+    const top = offset + insets.top;
+    const bottom = offset + viewport.clientHeight - insets.bottom;
     return visiblePositions(
       virtual
         .getVirtualItems()
@@ -317,26 +322,22 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
     const threadId = props.threadId;
     // A newer selection or a thread switch supersedes a jump still waiting on history.
     const request = ++jumpRequest.current;
-    // A deferred range is replaced by the loaded turns around the target, so a few rounds reach it.
     const superseded = () => shownThread.current !== threadId || jumpRequest.current !== request;
-    for (let round = 0; round < 4; round++) {
-      if (superseded()) return;
-      const slot = store.at(slotIndexForPosition(store.size, (index) => store.at(index), position));
-      if (!slot || slot.kind === "failed") return;
-      if (slot.kind !== "ready") {
-        await props.client.hydrate(threadId, slot.slotId, { aroundPosition: position });
-        continue;
-      }
-      // A long turn holds older messages behind its load button until they are fetched.
-      if (target && !showsMessage(slot, target.messageId))
-        await loadTurnGap(
-          () => props.client.loadTurnPage(threadId, slot.slotId),
-          () => store.get(slot.slotId),
-        );
-      if (superseded()) return;
-      setJump({ threadId, slotId: slot.slotId, at: performance.now(), target });
-      return;
-    }
+    const slot = await loadTurnAt({
+      store,
+      position,
+      load: (slotId) => props.client.hydrate(threadId, slotId, { aroundPosition: position }),
+      superseded,
+    });
+    if (!slot) return;
+    // A long turn holds older messages behind its load button until they are fetched.
+    if (target && !showsMessage(slot, target.messageId))
+      await loadTurnGap(
+        () => props.client.loadTurnPage(threadId, slot.slotId),
+        () => store.get(slot.slotId),
+      );
+    if (superseded()) return;
+    setJump({ threadId, slotId: slot.slotId, at: performance.now(), target });
   });
   const selectTurn = useCallback((position: number) => void jumpTo(position), [jumpTo]);
   const messageTarget = useStore(messageTargetStore, (state) =>
@@ -386,7 +387,9 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
           <RewindRestrictionContext value={props.rewindRestriction}>
             <div className="relative flex min-h-0 flex-1 flex-col">
               <div
-                className={`timeline overflow-auto overscroll-none min-h-0 flex-1 [overflow-anchor:none] chat-scroll relative overflow-y-auto overflow-x-hidden ${centered ? "timeline-centered" : ""}`}
+                // On low-density screens Chrome repaints a transparent scroller to keep subpixel text,
+                // so its content freezes and jumps when the main thread is busy. This gives it a layer.
+                className={`timeline will-change-scroll overflow-auto overscroll-none min-h-0 flex-1 [overflow-anchor:none] chat-scroll relative overflow-y-auto overflow-x-hidden ${centered ? "timeline-centered" : ""}`}
                 ref={bindViewport}
                 data-timeline-viewport
                 data-messaging={props.timestamps || undefined}
@@ -423,7 +426,6 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
                 aria-label="Conversation"
                 tabIndex={0}
               >
-                <AssistantSelectionToolbar viewport={citationViewport} threadId={props.threadId} />
                 <div
                   ref={measureHeader}
                   data-index={0}
@@ -490,14 +492,22 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
                     data-index={ids.length + 2}
                     className="chat-sticky-footer sticky bottom-0 z-3"
                   >
-                    {awayFromEnd && scroll.mode === "read" ? (
-                      <div className="scroll-to-end absolute bottom-full left-0 right-0 flex justify-center pb-2 pointer-events-none">
-                        <Button variant="secondary" onClick={scroll.followEnd}>
+                    <div className="timeline-action absolute bottom-full left-0 right-0 flex justify-center pb-2 pointer-events-none">
+                      <AssistantSelectionToolbar
+                        viewport={citationViewport}
+                        threadId={props.threadId}
+                      />
+                      {awayFromEnd && scroll.mode === "read" ? (
+                        <Button
+                          variant="secondary"
+                          className="[[data-ui=cite-selection]+&]:hidden"
+                          onClick={scroll.followEnd}
+                        >
                           <ChevronDown />
                           Scroll to end
                         </Button>
-                      </div>
-                    ) : null}
+                      ) : null}
+                    </div>
                     {props.footer}
                   </div>
                 ) : null}
@@ -649,7 +659,7 @@ const SlotRow = memo(function SlotRow(props: {
   );
 });
 
-/** Loads its range on mount, and again once connected if it mounted from the cache while offline. */
+/** Loads again once connected if it mounted from the cache while offline. */
 function DeferredSlot(props: {
   store: NativeThreadStore;
   slot: Extract<TurnSlot, { kind: "deferred" }>;

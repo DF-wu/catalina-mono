@@ -50,7 +50,6 @@ export type WebCacheOptions = {
   name?: string;
   maxThreads?: number;
   maxBytes?: number;
-  /** How long typing must pause before a draft is written to IndexedDB. */
   draftWriteDelayMs?: number;
 };
 type PendingDraft = {
@@ -274,7 +273,6 @@ const threadUsageSchema = z.object({
   updatedAt: revisionSchema,
   bytes: revisionSchema,
 });
-/** Reads a stored row's byte count without decoding the slot it describes. */
 function decodeStoredBytes(value: unknown): number | undefined {
   const parsed = storedBytesSchema.safeParse(value);
   return parsed.success ? parsed.data.bytes : undefined;
@@ -348,6 +346,10 @@ export class WebNativeCache implements NativeCache {
   private database: IDBDatabase | undefined;
   private disabled = false;
   private epoch = 0;
+  /** Orders draft deletions, so a read in progress drops only the drafts deleted since it began. */
+  private draftDeletions = 0;
+  private draftsPurgedAt = 0;
+  private readonly draftDeletedAt = new Map<string, number>();
   private readonly residentThreads = new Map<
     string,
     { scope: CacheScope; threadId: string; bytes: number }
@@ -555,7 +557,6 @@ export class WebNativeCache implements NativeCache {
     this.threadWrites.set(key, { running });
     return running;
   }
-  /** Drops writes that have not started for threads that are being removed. */
   private cancelQueuedWrites(matches: (scope: CacheScope, threadId: string) => boolean): void {
     for (const writes of this.threadWrites.values()) {
       const queued = writes.queued;
@@ -638,10 +639,9 @@ export class WebNativeCache implements NativeCache {
   }
   async remove(scope: CacheScope, threadId: string): Promise<void> {
     this.epoch++;
-    await this.memory.remove(scope, threadId);
     const key = threadKey(scope, threadId);
-    this.pendingDrafts.get(key)?.settled.resolve();
-    this.pendingDrafts.delete(key);
+    this.forgetDraft(key);
+    await this.memory.remove(scope, threadId);
     const scopeKey = cacheProjectionKey(scope);
     this.cancelQueuedWrites(
       (queuedScope, queuedThread) =>
@@ -679,6 +679,8 @@ export class WebNativeCache implements NativeCache {
 
   async purge(scope: CacheScope): Promise<void> {
     this.epoch++;
+    this.draftsPurgedAt = ++this.draftDeletions;
+    this.draftDeletedAt.clear();
     await this.memory.purge(scope);
     const key = cacheScopeKey(scope);
     const projectionKey = cacheProjectionKey(scope);
@@ -825,7 +827,6 @@ export class WebNativeCache implements NativeCache {
     else this.draftTimer = setTimeout(() => void this.flushDrafts(), this.draftWriteDelayMs);
     return settled.promise;
   }
-  /** Writes every draft still waiting for a pause in typing. */
   async flushDrafts(): Promise<void> {
     clearTimeout(this.draftTimer);
     this.draftTimer = undefined;
@@ -839,9 +840,8 @@ export class WebNativeCache implements NativeCache {
     );
   }
   /**
-   * Writes every pending draft before the page is frozen or unloaded. The browser may run no more
-   * script after this handler, so the writes are queued and committed before it returns. The next
-   * ordinary draft write trims the scope back under its cap.
+   * The browser may run no more script after this handler, so the writes are queued and committed
+   * before it returns. The next ordinary draft write trims the scope back under its cap.
    */
   private flushDraftsBeforeHide(): void {
     const db = this.database;
@@ -907,8 +907,17 @@ export class WebNativeCache implements NativeCache {
       await assertCommitted(done);
     });
   }
+  private forgetDraft(key: string): void {
+    this.draftDeletedAt.set(key, ++this.draftDeletions);
+    this.drafts.delete(key);
+    this.pendingDrafts.get(key)?.settled.resolve();
+    this.pendingDrafts.delete(key);
+  }
+  private draftDeletedSince(key: string, started: number): boolean {
+    return this.draftsPurgedAt > started || (this.draftDeletedAt.get(key) ?? 0) > started;
+  }
   async readDraft(scope: CacheScope, threadId: string): Promise<WebDraft> {
-    const epoch = this.epoch;
+    const started = this.draftDeletions;
     const key = threadKey(scope, threadId);
     const known = this.pendingDrafts.get(key)?.value ?? this.drafts.get(key);
     if (known !== undefined) return structuredClone(known);
@@ -919,7 +928,7 @@ export class WebNativeCache implements NativeCache {
       await assertCommitted(done);
       return decodeDraft(row);
     });
-    if (epoch !== this.epoch) return { text: "", skillIds: [] };
+    if (this.draftDeletedSince(key, started)) return { text: "", skillIds: [] };
     if (value !== undefined && !draftIsEmpty(value)) this.drafts.set(key, value);
     return value ? structuredClone(value) : { text: "", skillIds: [] };
   }
@@ -994,7 +1003,7 @@ export class WebNativeCache implements NativeCache {
   }
   /** Unsent drafts in the scope by thread, from IndexedDB with newer in-memory edits applied. */
   private async scopeDrafts(scope: CacheScope): Promise<Map<string, WebDraft>> {
-    const epoch = this.epoch;
+    const started = this.draftDeletions;
     const scopeKey = cacheScopeKey(scope);
     const rows = await this.attempt(async (db) => {
       const tx = db.transaction("drafts", "readonly");
@@ -1009,8 +1018,8 @@ export class WebNativeCache implements NativeCache {
         .sort((a, b) => b.updatedAt - a.updatedAt);
     });
     const drafts = new Map<string, WebDraft>();
-    if (epoch !== this.epoch) return drafts;
     for (const row of rows ?? []) {
+      if (this.draftDeletedSince(row.key, started)) continue;
       const threadId = localDraftId(row.key, scopeKey);
       if (threadId) drafts.set(threadId, decodeDraft(row));
     }
@@ -1031,7 +1040,6 @@ export class WebNativeCache implements NativeCache {
       .filter(([threadId]) => threadId.startsWith("draft:"))
       .map(([threadId, draft]) => ({ threadId, draft: structuredClone(draft) }));
   }
-  /** Conversations with an unsent reply, read in one transaction for the whole sidebar. */
   async listDraftedThreads(scope: CacheScope): Promise<Set<string>> {
     return new Set(
       [...(await this.scopeDrafts(scope)).keys()].filter(
@@ -1040,11 +1048,8 @@ export class WebNativeCache implements NativeCache {
     );
   }
   async deleteDraft(scope: CacheScope, threadId: string): Promise<void> {
-    this.epoch++;
     const key = threadKey(scope, threadId);
-    this.drafts.delete(key);
-    this.pendingDrafts.get(key)?.settled.resolve();
-    this.pendingDrafts.delete(key);
+    this.forgetDraft(key);
     await this.attempt(async (db) => {
       const tx = db.transaction("drafts", "readwrite");
       const done = completed(tx);

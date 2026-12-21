@@ -34,7 +34,7 @@ export class GithubOutputStream implements SurfaceOutputStream {
   private applyPart(part: SurfaceOutputPart): SurfaceOutputPartDisposition {
     switch (part.type) {
       case "text.delta": {
-        // Buffer deltas; GitHub surface posts once at finish.
+        // GitHub surface posts once at finish.
         this.text += part.delta;
         return "visible";
       }
@@ -47,7 +47,6 @@ export class GithubOutputStream implements SurfaceOutputStream {
         return "terminal";
       }
       case "reasoning.status": {
-        // Ignore (no streaming UI for GitHub).
         return "ignored";
       }
       case "tool.status": {
@@ -55,7 +54,6 @@ export class GithubOutputStream implements SurfaceOutputStream {
         return "terminal";
       }
       case "meta.stats": {
-        // Ignore (no dedicated stats UI for GitHub).
         return "ignored";
       }
       default: {
@@ -82,7 +80,7 @@ export class GithubOutputStream implements SurfaceOutputStream {
 
     const text = `${replyPrefix}${this.text}`.trim();
     const capacity = 65_536 - markGithubAgentComment("").length - 1;
-    for (let offset = 0; offset < text.length || offset === 0; ) {
+    for (let offset = 0; offset < text.length || offset === 0;) {
       let end = Math.min(text.length, offset + capacity);
       const lastCodeUnit = text.charCodeAt(end - 1);
       if (end < text.length && lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) end--;

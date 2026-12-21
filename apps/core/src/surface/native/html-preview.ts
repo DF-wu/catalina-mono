@@ -11,6 +11,7 @@ import type { Root, RootContent } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type { SessionSafetyMode } from "../session-policy";
 import { nativeFailure } from "./errors";
+import { isCostlyMarkdown } from "./markdown-cost";
 import type { NativeLiveFileService } from "./resources-live";
 import type { NativeResourceService } from "./resources";
 import type { NativeStore } from "./store";
@@ -27,6 +28,7 @@ function fencePath(node: Root | RootContent): string | undefined {
   return htmlPreviewPath(node.value);
 }
 
+/** Markdown that would stall Core to parse has none. */
 export function htmlPreviewPaths(texts: readonly string[]): string[] {
   const paths = new Set<string>();
   function inspect(node: Root | RootContent): void {
@@ -34,7 +36,7 @@ export function htmlPreviewPaths(texts: readonly string[]): string[] {
     if (path !== undefined) paths.add(path);
     if ("children" in node) for (const child of node.children) inspect(child);
   }
-  for (const text of texts) inspect(fromMarkdown(text));
+  for (const text of texts) if (!isCostlyMarkdown(text)) inspect(fromMarkdown(text));
   return [...paths];
 }
 
@@ -156,9 +158,9 @@ export class NativeHtmlPreviews {
   ) {}
 
   /**
-   * Stores a copy of each page a turn's reply previews. Core reads only the named file, with the
-   * file access of the run that wrote the reply, and never follows the page's references. A page
-   * that cannot be read records why, and the preview route shows that reason instead.
+   * Core reads only the named file, with the file access of the run that wrote the reply, and never
+   * follows the page's references. A page that cannot be read records why, and the preview route
+   * shows that reason instead.
    */
   async snapshot(input: {
     threadId: string;

@@ -143,6 +143,6 @@ it("keeps named document/query endpoints and their embedding methods through con
   } finally {
     if (originalKey === undefined) delete process.env.LILAC_TEST_NAMED_EMBED_KEY;
     else process.env.LILAC_TEST_NAMED_EMBED_KEY = originalKey;
-    server.stop(true);
+    await server.stop(true);
   }
 });

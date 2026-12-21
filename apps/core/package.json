@@ -14,19 +14,20 @@
     "bench:blob-storage": "bun scripts/bench-blob-storage.ts",
     "bench:fs-search": "bun scripts/bench-fs-search.ts",
     "build:remote-runner": "bun ../../scripts/build-remote-runner.ts",
-    "test": "bun run build:remote-runner && bun test --parallel=${CORE_TEST_PARALLEL:-16} --timings=test-timings.json",
-    "test:update-timings": "bun run build:remote-runner && bun test --parallel=${CORE_TEST_PARALLEL:-16} --timings=test-timings.json --update-timings"
+    "test": "bun run build:remote-runner && LILAC_TEST_SHARED_WORKERS=1 bun test --parallel=${CORE_TEST_PARALLEL:-16} --no-isolate --timings=test-timings.json",
+    "test:isolated": "bun run build:remote-runner && bun test --parallel=${CORE_TEST_PARALLEL:-16} --timings=test-timings.json",
+    "test:update-timings": "bun run build:remote-runner && LILAC_TEST_SHARED_WORKERS=1 bun test --parallel=${CORE_TEST_PARALLEL:-16} --no-isolate --timings=test-timings.json --update-timings"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@orpc/client": "1.15.1",
     "@orpc/contract": "1.15.1",
-    "@types/bun": "^1.4.5",
+    "@types/bun": "^1.5.0",
     "@types/mdast": "^4.0.4",
     "@types/web-push": "^3.6.4"
   },
   "peerDependencies": {
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "dependencies": {
     "@ai-sdk/mcp": "^2.0.83",
@@ -50,14 +51,14 @@
     "@stanley2058/lilac-utils": "workspace:*",
     "@stanley2058/simple-module-logger": "^0.0.4",
     "@tavily/core": "^0.7.2",
-    "@types/jsdom": "^28.0.1",
+    "@types/jsdom": "^28.0.3",
     "@types/turndown": "^5.0.6",
     "ai": "^7.0.130",
     "ajv": "^8.20.0",
     "better-result": "catalog:",
     "cron-parser": "^5.5.0",
     "discord.js": "^14.26.2",
-    "elysia": "^1.4.28",
+    "elysia": "^1.4.29",
     "exa-js": "^2.11.0",
     "file-type": "^22.0.0",
     "fzf": "^0.5.2",

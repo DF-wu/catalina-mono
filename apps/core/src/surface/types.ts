@@ -31,10 +31,7 @@ export type DiscordSessionRef = {
   parentChannelId?: string;
 };
 
-/**
- * GitHub session:
- * - channelId: "OWNER/REPO#<number>" (issue or PR)
- */
+/** channelId: "OWNER/REPO#<number>" (issue or PR) */
 export type GithubSessionRef = {
   platform: "github";
   channelId: string;
@@ -59,10 +56,7 @@ export type DiscordMsgRef = {
   messageId: string;
 };
 
-/**
- * GitHub message reference:
- * - messageId: either issue/pr number (for PR description trigger) or an issue_comment id.
- */
+/** messageId: either issue/pr number (for PR description trigger) or an issue_comment id. */
 export type GithubMsgRef = {
   platform: "github";
   channelId: string;
@@ -199,19 +193,11 @@ export type SurfaceReactionSummary = {
 
 export type LimitOpts = {
   limit?: number;
-  /** Optional one-based page for adapters backed by page-number APIs. */
+  /** One-based. */
   page?: number;
-  /**
-   * Optional paging cursor.
-   *
-   * For Discord this is a message id; behavior is adapter-specific.
-   */
+  /** For Discord this is a message id; behavior is adapter-specific. */
   beforeMessageId?: string;
-  /**
-   * Optional paging cursor.
-   *
-   * For Discord this is a message id; behavior is adapter-specific.
-   */
+  /** For Discord this is a message id; behavior is adapter-specific. */
   afterMessageId?: string;
 };
 
@@ -243,6 +229,6 @@ export type SendOpts = {
   suppressRun?: boolean;
   /** Notify the author of replyTo. Shared action cards otherwise remain quiet. */
   notifyReply?: boolean;
-  /** Disable all Discord notifications for this send (mentions + reply ping). */
+  /** Disable all Discord notifications (mentions + reply ping). */
   silent?: boolean;
 };

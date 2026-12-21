@@ -405,6 +405,7 @@ export class NativeStore {
         CREATE TABLE IF NOT EXISTS native_push_subscriptions (endpoint TEXT PRIMARY KEY,user_id TEXT NOT NULL,p256dh TEXT NOT NULL,auth TEXT NOT NULL,completion INTEGER NOT NULL,failure INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS native_model_favorites (user_id TEXT NOT NULL,model_id TEXT NOT NULL,PRIMARY KEY(user_id,model_id));
         CREATE TABLE IF NOT EXISTS native_discord_threads (destination_key TEXT NOT NULL,native_thread_id TEXT NOT NULL,discord_thread_id TEXT,PRIMARY KEY(destination_key,native_thread_id));
+        CREATE TABLE IF NOT EXISTS native_web_sessions (token_hash TEXT PRIMARY KEY,id TEXT NOT NULL UNIQUE,user_id TEXT NOT NULL,provider_user_id TEXT NOT NULL,provider_session_id TEXT NOT NULL UNIQUE,user_agent TEXT NOT NULL,last_used_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,provider_checked_at INTEGER NOT NULL,push_endpoint TEXT);
         PRAGMA user_version = 8;`);
       this.db.run(`
         CREATE TEMP TABLE IF NOT EXISTS native_pending_questions (turn_id TEXT NOT NULL,thread_id TEXT NOT NULL,respondent_id TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(thread_id,respondent_id,generation,turn_id));
@@ -769,9 +770,7 @@ export class NativeStore {
     );
   }
 
-  /**
-   * The messages a subagent run's stream showed across its turns, or null when it has no stream.
-   */
+  /** Null when the run has no stream. */
   agentStreamMessages(runId: string): NativeStoreResult<DisplayMessage[] | null> {
     return Result.gen(function* () {
       const stream = yield* this.findAgentStream(runId);
@@ -783,9 +782,8 @@ export class NativeStore {
   }
 
   /**
-   * Rewrites a subagent run's stream messages in one transaction and splits them into exchanges
-   * again. A null rewrite leaves the messages unchanged, but still splits an ended stream that
-   * holds several exchanges in one turn.
+   * A null rewrite leaves the messages unchanged, but still splits an ended stream that holds
+   * several exchanges in one turn.
    */
   rewriteAgentStream(
     runId: string,
@@ -1118,7 +1116,6 @@ export class NativeStore {
     return this.waitingRuns.get(thread.id) === thread.activeRunId ? "other" : undefined;
   }
 
-  /** A question in the current history still waits for this user's answer. */
   private awaitsAnswer(userId: string, thread: NativeThreadRecord): boolean {
     return !!this.db
       .query<{ found: number }, [string, string, number]>(
@@ -2805,7 +2802,6 @@ export class NativeStore {
     return nativeStoreTransaction(this.db, () => this.readSessionWindow(threadId, options));
   }
 
-  /** A bounded page of jump targets, plus context windows for a DM. */
   outline(
     actorId: string,
     threadId: string,

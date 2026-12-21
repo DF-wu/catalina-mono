@@ -1200,31 +1200,6 @@ export class TelegramAdapter implements SurfaceAdapter, SurfaceAttachmentResolve
     };
   }
 
-  async getUnRead(sessionRef: SessionRef): Promise<SurfaceOperationResult<SurfaceMessage[]>> {
-    const ref = telegramSessionRefResult("get-unread", sessionRef);
-    const continueUnread = ref.match<() => Promise<SurfaceOperationResult<SurfaceMessage[]>>>({
-      err: (error) => async () => Result.err(error),
-      ok: (telegramRef) => () =>
-        captureTelegramOperation("get-unread", async () =>
-          this.mustStore()
-            .listUnread({ sessionId: telegramRef.channelId })
-            .map((record) => ({
-              ref: telegramMsgRef({
-                chatId: record.chatId,
-                threadId: record.threadId,
-                messageId: record.messageId,
-              }),
-              session: telegramRef,
-              userId: record.userId,
-              ...(record.userName === undefined ? {} : { userName: record.userName }),
-              text: record.text,
-              ts: record.ts,
-            })),
-        ),
-    });
-    return await continueUnread();
-  }
-
   async markRead(
     sessionRef: SessionRef,
     upToMsgRef?: MsgRef,

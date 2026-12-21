@@ -124,9 +124,6 @@ class FakeTelegramAdapter extends SurfaceAdapterTestBase implements SurfaceAdapt
   async subscribe() {
     return { stop: async () => {} };
   }
-  async getUnRead() {
-    return Result.ok<SurfaceMessage[]>([]);
-  }
   async markRead() {
     return Result.ok(undefined);
   }

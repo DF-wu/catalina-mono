@@ -11,6 +11,25 @@ afterEach(() => {
   for (const stop of cleanup.splice(0)) stop();
 });
 
+test("opening a Catalina schema 8 store adds web sessions without losing mirror routes", () => {
+  const db = new Database(":memory:");
+  const store = new NativeStore(db);
+  cleanup.push(() => store.close());
+  store.initialize().unwrap();
+  store.reserveDiscordMirrorThread("100:200", "pending").unwrap();
+  store.reserveDiscordMirrorThread("100:200", "mapped").unwrap();
+  store.settleDiscordMirrorThread("100:200", "mapped", "300").unwrap();
+  db.run("DROP TABLE native_web_sessions");
+  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+
+  store.initialize().unwrap();
+  expect(db.query("SELECT id FROM native_web_sessions").all()).toEqual([]);
+  expect(store.reserveDiscordMirrorThread("100:200", "pending").unwrap()).toBe(false);
+  expect(store.readDiscordMirrorThread("100:200", "mapped").unwrap()).toEqual({
+    discordThreadId: "300",
+  });
+});
+
 function fixture() {
   const dir = mkdtempSync(path.join(tmpdir(), "native-mirror-"));
   const file = path.join(dir, "native.db");

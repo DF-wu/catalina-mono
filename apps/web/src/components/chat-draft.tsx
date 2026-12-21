@@ -80,8 +80,8 @@ export const emptySummary = summarizeDraft(emptyDraft);
 export const draftText = (draft: Draft) => draft.text;
 
 /**
- * A local conversation without its draft. Typing replaces the draft on every keystroke, so a
- * shallow-compared selector over this keeps the conversation from rerendering.
+ * Typing replaces the draft on every keystroke, so a shallow-compared selector over this keeps the
+ * conversation from rerendering.
  */
 export const localThreadSettings = (thread: DraftThread | undefined) => {
   if (!thread) return undefined;

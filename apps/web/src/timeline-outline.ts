@@ -1,12 +1,13 @@
 import {
   OUTLINE_PREVIEW_BATCH,
   type ContextWindowOutline,
+  type ReadyTurnSlot,
   type ThreadOutline,
   type TurnPreview,
   type TurnSlot,
 } from "@stanley2058/lilac-client-protocol";
 
-/** Loads outline pages and previews; Chat reads them over RPC and demos compute them locally. */
+/** Chat reads these over RPC and demos compute them locally. */
 export type OutlineSource = {
   /** Fetching waits for a connection; a loaded outline stays usable while offline. */
   online: boolean;
@@ -68,8 +69,8 @@ export function mergeOutlinePages(pages: readonly ThreadOutline[]): {
 }
 
 /**
- * Replaces the newest loaded page with a fresh read of it. New turns move the fresh page's start
- * forward, so the turns it no longer covers stay from the old page and older pages stay as loaded.
+ * New turns move the fresh page's start forward, so the turns it no longer covers stay from the old
+ * page.
  */
 export function spliceNewestOutlinePage(
   pages: readonly ThreadOutline[],
@@ -132,13 +133,12 @@ function railWindow(window: ContextWindowOutline, positions: readonly number[]):
   };
 }
 
-/** Ticks shown at a fixed spacing, up to a cap; longer outlines scroll through this many. */
 export function railVisibleCount(railHeight: number): number {
   const fit = Math.floor((railHeight - RAIL_VERTICAL_RESERVE) / RAIL_ITEM_SPACING) + 1;
   return Math.max(RAIL_MIN_ITEMS, Math.min(RAIL_MAX_ITEMS, fit));
 }
 
-/** The window start after paging one window minus two overlapping ticks toward older or newer items. */
+/** Pages by one window minus two overlapping ticks. */
 export function railPageStart(start: number, direction: -1 | 1, count: number, visible: number) {
   const step = Math.max(1, visible - 2);
   const target = Math.round(start) + direction * step;
@@ -178,7 +178,6 @@ export function railItemEnd(item: RailItem): number {
   return item.kind === "turn" ? item.position + 1 : item.window.endPosition;
 }
 
-/** The item at the top of the reader's view, or the latest one above it. */
 export function railCurrentIndex(items: readonly RailItem[], firstVisible: number): number | null {
   let low = 0;
   let high = items.length;
@@ -217,18 +216,13 @@ export function railItemInView(item: RailItem, first: number, last: number): boo
   return start <= last && railItemEnd(item) > first;
 }
 
-/** Space left of the first content pixel: the side gutter plus the rows' own padding. */
 function freeGutter(viewportWidth: number, contentWidth: number, contentInset: number): number {
   if (!Number.isFinite(viewportWidth) || viewportWidth <= 0 || !Number.isFinite(contentWidth))
     return 0;
   return Math.max(0, (viewportWidth - Math.min(viewportWidth, contentWidth)) / 2) + contentInset;
 }
 
-/**
- * Places the ticks beside the content: at the usual offset when the gutter allows, closer to the edge
- * in compact layouts so resting ticks stay visible. The hover strip stops before the content so it
- * never takes pointer events from message text.
- */
+/** The hover strip stops before the content so it never takes pointer events from message text. */
 export function railLayout(
   viewportWidth: number,
   contentWidth: number,
@@ -245,7 +239,6 @@ export function railLayout(
 
 export type RailPreviewChunk = { key: string; positions: number[] };
 
-/** The turns of a window card, or the aligned batch of turns around a hovered turn. */
 function previewChunk(items: readonly RailItem[], index: number): RailPreviewChunk | undefined {
   const item = items[index];
   if (!item) return undefined;
@@ -259,8 +252,8 @@ function previewChunk(items: readonly RailItem[], index: number): RailPreviewChu
 }
 
 /**
- * Preview batches for a hovered item: its own batch first, then a neighboring batch when the item is
- * within a few turns of the boundary, so scrubbing across it rarely waits.
+ * Includes a neighboring batch when the item is within a few turns of the boundary, so scrubbing
+ * across it rarely waits.
  */
 export function railPreviewChunks(items: readonly RailItem[], index: number): RailPreviewChunk[] {
   const own = previewChunk(items, index);
@@ -277,7 +270,6 @@ export function railPreviewChunks(items: readonly RailItem[], index: number): Ra
   return [own];
 }
 
-/** The visible turn range of a viewport band, from the slots that intersect it. */
 export function visiblePositions(
   rows: readonly { start: number; end: number; slot: TurnSlot | undefined }[],
   top: number,
@@ -304,7 +296,6 @@ export function visiblePositions(
   return { first, last, focus: focus ?? first };
 }
 
-/** The index of the slot holding a turn position, by binary search over ordered slots. */
 export function slotIndexForPosition(
   count: number,
   at: (index: number) => TurnSlot | undefined,
@@ -322,6 +313,27 @@ export function slotIndexForPosition(
   if (!slot) return -1;
   const end = slot.kind === "ready" ? slot.position + 1 : slot.endPosition;
   return position < end ? low - 1 : -1;
+}
+
+export async function loadTurnAt({
+  store,
+  position,
+  load,
+  superseded,
+}: {
+  store: { readonly size: number; at: (index: number) => TurnSlot | undefined };
+  position: number;
+  load: (slotId: string) => Promise<void>;
+  superseded: () => boolean;
+}): Promise<ReadyTurnSlot | undefined> {
+  // A loaded range is replaced by the turns around the target, so a few rounds reach it. A range
+  // that failed earlier loads again here, so the failure does not stop every later jump into it.
+  for (let loads = 0; !superseded(); loads++) {
+    const slot = store.at(slotIndexForPosition(store.size, (index) => store.at(index), position));
+    if (slot?.kind === "ready") return slot;
+    if (!slot || loads === 4) return;
+    await load(slot.slotId);
+  }
 }
 
 function sameDay(a: Date, b: Date): boolean {

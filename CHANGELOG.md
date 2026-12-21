@@ -11,6 +11,10 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — Upstream review.** Use `deepseek-flash` and require source evidence for
+  recommendations in [upstream sync reviews](docs/upstream-sync.md#prompt-and-authority) ·
+  [Review PR](https://github.com/DF-wu/catalina-mono/pulls?q=is%3Apr+head%3Achore%2Fsync-review-flash-20261222).
+
 - **Added — Native queue Send Now.** Steer an active Native Web run with one of your queued follow-ups
   while keeping the rest of the queue and your draft. Confirmed unread steers return to their
   original queue positions, and later full turns wait for earlier steers to settle. A follow-up

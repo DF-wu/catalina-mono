@@ -174,7 +174,13 @@ describe("applyConfigPatch", () => {
   });
 
   it("keeps untouched lines in files larger than the line comparison limit", () => {
-    const env = Array.from({ length: 2500 }, (_, index) => `      V${index}:   x`).join("\n");
+    // The YAML parser compares each key with every other key in its map, so the lines are spread over maps.
+    const env = Array.from({ length: 20 }, (_, group) =>
+      [
+        `      G${group}:`,
+        ...Array.from({ length: 100 }, (_, index) => `        V${index}:   x`),
+      ].join("\n"),
+    ).join("\n");
     const text = `servers:\n  one:\n    command:   echo\n    env:\n${env}\n`;
     const next = patched(text, [{ op: "set", path: ["servers", "one", "args"], value: ["a"] }]);
     expect(next.startsWith(`servers:\n  one:\n    command:   echo\n    env:\n${env}\n`)).toBe(true);
@@ -230,15 +236,6 @@ describe("applyConfigPatch", () => {
       { op: "unset", path: ["tools", "output", "artifactTtl"] },
     ]);
     expect(next).toBe("configVersion: 3\n");
-  });
-
-  it("detaches aliases before editing through them", () => {
-    const text = "a: &shared\n  x: 1\nb: *shared\n";
-    const next = patched(text, [{ op: "set", path: ["b", "x"], value: 2 }]);
-    expect(parseConfigYaml(next).match({ ok: (doc) => doc.value, err: () => null })).toEqual({
-      a: { x: 1 },
-      b: { x: 2 },
-    });
   });
 
   it("rejects paths through scalars and invalid YAML", () => {

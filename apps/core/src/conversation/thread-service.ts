@@ -69,6 +69,7 @@ import {
   appendDiscordAttachmentsToUserContent,
   createDiscordAttachmentState,
 } from "../surface/bridge/request-composition/attachments";
+import { isDiscordChannelAllowed } from "../surface/discord/discord-allowlist";
 import { stripLeadingContinueDirective } from "../surface/discord/discord-request-router/common";
 import { isSqliteBusyError } from "../shared/sqlite";
 import { convertHeifForModel, isHeifMediaType } from "../resource/heif-model-image";
@@ -285,7 +286,7 @@ export type ConversationThreadSearchResult = {
   results: Array<{
     surface: ConversationSurface;
     threadId: string;
-    /** Identifies one entry of the thread. The first entry's id is the thread id. */
+    /** The first entry's id is the thread id. */
     entryId?: string;
     /** The `conversation.thread.read` offset where this entry's subject starts. */
     offset?: number;
@@ -321,6 +322,7 @@ export type ConversationThreadSearchResult = {
     anchors?: {
       startMessageId: string;
       endMessageId: string;
+      subjectMessageId?: string;
     };
     derivedState?: {
       summarized: boolean;
@@ -379,7 +381,7 @@ export type ConversationThreadReadOutput = {
     };
     importance?: "low" | "medium" | "high";
     importanceReasons?: string[];
-    /** Every subject of a thread that covers several. The fields above describe the first. */
+    /** The fields above describe the first subject. */
     entries?: Array<{ title: string; brief: string; offset?: number }>;
     session: {
       platform: ConversationSurface;
@@ -473,12 +475,11 @@ function conversationThreadOperationFailed(
   });
 }
 
-/** A generated entry. `startOrdinal` is the transcript ordinal where its subject starts. */
+/** `startOrdinal` is the transcript ordinal where its subject starts. */
 export type ConversationThreadGeneratedEntry = ConversationThreadSummaryInput & {
   startOrdinal?: number;
 };
 
-/** One summary for the whole thread, or one entry per subject. */
 export type ConversationThreadSummarizerOutput =
   | ConversationThreadSummaryInput
   | readonly ConversationThreadGeneratedEntry[];
@@ -911,8 +912,8 @@ function captureConversationThreadSqliteOperation(
 }
 
 /**
- * Identifies one written generation of an entry. A re-summary during a search can return two
- * generations of the same entry, which must stay apart until the stale one is filtered out.
+ * A re-summary during a search can return two generations of the same entry, which must stay apart
+ * until the stale one is filtered out.
  */
 function searchHitRevision(hit: ConversationThreadSearchHit): string {
   return [
@@ -1609,19 +1610,6 @@ function resolveAutoInjectPlannerModel(cfg: CoreConfig, content?: UserContent) {
   return resolveModelRefResult(cfg, { model }, selected.source);
 }
 
-function shouldAllowDiscordThread(
-  cfg: CoreConfig,
-  input: { channelId: string; parentChannelId?: string | null; guildId?: string | null },
-): boolean {
-  const allowedChannelIds = new Set(cfg.surface.discord.allowedChannelIds);
-  const allowedGuildIds = new Set(cfg.surface.discord.allowedGuildIds);
-
-  if (allowedChannelIds.size === 0 && allowedGuildIds.size === 0) return false;
-  if (allowedChannelIds.has(input.channelId)) return true;
-  if (input.parentChannelId && allowedChannelIds.has(input.parentChannelId)) return true;
-  return !!input.guildId && allowedGuildIds.has(input.guildId);
-}
-
 /**
  * Telegram threads are gated by the live chat allowlist; the session id's
  * chat part is the key, so every topic of a chat follows the chat's access.
@@ -1646,7 +1634,7 @@ function shouldAllowThread(
     case "telegram":
       return shouldAllowTelegramThread(cfg, thread.channelId);
     case "discord":
-      return shouldAllowDiscordThread(cfg, thread);
+      return isDiscordChannelAllowed(cfg, thread);
   }
 }
 
@@ -1755,7 +1743,6 @@ function formatPreviousEntryForSummary(entry: ConversationThreadSummary, index: 
   ].join("\n");
 }
 
-/** Caps the entries and turns each transcript ordinal into the message id the store anchors on. */
 function resolveGeneratedEntries(
   generated: ConversationThreadSummarizerOutput,
   messages: readonly ConversationThreadSummaryMessage[],
@@ -3562,6 +3549,7 @@ export class ConversationThreadService {
             anchors: {
               startMessageId: hit.startMessageId,
               endMessageId: hit.endMessageId,
+              ...(hit.anchorMessageId ? { subjectMessageId: hit.anchorMessageId } : {}),
             },
             derivedState: {
               summarized: hit.summarized,

@@ -113,7 +113,7 @@ function segmentLength(text: string, offset: number) {
 }
 
 function* speechChunks(text: string): Generator<string, void> {
-  for (let offset = 0; offset < text.length; ) {
+  for (let offset = 0; offset < text.length;) {
     const length = segmentLength(text, offset);
     const input = text.slice(offset, offset + length).trim();
     offset += length;

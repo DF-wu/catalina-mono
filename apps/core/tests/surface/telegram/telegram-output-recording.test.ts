@@ -323,7 +323,7 @@ describe("recording the bot's own delivered output", () => {
     const panic = new Panic({ message: "output invariant failed" });
     const { wrapper } = wrap(fakeStream({ finishThrows: panic }));
 
-    expect(wrapper.finish()).rejects.toBe(panic);
+    await expect(wrapper.finish()).rejects.toBe(panic);
   });
 });
 

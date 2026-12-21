@@ -1,4 +1,5 @@
 import { executeAiSdkModelCall } from "@stanley2058/lilac-agent/adapters/ai-sdk/model-call";
+import { migratedTranscriptDb, TemporaryTranscriptStore } from "../../helpers/migrated-native-dbs";
 import {
   createNativeOutputPublisher,
   NativeOutputPublishFailed,
@@ -25,7 +26,11 @@ import {
 } from "@stanley2058/lilac-claude-code-bridge";
 import { type BusAgentRunnerRequestDelivery } from "../../../src/surface/bridge/bus-agent-runner";
 import { type CoreToolPluginManager } from "../../../src/plugins";
-import { SqliteTranscriptStore } from "../../../src/transcript/transcript-store";
+import {
+  CORE_SURFACE_PROJECTION_FORMAT_VERSION,
+  SqliteTranscriptStore,
+} from "../../../src/transcript/transcript-store";
+import { hashCanonicalStoredMessagesV2 } from "../../../src/transcript/transcript-persistence-codec";
 import { projectStoredMessagesV1 } from "../../../src/transcript/stored-message-materialization";
 import { createRequestMessageCache } from "../../../src/tool-server/request-message-cache";
 import {
@@ -43,6 +48,12 @@ import {
 import type { AuthenticatedSurfaceOrigin } from "../../../src/surface/types";
 import { testDeliveriesRemainOpenOnPolicyStop } from "../../helpers/result-raw-bus";
 import {
+  type RunnerParams,
+  scriptedAgent,
+  startScriptedRunner,
+  throwPanic,
+  scriptedModelConfig,
+  FICTIONAL_OPENAI_MODELS,
   TEST_BLOB_STORE,
   startBusAgentRunner,
   transcriptResultValue,
@@ -66,6 +77,123 @@ import { useTestBlobStore } from "./bus-agent-runner-test-support";
 
 useTestBlobStore();
 
+type TestJournal = NonNullable<RunnerParams["agentRunJournal"]>;
+
+function openRequestDelivery(blobStore: BlobStore = TEST_BLOB_STORE) {
+  const store = new SqliteRequestDeliveryStore({
+    dbPath: ":memory:",
+    codecs: coreRequestDeliveryCodecs,
+  });
+  const requestDelivery = new RequestDeliveryCoordinator({
+    store,
+    blobStore,
+    admission: createCoreRequestDeliveryAdmission(blobStore),
+  });
+  return { store, requestDelivery };
+}
+
+type TestDeliveryStore = ReturnType<typeof openRequestDelivery>["store"];
+type PreparedRequest = Parameters<TestDeliveryStore["prepare"]>[0];
+
+function prepareGithubRequest(
+  store: TestDeliveryStore,
+  input: {
+    requestDeliveryId: string;
+    requestId: string;
+    sessionId: string;
+    queue?: "prompt" | "steer";
+    messages: PreparedRequest["envelope"]["data"]["messages"];
+    raw?: unknown;
+    inputHandles?: PreparedRequest["inputHandles"];
+    createdAt?: number;
+  },
+) {
+  transcriptResultValue(
+    store.prepare({
+      requestDeliveryId: input.requestDeliveryId,
+      requestId: input.requestId,
+      envelope: {
+        headers: {
+          request_id: input.requestId,
+          session_id: input.sessionId,
+          request_client: "github",
+        },
+        data: {
+          requestDeliveryId: input.requestDeliveryId,
+          queue: input.queue ?? "prompt",
+          messages: input.messages,
+          ...(input.raw === undefined ? {} : { raw: input.raw }),
+        },
+      },
+      inputHandles: input.inputHandles ?? [],
+      createdAt: input.createdAt ?? 1,
+    }),
+  );
+}
+
+const openJournalRun: TestJournal["openRun"] = (owner) =>
+  Result.ok({
+    runId: owner.requestDeliveryId,
+    requestId: owner.requestId,
+    sessionId: owner.sessionId,
+    sequence: 1,
+  });
+
+const advanceJournal = (handle: AgentRunRecoveryHead["handle"]) =>
+  Result.ok({ ...handle, sequence: handle.sequence + 1 });
+
+function testJournal(overrides: Partial<TestJournal> = {}): TestJournal {
+  return {
+    openRun: openJournalRun,
+    writeCheckpoint: advanceJournal,
+    markTerminal: advanceJournal,
+    resetRun: () => Result.ok(undefined),
+    removeReconciled: () => Result.ok(undefined),
+    ...overrides,
+  };
+}
+
+function activeRecoveryHead(
+  accepted: ReturnType<typeof acceptedRunnerDelivery>,
+  sequence: number,
+  checkpoints: Pick<AgentRunRecoveryHead, "checkpoint" | "previousCheckpoint">,
+): AgentRunRecoveryHead {
+  return {
+    handle: {
+      runId: accepted.requestDeliveryId,
+      requestId: accepted.requestId,
+      sessionId: accepted.work.sessionId,
+      sequence,
+    },
+    state: "active",
+    createdAt: 1,
+    updatedAt: sequence,
+    ...checkpoints,
+  };
+}
+
+function idleLiveParentBridge(close: () => Promise<void>) {
+  return {
+    registerParent: () => ({
+      ready: Promise.resolve(),
+      snapshot: () => ({
+        signalVersion: 0,
+        hasPendingCompletions: false,
+        hasOutstandingRuns: false,
+      }),
+      waitForSignalSince: async () => undefined,
+      listPendingIdentities: () => [],
+      listPendingSettledAsync: async () => [],
+      acknowledge: async () => undefined,
+      isPending: () => false,
+      clearMaterializationFailure: () => undefined,
+      recordMaterializationFailure: () => 0,
+      cancelAll: async () => undefined,
+      close,
+    }),
+  } as unknown as NonNullable<RunnerParams["workflowLiveParentBridge"]>;
+}
+
 describe("durable accepted runner recovery", () => {
   it.each([false, true])(
     "releases toolset ownership after run completion, cancelled during build=%s",
@@ -73,6 +201,7 @@ describe("durable accepted runner recovery", () => {
       const bus = createLilacBus(createInMemoryRawBus());
       const config = parseCoreConfigV2ToUniversal({});
       config.models.main = { model: "openai/toolset-release" };
+      config.models.capability = FICTIONAL_OPENAI_MODELS;
       const buildStarted = deferred<void>();
       const finishBuild = deferred<void>();
       const released = deferred<void>();
@@ -97,22 +226,13 @@ describe("durable accepted runner recovery", () => {
         config,
         pluginManager,
         subscriptionId: "toolset-release",
-        reportFatalPanic: (panic) => {
-          throw panic;
-        },
+        reportFatalPanic: throwPanic,
         issueControlCapability: () => ({ capability: "toolset-release", principal: null }),
-        createAgent: (options) =>
-          new AiSdkPiAgent({
-            ...options,
-            model: new MockLanguageModelV4({
-              modelId: "toolset-release",
-              doStream: async () => {
-                modelCalls += 1;
-                expect(releases).toBe(0);
-                return level1TextStep("finished");
-              },
-            }),
-          }),
+        createAgent: scriptedAgent("toolset-release", async () => {
+          modelCalls += 1;
+          expect(releases).toBe(0);
+          return level1TextStep("finished");
+        }),
       });
       const request = {
         bus,
@@ -172,7 +292,7 @@ describe("durable accepted runner recovery", () => {
       const runner = await startBusAgentRunner({
         bus,
         subscriptionId: `parent-preparation-${failureStage}`,
-        config: parseCoreConfigV2ToUniversal({}),
+        config: scriptedModelConfig(),
         pluginManager,
         workflowLiveParentBridge,
         onRequestSettled: (id) => {
@@ -187,9 +307,7 @@ describe("durable accepted runner recovery", () => {
             return Result.ok(undefined);
           },
         } as unknown as BusAgentRunnerRequestDelivery,
-        reportFatalPanic: (panic) => {
-          throw panic;
-        },
+        reportFatalPanic: throwPanic,
       });
       try {
         for (const suffix of ["first", "second"]) {
@@ -251,13 +369,10 @@ describe("durable accepted runner recovery", () => {
         bus,
         subscriptionId: `durable-admission-${failureKind}`,
         reportFatalPanic: () => undefined,
-        config: parseCoreConfigV2ToUniversal({}),
+        config: scriptedModelConfig(),
         pluginManager,
         requestDelivery,
-        issueControlCapability: () => ({
-          capability: "durable-admission",
-          principal: null,
-        }),
+        issueControlCapability: () => ({ capability: "durable-admission", principal: null }),
         createAgent: (options) => {
           modelCalls += 1;
           return new AiSdkPiAgent({
@@ -291,68 +406,36 @@ describe("durable accepted runner recovery", () => {
   it("reconciles accepted work immediately after a post-accept intake failure", async () => {
     const rawBus = createInMemoryRawBus();
     const bus = createLilacBus(rawBus);
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore: TEST_BLOB_STORE,
-      admission: createCoreRequestDeliveryAdmission(TEST_BLOB_STORE),
-    });
+    const { store, requestDelivery } = openRequestDelivery();
     const pluginManager = corePrimaryTestPluginManager();
     const requestDeliveryId = crypto.randomUUID();
     const requestId = "github:accepted-reconcile:request";
     const sessionId = "accepted-reconcile";
     const messages: StoredMessageV1[] = [{ role: "user", content: "retry from accepted work" }];
-    transcriptResultValue(
-      store.prepare({
-        requestDeliveryId,
-        requestId,
-        envelope: {
-          headers: {
-            request_id: requestId,
-            session_id: sessionId,
-            request_client: "github",
-          },
-          data: {
-            requestDeliveryId,
-            queue: "prompt",
-            messages,
-          },
-        },
-        inputHandles: [],
-        createdAt: 1,
-      }),
-    );
+    prepareGithubRequest(store, {
+      requestDeliveryId,
+      requestId,
+      sessionId,
+      messages,
+    });
     let intakeAttempts = 0;
     let modelCalls = 0;
     const runner = await startBusAgentRunner({
       bus,
       subscriptionId: "accepted-reconcile",
       reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       pluginManager,
       requestDelivery,
       beforeRequestIntake: () => {
         intakeAttempts += 1;
         throw new Error("fail after accepted commit");
       },
-      issueControlCapability: () => ({
-        capability: "reconcile",
-        principal: null,
+      issueControlCapability: () => ({ capability: "reconcile", principal: null }),
+      createAgent: scriptedAgent("accepted-reconcile", async () => {
+        modelCalls += 1;
+        return level1TextStep("reconciled");
       }),
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "accepted-reconcile",
-            doStream: async () => {
-              modelCalls += 1;
-              return level1TextStep("reconciled");
-            },
-          }),
-        }),
     });
     const lifecycle = await observeRequestLifecycle(bus, requestId);
     try {
@@ -382,40 +465,18 @@ describe("durable accepted runner recovery", () => {
   it("retains an applied attached control until the active run terminalizes", async () => {
     const rawBus = createInMemoryRawBus();
     const bus = createLilacBus(rawBus);
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore: TEST_BLOB_STORE,
-      admission: createCoreRequestDeliveryAdmission(TEST_BLOB_STORE),
-    });
+    const { store, requestDelivery } = openRequestDelivery();
     const pluginManager = corePrimaryTestPluginManager();
     const activeDeliveryId = crypto.randomUUID();
     const controlDeliveryId = crypto.randomUUID();
     const requestId = "github:retained-control:active";
     const sessionId = "retained-control";
-    transcriptResultValue(
-      store.prepare({
-        requestDeliveryId: activeDeliveryId,
-        requestId,
-        envelope: {
-          headers: {
-            request_id: requestId,
-            session_id: sessionId,
-            request_client: "github",
-          },
-          data: {
-            requestDeliveryId: activeDeliveryId,
-            queue: "prompt",
-            messages: [{ role: "user", content: "stay active" }],
-          },
-        },
-        inputHandles: [],
-        createdAt: 1,
-      }),
-    );
+    prepareGithubRequest(store, {
+      requestDeliveryId: activeDeliveryId,
+      requestId,
+      sessionId,
+      messages: [{ role: "user", content: "stay active" }],
+    });
     const uploaded = transcriptResultValue(
       await TEST_BLOB_STORE.startUpload({
         source: new TextEncoder().encode("active steering attachment"),
@@ -437,74 +498,36 @@ describe("durable accepted runner recovery", () => {
         ],
       },
     ];
-    transcriptResultValue(
-      store.prepare({
-        requestDeliveryId: controlDeliveryId,
-        requestId,
-        envelope: {
-          headers: {
-            request_id: requestId,
-            session_id: sessionId,
-            request_client: "github",
-          },
-          data: {
-            requestDeliveryId: controlDeliveryId,
-            queue: "steer",
-            messages: controlMessages,
-            raw: { requiresActive: true },
-          },
-        },
-        inputHandles: [uploaded.handle],
-        createdAt: 2,
-      }),
-    );
+    prepareGithubRequest(store, {
+      requestDeliveryId: controlDeliveryId,
+      requestId,
+      sessionId,
+      queue: "steer",
+      messages: controlMessages,
+      raw: { requiresActive: true },
+      inputHandles: [uploaded.handle],
+      createdAt: 2,
+    });
     const firstStarted = deferred<void>();
     const releaseFirst = deferred<void>();
     const steerApplied = deferred<void>();
     const reconciledControlStates: string[] = [];
-    const journal = {
-      openRun: (owner: {
-        readonly requestDeliveryId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-      }) =>
-        Result.ok({
-          runId: owner.requestDeliveryId,
-          requestId: owner.requestId,
-          sessionId: owner.sessionId,
-          sequence: 1,
-        }),
-      writeCheckpoint: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
-      markTerminal: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
-      resetRun: () => Result.ok(undefined),
+    const journal = testJournal({
       removeReconciled: () => {
         reconciledControlStates.push(transcriptResultValue(store.load(controlDeliveryId)).state);
         return Result.ok(undefined);
       },
-    };
+    });
     let modelCalls = 0;
     const runner = await startBusAgentRunner({
       bus,
       subscriptionId: "retained-attached-control",
       reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       pluginManager,
       requestDelivery,
       agentRunJournal: journal,
-      issueControlCapability: () => ({
-        capability: "retained-control",
-        principal: null,
-      }),
+      issueControlCapability: () => ({ capability: "retained-control", principal: null }),
       createAgent: (options) => {
         const agent = new AiSdkPiAgent({
           ...options,
@@ -580,62 +603,28 @@ describe("durable accepted runner recovery", () => {
   it("checkpoints a queued control and its retained delivery in the same transition", async () => {
     const rawBus = createInMemoryRawBus();
     const bus = createLilacBus(rawBus);
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore: TEST_BLOB_STORE,
-      admission: createCoreRequestDeliveryAdmission(TEST_BLOB_STORE),
-    });
+    const { store, requestDelivery } = openRequestDelivery();
     const pluginManager = corePrimaryTestPluginManager();
     const activeDeliveryId = crypto.randomUUID();
     const controlDeliveryId = crypto.randomUUID();
     const requestId = "github:checkpointed-control:active";
     const sessionId = "checkpointed-control";
-    transcriptResultValue(
-      store.prepare({
-        requestDeliveryId: activeDeliveryId,
-        requestId,
-        envelope: {
-          headers: {
-            request_id: requestId,
-            session_id: sessionId,
-            request_client: "github",
-          },
-          data: {
-            requestDeliveryId: activeDeliveryId,
-            queue: "prompt",
-            messages: [{ role: "user", content: "stay active" }],
-          },
-        },
-        inputHandles: [],
-        createdAt: 1,
-      }),
-    );
+    prepareGithubRequest(store, {
+      requestDeliveryId: activeDeliveryId,
+      requestId,
+      sessionId,
+      messages: [{ role: "user", content: "stay active" }],
+    });
     const controlMessages = [{ role: "user" as const, content: "apply queued steer" }];
-    transcriptResultValue(
-      store.prepare({
-        requestDeliveryId: controlDeliveryId,
-        requestId,
-        envelope: {
-          headers: {
-            request_id: requestId,
-            session_id: sessionId,
-            request_client: "github",
-          },
-          data: {
-            requestDeliveryId: controlDeliveryId,
-            queue: "steer",
-            messages: controlMessages,
-            raw: { requiresActive: true },
-          },
-        },
-        inputHandles: [],
-        createdAt: 2,
-      }),
-    );
+    prepareGithubRequest(store, {
+      requestDeliveryId: controlDeliveryId,
+      requestId,
+      sessionId,
+      queue: "steer",
+      messages: controlMessages,
+      raw: { requiresActive: true },
+      createdAt: 2,
+    });
     const firstStarted = deferred<void>();
     const releaseFirst = deferred<void>();
     const steerApplied = deferred<void>();
@@ -644,12 +633,8 @@ describe("durable accepted runner recovery", () => {
     let controlQueued = false;
     let failedControlCheckpoint = false;
     let journalSequence = 0;
-    const journal = {
-      openRun: (owner: {
-        readonly requestDeliveryId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-      }) => {
+    const journal = testJournal({
+      openRun: (owner) => {
         journalSequence += 1;
         return Result.ok({
           runId: owner.requestDeliveryId,
@@ -658,15 +643,7 @@ describe("durable accepted runner recovery", () => {
           sequence: journalSequence,
         });
       },
-      writeCheckpoint: (
-        handle: {
-          readonly runId: string;
-          readonly requestId: string;
-          readonly sessionId: string;
-          readonly sequence: number;
-        },
-        checkpoint: AgentRunCheckpointV1,
-      ) => {
+      writeCheckpoint: (handle, checkpoint) => {
         const includesControl = JSON.stringify(checkpoint.messages).includes("apply queued steer");
         if (includesControl && !failedControlCheckpoint) {
           failedControlCheckpoint = true;
@@ -679,28 +656,17 @@ describe("durable accepted runner recovery", () => {
         journalSequence = handle.sequence + 1;
         return Result.ok({ ...handle, sequence: journalSequence });
       },
-      markTerminal: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
-      resetRun: () => Result.ok(undefined),
-      removeReconciled: () => Result.ok(undefined),
-    };
+    });
     let modelCalls = 0;
     const runner = await startBusAgentRunner({
       bus,
       subscriptionId: "checkpointed-control",
       reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       pluginManager,
       requestDelivery,
       agentRunJournal: journal,
-      issueControlCapability: () => ({
-        capability: "checkpointed-control",
-        principal: null,
-      }),
+      issueControlCapability: () => ({ capability: "checkpointed-control", principal: null }),
       createAgent: (options) => {
         const agent = new AiSdkPiAgent({
           ...options,
@@ -805,7 +771,9 @@ describe("durable accepted runner recovery", () => {
     let uploadReleased = false;
     let modelAdvancedBeforeUpload = false;
     const directory = await mkdtemp(path.join(tmpdir(), "lilac-runner-journal-background-"));
-    const transcriptStore = new SqliteTranscriptStore(path.join(directory, "transcripts.db"));
+    const transcriptStore = new SqliteTranscriptStore(
+      migratedTranscriptDb(path.join(directory, "transcripts.db")),
+    );
     const baseBlobStore = transcriptResultValue(await createMemoryBlobStore());
     let uploadCount = 0;
     const blobStore: BlobStore = {
@@ -830,97 +798,40 @@ describe("durable accepted runner recovery", () => {
       maintain: (input) => baseBlobStore.maintain(input),
       close: (input) => baseBlobStore.close(input),
     };
-    const rawBus = createInMemoryRawBus({
-      onPublish: (eventType) => {
-        if (eventType === lilacEventTypes.EvtAgentOutputResponseText) order.push("surface-write");
-      },
-    });
-    const bus = createLilacBus(rawBus);
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore,
-      admission: createCoreRequestDeliveryAdmission(blobStore),
-    });
-    const pluginManager = corePrimaryTestPluginManager();
-    const requestDeliveryId = crypto.randomUUID();
-    const requestId = "github:journal-order:request";
-    const sessionId = "journal-order";
-    transcriptResultValue(
-      store.prepare({
-        requestDeliveryId,
-        requestId,
-        envelope: {
-          headers: {
-            request_id: requestId,
-            session_id: sessionId,
-            request_client: "github",
-          },
-          data: {
-            requestDeliveryId,
-            queue: "prompt",
-            messages: [{ role: "user", content: "persist before work" }],
-          },
+    const bus = createLilacBus(
+      createInMemoryRawBus({
+        onPublish: (eventType) => {
+          if (eventType === lilacEventTypes.EvtAgentOutputResponseText) order.push("surface-write");
         },
-        inputHandles: [],
-        createdAt: 1,
       }),
     );
-    let sequence = 0;
-    const journal = {
-      openRun: (owner: {
-        readonly requestDeliveryId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-      }) => {
-        order.push("open");
-        sequence += 1;
-        return Result.ok({
-          runId: owner.requestDeliveryId,
-          requestId: owner.requestId,
-          sessionId: owner.sessionId,
-          sequence,
-        });
-      },
-      writeCheckpoint: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => {
-        order.push("checkpoint");
-        sequence = handle.sequence + 1;
-        return Result.ok({ ...handle, sequence });
-      },
-      markTerminal: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => {
-        order.push("terminal");
-        return Result.ok({ ...handle, sequence: handle.sequence + 1 });
-      },
-      resetRun: () => Result.ok(undefined),
-      removeReconciled: () => Result.ok(undefined),
+    const { store, requestDelivery } = openRequestDelivery(blobStore);
+    const pluginManager = corePrimaryTestPluginManager();
+    const request = {
+      requestDeliveryId: crypto.randomUUID(),
+      requestId: "github:journal-order:request",
+      sessionId: "journal-order",
     };
+    prepareGithubRequest(store, {
+      ...request,
+      messages: [{ role: "user", content: "persist before work" }],
+    });
     const runner = await startBusAgentRunner({
       bus,
       subscriptionId: "journal-order",
       reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       pluginManager,
       requestDelivery,
-      agentRunJournal: journal,
+      agentRunJournal: testJournal({
+        markTerminal: (handle) => {
+          order.push("terminal");
+          return advanceJournal(handle);
+        },
+      }),
       blobStore,
       transcriptStore,
-      issueControlCapability: () => ({
-        capability: "journal-order",
-        principal: null,
-      }),
+      issueControlCapability: () => ({ capability: "journal-order", principal: null }),
       createAgent: (options) => {
         let modelCalls = 0;
         return new AiSdkPiAgent({
@@ -929,7 +840,6 @@ describe("durable accepted runner recovery", () => {
             modelId: "journal-order",
             doStream: async () => {
               modelCalls += 1;
-              order.push(`model-${modelCalls}`);
               if (modelCalls === 1) {
                 return level1ToolCallStep([{ toolCallId: "read-image", toolName: "read" }]);
               }
@@ -961,15 +871,9 @@ describe("durable accepted runner recovery", () => {
         });
       },
     });
-    const lifecycle = await observeRequestLifecycle(bus, requestId);
+    const lifecycle = await observeRequestLifecycle(bus, request.requestId);
     try {
-      await publishRunnerRequest({
-        bus,
-        requestDeliveryId,
-        requestId,
-        sessionId,
-        text: "persist before work",
-      });
+      await publishRunnerRequest({ bus, ...request, text: "persist before work" });
       await uploadStarted.promise;
       await secondModelStarted.promise;
       expect(modelAdvancedBeforeUpload).toBe(true);
@@ -977,6 +881,7 @@ describe("durable accepted runner recovery", () => {
       releaseUpload.resolve(undefined);
       await expect(lifecycle.terminal).resolves.toBe("resolved");
       await runner.waitForIdle();
+      expect(order).toContain("surface-write");
       expect(order.indexOf("surface-write")).toBeLessThan(order.indexOf("terminal"));
     } finally {
       uploadReleased = true;
@@ -999,7 +904,9 @@ describe("durable accepted runner recovery", () => {
     const releaseUpload = deferred<void>();
     const liveParentClosed = deferred<void>();
     const directory = await mkdtemp(path.join(tmpdir(), "lilac-runner-journal-failed-output-"));
-    const transcriptStore = new SqliteTranscriptStore(path.join(directory, "transcripts.db"));
+    const transcriptStore = new SqliteTranscriptStore(
+      migratedTranscriptDb(path.join(directory, "transcripts.db")),
+    );
     const baseBlobStore = transcriptResultValue(await createMemoryBlobStore());
     let uploadCount = 0;
     const blobStore: BlobStore = {
@@ -1033,112 +940,44 @@ describe("durable accepted runner recovery", () => {
       },
     });
     const bus = createLilacBus(rawBus);
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore,
-      admission: createCoreRequestDeliveryAdmission(blobStore),
-    });
+    const { store, requestDelivery } = openRequestDelivery(blobStore);
     const pluginManager = corePrimaryTestPluginManager();
     const requestDeliveryId = crypto.randomUUID();
     const requestId = "github:journal-terminal-publication-failure:request";
     const sessionId = "journal-terminal-publication-failure";
-    transcriptResultValue(
-      store.prepare({
-        requestDeliveryId,
-        requestId,
-        envelope: {
-          headers: {
-            request_id: requestId,
-            session_id: sessionId,
-            request_client: "github",
-          },
-          data: {
-            requestDeliveryId,
-            queue: "prompt",
-            messages: [{ role: "user", content: "retain recovery ownership" }],
-          },
-        },
-        inputHandles: [],
-        createdAt: 1,
-      }),
-    );
+    prepareGithubRequest(store, {
+      requestDeliveryId,
+      requestId,
+      sessionId,
+      messages: [{ role: "user", content: "retain recovery ownership" }],
+    });
     let terminalMarks = 0;
     let reconciliations = 0;
-    const workflowLiveParentBridge = {
-      registerParent: () => ({
-        ready: Promise.resolve(),
-        snapshot: () => ({
-          signalVersion: 0,
-          hasPendingCompletions: false,
-          hasOutstandingRuns: false,
-        }),
-        waitForSignalSince: async () => undefined,
-        listPendingIdentities: () => [],
-        listPendingSettledAsync: async () => [],
-        acknowledge: async () => undefined,
-        isPending: () => false,
-        clearMaterializationFailure: () => undefined,
-        recordMaterializationFailure: () => 0,
-        cancelAll: async () => undefined,
-        close: async () => {
-          liveParentClosed.resolve(undefined);
-        },
-      }),
-    } as unknown as NonNullable<
-      Parameters<typeof startBusAgentRunner>[0]["workflowLiveParentBridge"]
-    >;
-    const journal = {
-      openRun: (owner: {
-        readonly requestDeliveryId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-      }) =>
-        Result.ok({
-          runId: owner.requestDeliveryId,
-          requestId: owner.requestId,
-          sessionId: owner.sessionId,
-          sequence: 1,
-        }),
-      writeCheckpoint: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
-      markTerminal: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => {
+    const workflowLiveParentBridge = idleLiveParentBridge(async () => {
+      liveParentClosed.resolve(undefined);
+    });
+    const journal = testJournal({
+      markTerminal: (handle) => {
         terminalMarks += 1;
-        return Result.ok({ ...handle, sequence: handle.sequence + 1 });
+        return advanceJournal(handle);
       },
-      resetRun: () => Result.ok(undefined),
       removeReconciled: () => {
         reconciliations += 1;
         return Result.ok(undefined);
       },
-    };
+    });
     const runner = await startBusAgentRunner({
       bus,
       subscriptionId: "journal-terminal-publication-failure",
       reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       pluginManager,
       requestDelivery,
       agentRunJournal: journal,
       blobStore,
       transcriptStore,
       workflowLiveParentBridge,
-      issueControlCapability: () => ({
-        capability: "terminal-publication",
-        principal: null,
-      }),
+      issueControlCapability: () => ({ capability: "terminal-publication", principal: null }),
       createAgent: (options) => {
         let modelCalls = 0;
         return new AiSdkPiAgent({
@@ -1221,116 +1060,40 @@ describe("durable accepted runner recovery", () => {
       },
     });
     const bus = createLilacBus(rawBus);
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore: TEST_BLOB_STORE,
-      admission: createCoreRequestDeliveryAdmission(TEST_BLOB_STORE),
-    });
+    const { store, requestDelivery } = openRequestDelivery();
     const pluginManager = corePrimaryTestPluginManager();
     const requestDeliveryId = crypto.randomUUID();
     const requestId = "github:journal-cleanup-order:request";
     const sessionId = "journal-cleanup-order";
-    transcriptResultValue(
-      store.prepare({
-        requestDeliveryId,
-        requestId,
-        envelope: {
-          headers: {
-            request_id: requestId,
-            session_id: sessionId,
-            request_client: "github",
-          },
-          data: {
-            requestDeliveryId,
-            queue: "prompt",
-            messages: [{ role: "user", content: "mark before cleanup" }],
-          },
-        },
-        inputHandles: [],
-        createdAt: 1,
-      }),
-    );
-    const journal = {
-      openRun: (owner: {
-        readonly requestDeliveryId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-      }) =>
-        Result.ok({
-          runId: owner.requestDeliveryId,
-          requestId: owner.requestId,
-          sessionId: owner.sessionId,
-          sequence: 1,
-        }),
-      writeCheckpoint: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
-      markTerminal: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => {
+    prepareGithubRequest(store, {
+      requestDeliveryId,
+      requestId,
+      sessionId,
+      messages: [{ role: "user", content: "mark before cleanup" }],
+    });
+    const journal = testJournal({
+      markTerminal: (handle) => {
         order.push("terminal");
         terminalMarked.resolve(undefined);
-        return Result.ok({ ...handle, sequence: handle.sequence + 1 });
+        return advanceJournal(handle);
       },
-      resetRun: () => Result.ok(undefined),
-      removeReconciled: () => Result.ok(undefined),
-    };
-    const workflowLiveParentBridge = {
-      registerParent: () => ({
-        ready: Promise.resolve(),
-        snapshot: () => ({
-          signalVersion: 0,
-          hasPendingCompletions: false,
-          hasOutstandingRuns: false,
-        }),
-        waitForSignalSince: async () => undefined,
-        listPendingIdentities: () => [],
-        listPendingSettledAsync: async () => [],
-        acknowledge: async () => undefined,
-        isPending: () => false,
-        clearMaterializationFailure: () => undefined,
-        recordMaterializationFailure: () => 0,
-        cancelAll: async () => undefined,
-        close: async () => {
-          order.push("cleanup");
-          cleanupStarted.resolve(undefined);
-          await releaseCleanup.promise;
-        },
-      }),
-    } as unknown as NonNullable<
-      Parameters<typeof startBusAgentRunner>[0]["workflowLiveParentBridge"]
-    >;
+    });
+    const workflowLiveParentBridge = idleLiveParentBridge(async () => {
+      order.push("cleanup");
+      cleanupStarted.resolve(undefined);
+      await releaseCleanup.promise;
+    });
     const runner = await startBusAgentRunner({
       bus,
       subscriptionId: "journal-cleanup-order",
       reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       pluginManager,
       requestDelivery,
       agentRunJournal: journal,
       workflowLiveParentBridge,
-      issueControlCapability: () => ({
-        capability: "journal-cleanup-order",
-        principal: null,
-      }),
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "journal-cleanup-order",
-            doStream: async () => level1TextStep("marked"),
-          }),
-        }),
+      issueControlCapability: () => ({ capability: "journal-cleanup-order", principal: null }),
+      createAgent: scriptedAgent("journal-cleanup-order", async () => level1TextStep("marked")),
     });
     try {
       await publishRunnerRequest({
@@ -1356,527 +1119,145 @@ describe("durable accepted runner recovery", () => {
     }
   });
 
-  it("keeps the previous checkpoint after one conflict and admits a later request", async () => {
-    const rawBus = createInMemoryRawBus();
-    const bus = createLilacBus(rawBus);
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore: TEST_BLOB_STORE,
-      admission: createCoreRequestDeliveryAdmission(TEST_BLOB_STORE),
-    });
+  async function runWithConflictedCheckpoints(overrides: Partial<TestJournal>) {
+    const bus = createLilacBus(createInMemoryRawBus());
+    const { store, requestDelivery } = openRequestDelivery();
     const pluginManager = corePrimaryTestPluginManager();
-    let failCheckpoint = true;
-    let resets = 0;
-    let modelCalls = 0;
-    const journal = {
-      openRun: (owner: {
-        readonly requestDeliveryId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-      }) =>
-        Result.ok({
-          runId: owner.requestDeliveryId,
-          requestId: owner.requestId,
-          sessionId: owner.sessionId,
-          sequence: 1,
-        }),
-      writeCheckpoint: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => {
-        if (failCheckpoint) {
-          failCheckpoint = false;
+    const calls = { model: 0, open: 0, checkpoint: 0, reset: 0, terminal: 0, remove: 0 };
+    const base = testJournal(overrides);
+    const runner = await startBusAgentRunner({
+      bus,
+      subscriptionId: "journal-conflict",
+      reportFatalPanic: () => undefined,
+      config: scriptedModelConfig(),
+      pluginManager,
+      requestDelivery,
+      agentRunJournal: {
+        openRun: (owner) => {
+          calls.open += 1;
+          return base.openRun(owner);
+        },
+        writeCheckpoint: (handle) => {
+          calls.checkpoint += 1;
           return Result.err(
             new AgentRunJournalConflict({
               runId: handle.runId,
               message: "injected checkpoint failure",
             }),
           );
-        }
-        return Result.ok({ ...handle, sequence: handle.sequence + 1 });
+        },
+        markTerminal: (handle, terminal) => {
+          calls.terminal += 1;
+          return base.markTerminal(handle, terminal);
+        },
+        resetRun: (runId) => {
+          calls.reset += 1;
+          return base.resetRun(runId);
+        },
+        removeReconciled: (...args) => {
+          calls.remove += 1;
+          return base.removeReconciled(...args);
+        },
       },
-      markTerminal: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
-      resetRun: () => {
-        resets += 1;
-        return Result.ok(undefined);
-      },
-      removeReconciled: () => Result.ok(undefined),
-    };
-    const runner = await startBusAgentRunner({
-      bus,
-      subscriptionId: "journal-failure",
-      reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
-      pluginManager,
-      requestDelivery,
-      agentRunJournal: journal,
-      issueControlCapability: () => ({
-        capability: "journal-failure",
-        principal: null,
+      issueControlCapability: () => ({ capability: "journal-conflict", principal: null }),
+      createAgent: scriptedAgent("journal-conflict", async () => {
+        calls.model += 1;
+        return level1TextStep("continued without journal");
       }),
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "journal-failure",
-            doStream: async () => {
-              modelCalls += 1;
-              return level1TextStep("continued");
-            },
-          }),
-        }),
     });
-    const firstId = "github:journal-failure:first";
-    const secondId = "github:journal-failure:second";
-    const firstDeliveryId = crypto.randomUUID();
-    const secondDeliveryId = crypto.randomUUID();
-    for (const [requestDeliveryId, requestId, sessionId, content] of [
-      [firstDeliveryId, firstId, "journal-failure-first", "first"],
-      [secondDeliveryId, secondId, "journal-failure-second", "second"],
-    ] as const) {
-      transcriptResultValue(
-        store.prepare({
-          requestDeliveryId,
-          requestId,
-          envelope: {
-            headers: {
-              request_id: requestId,
-              session_id: sessionId,
-              request_client: "github",
-            },
-            data: {
-              requestDeliveryId,
-              queue: "prompt",
-              messages: [{ role: "user", content }],
-            },
-          },
-          inputHandles: [],
-          createdAt: 1,
-        }),
-      );
+    const requests = ["first", "second"].map((name) => ({
+      requestDeliveryId: crypto.randomUUID(),
+      requestId: `github:journal-conflict:${name}`,
+      sessionId: `journal-conflict-${name}`,
+      text: `${name} request`,
+    }));
+    for (const [index, { text, ...request }] of requests.entries()) {
+      prepareGithubRequest(store, {
+        ...request,
+        messages: [{ role: "user", content: text }],
+        createdAt: index + 1,
+      });
     }
-    const firstLifecycle = await observeRequestLifecycle(bus, firstId);
-    const secondLifecycle = await observeRequestLifecycle(bus, secondId);
     try {
-      await publishRunnerRequest({
-        bus,
-        requestDeliveryId: firstDeliveryId,
-        requestId: firstId,
-        sessionId: "journal-failure-first",
-        text: "first",
-      });
-      await expect(firstLifecycle.terminal).resolves.toBe("resolved");
-      await publishRunnerRequest({
-        bus,
-        requestDeliveryId: secondDeliveryId,
-        requestId: secondId,
-        sessionId: "journal-failure-second",
-        text: "second",
-      });
-      await expect(secondLifecycle.terminal).resolves.toBe("resolved");
-      expect(resets).toBe(0);
-      expect(modelCalls).toBe(2);
+      for (const request of requests) {
+        const lifecycle = await observeRequestLifecycle(bus, request.requestId);
+        await publishRunnerRequest({ bus, ...request });
+        await expect(lifecycle.terminal).resolves.toBe("resolved");
+        await lifecycle.stop();
+        await runner.waitForIdle();
+      }
+      return calls;
     } finally {
-      await firstLifecycle.stop();
-      await secondLifecycle.stop();
       await runner.stop();
       await pluginManager.destroy();
       store.close();
       await bus.close();
     }
-  });
+  }
 
   it("stops checkpoint writes for each run after a conflict and still marks it terminal", async () => {
-    const bus = createLilacBus(createInMemoryRawBus());
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore: TEST_BLOB_STORE,
-      admission: createCoreRequestDeliveryAdmission(TEST_BLOB_STORE),
-    });
-    const pluginManager = corePrimaryTestPluginManager();
-    const journalCalls = {
-      open: 0,
-      checkpoint: 0,
-      reset: 0,
-      terminal: 0,
-      remove: 0,
-    };
-    let modelCalls = 0;
-    const journal = {
-      openRun: (owner: {
-        readonly requestDeliveryId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-      }) => {
-        journalCalls.open += 1;
-        return Result.ok({
-          runId: owner.requestDeliveryId,
-          requestId: owner.requestId,
-          sessionId: owner.sessionId,
-          sequence: 1,
-        });
-      },
-      writeCheckpoint: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => {
-        journalCalls.checkpoint += 1;
-        return Result.err(
-          new AgentRunJournalConflict({
-            runId: handle.runId,
-            message: "injected checkpoint failure",
-          }),
-        );
-      },
-      markTerminal: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => {
-        journalCalls.terminal += 1;
-        return Result.ok({ ...handle, sequence: handle.sequence + 1 });
-      },
-      resetRun: (runId: string) => {
-        journalCalls.reset += 1;
-        return Result.err(
+    const calls = await runWithConflictedCheckpoints({
+      resetRun: (runId) =>
+        Result.err(
           new AgentRunJournalSqliteFailure({
             operation: `reset ${runId}`,
             code: "SQLITE_IOERR",
             message: "injected reset failure",
           }),
-        );
-      },
-      removeReconciled: () => {
-        journalCalls.remove += 1;
-        return Result.ok(undefined);
-      },
-    };
-    const runner = await startBusAgentRunner({
-      bus,
-      subscriptionId: "journal-reset-failure",
-      reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
-      pluginManager,
-      requestDelivery,
-      agentRunJournal: journal,
-      issueControlCapability: () => ({
-        capability: "journal-reset-failure",
-        principal: null,
-      }),
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "journal-reset-failure",
-            doStream: async () => {
-              modelCalls += 1;
-              return level1TextStep("continued without journal");
-            },
-          }),
-        }),
+        ),
     });
-    const requests = [
-      {
-        requestDeliveryId: crypto.randomUUID(),
-        requestId: "github:journal-reset-failure:first",
-        sessionId: "journal-reset-failure-first",
-      },
-      {
-        requestDeliveryId: crypto.randomUUID(),
-        requestId: "github:journal-reset-failure:second",
-        sessionId: "journal-reset-failure-second",
-      },
-    ] as const;
-    for (const [index, request] of requests.entries()) {
-      transcriptResultValue(
-        store.prepare({
-          requestDeliveryId: request.requestDeliveryId,
-          requestId: request.requestId,
-          envelope: {
-            headers: {
-              request_id: request.requestId,
-              session_id: request.sessionId,
-              request_client: "github",
-            },
-            data: {
-              requestDeliveryId: request.requestDeliveryId,
-              queue: "prompt",
-              messages: [{ role: "user", content: `request ${index + 1}` }],
-            },
-          },
-          inputHandles: [],
-          createdAt: index + 1,
-        }),
-      );
-    }
-    const lifecycles = await Promise.all(
-      requests.map((request) => observeRequestLifecycle(bus, request.requestId)),
-    );
-    try {
-      for (const [index, request] of requests.entries()) {
-        await publishRunnerRequest({
-          bus,
-          requestDeliveryId: request.requestDeliveryId,
-          requestId: request.requestId,
-          sessionId: request.sessionId,
-          text: `request ${index + 1}`,
-        });
-        await expect(lifecycles[index]!.terminal).resolves.toBe("resolved");
-      }
-      expect(modelCalls).toBe(2);
-      expect(journalCalls.open).toBe(4);
-      expect(journalCalls.checkpoint).toBe(2);
-      expect(journalCalls.reset).toBe(0);
-      expect(journalCalls.terminal).toBe(2);
-      expect(journalCalls.remove).toBe(2);
-    } finally {
-      await Promise.all(lifecycles.map((lifecycle) => lifecycle.stop()));
-      await runner.stop();
-      await pluginManager.destroy();
-      store.close();
-      await bus.close();
-    }
+
+    expect(calls).toEqual({ model: 2, open: 4, checkpoint: 2, reset: 0, terminal: 2, remove: 2 });
   });
 
   it("resets a conflicted run only when its current handle cannot be reopened", async () => {
-    const failureStage = "reopen" as const;
-    const bus = createLilacBus(createInMemoryRawBus());
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore: TEST_BLOB_STORE,
-      admission: createCoreRequestDeliveryAdmission(TEST_BLOB_STORE),
-    });
-    const pluginManager = corePrimaryTestPluginManager();
-    const journalCalls = { open: 0, checkpoint: 0, reset: 0, terminal: 0 };
-    let modelCalls = 0;
-    const journal = {
-      openRun: (owner: {
-        readonly requestDeliveryId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-      }) => {
-        journalCalls.open += 1;
-        if (journalCalls.open === 2) {
-          return Result.err(
-            new AgentRunJournalConflict({
-              runId: owner.requestDeliveryId,
-              message: "injected journal reopen failure",
-            }),
-          );
-        }
-        return Result.ok({
-          runId: owner.requestDeliveryId,
-          requestId: owner.requestId,
-          sessionId: owner.sessionId,
-          sequence: 1,
-        });
-      },
-      writeCheckpoint: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => {
-        journalCalls.checkpoint += 1;
+    let opens = 0;
+    const calls = await runWithConflictedCheckpoints({
+      openRun: (owner) => {
+        opens += 1;
+        if (opens !== 2) return openJournalRun(owner);
         return Result.err(
           new AgentRunJournalConflict({
-            runId: handle.runId,
-            message: "injected journal checkpoint failure",
+            runId: owner.requestDeliveryId,
+            message: "injected journal reopen failure",
           }),
         );
       },
-      markTerminal: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => {
-        journalCalls.terminal += 1;
-        return Result.ok({ ...handle, sequence: handle.sequence + 1 });
-      },
-      resetRun: () => {
-        journalCalls.reset += 1;
-        return Result.ok(undefined);
-      },
-      removeReconciled: () => Result.ok(undefined),
-    };
-    const runner = await startBusAgentRunner({
-      bus,
-      subscriptionId: `journal-bounded-${failureStage}`,
-      reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
-      pluginManager,
-      requestDelivery,
-      agentRunJournal: journal,
-      issueControlCapability: () => ({
-        capability: `journal-bounded-${failureStage}`,
-        principal: null,
-      }),
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: `journal-bounded-${failureStage}`,
-            doStream: async () => {
-              modelCalls += 1;
-              return level1TextStep("continued without journal");
-            },
-          }),
-        }),
     });
-    const requests = [
-      {
-        requestDeliveryId: crypto.randomUUID(),
-        requestId: `github:journal-bounded-${failureStage}:first`,
-        sessionId: `journal-bounded-${failureStage}-first`,
-      },
-      {
-        requestDeliveryId: crypto.randomUUID(),
-        requestId: `github:journal-bounded-${failureStage}:second`,
-        sessionId: `journal-bounded-${failureStage}-second`,
-      },
-    ] as const;
-    for (const [index, request] of requests.entries()) {
-      transcriptResultValue(
-        store.prepare({
-          requestDeliveryId: request.requestDeliveryId,
-          requestId: request.requestId,
-          envelope: {
-            headers: {
-              request_id: request.requestId,
-              session_id: request.sessionId,
-              request_client: "github",
-            },
-            data: {
-              requestDeliveryId: request.requestDeliveryId,
-              queue: "prompt",
-              messages: [{ role: "user", content: `request ${index + 1}` }],
-            },
-          },
-          inputHandles: [],
-          createdAt: index + 1,
-        }),
-      );
-    }
-    const lifecycles = await Promise.all(
-      requests.map((request) => observeRequestLifecycle(bus, request.requestId)),
-    );
-    try {
-      for (const [index, request] of requests.entries()) {
-        await publishRunnerRequest({
-          bus,
-          requestDeliveryId: request.requestDeliveryId,
-          requestId: request.requestId,
-          sessionId: request.sessionId,
-          text: `request ${index + 1}`,
-        });
-        await expect(lifecycles[index]!.terminal).resolves.toBe("resolved");
-      }
-      expect(modelCalls).toBe(2);
-      expect(journalCalls.open).toBe(5);
-      expect(journalCalls.checkpoint).toBe(2);
-      expect(journalCalls.reset).toBe(1);
-      expect(journalCalls.terminal).toBe(2);
-    } finally {
-      await Promise.all(lifecycles.map((lifecycle) => lifecycle.stop()));
-      await runner.stop();
-      await pluginManager.destroy();
-      store.close();
-      await bus.close();
-    }
+
+    expect(calls).toMatchObject({ model: 2, open: 5, checkpoint: 2, reset: 1, terminal: 2 });
   });
 
   it("reconstructs original and checkpointed work across sessions and skips terminal heads", async () => {
-    const rawBus = createInMemoryRawBus();
-    const bus = createLilacBus(rawBus);
-    const pluginManager = corePrimaryTestPluginManager();
     const observedModelPrompts: string[] = [];
     const bothCalled = deferred<void>();
-    const runner = await startBusAgentRunner({
-      bus,
-      subscriptionId: "journal-reconstruction",
+    await using harness = await startScriptedRunner({
       startPaused: true,
-      reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
-      pluginManager,
-      issueControlCapability: () => ({
-        capability: "journal-reconstruction",
-        principal: null,
-      }),
-      createAgent: (options) => {
-        const agent = new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "journal-reconstruction",
-            doStream: async (call) => {
-              observedModelPrompts.push(JSON.stringify(call.prompt));
-              if (observedModelPrompts.length === 2) bothCalled.resolve(undefined);
-              return level1TextStep("recovered");
-            },
-          }),
-        });
-        return agent;
+      doStream: async (call) => {
+        observedModelPrompts.push(JSON.stringify(call.prompt));
+        if (observedModelPrompts.length === 2) bothCalled.resolve(undefined);
+        return level1TextStep("recovered");
       },
     });
-    const original = acceptedRunnerDelivery({
-      requestDeliveryId: crypto.randomUUID(),
-      requestId: "github:journal-reconstruction:original",
-      sessionId: "journal-reconstruction-original",
-      queue: "prompt",
-      messages: [{ role: "user", content: "original floor" }],
-    });
-    const checkpointed = acceptedRunnerDelivery({
-      requestDeliveryId: crypto.randomUUID(),
-      requestId: "github:journal-reconstruction:checkpoint",
-      sessionId: "journal-reconstruction-checkpoint",
-      queue: "prompt",
-      messages: [{ role: "user", content: "stale accepted input" }],
-    });
-    const terminal = acceptedRunnerDelivery({
-      requestDeliveryId: crypto.randomUUID(),
-      requestId: "github:journal-reconstruction:terminal",
-      sessionId: "journal-reconstruction-terminal",
-      queue: "prompt",
-      messages: [{ role: "user", content: "must not rerun" }],
-    });
-    const activeHead: AgentRunRecoveryHead = {
-      handle: {
-        runId: checkpointed.requestDeliveryId,
-        requestId: checkpointed.requestId,
-        sessionId: checkpointed.work.sessionId,
-        sequence: 2,
-      },
-      state: "active",
+    const { runner } = harness;
+    const accepted = (name: string, content: string) =>
+      acceptedRunnerDelivery({
+        requestDeliveryId: crypto.randomUUID(),
+        requestId: `github:journal-reconstruction:${name}`,
+        sessionId: `journal-reconstruction-${name}`,
+        queue: "prompt",
+        messages: [{ role: "user", content }],
+      });
+    const original = accepted("original", "original floor");
+    const checkpointed = accepted("checkpoint", "stale accepted input");
+    const terminal = accepted("terminal", "must not rerun");
+    const activeHead = activeRecoveryHead(checkpointed, 2, {
       checkpoint: {
         version: 1,
         messages: [{ role: "user", content: "durable checkpoint" }],
         retainedRequestDeliveries: [],
       },
-      createdAt: 1,
-      updatedAt: 2,
-    };
+    });
     const terminalHead: AgentRunRecoveryHead = {
       handle: {
         runId: terminal.requestDeliveryId,
@@ -1889,35 +1270,26 @@ describe("durable accepted runner recovery", () => {
       createdAt: 1,
       updatedAt: 3,
     };
-    try {
-      transcriptResultValue(await runner.resumeAcceptedDelivery(original));
-      transcriptResultValue(await runner.resumeAcceptedDelivery(checkpointed, activeHead));
-      transcriptResultValue(await runner.resumeAcceptedDelivery(terminal, terminalHead));
-      runner.activate();
-      await bothCalled.promise;
-      expect(observedModelPrompts).toHaveLength(2);
-      expect(observedModelPrompts.some((messages) => messages.includes("original floor"))).toBe(
-        true,
-      );
-      expect(observedModelPrompts.some((messages) => messages.includes("durable checkpoint"))).toBe(
-        true,
-      );
-      expect(
-        observedModelPrompts.some((messages) => messages.includes("stale accepted input")),
-      ).toBe(false);
-      expect(observedModelPrompts.some((messages) => messages.includes("must not rerun"))).toBe(
-        false,
-      );
-    } finally {
-      await runner.stop();
-      await pluginManager.destroy();
-      await bus.close();
-    }
+
+    transcriptResultValue(await runner.resumeAcceptedDelivery(original));
+    transcriptResultValue(await runner.resumeAcceptedDelivery(checkpointed, activeHead));
+    transcriptResultValue(await runner.resumeAcceptedDelivery(terminal, terminalHead));
+    runner.activate();
+    await bothCalled.promise;
+    await runner.waitForIdle();
+    expect(observedModelPrompts).toHaveLength(2);
+    const prompts = observedModelPrompts.join("\n");
+    expect(prompts).toContain("original floor");
+    expect(prompts).toContain("durable checkpoint");
+    expect(prompts).not.toContain("stale accepted input");
+    expect(prompts).not.toContain("must not rerun");
   });
 
   it("restores loaded tools from a WAL checkpoint and persists them for the next descendant", async () => {
     const dataDir = await mkdtemp(path.join(tmpdir(), "lilac-runner-tool-recovery-"));
-    const store = new SqliteTranscriptStore(path.join(dataDir, "transcripts.db"));
+    const store = new SqliteTranscriptStore(
+      migratedTranscriptDb(path.join(dataDir, "transcripts.db")),
+    );
     const bus = createLilacBus(createInMemoryRawBus());
     const pluginManager = corePrimaryTestPluginManager();
     pluginManager.buildLevel1ToolsetResult = async () => Result.ok(level1TestToolset());
@@ -1927,22 +1299,15 @@ describe("durable accepted runner recovery", () => {
       subscriptionId: "tool-authority-wal-recovery",
       startPaused: true,
       reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       pluginManager,
       transcriptStore: store,
       resolveDiscordSessionContext: () => ({ parentChannelId: null, guildId: null }),
       issueControlCapability: () => ({ capability: "tool-authority-recovery", principal: null }),
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "tool-authority-wal-recovery",
-            doStream: async (modelOptions) => {
-              offered.push(level1OfferedToolNames(modelOptions));
-              return level1TextStep("recovered");
-            },
-          }),
-        }),
+      createAgent: scriptedAgent("tool-authority-wal-recovery", async (modelOptions) => {
+        offered.push(level1OfferedToolNames(modelOptions));
+        return level1TextStep("recovered");
+      }),
     });
 
     const sessionId = "tool-authority-recovery";
@@ -1974,14 +1339,7 @@ describe("durable accepted runner recovery", () => {
         },
       },
     });
-    const recoveryHead: AgentRunRecoveryHead = {
-      handle: {
-        runId: accepted.requestDeliveryId,
-        requestId: accepted.requestId,
-        sessionId: accepted.work.sessionId,
-        sequence: 2,
-      },
-      state: "active",
+    const recoveryHead = activeRecoveryHead(accepted, 2, {
       checkpoint: {
         version: 1,
         messages: transcriptResultValue(projectStoredMessagesV1(recoveredMessages)),
@@ -1989,9 +1347,7 @@ describe("durable accepted runner recovery", () => {
         loadedCatalogIds: ["catalog-id"],
         retainedRequestDeliveries: [],
       },
-      createdAt: 1,
-      updatedAt: 2,
-    };
+    });
     const recoveredLifecycle = await observeRequestLifecycle(bus, recoveredRequestId);
 
     try {
@@ -2043,6 +1399,149 @@ describe("durable accepted runner recovery", () => {
     }
   });
 
+  it.each(["delivery", "restart"] as const)(
+    "keeps full history and saves when a grouped message was deleted before accepted %s intake",
+    async (intake) => {
+      const store = new TemporaryTranscriptStore();
+      const bus = createLilacBus(createInMemoryRawBus());
+      const pluginManager = corePrimaryTestPluginManager();
+      const sessionId = "deleted-grouped-message";
+      const requestId = `discord:${sessionId}:current`;
+      const keptMessages = [{ role: "user" as const, content: "kept" }];
+      transcriptResultValue(
+        store.admitCoreSurfaceProjection({
+          requestClient: "discord",
+          surfaceId: `discord:${sessionId}`,
+          sessionId,
+          messageId: "kept",
+          projectionFormatVersion: CORE_SURFACE_PROJECTION_FORMAT_VERSION,
+          canonicalMessages: keptMessages,
+          sourceFacts: {
+            segmentMessageIds: ["kept", "deleted"],
+            segmentDigest: transcriptResultValue(
+              hashCanonicalStoredMessagesV2([{ role: "user", content: "kept\n\ndeleted" }]),
+            ).hash,
+          },
+          ownedBlobs: [],
+        }),
+      );
+      const priorRequestId = `discord:${sessionId}:prior`;
+      const priorAnswer = "prior answer ".repeat(40);
+      transcriptResultValue(
+        store.saveRequestTranscript({
+          requestId: priorRequestId,
+          sessionId,
+          requestClient: "discord",
+          messages: [{ role: "assistant", content: priorAnswer }],
+          finalText: priorAnswer,
+          providerState: { lastFamily: "ai-sdk", containsCrossFamilyTurns: false },
+          loadedCatalogIds: ["catalog-id"],
+        }),
+      );
+      const lineage = extendPrimaryManifest({
+        store,
+        sessionId,
+        previous: buildCoreLineageManifestV2([
+          {
+            atoms: [
+              {
+                kind: "surface",
+                requestClient: "discord",
+                surfaceId: `discord:${sessionId}`,
+                sessionId,
+                messageId: "kept",
+              },
+            ],
+            canonicalMessages: keptMessages,
+          },
+        ]),
+        completedRequestId: priorRequestId,
+        outputMessageId: "prior-output",
+        currentMessageId: "current",
+        currentMessages: [{ role: "user", content: "current" }],
+      });
+      const prompts: string[] = [];
+      const checkpointLineages: unknown[] = [];
+      const journal = testJournal({
+        writeCheckpoint: (handle, checkpoint) => {
+          checkpointLineages.push(checkpoint.corePrimaryLineage);
+          return advanceJournal(handle);
+        },
+        promotePreviousCheckpoint: (handle) => advanceJournal(handle),
+      });
+      const messages = transcriptResultValue(
+        projectStoredMessagesV1(lineage.segments.flatMap((segment) => segment.canonicalMessages)),
+      );
+      const accepted = acceptedRunnerDelivery({
+        requestDeliveryId: crypto.randomUUID(),
+        requestId,
+        sessionId,
+        requestClient: "discord",
+        queue: "prompt",
+        messages,
+        corePrimaryLineage: lineage,
+      });
+      const runner = await startBusAgentRunner({
+        bus,
+        subscriptionId: `deleted-grouped-message-${intake}`,
+        config: scriptedModelConfig(),
+        pluginManager,
+        transcriptStore: store,
+        agentRunJournal: journal,
+        requestDelivery: {
+          handleDelivery: async () => Result.ok({ disposition: "accepted", record: accepted }),
+          terminalize: async () => Result.ok(undefined),
+        } as unknown as BusAgentRunnerRequestDelivery,
+        issueControlCapability: () => ({ capability: "test", principal: null }),
+        reportFatalPanic: throwPanic,
+        createAgent: scriptedAgent("deleted-grouped-message", async (call) => {
+          prompts.push(JSON.stringify(call.prompt));
+          return level1TextStep("answer");
+        }),
+      });
+      const lifecycle = await observeRequestLifecycle(bus, requestId);
+      try {
+        if (intake === "restart") {
+          transcriptResultValue(await runner.resumeAcceptedDelivery(accepted));
+        } else {
+          await publishRunnerRequest({
+            bus,
+            requestId,
+            sessionId,
+            requestClient: "discord",
+            requestDeliveryId: accepted.requestDeliveryId,
+            text: "current",
+            messages,
+            corePrimaryLineage: lineage,
+          });
+        }
+        await expect(lifecycle.terminal).resolves.toBe("resolved");
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0]).toContain(priorAnswer);
+        expect(getRequestTranscript(store, { requestId })).toMatchObject({
+          finalText: "answer",
+          providerState: { lastFamily: "ai-sdk", containsCrossFamilyTurns: false },
+          loadedCatalogIds: ["catalog-id"],
+        });
+        expect(checkpointLineages.length).toBeGreaterThan(0);
+        for (const checkpointLineage of checkpointLineages) {
+          expect(checkpointLineage).toEqual({
+            state: "fresh-only",
+            lineageVersion: 2,
+            currentCanonicalStart: 2,
+            reason: "regrouped-surface-lineage",
+          });
+        }
+      } finally {
+        await lifecycle.stop();
+        await runner.stop();
+        await pluginManager.destroy();
+        await bus.close();
+        store.close();
+      }
+    },
+  );
+
   it.each([false, true])(
     "keeps repair consumed on unavailable checkpoint (%s)",
     async (repaired) => {
@@ -2058,53 +1557,22 @@ describe("durable accepted runner recovery", () => {
       let observedTools: string[] = [];
       let resets = 0;
       let promotions = 0;
-      const journal = {
-        openRun: (owner: {
-          readonly requestDeliveryId: string;
-          readonly requestId: string;
-          readonly sessionId: string;
-        }) =>
-          Result.ok({
-            runId: owner.requestDeliveryId,
-            requestId: owner.requestId,
-            sessionId: owner.sessionId,
-            sequence: 1,
-          }),
-        writeCheckpoint: (handle: {
-          readonly runId: string;
-          readonly requestId: string;
-          readonly sessionId: string;
-          readonly sequence: number;
-        }) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
-        promotePreviousCheckpoint: (handle: {
-          readonly runId: string;
-          readonly requestId: string;
-          readonly sessionId: string;
-          readonly sequence: number;
-        }) => {
+      const journal = testJournal({
+        promotePreviousCheckpoint: (handle) => {
           promotions += 1;
-          return Result.ok({ ...handle, sequence: handle.sequence + 1 });
+          return advanceJournal(handle);
         },
-        markTerminal: (handle: {
-          readonly runId: string;
-          readonly requestId: string;
-          readonly sessionId: string;
-          readonly sequence: number;
-        }) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
-        loadRecoveryHeads: () => Result.ok({ heads: [], resets: [] }),
         resetRun: () => {
           resets += 1;
           return Result.ok(undefined);
         },
-        resetAll: () => Result.ok(undefined),
-        removeReconciled: () => Result.ok(undefined),
-      };
+      });
       const runner = await startBusAgentRunner({
         bus,
         subscriptionId: "journal-previous-checkpoint",
         startPaused: true,
         reportFatalPanic: () => undefined,
-        config: parseCoreConfigV2ToUniversal({}),
+        config: scriptedModelConfig(),
         pluginManager,
         agentRunJournal: journal,
         resolveDiscordSessionContext: () => ({ parentChannelId: null, guildId: null }),
@@ -2112,19 +1580,12 @@ describe("durable accepted runner recovery", () => {
           capability: "journal-previous-checkpoint",
           principal: null,
         }),
-        createAgent: (options) =>
-          new AiSdkPiAgent({
-            ...options,
-            model: new MockLanguageModelV4({
-              modelId: "journal-previous-checkpoint",
-              doStream: async (call) => {
-                observedPrompt = JSON.stringify(call.prompt);
-                observedTools = level1OfferedToolNames(call);
-                modelCalled.resolve(undefined);
-                return level1TextStep("recovered previous checkpoint");
-              },
-            }),
-          }),
+        createAgent: scriptedAgent("journal-previous-checkpoint", async (call) => {
+          observedPrompt = JSON.stringify(call.prompt);
+          observedTools = level1OfferedToolNames(call);
+          modelCalled.resolve(undefined);
+          return level1TextStep("recovered previous checkpoint");
+        }),
       });
       const sessionId = "journal-previous-checkpoint";
       const originalMessageId = "accepted-message";
@@ -2147,14 +1608,7 @@ describe("durable accepted runner recovery", () => {
           },
         },
       });
-      const head: AgentRunRecoveryHead = {
-        handle: {
-          runId: accepted.requestDeliveryId,
-          requestId: accepted.requestId,
-          sessionId: accepted.work.sessionId,
-          sequence: 3,
-        },
-        state: "active",
+      const head = activeRecoveryHead(accepted, 3, {
         checkpoint: {
           version: 1,
           anthropicThinkingRepaired: repaired,
@@ -2186,9 +1640,7 @@ describe("durable accepted runner recovery", () => {
           currentTurnUserId: "checkpoint-user",
           retainedRequestDeliveries: [],
         },
-        createdAt: 1,
-        updatedAt: 3,
-      };
+      });
       const lifecycle = await observeRequestLifecycle(bus, accepted.requestId);
       try {
         transcriptResultValue(await runner.resumeAcceptedDelivery(accepted, head));
@@ -2230,63 +1682,27 @@ describe("durable accepted runner recovery", () => {
     const modelCalled = deferred<void>();
     let observedPrompt = "";
     let resets = 0;
-    const journal = {
-      openRun: (owner: {
-        readonly requestDeliveryId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-      }) =>
-        Result.ok({
-          runId: owner.requestDeliveryId,
-          requestId: owner.requestId,
-          sessionId: owner.sessionId,
-          sequence: 1,
-        }),
-      writeCheckpoint: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
-      markTerminal: (handle: {
-        readonly runId: string;
-        readonly requestId: string;
-        readonly sessionId: string;
-        readonly sequence: number;
-      }) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
-      loadRecoveryHeads: () => Result.ok({ heads: [], resets: [] }),
+    const journal = testJournal({
       resetRun: () => {
         resets += 1;
         return Result.ok(undefined);
       },
-      resetAll: () => Result.ok(undefined),
-      removeReconciled: () => Result.ok(undefined),
-    };
+    });
     const runner = await startBusAgentRunner({
       bus,
       subscriptionId: "journal-accepted-fallback",
       startPaused: true,
       reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       pluginManager,
       agentRunJournal: journal,
       resolveDiscordSessionContext: () => ({ parentChannelId: null, guildId: null }),
-      issueControlCapability: () => ({
-        capability: "journal-accepted-fallback",
-        principal: null,
+      issueControlCapability: () => ({ capability: "journal-accepted-fallback", principal: null }),
+      createAgent: scriptedAgent("journal-accepted-fallback", async (call) => {
+        observedPrompt = JSON.stringify(call.prompt);
+        modelCalled.resolve(undefined);
+        return level1TextStep("recovered accepted work");
       }),
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "journal-accepted-fallback",
-            doStream: async (call) => {
-              observedPrompt = JSON.stringify(call.prompt);
-              modelCalled.resolve(undefined);
-              return level1TextStep("recovered accepted work");
-            },
-          }),
-        }),
     });
     const sessionId = "journal-accepted-fallback";
     const originalMessageId = "accepted-message";
@@ -2325,14 +1741,7 @@ describe("durable accepted runner recovery", () => {
         },
       ],
     };
-    const head: AgentRunRecoveryHead = {
-      handle: {
-        runId: accepted.requestDeliveryId,
-        requestId: accepted.requestId,
-        sessionId,
-        sequence: 3,
-      },
-      state: "active",
+    const head = activeRecoveryHead(accepted, 3, {
       checkpoint: {
         version: 1,
         messages: [missingMessage],
@@ -2345,9 +1754,7 @@ describe("durable accepted runner recovery", () => {
         currentTurnUserId: "previous-checkpoint-user",
         retainedRequestDeliveries: [],
       },
-      createdAt: 1,
-      updatedAt: 3,
-    };
+    });
     try {
       transcriptResultValue(await runner.resumeAcceptedDelivery(accepted, head));
       runner.activate();
@@ -2370,178 +1777,77 @@ describe("durable accepted runner recovery", () => {
     }
   });
 
-  it("restores trusted Discord authority and its live cache owner from durable accepted work", async () => {
+  async function recoverDiscordWork(input: {
+    provenMessageId: string;
+    currentTurnUserId?: string;
+  }) {
     const sessionId = "recovered-authority-session";
-    const messageId = "recovered-authority-message";
-    const requestId = `discord:${sessionId}:${messageId}`;
-    const requestDeliveryId = crypto.randomUUID();
+    const requestId = `discord:${sessionId}:accepted-message`;
     const requestMessageCache = createRequestMessageCache();
     const bus = createLilacBus(createInMemoryRawBus());
+    const pluginManager = corePrimaryTestPluginManager();
     let issuedSafetyMode: string | undefined;
     let issuedOrigin: AuthenticatedSurfaceOrigin | undefined;
     let cachedOriginAtIssue: ReturnType<typeof requestMessageCache.getOrigin>;
-    const pluginManager = corePrimaryTestPluginManager();
     const runner = await startBusAgentRunner({
       bus,
       subscriptionId: "recovered-authority",
       startPaused: true,
       reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       pluginManager,
       requestMessageCache,
       resolveDiscordSessionContext: () => ({ parentChannelId: null, guildId: null }),
-      issueControlCapability: (input) => {
-        issuedSafetyMode = input.safetyMode;
-        issuedOrigin = input.authenticatedOrigin;
+      issueControlCapability: ({ safetyMode, authenticatedOrigin }) => {
+        issuedSafetyMode = safetyMode;
+        issuedOrigin = authenticatedOrigin;
         cachedOriginAtIssue = requestMessageCache.getOrigin(requestId);
         return {
           capability: "recovered-authority",
-          principal: input.authenticatedOrigin
-            ? {
-                platform: input.authenticatedOrigin.platform,
-                userId: input.authenticatedOrigin.userId,
-              }
+          principal: authenticatedOrigin
+            ? { platform: authenticatedOrigin.platform, userId: authenticatedOrigin.userId }
             : null,
-          authenticatedOrigin: input.authenticatedOrigin ?? null,
-          safetyMode: input.safetyMode,
+          authenticatedOrigin: authenticatedOrigin ?? null,
+          safetyMode,
         };
       },
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "recovered-authority",
-            doStream: async () => level1TextStep("trusted recovery"),
-          }),
-        }),
+      createAgent: scriptedAgent("recovered-authority", async () => level1TextStep("recovered")),
     });
     const accepted = acceptedRunnerDelivery({
-      requestDeliveryId,
+      requestDeliveryId: crypto.randomUUID(),
       requestId,
       sessionId,
       requestClient: "discord",
       queue: "prompt",
-      messages: [{ role: "user", content: "recover trusted authority" }],
+      messages: [{ role: "user", content: "recover authority" }],
       raw: {
         authenticatedOrigin: {
           platform: "discord",
           userId: "recovered-authority-user",
-          messageRef: { platform: "discord", channelId: sessionId, messageId },
-        },
-      },
-    });
-    const activeHead: AgentRunRecoveryHead = {
-      handle: { runId: requestDeliveryId, requestId, sessionId, sequence: 2 },
-      state: "active",
-      checkpoint: {
-        version: 1,
-        messages: [{ role: "user", content: "durable trusted checkpoint" }],
-        currentTurnUserId: "recovered-authority-user",
-        retainedRequestDeliveries: [],
-      },
-      createdAt: 1,
-      updatedAt: 2,
-    };
-    const lifecycle = await observeRequestLifecycle(bus, requestId);
-    try {
-      transcriptResultValue(await runner.resumeAcceptedDelivery(accepted, activeHead));
-      runner.activate();
-      await expect(lifecycle.terminal).resolves.toBe("resolved");
-
-      expect(issuedSafetyMode).toBe("trusted");
-      expect(issuedOrigin).toEqual({
-        platform: "discord",
-        userId: "recovered-authority-user",
-        sessionRef: { platform: "discord", channelId: sessionId },
-        messageRef: { platform: "discord", channelId: sessionId, messageId },
-      });
-      expect(cachedOriginAtIssue).toEqual(expect.objectContaining({ requestId, sessionId }));
-      expect(requestMessageCache.getOrigin(requestId)).toBeUndefined();
-    } finally {
-      await lifecycle.stop();
-      await runner.stop();
-      await requestMessageCache.stop();
-      await pluginManager.destroy();
-      await bus.close();
-    }
-  });
-
-  it("keeps recovered Discord work restricted when its durable message proof is invalid", async () => {
-    const sessionId = "invalid-recovered-authority-session";
-    const requestId = `discord:${sessionId}:expected-message`;
-    const requestDeliveryId = crypto.randomUUID();
-    const requestMessageCache = createRequestMessageCache();
-    const bus = createLilacBus(createInMemoryRawBus());
-    let issuedSafetyMode: string | undefined;
-    let issuedOrigin: AuthenticatedSurfaceOrigin | undefined;
-    const pluginManager = corePrimaryTestPluginManager();
-    const runner = await startBusAgentRunner({
-      bus,
-      subscriptionId: "invalid-recovered-authority",
-      startPaused: true,
-      reportFatalPanic: () => undefined,
-      config: parseCoreConfigV2ToUniversal({}),
-      pluginManager,
-      requestMessageCache,
-      resolveDiscordSessionContext: () => ({ parentChannelId: null, guildId: null }),
-      issueControlCapability: (input) => {
-        issuedSafetyMode = input.safetyMode;
-        issuedOrigin = input.authenticatedOrigin;
-        return {
-          capability: "invalid-recovered-authority",
-          principal: null,
-          authenticatedOrigin: input.authenticatedOrigin ?? null,
-          safetyMode: input.safetyMode,
-        };
-      },
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "invalid-recovered-authority",
-            doStream: async () => level1TextStep("restricted recovery"),
-          }),
-        }),
-    });
-    const accepted = acceptedRunnerDelivery({
-      requestDeliveryId,
-      requestId,
-      sessionId,
-      requestClient: "discord",
-      queue: "prompt",
-      messages: [{ role: "user", content: "reject invalid durable authority" }],
-      raw: {
-        authenticatedOrigin: {
-          platform: "discord",
-          userId: "invalid-recovered-authority-user",
           messageRef: {
             platform: "discord",
             channelId: sessionId,
-            messageId: "different-message",
+            messageId: input.provenMessageId,
           },
         },
       },
     });
-    const activeHead: AgentRunRecoveryHead = {
-      handle: { runId: requestDeliveryId, requestId, sessionId, sequence: 2 },
-      state: "active",
+    const activeHead = activeRecoveryHead(accepted, 2, {
       checkpoint: {
         version: 1,
-        messages: [{ role: "user", content: "durable restricted checkpoint" }],
+        messages: [{ role: "user", content: "durable checkpoint" }],
+        ...(input.currentTurnUserId ? { currentTurnUserId: input.currentTurnUserId } : {}),
         retainedRequestDeliveries: [],
       },
-      createdAt: 1,
-      updatedAt: 2,
-    };
+    });
     const lifecycle = await observeRequestLifecycle(bus, requestId);
     try {
       transcriptResultValue(await runner.resumeAcceptedDelivery(accepted, activeHead));
       runner.activate();
       await expect(lifecycle.terminal).resolves.toBe("resolved");
-
-      expect(issuedSafetyMode).toBe("restricted");
-      expect(issuedOrigin).toBeUndefined();
+      await runner.waitForIdle();
       expect(requestMessageCache.getOrigin(requestId)).toBeUndefined();
+      return { sessionId, requestId, issuedSafetyMode, issuedOrigin, cachedOriginAtIssue };
     } finally {
       await lifecycle.stop();
       await runner.stop();
@@ -2549,6 +1855,32 @@ describe("durable accepted runner recovery", () => {
       await pluginManager.destroy();
       await bus.close();
     }
+  }
+
+  it("restores trusted Discord authority and its live cache owner from durable accepted work", async () => {
+    const recovered = await recoverDiscordWork({
+      provenMessageId: "accepted-message",
+      currentTurnUserId: "recovered-authority-user",
+    });
+
+    const { sessionId, requestId } = recovered;
+    expect(recovered.issuedSafetyMode).toBe("trusted");
+    expect(recovered.issuedOrigin).toEqual({
+      platform: "discord",
+      userId: "recovered-authority-user",
+      sessionRef: { platform: "discord", channelId: sessionId },
+      messageRef: { platform: "discord", channelId: sessionId, messageId: "accepted-message" },
+    });
+    expect(recovered.cachedOriginAtIssue).toEqual(
+      expect.objectContaining({ requestId, sessionId }),
+    );
+  });
+
+  it("keeps recovered Discord work restricted when its durable message proof is invalid", async () => {
+    const recovered = await recoverDiscordWork({ provenMessageId: "different-message" });
+
+    expect(recovered.issuedSafetyMode).toBe("restricted");
+    expect(recovered.issuedOrigin).toBeUndefined();
   });
 
   it("recovers a Core-primary Claude WAL checkpoint without resuming the crash-left native attempt", async () => {
@@ -2561,7 +1893,7 @@ describe("durable accepted runner recovery", () => {
     const portableMessages = [
       { role: "user", content: "portable WAL checkpoint" },
     ] satisfies ModelMessage[];
-    const firstStore = new SqliteTranscriptStore(dbPath);
+    const firstStore = new SqliteTranscriptStore(migratedTranscriptDb(dbPath));
     const lineage = buildCoreLineageManifestV2([
       admitPrimarySurface(firstStore, sessionId, "portable-input", portableMessages),
     ]);
@@ -2581,7 +1913,7 @@ describe("durable accepted runner recovery", () => {
     );
     firstStore.close();
 
-    const store = new SqliteTranscriptStore(dbPath);
+    const store = new SqliteTranscriptStore(migratedTranscriptDb(dbPath));
     expect(
       store.getCorePrimaryClaudeSessionAttempt({
         providerId: "claude-code",
@@ -2614,10 +1946,7 @@ describe("durable accepted runner recovery", () => {
       pluginManager,
       cwd: dataDir,
       transcriptStore: store,
-      issueControlCapability: () => ({
-        capability: "primary-wal-recovery",
-        principal: null,
-      }),
+      issueControlCapability: () => ({ capability: "primary-wal-recovery", principal: null }),
       materializeClaudeCodeRun: async (options) => {
         const start = options.nativeSession;
         if (!start || start.mode === "ephemeral") {
@@ -2698,18 +2027,14 @@ describe("durable accepted runner recovery", () => {
       messages: [{ role: "user", content: "stale accepted input" }],
       corePrimaryLineage: lineage,
     });
-    const activeHead: AgentRunRecoveryHead = {
-      handle: { runId: requestDeliveryId, requestId, sessionId, sequence: 2 },
-      state: "active",
+    const activeHead = activeRecoveryHead(accepted, 2, {
       checkpoint: {
         version: 1,
         messages: transcriptResultValue(projectStoredMessagesV1(portableMessages)),
         corePrimaryLineage: lineage,
         retainedRequestDeliveries: [],
       },
-      createdAt: 1,
-      updatedAt: 2,
-    };
+    });
     const lifecycle = await observeRequestLifecycle(bus, requestId);
     try {
       transcriptResultValue(await runner.resumeAcceptedDelivery(accepted, activeHead));
@@ -2765,20 +2090,18 @@ describe("native output runner durability", () => {
         const pluginManager = corePrimaryTestPluginManager();
         const settled = deferred<void>();
         const events: NativeOutputEvent[] = [];
-        const nativeTranscripts = new SqliteTranscriptStore(":memory:");
+        const nativeTranscripts = new TemporaryTranscriptStore();
         const runner = await startBusAgentRunner({
           bus,
           pluginManager,
           transcriptStore: nativeTranscripts,
-          config: parseCoreConfigV2ToUniversal({}),
+          config: scriptedModelConfig(),
           subscriptionId: `native-${mode}-${answer}`,
           nativeExecution: {
             validate: () => Result.ok({ safetyMode: "restricted" }),
             settled: async () => Result.ok(undefined),
           },
-          reportFatalPanic: (panic) => {
-            throw panic;
-          },
+          reportFatalPanic: throwPanic,
           onRequestSettled: () => settled.resolve(undefined),
           issueControlCapability: () => ({ capability: "native-test", principal: null }),
           createNativeOutput: ({ requestId }) =>
@@ -2794,17 +2117,10 @@ describe("native output runner durability", () => {
                 return Result.ok(undefined);
               },
             }),
-          createAgent: (options) =>
-            new AiSdkPiAgent({
-              ...options,
-              model: new MockLanguageModelV4({
-                modelId: "native-output",
-                doStream: async () => {
-                  settled.resolve(undefined);
-                  return level1TextStep(answer);
-                },
-              }),
-            }),
+          createAgent: scriptedAgent("native-output", async () => {
+            settled.resolve(undefined);
+            return level1TextStep(answer);
+          }),
         });
         try {
           const requestDeliveryId = crypto.randomUUID();
@@ -2875,48 +2191,29 @@ describe("native output runner durability", () => {
     const checkpoints: AgentRunCheckpointV1[] = [];
     let terminals = 0;
     let outputDurable = false;
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore: TEST_BLOB_STORE,
-      admission: createCoreRequestDeliveryAdmission(TEST_BLOB_STORE),
-    });
+    const { store, requestDelivery } = openRequestDelivery();
     const runner = await startBusAgentRunner({
       requestDelivery,
       bus,
       pluginManager,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       subscriptionId: "native-output-barrier",
-      reportFatalPanic: (panic) => {
-        throw panic;
-      },
+      reportFatalPanic: throwPanic,
       onRequestSettled: () => settled.resolve(undefined),
       issueControlCapability: () => ({ capability: "native-test", principal: null }),
-      agentRunJournal: {
-        openRun: (owner) =>
-          Result.ok({
-            runId: owner.requestDeliveryId,
-            requestId: owner.requestId,
-            sessionId: owner.sessionId,
-            sequence: 1,
-          }),
+      agentRunJournal: testJournal({
         writeCheckpoint: (handle, checkpoint) => {
           if (JSON.stringify(checkpoint.messages).includes("visible answer"))
             expect(outputDurable).toBe(true);
           checkpoints.push(checkpoint);
-          return Result.ok({ ...handle, sequence: handle.sequence + 1 });
+          return advanceJournal(handle);
         },
         markTerminal: (handle) => {
           terminals += 1;
           expect(outputDurable).toBe(true);
-          return Result.ok({ ...handle, sequence: handle.sequence + 1 });
+          return advanceJournal(handle);
         },
-        resetRun: () => Result.ok(undefined),
-        removeReconciled: () => Result.ok(undefined),
-      },
+      }),
       createNativeOutput: ({ requestId }) =>
         createNativeOutputPublisher({
           requestId,
@@ -2932,40 +2229,19 @@ describe("native output runner durability", () => {
             return Result.ok(undefined);
           },
         }),
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "native-output",
-            doStream: async () => {
-              settled.resolve(undefined);
-              return level1TextStep("visible answer");
-            },
-          }),
-        }),
+      createAgent: scriptedAgent("native-output", async () => {
+        settled.resolve(undefined);
+        return level1TextStep("visible answer");
+      }),
     });
     try {
       const requestDeliveryId = crypto.randomUUID();
-      transcriptResultValue(
-        store.prepare({
-          requestDeliveryId,
-          requestId: "github:native-barrier:test",
-          inputHandles: [],
-          createdAt: 1,
-          envelope: {
-            headers: {
-              request_id: "github:native-barrier:test",
-              session_id: "native-barrier",
-              request_client: "github",
-            },
-            data: {
-              requestDeliveryId,
-              queue: "prompt",
-              messages: [{ role: "user", content: "answer" }],
-            },
-          },
-        }),
-      );
+      prepareGithubRequest(store, {
+        requestDeliveryId,
+        requestId: "github:native-barrier:test",
+        sessionId: "native-barrier",
+        messages: [{ role: "user", content: "answer" }],
+      });
       await publishRunnerRequest({
         bus,
         requestDeliveryId,
@@ -3004,45 +2280,26 @@ describe("native output runner durability", () => {
     const settled = deferred<void>();
     const checkpoints: AgentRunCheckpointV1[] = [];
     let terminals = 0;
-    const store = new SqliteRequestDeliveryStore({
-      dbPath: ":memory:",
-      codecs: coreRequestDeliveryCodecs,
-    });
-    const requestDelivery = new RequestDeliveryCoordinator({
-      store,
-      blobStore: TEST_BLOB_STORE,
-      admission: createCoreRequestDeliveryAdmission(TEST_BLOB_STORE),
-    });
+    const { store, requestDelivery } = openRequestDelivery();
     const runner = await startBusAgentRunner({
       requestDelivery,
       bus,
       pluginManager,
-      config: parseCoreConfigV2ToUniversal({}),
+      config: scriptedModelConfig(),
       subscriptionId: "native-output-failure",
-      reportFatalPanic: (panic) => {
-        throw panic;
-      },
+      reportFatalPanic: throwPanic,
       onRequestSettled: () => settled.resolve(undefined),
       issueControlCapability: () => ({ capability: "native-test", principal: null }),
-      agentRunJournal: {
-        openRun: (owner) =>
-          Result.ok({
-            runId: owner.requestDeliveryId,
-            requestId: owner.requestId,
-            sessionId: owner.sessionId,
-            sequence: 1,
-          }),
+      agentRunJournal: testJournal({
         writeCheckpoint: (handle, checkpoint) => {
           checkpoints.push(checkpoint);
-          return Result.ok({ ...handle, sequence: handle.sequence + 1 });
+          return advanceJournal(handle);
         },
         markTerminal: (handle) => {
           terminals += 1;
-          return Result.ok({ ...handle, sequence: handle.sequence + 1 });
+          return advanceJournal(handle);
         },
-        resetRun: () => Result.ok(undefined),
-        removeReconciled: () => Result.ok(undefined),
-      },
+      }),
       createNativeOutput: ({ requestId }) =>
         createNativeOutputPublisher({
           requestId,
@@ -3054,40 +2311,19 @@ describe("native output runner durability", () => {
           publish: async () =>
             Result.err(new NativeOutputPublishFailed({ message: "unavailable" })),
         }),
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "native-output",
-            doStream: async () => {
-              settled.resolve(undefined);
-              return level1TextStep("visible answer");
-            },
-          }),
-        }),
+      createAgent: scriptedAgent("native-output", async () => {
+        settled.resolve(undefined);
+        return level1TextStep("visible answer");
+      }),
     });
     try {
       const requestDeliveryId = crypto.randomUUID();
-      transcriptResultValue(
-        store.prepare({
-          requestDeliveryId,
-          requestId: "github:native-failure:test",
-          inputHandles: [],
-          createdAt: 1,
-          envelope: {
-            headers: {
-              request_id: "github:native-failure:test",
-              session_id: "native-failure",
-              request_client: "github",
-            },
-            data: {
-              requestDeliveryId,
-              queue: "prompt",
-              messages: [{ role: "user", content: "answer" }],
-            },
-          },
-        }),
-      );
+      prepareGithubRequest(store, {
+        requestDeliveryId,
+        requestId: "github:native-failure:test",
+        sessionId: "native-failure",
+        messages: [{ role: "user", content: "answer" }],
+      });
       await publishRunnerRequest({
         bus,
         requestDeliveryId,
@@ -3124,10 +2360,8 @@ describe("native output WAL recovery frontier", () => {
       pluginManager,
       startPaused: true,
       subscriptionId: "native-frontier-recovery",
-      config: parseCoreConfigV2ToUniversal({}),
-      reportFatalPanic: (panic) => {
-        throw panic;
-      },
+      config: scriptedModelConfig(),
+      reportFatalPanic: throwPanic,
       issueControlCapability: () => ({ capability: "native-frontier", principal: null }),
       createNativeOutput: ({ requestId, recoveryOutputFrontier }) => {
         observedFrontier = recoveryOutputFrontier;
@@ -3146,17 +2380,10 @@ describe("native output WAL recovery frontier", () => {
           },
         });
       },
-      createAgent: (options) =>
-        new AiSdkPiAgent({
-          ...options,
-          model: new MockLanguageModelV4({
-            modelId: "native-frontier",
-            doStream: async () => {
-              started.resolve(undefined);
-              return level1TextStep("resumed");
-            },
-          }),
-        }),
+      createAgent: scriptedAgent("native-frontier", async () => {
+        started.resolve(undefined);
+        return level1TextStep("resumed");
+      }),
     });
     const accepted = acceptedRunnerDelivery({
       requestDeliveryId: crypto.randomUUID(),
@@ -3165,23 +2392,14 @@ describe("native output WAL recovery frontier", () => {
       queue: "prompt",
       messages: [{ role: "user", content: "continue" }],
     });
-    const head: AgentRunRecoveryHead = {
-      handle: {
-        runId: accepted.requestDeliveryId,
-        requestId: accepted.requestId,
-        sessionId: accepted.work.sessionId,
-        sequence: 2,
-      },
-      state: "active",
-      createdAt: 1,
-      updatedAt: 2,
+    const head = activeRecoveryHead(accepted, 2, {
       checkpoint: {
         version: 1,
         messages: [{ role: "user", content: "continue" }],
         retainedRequestDeliveries: [],
         nativeOutput: { ordinal: 17, position: 9 },
       },
-    };
+    });
     try {
       transcriptResultValue(await runner.resumeAcceptedDelivery(accepted, head));
       runner.activate();

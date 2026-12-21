@@ -10,8 +10,8 @@ const originalFetch = globalThis.fetch;
 const originalSettings = { ...env.providers.openaiCompatible };
 const originalOpenAISettings = { ...env.providers.openai };
 const servers: ReturnType<typeof Bun.serve>[] = [];
-afterEach(() => {
-  for (const server of servers.splice(0)) server.stop(true);
+afterEach(async () => {
+  for (const server of servers.splice(0)) await server.stop(true);
   delete process.env.LILAC_TEST_TOOL_IMAGE_KEY;
   globalThis.fetch = originalFetch;
   Object.assign(env.providers.openaiCompatible, originalSettings);

@@ -192,6 +192,7 @@ import { isPossibleNoReplyPrefix, resolveReplyDeliveryFromFinalText } from "./re
 import { formatBridgeLogContext, formatBridgeTaggedErrorForLog } from "./bridge-log";
 import { recordRequestLatencyStage } from "./request-latency-trace";
 import {
+  conversationThreadRef,
   resolveSubagentConversation,
   selectWorkspaceSystemPrompt,
   type SubagentConversation,
@@ -989,7 +990,6 @@ type AgentRunModelResolutionError =
   | SubagentPermissionProfileNotConfigured
   | ModelResolutionFailed;
 
-/** Requested options override the alias options of the same namespace key by key. */
 function withRequestedProviderOptions(
   head: ResolvedModelRef,
   options: JSONObject | undefined,
@@ -1010,7 +1010,7 @@ export function resolveAgentRunModelResult(params: {
   runProfile: AgentRunProfile;
   requestModelOverride?: string;
   reasoningOverride?: ModelReasoningEffort;
-  /** Agent-requested options for the head model's provider, validated against its schema. */
+  /** For the head model's provider, validated against its schema. */
   providerOptionsOverride?: JSONObject;
   resolvedModelRequest?: DurableResolvedModelRequest;
 }): ResultType<ResolvedModelPlan, AgentRunModelResolutionError> {
@@ -1399,7 +1399,6 @@ export async function startBusAgentRunner(params: {
   pluginManager: CoreToolPluginManager;
   customCommands?: CustomCommandManager;
   conversationThreads?: ConversationThreadToolService;
-  /** Where core tools operate (fs tool root). */
   cwd?: string;
   transcriptStore?: TranscriptStore;
   toolResultArtifacts?: ToolResultArtifactStore;
@@ -1460,9 +1459,9 @@ export async function startBusAgentRunner(params: {
     expiresAt: number;
   }) => string | Promise<string>;
   expireControlCapability?: (requestId: string) => void;
-  /** Injection seam for exercising the complete bus runner with deterministic model transports. */
+  /** Injection seam for deterministic model transports. */
   createAgent?: (options: AiSdkPiAgentOptions<ToolSet>) => AiSdkPiAgent<ToolSet>;
-  /** Injection seam for deterministic Claude native lifecycle/observation coverage. */
+  /** Injection seam for deterministic coverage. */
   materializeClaudeCodeRun?: (
     options: Parameters<typeof materializeClaudeCodeRunResult>[0],
   ) => Promise<MaterializedClaudeCodeRun>;
@@ -1665,7 +1664,6 @@ export async function startBusAgentRunner(params: {
     return existing;
   }
 
-  /** Drops a session's in-memory state once it has no run, queued work, or pending control. */
   function evictIdleSession(sessionId: string | undefined): void {
     if (!sessionId || sessionControlOperations.has(sessionId)) return;
     const state = bySession.get(sessionId);
@@ -2056,8 +2054,8 @@ export async function startBusAgentRunner(params: {
               }),
             );
 
-            // reload config opportunistically (mtime cached in getCoreConfig).
-            // If reload fails, keep using the last known good config.
+            // mtime is cached in getCoreConfig. If reload fails, keep using the last known good
+            // config.
             await reloadCoreConfigIfNeeded();
 
             const intakeRunProfile = parseSubagentMetaFromRaw(raw).profile;
@@ -2075,16 +2073,14 @@ export async function startBusAgentRunner(params: {
               origin: deliveryData.origin,
               messages,
               storedMessages,
-              corePrimaryLineage:
-                acceptedRecord?.work.data.corePrimaryLineage ??
-                validateCorePrimaryLineageAtRunnerIntake({
-                  requestClient,
-                  sessionId,
-                  runProfile: intakeRunProfile,
-                  messages: storedMessages,
-                  corePrimaryLineage: deliveryData.corePrimaryLineage,
-                  transcriptStore: params.transcriptStore,
-                }),
+              corePrimaryLineage: validateCorePrimaryLineageAtRunnerIntake({
+                requestClient,
+                sessionId,
+                runProfile: intakeRunProfile,
+                messages: storedMessages,
+                corePrimaryLineage: deliveryData.corePrimaryLineage,
+                transcriptStore: params.transcriptStore,
+              }),
               modelOverride: deliveryData.modelOverride,
               raw,
               authenticatedOrigin: authenticatedRequest?.authenticatedOrigin,
@@ -2176,7 +2172,6 @@ export async function startBusAgentRunner(params: {
               kind: "completed" | "cancelled" | "abandoned",
               code: string,
             ): Promise<boolean> => {
-              // An automatic subagent steer that missed its run continues as a follow-up.
               const followUp =
                 kind === "abandoned" && requestControl.autoFollowUp
                   ? await followUpMissedSteer(entry)
@@ -2336,9 +2331,7 @@ export async function startBusAgentRunner(params: {
               await terminalizeProjectedDelivery("abandoned", "control-target-absent");
             };
 
-            /** Queues a control for an idle session, or drops one that needs an active run. */
             const routeToIdleSession = async (): Promise<void> => {
-              // Some messages only make sense when a run is already active.
               if (requestControl.requiresActive && entry.queue !== "prompt") {
                 logger.debug(
                   "dropping request message (requires active run)",
@@ -2379,7 +2372,6 @@ export async function startBusAgentRunner(params: {
               });
               startSessionQueueDrain(sessionId, state, requestId);
             };
-            /** Queues a prompt behind another request's run, or drops a control aimed at a stale run. */
             const routeBehindOtherRequest = async (): Promise<void> => {
               // Prevent stale surface controls (e.g. Cancel button) from enqueueing behind
               // an unrelated active request.
@@ -2403,7 +2395,6 @@ export async function startBusAgentRunner(params: {
                 return;
               }
 
-              // No parallel runs: queue prompt messages for later.
               const queueDepthBefore = state.queue.length;
               const owner = requestMessageCache.acquireOwner(requestId);
               const selectOwner = owner.match<() => RequestMessageCacheOwner | null>({
@@ -2434,7 +2425,6 @@ export async function startBusAgentRunner(params: {
                 reason: "queued_behind_active",
               });
             };
-            // A control whose run ended while its messages loaded is routed as if it arrived after.
             const routeAfterTargetEnded = async (): Promise<void> => {
               // The ended run may have evicted this session's state while the control loaded.
               state = bySession.get(sessionId) ?? createSessionQueue(sessionId);
@@ -2730,7 +2720,6 @@ export async function startBusAgentRunner(params: {
                 }
               }
 
-              // If the message is intended for the currently active request, apply immediately.
               if (state.activeRequestId && state.activeRequestId === requestId && state.agent) {
                 const runningAgent = state.agent;
                 const queueDepthBefore = state.queue.length;
@@ -2958,7 +2947,6 @@ export async function startBusAgentRunner(params: {
   const ignoreDetachedFailure = async (operation: Promise<unknown>): Promise<void> => {
     await Result.tryPromise({ try: () => operation, catch: () => undefined });
   };
-  /** Logs a detached operation's failure, or forwards its Panic, once nobody awaits it. */
   const superviseDetachedOperation = async (operation: Promise<unknown>): Promise<void> => {
     const settled = await Result.tryPromise({ try: () => operation, catch: captureError });
     settled.match({
@@ -3046,7 +3034,6 @@ export async function startBusAgentRunner(params: {
     return subscriptionStop;
   };
 
-  /** Stops admission, lets active runs finish, then aborts the rest within the same deadline. */
   async function beginDrain(opts?: { deadlineMs?: number }) {
     draining = true;
     const deadlineMs = Math.max(1, opts?.deadlineMs ?? 3_000);
@@ -3077,8 +3064,8 @@ export async function startBusAgentRunner(params: {
   }
 
   /**
-   * Collects controls the ended run queued but never consumed. Each gets its own identity owner
-   * now, while the run's owner still keeps the request's cache entry live.
+   * Each gets its own identity owner now, while the run's owner still keeps the request's cache
+   * entry live.
    */
   function takeUnconsumedControls(state: SessionQueue): Enqueued[] {
     const run = state.activeRun;
@@ -3099,8 +3086,7 @@ export async function startBusAgentRunner(params: {
   }
 
   /**
-   * Runs unconsumed controls as the session's next prompts. Their deliveries leave the run's
-   * retained set, so each stays accepted until its own run ends.
+   * Their deliveries leave the run's retained set, so each stays accepted until its own run ends.
    */
   function requeueUnconsumedControls(state: SessionQueue, controls: readonly Enqueued[]): void {
     const run = state.activeRun;
@@ -3119,10 +3105,6 @@ export async function startBusAgentRunner(params: {
     state.queue.unshift(...controls);
   }
 
-  /**
-   * Sends an automatic subagent steer that missed the child's run as a deferred follow-up on the
-   * same child session, reporting to the same parent. Returns whether a follow-up started.
-   */
   async function followUpMissedSteer(entry: Enqueued): Promise<"started" | "skipped" | "failed"> {
     const store = params.durableWorkflowStore;
     const dispatcher = params.workflowSubagentDispatcher;
@@ -3192,7 +3174,6 @@ export async function startBusAgentRunner(params: {
     });
   }
 
-  /** The delivery outcome of a control after an attempt to continue it as a follow-up. */
   function followUpOutcome<Kind extends string>(
     followUp: "started" | "skipped" | "failed",
     fallback: { readonly kind: Kind; readonly code: string },
@@ -3207,10 +3188,6 @@ export async function startBusAgentRunner(params: {
     }
   }
 
-  /**
-   * Ends controls the workflow request never consumed: automatic steers continue as follow-ups,
-   * and the rest are recorded as abandoned instead of delivered.
-   */
   async function abandonUnconsumedControls(
     state: SessionQueue,
     controls: readonly Enqueued[],
@@ -4183,7 +4160,10 @@ export async function startBusAgentRunner(params: {
               subagentConversation = resolveSubagentConversation({
                 workflows: params.durableWorkflowStore,
                 runId: authorized.policy.runId,
-                threadId: trustedFallbackSurface.sessionId,
+                threadRef: conversationThreadRef(
+                  trustedFallbackSurface.platform,
+                  trustedFallbackSurface.sessionId,
+                ),
                 onReadError: (error) =>
                   logger.warn("subagent conversation ids unavailable", {
                     requestId: next.requestId,
@@ -4821,6 +4801,7 @@ export async function startBusAgentRunner(params: {
               currentTurnMessageRef,
               metadata: {
                 controlCapability: controlCapability ?? undefined,
+                heartbeat: heartbeatAuthority,
                 readFileDirectImageSupported: resourceProviderTarget.supportsImage,
                 readFileDirectPdfSupported: resourceProviderTarget.supportsPdf,
                 ...(resourceProviderTarget.supportsAudio
@@ -5267,7 +5248,7 @@ export async function startBusAgentRunner(params: {
           setCurrentTurnContext(next.currentTurnUserId, next.currentTurnMessageRef);
           if (state.activeRun) state.activeRun.setCurrentTurnContext = setCurrentTurnContext;
 
-          // Drain all buffered messages at boundaries (better UX in chat surfaces).
+          // Better UX in chat surfaces.
           agent.setFollowUpMode("all");
           agent.setSteeringMode("all");
 
@@ -5288,13 +5269,11 @@ export async function startBusAgentRunner(params: {
                 capability: activeBinding.capabilityInfo,
               }),
             );
-            // First, remove pathological binary blobs from the *model-facing* view.
             const scrubbed = scrubLargeBinaryForModelView(mediaFiltered, {
               maxBytesPerPart: cfg.tools.media.maxInlineBytesPerPart,
               maxBytesTotal: cfg.tools.media.maxInlineBytesTotal,
             });
 
-            // Then, compact older tool outputs (placeholder) with session-stable state.
             if (cfg.tools.historicalResultPruning.enabled) {
               const estimatedPrunedTokens = maybeMarkOldToolOutputsCompacted({
                 messages: scrubbed,
@@ -6211,7 +6190,6 @@ export async function startBusAgentRunner(params: {
                 }),
               );
 
-              // Fire-and-forget debug dump; do not block the run.
               void dumpContextAfterTurn(event);
             }
 
@@ -6621,7 +6599,6 @@ export async function startBusAgentRunner(params: {
               );
             }
 
-            // Best-effort fallback: if deltas didn't populate finalText, take last assistant string.
             if (event.type === "agent_end" && !finalText) {
               finalText = lastAssistantText(event.messages) ?? finalText;
             }
@@ -6657,9 +6634,8 @@ export async function startBusAgentRunner(params: {
                 }),
               );
           } else {
-            // First message should be a prompt.
-            // If additional messages for the same request id were queued before the run started,
-            // merge them into the initial prompt so they don't become separate runs.
+            // Merge messages queued for the same request id before the run started, so they don't
+            // become separate runs.
             const coalesced = mergeQueuedForSameRequest(next, state.queue, reservedQueueEntries);
             const mergedInitial = await materializeForBinding(
               coalesced.storedMessages,
@@ -6728,6 +6704,8 @@ export async function startBusAgentRunner(params: {
                           : params.conversationThreads,
                       requestId: headers.request_id,
                       sessionId: headers.session_id,
+                      contextAvailable: activeBinding.toolset.specs.has("context"),
+                      ownSessionOnly: runSafetyMode !== "trusted",
                       raw: next.raw,
                       previousMessages: agent.state.messages,
                       userMessages: mergedInitial,
@@ -7295,7 +7273,6 @@ export async function startBusAgentRunner(params: {
             corePrimaryClaudeRuntime.markTerminalFailure(false);
           }
 
-          // Build stats in the js-llmcord-ish one-liner format.
           const speed = runSpeed.measure(runStats.totalUsage?.outputTokens);
           const ttftMs = speed.ttftMs;
           const tps = runStats.lastTurnFinishReason === "stop" ? speed.tokensPerSecond : null;
@@ -8528,6 +8505,15 @@ export async function startBusAgentRunner(params: {
     const restoredCurrentTurnMessageRef = recoveryHead?.checkpoint?.currentTurnUserId
       ? undefined
       : restoredIdentity?.projection.authenticatedOrigin?.messageRef;
+    const raw = preserveAgentRunnerRaw({ data: work.data });
+    const acceptedCorePrimaryLineage = validateCorePrimaryLineageAtRunnerIntake({
+      requestClient: work.requestClient,
+      sessionId: work.sessionId,
+      runProfile: parseSubagentMetaFromRaw(raw).profile,
+      messages: work.data.messages,
+      corePrimaryLineage: work.data.corePrimaryLineage,
+      transcriptStore: params.transcriptStore,
+    });
     const entry: Enqueued = {
       queueEntryId: record.publication?.streamId ?? `accepted:${record.requestDeliveryId}`,
       requestDeliveryId: record.requestDeliveryId,
@@ -8540,10 +8526,10 @@ export async function startBusAgentRunner(params: {
       messages: [],
       storedMessages: [...work.data.messages],
       corePrimaryLineage:
-        recoveryHead?.checkpoint?.corePrimaryLineage ?? work.data.corePrimaryLineage,
-      acceptedCorePrimaryLineage: work.data.corePrimaryLineage,
+        recoveryHead?.checkpoint?.corePrimaryLineage ?? acceptedCorePrimaryLineage,
+      acceptedCorePrimaryLineage,
       modelOverride: work.data.modelOverride,
-      raw: preserveAgentRunnerRaw({ data: work.data }),
+      raw,
       ...(restoredIdentity
         ? {
             identityOwner: restoredIdentity.identityOwner,
@@ -8643,7 +8629,7 @@ export async function startBusAgentRunner(params: {
         title: tool?.toolName ?? (responding ? "Responding…" : "Thinking…"),
       };
     },
-    /** Resolves once no session drain or control is in flight; rejects with a drain's failure. */
+    /** Rejects with a drain's failure. */
     async waitForIdle(): Promise<void> {
       for (;;) {
         const pending = [...allSessionDrainOperations(), ...sessionControlOperations.values()];
@@ -8651,7 +8637,6 @@ export async function startBusAgentRunner(params: {
         await Promise.all(pending);
       }
     },
-    /** Number of sessions holding in-memory queue state; idle sessions are evicted. */
     trackedSessionCount: () => bySession.size,
     getTerminalCleanupOperations: () => terminalCleanupOperations,
     stop: async (opts?: { readonly deadlineAtMs?: number }) => {

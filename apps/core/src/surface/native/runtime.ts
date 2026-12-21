@@ -133,7 +133,7 @@ export type NativeRuntimeOptions = {
 };
 
 export async function createNativeRuntime(options: NativeRuntimeOptions) {
-  const { store, database, auth: publicAuth, clerk, login } = options.installation;
+  const { store, database, auth: publicAuth, clerk, login, webSessions } = options.installation;
   const legacy = options.getConfig().surface.native;
   const deploymentInitialized = store.initializeDeployment({
     transport: "auto",
@@ -398,6 +398,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
       ...(options.publishableKey ? { publishableKey: options.publishableKey } : {}),
     },
     ...(login ? { login } : {}),
+    ...(webSessions ? { webSessions } : {}),
     ...(options.mcpOAuthCallback ? { mcpOAuthCallback: options.mcpOAuthCallback } : {}),
     services,
     getViewer: (id) => store.getUser(id).map(nativeViewer),
@@ -983,7 +984,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   function scopedThreads(request: NativeRunnerRequest) {
     return search.forThread(parseNativeRequestEnvelope(request)?.threadId ?? "");
   }
-  /** Admits a turn only the agent sees. It stays hidden unless the agent writes a reply. */
+  /** The turn stays hidden unless the agent writes a reply. */
   function deliverJobWake(input: {
     readonly wakeId: string;
     readonly threadId: string;

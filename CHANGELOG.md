@@ -13,7 +13,28 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Changed — Upstream review.** Use `deepseek-flash` and require source evidence for
   recommendations in [upstream sync reviews](docs/upstream-sync.md#prompt-and-authority) ·
-  [Review PR](https://github.com/DF-wu/catalina-mono/pulls?q=is%3Apr+head%3Achore%2Fsync-review-flash-20261222).
+  [#169](https://github.com/DF-wu/catalina-mono/pull/169).
+
+- **Changed — Core speech tools.** The speech plugin shares Core voice transcription settings
+  and respects legacy ASR overrides across reloads. The plugin rejects redirects for Core
+  `openai-compatible/` transcription. Synthesis accepts OpenAI Audio Speech fields,
+  complete SSE responses and raw PCM16. Canonical `input` preserves whitespace. A trusted primary
+  agent can use operator-configured Fish free-tier WAV with both per-call attestations.
+  The default tool guide shows how to discover both callables and pass audio through Core attachments.
+  [Operator guide](docs/core-speech.md) ·
+  [Tool guide](packages/utils/prompt-templates/TOOLS.md#optional-speech-plugin) ·
+  [PR #167](https://github.com/DF-wu/catalina-mono/pull/167).
+
+- **Changed — upstream integration through `5ab58c15`.** Adopt loopback tool access, authenticated
+  reload and detailed health, stricter review and web permissions, and Clerk device sessions. Keep
+  Discord mirror reservations on schema 8 and enforce Catalina's Result rules in the Rust analyzer.
+  [Upgrade notes](MIGRATIONS.md#tool-server-login-and-review-hardening) ·
+  [Fork differences](docs/fork-differences.md) · [#168](https://github.com/DF-wu/catalina-mono/pull/168)
+- **Changed — conversation tools.** Use `context` for search, reads and lists, and `orchestrate`
+  for actions. Discord reads stay limited to posted messages. Telegram recall keeps its thread IDs
+  and offsets. [Upgrade notes](MIGRATIONS.md#context-tool-and-orchestrate-actions) ·
+  [Access rules](PROJECT.md#context-and-orchestration) ·
+  [PR #168](https://github.com/DF-wu/catalina-mono/pull/168).
 
 - **Added — Native queue Send Now.** Steer an active Native Web run with one of your queued follow-ups
   while keeping the rest of the queue and your draft. Confirmed unread steers return to their

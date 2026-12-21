@@ -11,22 +11,27 @@ import { createRoot } from "react-dom/client";
 import { Result } from "better-result";
 import { WebSessionController, webCache, type WebState } from "./bootstrap";
 import { LocalLogin } from "./auth";
-import { resourceUrl, uploadResource } from "./http";
+import {
+  logoutDeviceHttp,
+  logoutEverywhereHttp,
+  readSignedInDevices,
+  resourceUrl,
+  uploadResource,
+} from "./http";
 import { clerkPublishableKey, createAuthInfoLoader, providerTokenRequired } from "./auth-info";
 import { requireConnectionCredentials } from "./connection-credentials";
 import { isConnectionFailure } from "./connection-lifecycle";
 import { closeConnectionNotice, showConnectionNotice } from "./use-connection-notice";
 import { watchAppUpdates, watchAppUpdateChecks, type AppUpdate } from "./updates";
 import { showAppUpdateToast } from "./app-update-toast";
+import { watchSessionRenewal } from "./session-renewal";
 import { AccountLoadBoundary } from "./AccountLoadBoundary";
+import { SignedInDevices } from "./components/SignedInDevices";
 import App from "./App";
 import "./styles.css";
 import { Toaster, toast } from "./components/ui/toast";
 
 const ClerkLogin = lazy(() => import("./clerk").then((module) => ({ default: module.ClerkLogin })));
-const ClerkSession = lazy(() =>
-  import("./clerk").then((module) => ({ default: module.ClerkSession })),
-);
 const ClerkAccount = lazy(() =>
   import("./clerk").then((module) => ({ default: module.ClerkAccount })),
 );
@@ -41,7 +46,7 @@ function enterChat() {
   if (sessionStarted) return;
   sessionStarted = true;
   requireConnectionCredentials(() => providerTokenRequired(authInfo));
-  start();
+  void start();
 }
 const start = () => {
   return sessions.start();
@@ -114,6 +119,11 @@ function Root() {
     if (!client) return;
     return watchAppUpdateChecks(client);
   }, [client]);
+  const renewsSession = !!clerkPublishableKey(auth);
+  useEffect(() => {
+    if (!client || !renewsSession) return;
+    return watchSessionRenewal(client);
+  }, [client, renewsSession]);
   useEffect(() => {
     if (!update) return;
     const id = showAppUpdateToast(update.activate);
@@ -184,25 +194,21 @@ function Root() {
       </main>
     );
   const { session } = state;
-  const sessionControl =
-    auth?.provider === "clerk" && auth.publishableKey ? (
-      <AccountLoadBoundary onReload={reload} message="Unable to load account controls.">
-        <Suspense fallback={null}>
-          <ClerkSession
-            publishableKey={auth.publishableKey}
-            client={session.client}
-            onLogout={logout}
-          />
-        </Suspense>
-      </AccountLoadBoundary>
-    ) : undefined;
   const accountProfile =
     auth?.provider === "clerk" && auth.publishableKey ? (
-      <AccountLoadBoundary onReload={reload} message="Unable to load account settings.">
-        <Suspense fallback={<SkeletonLines label="Loading account" lines={5} className="py-2" />}>
-          <ClerkAccount publishableKey={auth.publishableKey} />
-        </Suspense>
-      </AccountLoadBoundary>
+      <div className="grid gap-8">
+        <AccountLoadBoundary onReload={reload} message="Unable to load account settings.">
+          <Suspense fallback={<SkeletonLines label="Loading account" lines={5} className="py-2" />}>
+            <ClerkAccount publishableKey={auth.publishableKey} onSessionReplaced={reloadPage} />
+          </Suspense>
+        </AccountLoadBoundary>
+        <SignedInDevices
+          load={readSignedInDevices}
+          signOutDevice={logoutDeviceHttp}
+          signOutAll={logoutEverywhereHttp}
+          onSignedOut={logout}
+        />
+      </div>
     ) : undefined;
   return (
     <App
@@ -211,7 +217,6 @@ function Root() {
       upload={uploadResource}
       resourceUrl={resourceUrl}
       onLogout={logout}
-      sessionControl={sessionControl}
       accountProfile={accountProfile}
       authProvider={auth?.provider}
     />

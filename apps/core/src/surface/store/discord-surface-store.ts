@@ -13,12 +13,6 @@ export type DbDiscordSession = {
   raw_json: string | null;
 };
 
-export type DbDiscordReadState = {
-  channel_id: string;
-  last_read_ts: number;
-  last_read_message_id: string;
-};
-
 export type DbDiscordUserName = {
   user_id: string;
   username: string | null;
@@ -244,7 +238,7 @@ export class DiscordSurfaceStore {
     `);
   }
 
-  /** Records a relay before it is sent. A retry with the same nonce keeps the first row. */
+  /** A retry with the same nonce keeps the first row. */
   insertRelayMessage(input: {
     nonce: string;
     channelId: string;
@@ -293,7 +287,7 @@ export class DiscordSurfaceStore {
       .get(channelId, messageId);
   }
 
-  /** Binds a relay to its posted message, once, and records the message as a relay ref. */
+  /** Binds once, and records the message as a relay ref. */
   bindRelayMessage(input: { nonce: string; channelId: string; messageId: string; ts: number }) {
     this.db.run(
       `
@@ -345,7 +339,6 @@ export class DiscordSurfaceStore {
       .get(nonce);
   }
 
-  /** The distinct sources of relays whose messages are in this channel. */
   listRelaySourcesForChannel(channelId: string): DbDiscordRelaySource[] {
     return this.db
       .query<DbDiscordRelaySource, [string]>(
@@ -617,27 +610,6 @@ export class DiscordSurfaceStore {
       `,
       [input.updatedTs, input.channelId, input.messageId],
     );
-  }
-
-  getOrInitReadState(channelId: string): DbDiscordReadState {
-    const existing = this.db
-      .query<DbDiscordReadState, [string]>("SELECT * FROM discord_read_state WHERE channel_id = ?")
-      .get(channelId);
-
-    if (existing) return existing;
-
-    const init: DbDiscordReadState = {
-      channel_id: channelId,
-      last_read_ts: 0,
-      last_read_message_id: "0",
-    };
-
-    this.db.run(
-      "INSERT INTO discord_read_state (channel_id, last_read_ts, last_read_message_id) VALUES (?, ?, ?)",
-      [init.channel_id, init.last_read_ts, init.last_read_message_id],
-    );
-
-    return init;
   }
 
   setReadState(input: { channelId: string; lastReadTs: number; lastReadMessageId: string }) {

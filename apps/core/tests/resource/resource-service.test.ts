@@ -285,13 +285,21 @@ async function closeFixture(service: CoreResourceService, blobStore: BlobStore):
 
 describe("CoreResourceService", () => {
   test("re-registering a cached origin does not refill or replace the cache", async () => {
+    const fetchGate = Promise.withResolvers<void>();
     const resources = await fixture({
       bytes: new TextEncoder().encode("cached resource"),
       filename: "cached.txt",
       declaredMediaType: "text/plain",
       reportedByteLength: 15,
+      waitForFetch: fetchGate.promise,
     });
-    await resources.store.cacheAttached;
+    // An open that joined the eager fill settles only after the fill can no longer be joined.
+    const firstOpen = resources.service.open(resources.descriptor.uri, {
+      maxBytes: 100,
+      expected: "text",
+    });
+    fetchGate.resolve();
+    success(await consumeVerifiedResourceRead(success(await firstOpen)));
     const cacheBefore = resources.store.records.get(resources.resourceId)?.cache;
     expect(cacheBefore).toBeDefined();
 
@@ -970,13 +978,19 @@ describe("CoreResourceService", () => {
   });
 
   test("cancels one fill participant without cancelling its coalesced peer", async () => {
+    const fetchStarted = Promise.withResolvers<void>();
     const fetchGate = Promise.withResolvers<void>();
     const bytes = new TextEncoder().encode("shared");
     const resources = await fixture({
       bytes,
       filename: "shared.txt",
       declaredMediaType: "text/plain",
-      waitForFetch: fetchGate.promise,
+      fetch: async (_url, init) => {
+        fetchStarted.resolve();
+        await fetchGate.promise;
+        init.signal?.throwIfAborted();
+        return new Response(bytes);
+      },
     });
     const cancelled = new AbortController();
 
@@ -989,6 +1003,7 @@ describe("CoreResourceService", () => {
       maxBytes: 20,
       expected: "text",
     });
+    await fetchStarted.promise;
     cancelled.abort();
     fetchGate.resolve();
 
@@ -1171,9 +1186,14 @@ describe("CoreResourceService", () => {
   });
 });
 
+let previewBitmapBytes: Uint8Array | undefined;
+
 function previewBitmap(): Uint8Array {
-  const width = 4000;
-  const height = 400;
+  previewBitmapBytes ??= createNoiseBitmap(4000, 400);
+  return previewBitmapBytes.slice();
+}
+
+function createNoiseBitmap(width: number, height: number): Uint8Array {
   const offset = 54;
   const image = new Uint8Array(offset + width * height * 3);
   const header = new DataView(image.buffer);
@@ -1441,7 +1461,7 @@ describe("model image previews", () => {
   test.each(["png", "jpeg", "webp"] as const)(
     "preserves small %s bytes without a preview",
     async (format) => {
-      const bytes = await new Bun.Image(previewBitmap()).resize(100)[format]().bytes();
+      const bytes = await new Bun.Image(createNoiseBitmap(100, 12))[format]().bytes();
       const small = await fixture({
         bytes,
         filename: "misleading.heic",
@@ -1463,8 +1483,11 @@ describe("model image previews", () => {
 
 test("expired image previews regenerate and decoding respects source and pixel limits", async () => {
   let now = Date.now();
-  const bytes = previewBitmap();
-  const f = await fixture({ bytes, filename: "wide.bmp", now: () => now });
+  const f = await fixture({
+    bytes: createNoiseBitmap(100, 12),
+    filename: "small.bmp",
+    now: () => now,
+  });
   const options = { maxBytes: 25 * 1024 * 1024, modelImage: true };
   const first = success(await f.service.open(f.descriptor.uri, options));
   success(await consumeVerifiedResourceRead(first));
@@ -1480,6 +1503,7 @@ test("expired image previews regenerate and decoding respects source and pixel l
   await retainedPreview.completion;
   await closeFixture(f.service, f.blobStore);
 
+  const bytes = previewBitmap();
   const header = new DataView(bytes.buffer);
   header.setInt32(18, 10_000, true);
   header.setInt32(22, 5_000, true);

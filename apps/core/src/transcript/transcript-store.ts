@@ -49,6 +49,7 @@ import type {
   ResourceUnretainedFinalization,
 } from "../resource/store";
 import { SURFACE_REF_PLATFORMS, type MsgRef } from "../surface/types";
+import { mergeProjectedSurfaceMessages } from "./surface-projection-messages";
 import { projectBuiltinSurfaceMessageRef } from "../surface/builtin-surface-protocols";
 import { adaptToolResultToHost } from "../tools/tool-result-adapters";
 import {
@@ -101,6 +102,9 @@ export const TRANSCRIPT_SCHEMA_VERSION = TRANSCRIPT_PERSISTENCE_SCHEMA_VERSION;
 function surfaceRefPlatformPlaceholders(firstParamIndex: number): string {
   return SURFACE_REF_PLATFORMS.map((_, index) => `?${firstParamIndex + index}`).join(", ");
 }
+
+/** Every reference and message is intact, and only the stored message grouping differs. */
+export const REGROUPED_SURFACE_LINEAGE = "regrouped-surface-lineage";
 const MAX_DEFERRED_TRANSCRIPT_EVENTS = 128;
 const TRANSCRIPT_OWNED_BLOB_RESERVATION_MS = 5 * 60 * 1_000;
 const CORE_OWNED_BLOB_DELETION_CLAIM_LEASE_MS = 30 * 60 * 1_000;
@@ -1142,9 +1146,8 @@ export type TranscriptStore = {
   }): ResultType<TranscriptSnapshot | null, TranscriptStoreReadError>;
 
   /**
-   * Reads only the final text of the transcript linked to a surface message. Returns null when no
-   * transcript for that request client and session is linked; `finalText` is null when the
-   * transcript has none.
+   * Returns null when no transcript for that request client and session is linked; `finalText` is
+   * null when the transcript has none.
    */
   getSurfaceMessageFinalText?(input: {
     platform: AdapterPlatform;
@@ -1389,23 +1392,21 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     operation: string,
     read: () => T,
   ): ResultType<T, TranscriptStoreSqliteDriverFailure> {
-    {
-      const captured = Result.try({
-        try: () => {
-          return Result.ok(read());
-        },
-        catch: captureError,
-      });
+    const captured = Result.try({
+      try: () => {
+        return Result.ok(read());
+      },
+      catch: captureError,
+    });
 
-      if (captured.isErr()) {
-        const cause = captured.error.cause;
-        if (Panic.is(cause)) return adaptToolResultToHost(Result.err(cause));
-        const failure = classifyTranscriptSqliteDriverFailure(operation, cause);
-        if (failure) return Result.err(failure);
-        return adaptToolResultToHost(Result.err(cause));
-      }
-      return captured.value;
+    if (captured.isErr()) {
+      const cause = captured.error.cause;
+      if (Panic.is(cause)) return adaptToolResultToHost(Result.err(cause));
+      const failure = classifyTranscriptSqliteDriverFailure(operation, cause);
+      if (failure) return Result.err(failure);
+      return adaptToolResultToHost(Result.err(cause));
     }
+    return captured.value;
   }
 
   private migrate() {
@@ -1479,10 +1480,9 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     if (preparedLineageResult.isErr()) return Result.err(preparedLineageResult.error);
     const preparedLineage = preparedLineageResult.value;
 
-    // Persist the full transcript, but repair provider-shaped stringified assistant
-    // tool inputs into canonical object form so resumed sessions remain executable.
-    // Do not prune/compact tool outputs at persistence time; do that (if needed)
-    // only in the model-facing view right before sending.
+    // Repair provider-shaped stringified assistant tool inputs into canonical object form so
+    // resumed sessions remain executable. Do not prune/compact tool outputs here; do that (if
+    // needed) only in the model-facing view right before sending.
     const finalJson = JSON.stringify(normalizedMessages);
     const contextMetaJson = input.contextMeta ? JSON.stringify(input.contextMeta) : null;
     const providerStateJson = providerState ? JSON.stringify(providerState) : null;
@@ -3189,6 +3189,7 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
         return Result.ok("malformed-lineage");
       }
       const manifest = decodedManifest;
+      let regroupedSurface = false;
       for (const segment of manifest.segments) {
         for (const atom of segment.atoms) {
           if (atom.kind === "surface") {
@@ -3265,30 +3266,60 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
             if (!linkedOutput) return Result.ok("stale-checkpoint-lineage");
           }
         }
-        const surfaceAtoms = segment.atoms.filter((atom) => atom.kind === "surface");
-        if (surfaceAtoms.length > 0) {
-          const surfaceMessageIds = surfaceAtoms.map((atom) => atom.messageId);
-          const storedMessages = yield* parseNormalizedCanonicalMessages(segment.canonicalMessages);
-          const segmentDigest = (yield* hashCanonicalStoredMessagesV2(storedMessages)).hash;
-          for (const atom of surfaceAtoms) {
-            const projection = yield* this.getCoreSurfaceProjection({
-              requestClient: input.requestClient,
-              surfaceId: atom.surfaceId,
-              sessionId: atom.sessionId,
-              messageId: atom.messageId,
-              projectionFormatVersion: CORE_SURFACE_PROJECTION_FORMAT_VERSION,
-            });
-            if (
-              !projection ||
-              !isDeepStrictEqual(projection.sourceFacts["segmentMessageIds"], surfaceMessageIds) ||
-              projection.sourceFacts["segmentDigest"] !== segmentDigest
-            ) {
-              return Result.ok("transformed-surface-lineage");
-            }
-          }
+        const surfaceReason = yield* this.validateSurfaceSegmentGrouping(
+          segment,
+          input.requestClient,
+        );
+        if (surfaceReason === REGROUPED_SURFACE_LINEAGE) {
+          regroupedSurface = true;
+          continue;
+        }
+        if (surfaceReason) return Result.ok(surfaceReason);
+      }
+      // Callers keep provider history for this reason, so it must be the only mismatch.
+      return Result.ok(regroupedSurface ? REGROUPED_SURFACE_LINEAGE : null);
+    }, this);
+  }
+
+  private validateSurfaceSegmentGrouping(
+    segment: CoreLineageManifestV2["segments"][number],
+    requestClient: AdapterPlatform,
+  ): ResultType<string | null, TranscriptStoreReadError | CoreOwnedBlobIntegrityError> {
+    return Result.gen(function* (this: SqliteTranscriptStore) {
+      const surfaceAtoms = segment.atoms.filter((atom) => atom.kind === "surface");
+      if (surfaceAtoms.length === 0) return Result.ok(null);
+      const surfaceMessageIds = surfaceAtoms.map((atom) => atom.messageId);
+      const storedMessages = yield* parseNormalizedCanonicalMessages(segment.canonicalMessages);
+      const segmentDigest = (yield* hashCanonicalStoredMessagesV2(storedMessages)).hash;
+      const projectedMessages: StoredMessageV1[] = [];
+      let regrouped = false;
+      for (const atom of surfaceAtoms) {
+        const projection = yield* this.getCoreSurfaceProjection({
+          requestClient,
+          surfaceId: atom.surfaceId,
+          sessionId: atom.sessionId,
+          messageId: atom.messageId,
+          projectionFormatVersion: CORE_SURFACE_PROJECTION_FORMAT_VERSION,
+        });
+        if (!projection) return Result.ok("stale-surface-lineage");
+        projectedMessages.push(...projection.canonicalMessages);
+        if (!isDeepStrictEqual(projection.sourceFacts["segmentMessageIds"], surfaceMessageIds)) {
+          regrouped = true;
+          continue;
+        }
+        if (projection.sourceFacts["segmentDigest"] !== segmentDigest) {
+          return Result.ok("transformed-surface-lineage");
         }
       }
-      return Result.ok(null);
+      if (!regrouped) return Result.ok(null);
+      const projectedDigest = (yield* hashCanonicalStoredMessagesV2(
+        mergeProjectedSurfaceMessages(projectedMessages),
+      )).hash;
+      return Result.ok(
+        projectedDigest === segmentDigest
+          ? REGROUPED_SURFACE_LINEAGE
+          : "transformed-surface-lineage",
+      );
     }, this);
   }
 
@@ -3696,7 +3727,6 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
   }): void {
     const now = Date.now();
     const all = [...input.created];
-    // Ensure last is included even if callers forgot.
     if (
       !all.some(
         (m) =>
@@ -4839,7 +4869,6 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     return this.readDiscoveryRecords(batches);
   }
 
-  /** Lists records for requests with a live output message in one surface channel. */
   listDiscoveryRecordsInSurfaceChannel(input: {
     readonly platform: AdapterPlatform;
     readonly channelId: string;
@@ -5828,7 +5857,6 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
       );
     }
 
-    // Clamp max rows by deleting oldest.
     if (retention.maxRequests.kind === "bounded") {
       this.db.run(
         "DELETE FROM discord_skipped_replies WHERE rowid IN (SELECT rowid FROM discord_skipped_replies ORDER BY updated_ts DESC, rowid DESC LIMIT -1 OFFSET ?)",

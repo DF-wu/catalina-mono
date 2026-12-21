@@ -1,16 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import type { Result as ResultType } from "better-result";
 import Redis from "ioredis";
-import { env } from "@stanley2058/lilac-utils";
 
 import { RedisConnectionPool } from "../redis-connection-pool";
+import { TEST_REDIS_URL } from "./helpers/test-redis";
 
 function requireOk<TValue, TError>(result: ResultType<TValue, TError>): TValue {
   if (result.status === "error") throw result.error;
   return result.value;
 }
-
-const TEST_REDIS_URL = env.redisUrl || "redis://127.0.0.1:6379";
 
 describe("RedisConnectionPool autoscale", () => {
   it("reserves max=1 capacity before concurrent connection creation yields", async () => {
@@ -86,7 +84,6 @@ describe("RedisConnectionPool autoscale", () => {
     const a = requireOk(await pool.acquire());
     const b = requireOk(await pool.acquire());
 
-    // Third acquire forces a grow (2 -> 4) and returns a dedicated client.
     requireOk(await pool.acquire());
 
     const s = pool.stats();
@@ -152,8 +149,6 @@ describe("RedisConnectionPool autoscale", () => {
     expect(pool.stats().created).toBe(16);
     expect(pool.stats().inUse).toBe(16);
 
-    // Releasing down to 0 should shrink max by halves until min=4,
-    // and disconnect idle clients to keep created <= max.
     for (const l of leases) {
       await l.release();
     }

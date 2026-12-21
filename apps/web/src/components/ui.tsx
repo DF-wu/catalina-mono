@@ -148,7 +148,6 @@ export function VirtualList<T>({
   reveal?: { index: number };
   /** For lists that share a cursor with others, where a short list must not page for itself. */
   loadOnlyAfterScroll?: boolean;
-  /** Makes the list one tab stop that arrow keys move through. */
   roving?: { primary?: string; selected?: string; enabled?: boolean };
 }) {
   // TanStack Virtual returns a mutable virtualizer, which the compiler cannot memoize safely.
@@ -209,7 +208,8 @@ export function VirtualList<T>({
     >
       {emptyState ? (
         <div
-          className="absolute inset-x-0 top-0"
+          // The canvas reserves the same space and would take the empty state's clicks.
+          className="absolute inset-x-0 top-0 z-1"
           style={{ height: fillBeforeIndex === 0 ? fillSpace : "100%" }}
         >
           {emptyState}

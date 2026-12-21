@@ -1,4 +1,5 @@
-import { describe, expect, it, jest } from "bun:test";
+import { describe, expect, it, jest, spyOn } from "bun:test";
+import * as timers from "node:timers/promises";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -23,6 +24,7 @@ import {
   type CodexOAuthFetch,
   type CodexOAuthTokens,
 } from "../codex-oauth";
+import { createLogger } from "../logging";
 import { formatTaggedErrorForLog } from "../tagged-error-log";
 
 function jwt(claims: Record<string, unknown>): string {
@@ -47,7 +49,7 @@ function expectPortReleased(port: number): void {
     port,
     fetch: () => new Response("probe"),
   });
-  probe.stop(true);
+  void probe.stop(true);
 }
 
 function deferred<T>(): {
@@ -666,4 +668,114 @@ describe("Codex OAuth refresh", () => {
     expect(result.status).toBe("error");
     if (result.status === "error") expect(result.error.cause).toBe(reason);
   });
+});
+
+describe("OAuth refresh attempts", () => {
+  it("deduplicates direct exchanges and lets only the cancelled waiter leave", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const caller = new AbortController();
+    let count = 0;
+    const send = async () => {
+      count++;
+      return pending.promise;
+    };
+    const first = refreshAccessTokenResult("same", send, caller.signal);
+    const second = refreshAccessToken("same", send);
+    caller.abort();
+    expect((await first).isErr()).toBe(true);
+    pending.resolve(Response.json({ access_token: "new" }));
+    expect(await second).toEqual({ access_token: "new" });
+    expect(count).toBe(1);
+  });
+
+  it.each([400, 401, 403, 408, 429, 500, 503, 599])(
+    "limits HTTP %d retries to server failures",
+    async (status) => {
+      const sleep = spyOn(timers, "setTimeout").mockResolvedValue(undefined);
+      try {
+        let calls = 0;
+        const result = await refreshAccessTokenResult("value", async () => {
+          calls++;
+          return new Response("unparseable", { status });
+        });
+        expect(result.isErr()).toBe(true);
+        expect(calls).toBe(status >= 500 ? 2 : 1);
+        expect(sleep.mock.calls.map(([delay]) => delay)).toEqual(status >= 500 ? [250] : []);
+      } finally {
+        sleep.mockRestore();
+      }
+    },
+  );
+
+  it("delays a network retry and stops at a rejection", async () => {
+    const log = spyOn(Object.getPrototypeOf(createLogger()), "warn").mockImplementation(() => {});
+    jest.useFakeTimers({ now: 0 });
+    const sleep = spyOn(timers, "setTimeout").mockImplementation(
+      async <T>(delay?: number, value?: T) => {
+        jest.advanceTimersByTime(delay ?? 0);
+        return value as T;
+      },
+    );
+    try {
+      const attempts: number[] = [];
+      const result = refreshAccessTokenResult("value", async () => {
+        attempts.push(Date.now());
+        if (attempts.length === 1) throw Object.assign(new Error("socket"), { code: "ECONNRESET" });
+        return new Response(null, { status: 401 });
+      });
+      expect((await result).isErr()).toBe(true);
+      expect(attempts).toEqual([0, 250]);
+    } finally {
+      sleep.mockRestore();
+      jest.useRealTimers();
+      log.mockRestore();
+    }
+  });
+
+  it.each([new TypeError("invalid request"), new DOMException("cancelled", "AbortError")])(
+    "does not retry local failures",
+    async (error) => {
+      let calls = 0;
+      await expect(
+        refreshAccessToken("value", async () => {
+          calls++;
+          throw error;
+        }),
+      ).rejects.toBe(error);
+      expect(calls).toBe(1);
+    },
+  );
+});
+
+it("logs only approved fields from refresh failures", async () => {
+  const log = spyOn(Object.getPrototypeOf(createLogger()), "warn").mockImplementation(() => {});
+  try {
+    const id = "req_1234567890abcdef1234567890abcdef";
+    await refreshAccessTokenResult("private-value", async () =>
+      Response.json(
+        { error: { code: "refresh_token_reused", message: "private-value" } },
+        { status: 401, headers: { "x-request-id": id } },
+      ),
+    );
+    await refreshAccessTokenResult("private-value", async () =>
+      Response.json(
+        { error: "private-value", error_description: "private-value" },
+        { status: 403, headers: { "x-request-id": "private-value" } },
+      ),
+    );
+    expect(log).toHaveBeenCalledWith(
+      "OAuth refresh failed",
+      expect.objectContaining({
+        provider: "codex",
+        status: 401,
+        attempt: 1,
+        retry: false,
+        code: "refresh_token_reused",
+        requestId: id,
+      }),
+    );
+    expect(JSON.stringify(log.mock.calls)).not.toContain("private-value");
+  } finally {
+    log.mockRestore();
+  }
 });

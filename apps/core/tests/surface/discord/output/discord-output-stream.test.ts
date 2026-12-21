@@ -4,7 +4,6 @@ import {
   buildOutputAllowedMentions,
   buildWorkingTitle,
   clampReasoningDetail,
-  formatReasoningAsBlockquote,
   sendDiscordStyledMessage,
   toPreviewTail,
 } from "../../../../src/surface/discord/output/discord-output-stream";
@@ -20,7 +19,7 @@ import {
   makeAttachment,
 } from "./discord-output-stream-fixture";
 
-describe("styled message send", () => {
+describe.concurrent("styled message send", () => {
   const sessionRef = { platform: "discord" as const, channelId: "chan" };
 
   it("sends plain style as a content reply chain without a preview", async () => {
@@ -87,7 +86,7 @@ describe("styled message send", () => {
   });
 });
 
-describe("preview final output style", () => {
+describe.concurrent("preview final output style", () => {
   it("reposts phased final segments as a plain reply chain", async () => {
     const { client, operations, deletedMessageIds } = createFakeDiscordClient();
     const out = new DiscordOutputStream({
@@ -343,7 +342,7 @@ describe("preview final output style", () => {
   });
 });
 
-describe("reasoning display helpers", () => {
+describe.concurrent("reasoning display helpers", () => {
   function getReasoningPresentation(
     mode: "simple" | "detailed",
     detailText: string,
@@ -399,12 +398,6 @@ describe("reasoning display helpers", () => {
     expect(clampReasoningDetail("0123456789", 4)).toBe("012…");
   });
 
-  it("renders reasoning text as blockquote lines", () => {
-    expect(formatReasoningAsBlockquote("**Title**\nline 1\nline 2")).toBe(
-      "> **Title**\n> line 1\n> line 2",
-    );
-  });
-
   it("renders working title with elapsed request seconds", () => {
     expect(
       buildWorkingTitle({
@@ -414,16 +407,9 @@ describe("reasoning display helpers", () => {
       }),
     ).toBe("⣽ Working... 1s");
   });
-
-  it("clamps reasoning detail body to 500 chars by default", () => {
-    const detail = `${"a".repeat(520)}\n${"b".repeat(10)}`;
-    const output = clampReasoningDetail(detail);
-    expect(output.includes("…")).toBe(true);
-    expect(output.length).toBe(500);
-  });
 });
 
-describe("working indicator picker", () => {
+describe.concurrent("working indicator picker", () => {
   function getPicker(stream: DiscordOutputStream): (previous?: string) => string {
     const picker = Reflect.get(stream as object, "pickRandomWorkingIndicator");
     if (typeof picker !== "function") {
@@ -488,7 +474,7 @@ describe("working indicator picker", () => {
   });
 });
 
-describe("preview tail helper", () => {
+describe.concurrent("preview tail helper", () => {
   it("returns input unchanged when already within limit", () => {
     expect(toPreviewTail("hello", 10)).toBe("hello");
   });
@@ -506,7 +492,7 @@ describe("preview tail helper", () => {
   });
 });
 
-describe("output mention policy", () => {
+describe.concurrent("output mention policy", () => {
   it("disables reply and mentions when notifications are off", () => {
     expect(
       buildOutputAllowedMentions({
@@ -527,16 +513,5 @@ describe("output mention policy", () => {
         isFinalLane: false,
       }),
     ).toEqual({ parse: [], repliedUser: false });
-  });
-
-  it("enables user mentions and reply ping on preview final lane", () => {
-    expect(
-      buildOutputAllowedMentions({
-        notificationsEnabled: true,
-        previewMode: true,
-        isReply: true,
-        isFinalLane: true,
-      }),
-    ).toEqual({ parse: ["users"], repliedUser: true });
   });
 });

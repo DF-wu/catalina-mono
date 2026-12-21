@@ -24,6 +24,7 @@ import type { WorkspaceSearch } from "./router";
 import { chooseThemeMode, useThemeMode } from "./theme/theme";
 import { FileViewerProvider } from "./components/file-viewer-context";
 import { RightPanel } from "./components/FileViewer";
+import { hasFileEdits } from "./file-editors";
 import { useEventCallback } from "./use-event-callback";
 import { ActorAvatar } from "./components/ActorAvatar";
 import { AvatarConnectionContext } from "./components/ui/avatar";
@@ -31,6 +32,7 @@ import { defaultRightPanel } from "./panel-store";
 import { WorkspacePanels, WorkspaceSidePanel } from "./components/WorkspacePanels";
 import { PanelToggleButton } from "./components/PanelToggleButton";
 import { Wordmark } from "./components/Wordmark";
+import { ChatBotanicalArt, SidebarAmbientArt } from "./components/PanelArtwork";
 import { NativeSubagentProvider, RightPanelToggle } from "./components/SubagentPanel";
 import { useLocation, useNavigate, useMatch, useRouter } from "@tanstack/react-router";
 import {
@@ -100,7 +102,6 @@ import {
   openThreadAtWorkflowCard,
   type MessageLocation,
 } from "./message-target-store";
-import { ExternalMenuItems } from "./components/ExternalActions";
 import { SidebarQueue } from "./components/SidebarQueue";
 import { SidebarThread } from "./components/SidebarThread";
 import {
@@ -170,6 +171,7 @@ function Workspace(props: AppProps) {
     pool,
     drafts: draftStore,
     panels,
+    fileEditors,
     notifications,
     backgroundPush,
     presence,
@@ -445,6 +447,7 @@ function Workspace(props: AppProps) {
           attachments: draft.attachmentReferences?.map(referencedAttachment) ?? [],
           title: draft.title,
           modelId: draft.modelId,
+          fileEdits: hasFileEdits(fileEditors.getState().dirty, threadId),
         });
       }
       setLocalDrafts(changed);
@@ -526,7 +529,11 @@ function Workspace(props: AppProps) {
     blurForThreadNavigation();
     const draft = newDraftThread();
     const changed = new Map(draftStore.getState().localDrafts);
-    for (const [id, existing] of changed) if (!hasDraftContent(existing)) changed.delete(id);
+    for (const [id, existing] of changed) {
+      if (hasDraftContent(existing)) continue;
+      fileEditors.getState().discardThread(id);
+      changed.delete(id);
+    }
     changed.set(draft.id, draft);
     setLocalDrafts(changed);
     void navigate({ to: "/", state: { draftThreadId: draft.id }, search: {} });
@@ -617,6 +624,7 @@ function Workspace(props: AppProps) {
   }
   function removeLocalDraft(id: string, persistence: "delete" | "clear" = "delete") {
     removedDrafts.current.add(id);
+    fileEditors.getState().discardThread(id);
     const cache = props.draftCache;
     if (cache)
       void attempt(
@@ -636,7 +644,12 @@ function Workspace(props: AppProps) {
   }
   const discardDraft = useEventCallback(function discardDraft(id: string) {
     if (id.startsWith("draft:")) {
-      if (draftStore.getState().localDrafts.get(id)?.creation) return;
+      const draft = draftStore.getState().localDrafts.get(id);
+      if (draft?.creation) return;
+      if (draft?.fileEdits) {
+        setConfirmDelete(id);
+        return;
+      }
       // Clearing avoids invalidating concurrent cache reads for other threads.
       removeLocalDraft(id, "clear");
       return;
@@ -771,6 +784,7 @@ function Workspace(props: AppProps) {
         );
     }
     panels.getState().moveThread(id, created.id);
+    fileEditors.getState().moveThread(id, created.id);
     removeLocalDraft(id);
     finishDraftNavigation(id, created.id);
     const patch = (change: Partial<PendingInput> | null) =>
@@ -1041,7 +1055,6 @@ function Workspace(props: AppProps) {
         <span className="viewer-name text-sm whitespace-nowrap overflow-hidden text-ellipsis">
           {viewer.displayName}
         </span>
-        {props.sessionControl}
         <span className="toolbar-spacer flex-1" />
         <ContextMenu>
           <ContextMenuTrigger
@@ -1066,7 +1079,7 @@ function Workspace(props: AppProps) {
         </ContextMenu>
       </footer>
     ),
-    [viewer, props.sessionControl, openSettings, openDesign, logout, settingsKeys.label],
+    [viewer, openSettings, openDesign, logout, settingsKeys.label],
   );
   const actionThread =
     !external && !workflowsView && !reference ? (selected ?? selectedMetadata.data) : undefined;
@@ -1125,11 +1138,10 @@ function Workspace(props: AppProps) {
                         ? () => setConfirmDelete(actionThread.id)
                         : undefined
                     }
-                  >
-                    {!reference && external && owner && externalId ? (
-                      <ExternalMenuItems threadId={externalId} />
-                    ) : null}
-                  </FloatingChatMenu>
+                    externalThreadId={
+                      !reference && external && owner && externalId ? externalId : undefined
+                    }
+                  />
                   <WorkspacePanels
                     leftOpen={sidebar}
                     rightOpen={rightOpen}
@@ -1154,6 +1166,7 @@ function Workspace(props: AppProps) {
                       onWidthChange={panels.getState().resizeSidebar}
                     >
                       <aside className="sidebar flex flex-col bg-(--ui-sidebar-fill) text-sidebar-foreground p-3 pt-0 min-h-0 h-full">
+                        <SidebarAmbientArt />
                         <header className="sidebar-header flex items-center gap-2 h-[var(--ui-header-height)] shrink-0 pl-[calc(var(--ui-control-compact)+var(--ui-space-unit)*3)] mb-3 [&_.brand]:leading-none">
                           <Wordmark />
                         </header>
@@ -1238,6 +1251,7 @@ function Workspace(props: AppProps) {
                                     viewer={viewer}
                                     external={external}
                                     models={catalog?.models}
+                                    onNewThread={createThread}
                                     onSelect={select}
                                     onRename={renameSidebarThread}
                                     onRegenerateTitle={regenerateSidebarTitle}
@@ -1306,6 +1320,7 @@ function Workspace(props: AppProps) {
                     </WorkspaceSidePanel>
                     <div id="chat" className="chat-panel">
                       <div className="main-panel h-full relative min-w-0 min-h-0 flex flex-col">
+                        <ChatBotanicalArt />
                         {reference ? (
                           <ThreadReferenceView target={reference} active={active} />
                         ) : null}
@@ -1505,8 +1520,9 @@ function Workspace(props: AppProps) {
                     onClose={() => setConfirmDelete(undefined)}
                   >
                     <p>
-                      This removes the conversation and makes its files unavailable. Any active run
-                      will be canceled.
+                      {confirmDelete?.startsWith("draft:")
+                        ? "This discards its message and unsaved file edits."
+                        : "This removes the conversation and makes its files unavailable. Any active run will be canceled."}
                     </p>
                     <div className="dialog-actions flex justify-end gap-2 mt-6">
                       <Button

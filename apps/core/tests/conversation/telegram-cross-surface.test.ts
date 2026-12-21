@@ -6,6 +6,7 @@ import path from "node:path";
 import { Result } from "better-result";
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
 
+import { readGeneratedPayload } from "../surface/bridge/bus-agent-runner-test-support";
 import { DiscordSearchStore } from "../../src/surface/store/discord-search-store";
 import { TelegramSurfaceStore } from "../../src/surface/telegram/store/telegram-surface-store";
 import {
@@ -767,9 +768,7 @@ describe("Telegram search through the actual worker pool", () => {
     expect(await pool.strings({ type: "prepare", allowlist })).toEqual([]);
   });
 
-  test("candidate SQL binds both participant filters and isolates equal user, channel and message IDs by platform", async () => {
-    const chat = seedChat();
-    cfg.surface.discord.allowedChannelIds = [CHAT];
+  function seedDiscordChannel() {
     for (const [messageId, userId] of [
       ["1", "alice"],
       ["2", "bot"],
@@ -786,6 +785,59 @@ describe("Telegram search through the actual worker pool", () => {
         },
       ]);
     index.refreshInferredChannel({ channelId: CHAT });
+  }
+
+  test("mixed recall preserves Telegram offsets and drops revoked chats with context enabled", async () => {
+    const chat = seedChat(TOPIC);
+    cfg.surface.discord.allowedChannelIds = [CHAT];
+    seedDiscordChannel();
+    summarize = async ({ threadId }) =>
+      threadId === chat
+        ? [
+            { startOrdinal: 0, title: "billing", brief: "invoice", topics: [] },
+            { startOrdinal: 1, title: "deployment answer", brief: "deployment plan", topics: [] },
+          ]
+        : { title: "deployment discord", brief: "deployment notes", topics: [] };
+    expect((await service.runSummarization({ now: Date.now() })).summarized).toBe(2);
+    Object.assign(cfg.conversation.thread.autoInject, {
+      enabled: true,
+      minTextUnits: 1,
+      mode: "lexical",
+      expansionMinConfidence: 0,
+    });
+    const recall = async () =>
+      readGeneratedPayload(
+        await maybeBuildAutoInjectedThreadSearchMessages({
+          cfg,
+          surface: "discord",
+          contextAvailable: true,
+          conversationThreads: createConversationThreadToolService(service),
+          requestId: crypto.randomUUID(),
+          userMessages: [{ role: "user", content: "Please recall our deployment discussion" }],
+          publishToolStatus: async () => {},
+          onError: (_message, error) => {
+            throw new Error(JSON.stringify(error));
+          },
+        }),
+      );
+    const mixed = await recall();
+    expect(mixed.note).toContain("conversation.thread.read");
+    expect(mixed.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ surface: "telegram", threadId: chat, offset: 1 }),
+        expect.objectContaining({ surface: "discord", title: "deployment discord" }),
+      ]),
+    );
+    cfg.surface.telegram.allowedChatIds = [];
+    expect((await recall()).entries).toEqual([
+      expect.objectContaining({ ref: `discord:${CHAT}#1`, title: "deployment discord" }),
+    ]);
+  });
+
+  test("candidate SQL binds both participant filters and isolates equal user, channel and message IDs by platform", async () => {
+    const chat = seedChat();
+    cfg.surface.discord.allowedChannelIds = [CHAT];
+    seedDiscordChannel();
     await service.runSummarization({ now: Date.now() });
     for (const participantSurface of ["discord", "telegram"] as const) {
       for (const mode of ["lexical", "semantic"] as const) {

@@ -2,7 +2,8 @@ import { expect, spyOn, test } from "bun:test";
 import fs, { type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { synthesize, transcribe } from "../src/operations";
+import { synthesize, synthesizeInput, transcribe } from "../src/operations";
+import { wave } from "./fixture";
 
 // Five milliseconds of mono silence encoded by ffmpeg. The MP3 has no ID3 tag.
 const samples = {
@@ -14,6 +15,140 @@ const samples = {
 };
 
 const temporaryDirectory = () => fs.mkdtempDisposable(path.join(tmpdir(), "lilac-speech-test-"));
+
+test("TTS accepts standard Speech fields and saves a complete SSE response", async () => {
+  await using temporary = await temporaryDirectory();
+  const input = synthesizeInput.parse({
+    input: "example",
+    model: "tts",
+    voice: { id: "voice_fixture" },
+    response_format: "wav",
+    instructions: "Speak clearly",
+    speed: 1.25,
+    stream_format: "sse",
+  });
+  const delta = (bytes: Buffer) =>
+    `data: ${JSON.stringify({ type: "speech.audio.delta", audio: bytes.toString("base64") })}\r\n\r\n`;
+  const events =
+    delta(wave.subarray(0, 9)) +
+    delta(wave.subarray(9)) +
+    'event: speech.audio.done\r\ndata: {"type":"speech.audio.done"}\r\n\r\n';
+  let calls = 0;
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      calls++;
+      expect(request.headers.get("accept")).toBe("text/event-stream");
+      expect(await request.json()).toEqual(input);
+      return new Response(new Blob([events.slice(0, 39), events.slice(39)]).stream(), {
+        headers: { "content-type": "text/event-stream; charset=utf-8" },
+      });
+    },
+  });
+  const service = { baseUrl: server.url.href, model: "tts", voice: "voice" };
+  const options = { context: { cwd: temporary.path } };
+  const mismatch = await synthesize({ ...input, model: "other" }, service, options);
+  expect(mismatch.match({ ok: () => undefined, err: (error) => error.code })).toBe(
+    "speech_model_mismatch",
+  );
+  expect(calls).toBe(0);
+  const spoken = (await synthesize(input, service, options)).unwrap();
+  expect(await fs.readFile(spoken.path)).toEqual(wave);
+  expect(calls).toBe(1);
+});
+
+test("TTS rejects incomplete, malformed or failed SSE without saving audio", async () => {
+  await using temporary = await temporaryDirectory();
+  const delta = `data: ${JSON.stringify({ type: "speech.audio.delta", audio: wave.toString("base64") })}\n\n`;
+  const done = 'data: {"type":"speech.audio.done"}\n\n';
+  for (const body of [
+    delta,
+    delta + done.trimEnd(),
+    delta + 'data: {"type":"error"}\n\n' + done,
+    delta + done + delta,
+    delta.replace("UklG", "*klG") + done,
+  ]) {
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    });
+    const result = await synthesize(
+      { input: "example", response_format: "wav", stream_format: "sse" },
+      { baseUrl: server.url.href, model: "tts", voice: "voice" },
+      { context: { cwd: temporary.path } },
+    );
+    expect(result.match({ ok: () => undefined, err: (error) => error.code })).toBe(
+      "speech_invalid_stream",
+    );
+  }
+  expect(await fs.readdir(temporary.path)).toEqual([]);
+});
+
+test("TTS validates aliases and speed", () => {
+  for (const fields of [
+    { text: "different" },
+    { format: "mp3", response_format: "wav" },
+    { speed: 0.249 },
+    { speed: 4.01 },
+    { endpoint: "http://127.0.0.1" },
+  ]) {
+    expect(synthesizeInput.safeParse({ input: "example", ...fields }).success).toBe(false);
+  }
+  expect(synthesizeInput.safeParse({ input: "example", speed: 0.25 }).success).toBe(true);
+  expect(synthesizeInput.safeParse({ input: "example", speed: 4 }).success).toBe(true);
+});
+
+test.each(["audio", "sse"] as const)("TTS rejects WAV returned as PCM via %s", async (stream) => {
+  await using temporary = await temporaryDirectory();
+  expect(wave.length).toBe(46);
+  const events =
+    `data: {"type":"speech.audio.delta","audio":"${wave.toString("base64")}"}\n\n` +
+    'data: {"type":"speech.audio.done"}\n\n';
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      stream === "sse"
+        ? new Response(events, { headers: { "content-type": "text/event-stream" } })
+        : new Response(wave, { headers: { "content-type": "application/octet-stream" } }),
+  });
+  const result = await synthesize(
+    { input: "example", response_format: "pcm", stream_format: stream },
+    { baseUrl: server.url.href, model: "tts", voice: "voice" },
+    { context: { cwd: temporary.path } },
+  );
+  expect(result).toMatchObject({ status: "error", error: { code: "speech_invalid_audio" } });
+  expect(await fs.readdir(temporary.path)).toEqual([]);
+});
+
+test.each([-7169, -3585])("TTS accepts whole PCM16 samples starting with %i", async (sample) => {
+  await using temporary = await temporaryDirectory();
+  // Little-endian FF E3 and FF F1 can also begin MP3 and AAC frames.
+  let bytes = Buffer.from([0, 0, 0, 0, 1, 0, 255, 127]);
+  bytes.writeInt16LE(sample);
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(bytes, { headers: { "content-type": "audio/pcm" } }),
+  });
+  const service = { baseUrl: server.url.href, model: "tts", voice: "voice" };
+  const input = { input: "example", response_format: "pcm", stream_format: "audio" } as const;
+  const options = { context: { cwd: temporary.path } };
+  const output = (await synthesize(input, service, options)).unwrap();
+  expect(output.mimeType).toBe("audio/pcm");
+  expect(path.extname(output.path)).toBe(".pcm");
+  expect(await fs.readFile(output.path)).toEqual(bytes);
+  bytes = bytes.subarray(0, 3);
+  expect(
+    (await synthesize(input, service, options)).match({
+      ok: () => undefined,
+      err: (error) => error.code,
+    }),
+  ).toBe("speech_invalid_audio");
+  expect(await fs.readdir(temporary.path)).toEqual([path.basename(output.path)]);
+});
 
 test("ASR rejects empty, oversized, and non-regular files before uploading", async () => {
   await using temporary = await temporaryDirectory();
@@ -192,6 +327,7 @@ test.each(["cancelled", "unavailable"] as const)(
       this: FileHandle,
     ) {
       await this.write(bytes.subarray(0, 8));
+      expect((await fs.readdir(temporary.path)).some((name) => name.endsWith(".wav"))).toBe(false);
       if (failureKind === "cancelled") controller.abort();
       throw new Error("simulated write failure");
     });

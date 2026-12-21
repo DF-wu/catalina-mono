@@ -11,6 +11,16 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — Core speech tools.** The speech plugin shares Core voice transcription settings
+  and respects legacy ASR overrides across reloads. The plugin rejects redirects for Core
+  `openai-compatible/` transcription. Synthesis accepts OpenAI Audio Speech fields,
+  complete SSE responses and raw PCM16. Canonical `input` preserves whitespace. A trusted primary
+  agent can use operator-configured Fish free-tier WAV with both per-call attestations.
+  The default tool guide shows how to discover both callables and pass audio through Core attachments.
+  [Operator guide](docs/core-speech.md) ·
+  [Tool guide](packages/utils/prompt-templates/TOOLS.md#optional-speech-plugin) ·
+  [PR #167](https://github.com/DF-wu/catalina-mono/pull/167).
+
 - **Changed — upstream integration through `5ab58c15`.** Adopt loopback tool access, authenticated
   reload and detailed health, stricter review and web permissions, and Clerk device sessions. Keep
   Discord mirror reservations on schema 8 and enforce Catalina's Result rules in the Rust analyzer.

@@ -11,7 +11,7 @@ bun install --frozen-lockfile
 bun run build:speech
 ```
 
-根目錄安裝指令會準備 workspace 與 TypeScript。第二個指令依外掛自己的 `bun.lock` 安裝套件，再將公開 SDK 和執行時相依套件打包為 Bun ESM。交付下列兩個檔案，保留相對目錄結構。每次修改原始碼、SDK 或相依版本後，都要重新建置再複製。[套件與建置指令](../examples/plugins/speech/package.json) · [外掛入口契約](../PLUGIN_AUTHORING.md#package-layout)
+根目錄安裝指令會準備 workspace 與 TypeScript。第二個指令依外掛自己的 `bun.lock` 安裝套件，再將外掛依賴打包為 Bun ESM。使用 Core 語音設定時，外掛從正在執行的 Core 入口載入既有的轉錄解析器和 AI SDK。`openai-compatible/` 路徑透過 Core 的 utils 套件解析既有的 `@ai-sdk/openai`，建立僅供本次呼叫使用且拒絕重新導向的用戶端。交付下列兩個檔案，保留相對目錄結構。每次修改原始碼、SDK 或相依版本後，都要重新建置再複製。[套件與建置指令](../examples/plugins/speech/package.json) · [外掛入口契約](../PLUGIN_AUTHORING.md#package-layout)
 
 ```text
 speech/
@@ -26,7 +26,7 @@ speech/
 | 註冊工具、更改輸入或變更目錄的顯示條件 | 修改 [index.ts](../examples/plugins/speech/src/index.ts) 或 [operations.ts](../examples/plugins/speech/src/operations.ts)。以安裝後的套件驗證目錄、說明、權限與實際呼叫。 |
 | 更改服務設定、憑證、逾時或讀取上限 | 修改 [provider.ts](../examples/plugins/speech/src/provider.ts)，重跑 [HTTP 測試](../examples/plugins/speech/tests/provider.test.ts)。 |
 | 更改格式、檔案處理或取消行為 | 修改 [audio-formats.ts](../examples/plugins/speech/src/audio-formats.ts) 或 operations。重跑 [檔案操作測試](../examples/plugins/speech/tests/operations.test.ts)，並用支援該格式的解碼器確認輸出。 |
-| 更改使用者能輸入的欄位、指令或取得附件的方式 | 同步更新中英文指南、需求對照與驗收案例，再執行下列完整的外掛測試。 |
+| 更改使用者能輸入的欄位、指令或取得附件的方式 | 同步更新中英文指南、工具指南範本、需求對照與驗收案例，再執行下列完整的外掛測試。[工具指南範本](../packages/utils/prompt-templates/TOOLS.md#optional-speech-plugin) |
 
 ```sh
 bun run test:speech

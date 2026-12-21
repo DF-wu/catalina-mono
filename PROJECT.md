@@ -173,7 +173,8 @@ Level 2 is the Elysia service in `apps/core/src/tool-server`, called through the
 - Callables settle with `better-result` Results. Expected failures use `ServerToolFailure`, raw returns are invalid, and throws are defects. A report that contains negative findings is still a success.
 - Request capabilities bind context, cwd, profile, callable authority, and expiry. They are not public HTTP authentication.
 - `generate.image` executes caller-written JavaScript with Core's environment. It is trusted native execution and is unavailable to restricted sessions.
-- Catalina adds `providers.openaiCompatible` to image scripts and an OpenAI `web.search` provider. The optional `examples/plugins/speech` plugin owns `speech.transcribe` and `speech.synthesize`; see `docs/core-speech.md`. Web read-aloud is separate from Core voice input.
+- Catalina adds `providers.openaiCompatible` to image scripts and an OpenAI `web.search` provider.
+- The optional [speech plugin](docs/core-speech.md) in `examples/plugins/speech` shares Core's voice model resolver for `speech.transcribe` unless a legacy ASR service overrides it. `speech.synthesize` uses separate plugin settings. Core owns request-scoped file materialization and attachment delivery. Native Web owns read-aloud separately from Core voice input.
 - Core owns MCP clients process-wide. MCP tools join a run only through the plugin manager and profile policy.
 
 Ingress resources use opaque `resource://r1_…` URIs, resolved by `apps/core/src/resource`. Transient tool results use `resource://t1_…`, owned by `packages/tool-results`, and create no retained rows or transcript references. `resource.materialize` writes into the invoking CLI's cwd without overwriting files; restricted requests write only under their private `/tmp` mapping.

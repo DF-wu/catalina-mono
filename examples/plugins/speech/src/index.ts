@@ -4,10 +4,14 @@ import {
   type ServerTool,
   type ServerToolCallable,
 } from "@stanley2058/lilac-plugin-runtime";
+import { readCoreConfig, type SpeechRuntime } from "./core-asr";
 import { synthesize, synthesizeInput, transcribe, transcribeInput } from "./operations";
 import { speechConfigSchema, type SpeechConfig } from "./provider";
 
-function speechTool({ asr, tts }: SpeechConfig): ServerTool {
+function speechTool(
+  { tts }: SpeechConfig,
+  asr?: SpeechRuntime | NonNullable<SpeechConfig["asr"]>,
+): ServerTool {
   return defineServerTool({
     id: "speech",
     callables({ callable }) {
@@ -37,16 +41,20 @@ function speechTool({ asr, tts }: SpeechConfig): ServerTool {
   });
 }
 
-const plugin: LilacToolPlugin<unknown, never, ServerTool> = {
+const plugin: LilacToolPlugin<SpeechRuntime, never, ServerTool> = {
   meta: { id: "speech", name: "Speech", version: "1.0.0" },
-  create(context) {
+  async create(context) {
     const parsed = speechConfigSchema.safeParse(context.pluginConfig ?? {});
     if (!parsed.success) {
       throw new Error(
         "Invalid speech configuration. Check the ASR and TTS settings in plugins.config.speech.",
       );
     }
-    return { level2: [speechTool(parsed.data)] };
+    const { asr } = parsed.data;
+    if (asr) return { level2: [speechTool(parsed.data, asr)] };
+    const config = (await readCoreConfig(context.runtime)).unwrapOr(undefined);
+    const coreAsr = config?.voice?.transcription.model ? context.runtime : undefined;
+    return { level2: [speechTool(parsed.data, coreAsr)] };
   },
 };
 

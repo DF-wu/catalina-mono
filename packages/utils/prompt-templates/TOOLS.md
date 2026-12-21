@@ -20,6 +20,24 @@ Keep a compact existence map for tools hidden behind the `tools` CLI. Add detail
 
 To look something up in earlier conversations, use the `context` tool. `discovery.search`, `conversation.thread.*`, and `surface.*` return conversation data to scripts and cover what `context` does not, such as participants and reactions.
 
+### Optional speech plugin
+
+Check `tools --list` for `speech.transcribe` and `speech.synthesize`. Each callable requires operator setup and a trusted request. Use `tools --help speech.transcribe` or `tools --help speech.synthesize` for the available inputs.
+
+For operator-configured Fish, a trusted primary agent with synthesis access must obtain explicit authorization for the exact text and confirmation of the current free terms on every call. Set `authorize_external` and `confirm_free_terms` only then. The plugin relies on your attestations and cannot independently verify consent. Pass canonical `input` in JSON via `--stdin`.
+
+For an incoming audio attachment, set `audio_uri` to its `resource://` URI. Materialize it in the current request and transcribe the returned path. For a spoken reply, attach the synthesis result while the reply is active. These examples use Bash and `jq`.
+
+```bash
+set -euo pipefail
+materialized=$(tools resource.materialize "$audio_uri")
+recording=$(jq -er '.results[0] | select(.status == "ok") | .path' <<<"$materialized")
+tools speech.transcribe "$recording"
+
+audio=$(tools speech.synthesize --text='The meeting starts at three.' --format=mp3)
+jq -e '{paths: [.path], mimeTypes: [.mimeType]}' <<<"$audio" | tools attachment.add_files --stdin
+```
+
 ## Local conventions
 
 - JavaScript and TypeScript: prefer `bun` and `bunx` over `node`, `npm`, and `npx` unless the project requires otherwise.

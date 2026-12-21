@@ -11,6 +11,10 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — Upstream review.** Use `deepseek-flash` and require source evidence for
+  recommendations in [upstream sync reviews](docs/upstream-sync.md#prompt-and-authority) ·
+  [#169](https://github.com/DF-wu/catalina-mono/pull/169).
+
 - **Changed — Core speech tools.** The speech plugin shares Core voice transcription settings
   and respects legacy ASR overrides across reloads. The plugin rejects redirects for Core
   `openai-compatible/` transcription. Synthesis accepts OpenAI Audio Speech fields,

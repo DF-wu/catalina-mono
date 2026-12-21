@@ -111,9 +111,12 @@ of fork features or project differences**. It is divided into five sections:
 - **Analysis:** reconstruct both sides from their common ancestor and index
   stages 1/2/3; inspect related callers, schemas, and tests. Distinguish inherited,
   accepted, superseded, and still-needed behavior using evidence. Recommend the
-  smallest compatible reviewer action rather than a blanket ours/theirs rule.
-- **Deliverable:** concise Traditional Chinese report with a conflict table,
-  source/commit/test evidence, required checks and their purpose, and unknowns.
+  smallest compatible reviewer action, citing inspected source for each recommendation.
+  If a read fails, try another allowed read-only method rather than infer fixes from
+  commit messages or diff statistics.
+- **Deliverable:** concise Traditional Chinese report with a table only for unmerged
+  index entries. An existing PR can trigger review even after a clean trial merge.
+  List unverified paths, missing evidence, required checks and their purpose.
   Explicitly state that the analysis did not run tests or validate a merged result.
 
 Only Read/Glob/Grep and selected read-only Git/`rg` commands are allowed. Editing,
@@ -141,11 +144,11 @@ When upgrading, update the SHA and its version comment together.
 - `anthropic_api_key`: repository Actions Secret **`ANTHROPIC_API_KEY`**.
   Configure it in GitHub **Settings → Secrets and variables → Actions**.
   Never put its value in repository files, prompts, or action settings.
-- `--model deepseek-v4.1-flash`: the requested gateway model identifier.
+- `--model deepseek-flash`: the requested gateway model identifier.
   Default Haiku/Sonnet/Opus and small-model aliases use the same identifier.
 - `--effort max`: passed as a CLI argument because persisted `effortLevel`
   settings do not accept `max`. Claude Code 2.1.291 was verified to send
-  `output_config.effort=max` with this custom model. The gateway determines
+  `output_config.effort=max` with `deepseek-v4.1-flash`. The gateway determines
   how that value maps to the upstream model's reasoning controls.
 - `classify_inline_comments: false`: disables an auxiliary classifier that
   uses a fixed Anthropic endpoint/model rather than the custom gateway.
@@ -199,10 +202,10 @@ per analysis. Prepare has a 60-minute job limit. The step limit was raised from
 without a brief; the turn limit still bounds cost. CI and main-update decisions
 run independently of the agent; model prose cannot mark checks successful.
 
-A minimal live Claude Code 2.1.291 test on 2026-10-07 used this gateway, model,
-and `--effort max`, completed one Bash tool call, and returned successfully in
-two turns. This verifies the streaming/tool path; it does not independently
-verify the provider's internal reasoning budget.
+A minimal live Claude Code 2.1.291 test on 2026-10-07 used `deepseek-v4.1-flash`
+and `--effort max` on this gateway, completed one Bash tool call, and returned
+successfully in two turns. That test did not verify the `deepseek-flash` alias
+or the provider's internal reasoning budget.
 
 ## Gateway compatibility and validation
 

@@ -178,10 +178,10 @@ jobs:
           # 官方說明：https://code.claude.com/docs/en/env-vars
           CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1"
           # 輔助模型也走指定模型，避免隱性呼叫 Claude Haiku/Sonnet/Opus。
-          ANTHROPIC_DEFAULT_HAIKU_MODEL: deepseek-v4.1-flash
-          ANTHROPIC_DEFAULT_SONNET_MODEL: deepseek-v4.1-flash
-          ANTHROPIC_DEFAULT_OPUS_MODEL: deepseek-v4.1-flash
-          ANTHROPIC_SMALL_FAST_MODEL: deepseek-v4.1-flash
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: deepseek-flash
+          ANTHROPIC_DEFAULT_SONNET_MODEL: deepseek-flash
+          ANTHROPIC_DEFAULT_OPUS_MODEL: deepseek-flash
+          ANTHROPIC_SMALL_FAST_MODEL: deepseek-flash
           # 遙測：沿用本機 ~/.claude/settings.json 的官方總開關。
           # 同時明確停用各類資料回傳；停用開關統一使用字串 "1"。
           # 官方說明：https://code.claude.com/docs/en/data-usage
@@ -218,7 +218,7 @@ jobs:
           # 已驗證 CLI 送出 output_config.effort=max；實際映射由 gateway 決定。
           # 僅提供讀取工具與 Git 查詢，不授權修改、測試執行或 GitHub 發布。
           claude_args: >-
-            --model deepseek-v4.1-flash
+            --model deepseek-flash
             --effort max
             --max-turns 150
             --tools "Read,Glob,Grep,Bash"
@@ -227,7 +227,7 @@ jobs:
           # 任務與原則放在 prompt；專案差異由執行時讀取文件與 Git 證據取得。
           prompt: |
             <task>
-            Analyze the upstream integration conflict for the existing review PR.
+            Analyze upstream integration for the existing review PR.
             Produce an evidence-based review brief. This is a read-only analysis:
             do not resolve conflicts or repair code. A human reviewer owns those
             decisions; deterministic workflow steps own publication.
@@ -268,6 +268,9 @@ jobs:
             project code or weaken checks. Do not read credentials or print environment
             dumps/private transcripts. If machine-local instruction paths or wrappers
             are unavailable, use the allowed native read-only commands.
+            If a read fails, try another available, allowed read-only tool or command.
+            Cite directly inspected source (path and symbol or hunk) for each
+            recommendation. Commit messages and diff stats alone are insufficient.
             </principles>
 
             <analysis>
@@ -276,8 +279,10 @@ jobs:
                Compare the review head with the upstream target to account for any
                human changes already in the PR. Distinguish trial-merge conflicts
                from the review head's current integration state.
-            2. Inspect each conflict using base/ours/theirs index stages when available
-               (git ls-files -u and git show :1:<path>, :2:<path>, :3:<path>), adjacent
+            2. Only report trial conflicts listed by git ls-files -u. If it succeeds
+               with no entries, report a clean trial merge with an existing PR.
+               Inspect available base/ours/theirs stages for each conflict
+               (git show :1:<path>, :2:<path>, :3:<path>), adjacent
                code, callers, schemas and existing tests. Group related conflicts by
                behavior or contract so recommendations do not contradict one another.
             3. Explain each side's intent and the downstream behavior at risk, citing
@@ -294,12 +299,13 @@ jobs:
             <deliverable>
             Return a concise Traditional Chinese Markdown review brief:
             - Fixed downstream/upstream refs and the observed merge state.
-            - A conflict table: path/group, upstream intent, downstream requirement,
-              recommended reviewer action, and supporting source/commit/test evidence.
-            - Checks the reviewer must run after resolving conflicts, with the behavior
+            - For confirmed conflicts only, a table of paths/groups, upstream intent,
+              downstream requirements, recommended actions and supporting evidence.
+            - Checks the reviewer must run after integration, with the behavior
               each check validates. Explicitly state that this read-only analysis did
               not run tests or validate a merged result.
-            - Unresolved decisions, unknowns and blockers. Never label the PR ready
+            - List each unverified path and the missing evidence instead of guessing
+              a fix. Include unresolved decisions and blockers. Never label the PR ready
               to merge merely because analysis finished.
             Provide brief, verifiable rationales; do not expose hidden reasoning.
             </deliverable>

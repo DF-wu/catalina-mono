@@ -23,7 +23,7 @@ import {
   type ThreadTimelineItem,
 } from "../thread-control";
 import type { SurfaceToolTargetRouting } from "../protocol";
-import type { SurfaceMessage } from "../types";
+import type { SessionRef, SurfaceMessage } from "../types";
 import {
   bestEffortAliasForDiscordChannelId,
   discordToolTargetRouting,
@@ -102,10 +102,10 @@ async function captureDiscordThreadReadOperation<T>(
 }
 
 /**
- * Thread control for Discord. Reads use the same channel allowlist as the surface message tools,
- * because Lilac has no per-user Discord read access to check. A send from a native run posts a
- * relay message that mentions the bot, so the channel's router steers its running request or
- * starts one, as it would for that user's own mention.
+ * Reads use the same channel allowlist as the surface message tools, because Lilac has no per-user
+ * Discord read access to check. A send from a native run posts a relay message that mentions the
+ * bot, so the channel's router steers its running request or starts one, as it would for that
+ * user's own mention.
  */
 export function createDiscordThreadControl(input: {
   readonly adapter: SurfaceAdapter;
@@ -133,7 +133,6 @@ export function createDiscordThreadControl(input: {
     );
   }
 
-  /** One message from its text offset, for continuing a truncated item. */
   async function readItem(
     channelId: string,
     header: Pick<ThreadReadResult, "threadId" | "title">,
@@ -147,6 +146,45 @@ export function createDiscordThreadControl(input: {
     const read =
       message.value && timelineItem(message.value, self.value, maxChars, item.textOffset);
     return Result.ok({ ...header, activeRunId: null, items: read ? [read] : [], hasMore: false });
+  }
+
+  /** A deleted message still marks the place. */
+  async function listAround(sessionRef: SessionRef, messageId: string, limit: number) {
+    return Result.gen(async function* () {
+      if (!/^\d+$/u.test(messageId)) return invalidRead(`No Discord message ${messageId}`);
+      const olderLimit = Math.floor((limit - 1) / 2);
+      // One more than the page holds shows whether older messages remain.
+      const olderAndOne = yield* Result.await(
+        adapter.listMsg(sessionRef, { limit: olderLimit + 1, beforeMessageId: messageId }),
+      );
+      const older = [...olderAndOne]
+        .sort(bySnowflake)
+        .slice(Math.max(0, olderAndOne.length - olderLimit));
+      const newer = yield* Result.await(
+        adapter.listMsg(sessionRef, {
+          limit: limit - older.length,
+          afterMessageId: String(BigInt(messageId) - 1n),
+        }),
+      );
+      return Result.ok({
+        messages: [...older, ...newer],
+        hasMore: olderAndOne.length > olderLimit,
+      });
+    });
+  }
+
+  async function listPage(sessionRef: SessionRef, read: ThreadReadInput) {
+    if (read.around) return await listAround(sessionRef, read.around, read.limit);
+    const listed = await adapter.listMsg(sessionRef, {
+      limit: read.limit,
+      ...(read.before ? { beforeMessageId: read.before } : {}),
+      ...(read.after ? { afterMessageId: read.after } : {}),
+    });
+    // The message an `after` cursor names is itself older than the page.
+    return listed.map((messages) => ({
+      messages,
+      hasMore: Boolean(read.after) || messages.length >= read.limit,
+    }));
   }
 
   async function selfUserId() {
@@ -174,16 +212,13 @@ export function createDiscordThreadControl(input: {
       const alias = bestEffortAliasForDiscordChannelId({ channelId, cfg: config.value });
       const header = { threadId: channelId, title: alias ? `#${alias}` : channelId };
       if (read.item) return await readItem(channelId, header, read.item, read.maxCharsPerItem);
-      const messages = await adapter.listMsg(target.value.sessionRef, {
-        limit: read.limit,
-        ...(read.before ? { beforeMessageId: read.before } : {}),
-        ...(read.after ? { afterMessageId: read.after } : {}),
-      });
-      if (messages.isErr()) return Result.err(messages.error);
+      const page = await listPage(target.value.sessionRef, read);
+      if (page.isErr()) return Result.err(page.error);
+      const { messages, hasMore } = page.value;
       const self = await selfUserId();
       if (self.isErr()) return Result.err(self.error);
       // Discord returns pages newest first; agents read oldest first, as on native.
-      const ordered = [...messages.value].sort(bySnowflake);
+      const ordered = [...messages].sort(bySnowflake);
       const first = ordered[0]?.ref.messageId;
       const last = ordered.at(-1)?.ref.messageId ?? read.after;
       return Result.ok({
@@ -193,8 +228,8 @@ export function createDiscordThreadControl(input: {
         items: ordered.flatMap(
           (message) => timelineItem(message, self.value, read.maxCharsPerItem) ?? [],
         ),
-        hasMore: Boolean(first && messages.value.length >= read.limit),
-        ...(first && messages.value.length >= read.limit ? { before: first } : {}),
+        hasMore: Boolean(first && hasMore),
+        ...(first && hasMore ? { before: first } : {}),
         ...(last ? { after: last } : {}),
       });
     },
@@ -235,8 +270,6 @@ export function createDiscordThreadControl(input: {
         // latest output when there is one, so Discord shows where it landed.
         const steering = send.mode === "steer" ? input.router?.activeRequest(channelId) : undefined;
         const steerOutput = steering?.outputMessageIds.at(-1);
-        // Otherwise a message target continues the thread through that message, and a channel
-        // target starts one.
         const replyTo =
           messageTarget && !steering
             ? yield* Result.await(
@@ -309,7 +342,6 @@ export function createDiscordThreadControl(input: {
           resolveChannel(messageTarget?.channelId ?? threadId, config),
         );
         const { channelId } = target.sessionRef;
-        // A session runs one request at a time; stopping it is the channel's Cancel button.
         const active = input.router?.activeRequest(channelId);
         if (stop.runId && stop.runId !== active?.requestId) {
           const ended: ThreadInterruptResult = { status: "ended", runId: stop.runId };

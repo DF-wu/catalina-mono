@@ -336,10 +336,10 @@
                 },
                 "allowedChannelIds": {
                   "default": [],
-                  "description": "Quoted Discord channel IDs allowed to reach the bot. If both channel and guild allowlists are empty, all Discord traffic is ignored.",
+                  "description": "Quoted Discord channel IDs allowed to reach the bot, including their threads. If both channel and guild allowlists are empty, all Discord traffic is ignored.",
                   "type": "array",
                   "items": { "type": "string", "minLength": 1 },
-                  "markdownDescription": "Quoted Discord channel IDs allowed to reach the bot. If both channel and guild allowlists are empty, all Discord traffic is ignored."
+                  "markdownDescription": "Quoted Discord channel IDs allowed to reach the bot, including their threads. If both channel and guild allowlists are empty, all Discord traffic is ignored."
                 },
                 "allowedGuildIds": {
                   "default": [],
@@ -2546,11 +2546,11 @@
                 },
                 "allowedChannelIds": {
                   "default": [],
-                  "description": "Quoted Discord channel IDs allowed to reach the bot. If both channel and guild allowlists are empty, all Discord traffic is ignored.",
+                  "description": "Quoted Discord channel IDs allowed to reach the bot, including their threads. If both channel and guild allowlists are empty, all Discord traffic is ignored.",
                   "type": "array",
                   "items": { "type": "string", "minLength": 1 },
                   "x-lilac": { "kind": "discordChannel" },
-                  "markdownDescription": "Quoted Discord channel IDs allowed to reach the bot. If both channel and guild allowlists are empty, all Discord traffic is ignored."
+                  "markdownDescription": "Quoted Discord channel IDs allowed to reach the bot, including their threads. If both channel and guild allowlists are empty, all Discord traffic is ignored."
                 },
                 "allowedGuildIds": {
                   "default": [],
@@ -5526,11 +5526,11 @@
                 },
                 "allowedChannelIds": {
                   "default": [],
-                  "description": "Quoted Discord channel IDs allowed to reach the bot. If both channel and guild allowlists are empty, all Discord traffic is ignored.",
+                  "description": "Quoted Discord channel IDs allowed to reach the bot, including their threads. If both channel and guild allowlists are empty, all Discord traffic is ignored.",
                   "type": "array",
                   "items": { "type": "string", "minLength": 1 },
                   "x-lilac": { "kind": "discordChannel" },
-                  "markdownDescription": "Quoted Discord channel IDs allowed to reach the bot. If both channel and guild allowlists are empty, all Discord traffic is ignored."
+                  "markdownDescription": "Quoted Discord channel IDs allowed to reach the bot, including their threads. If both channel and guild allowlists are empty, all Discord traffic is ignored."
                 },
                 "allowedGuildIds": {
                   "default": [],
@@ -6191,8 +6191,8 @@
                   },
                   "restricted": {
                     "level1": {
-                      "tools": ["bash", "read", "glob", "grep", "fuzzy_search"],
-                      "plugins": ["builtin-local-tools"]
+                      "tools": ["bash", "read", "glob", "grep", "fuzzy_search", "context"],
+                      "plugins": ["builtin-local-tools", "builtin-context"]
                     },
                     "level2": {
                       "callables": [
@@ -6254,8 +6254,8 @@
                     },
                     "restricted": {
                       "level1": {
-                        "tools": ["bash", "read", "glob", "grep", "fuzzy_search"],
-                        "plugins": ["builtin-local-tools"]
+                        "tools": ["bash", "read", "glob", "grep", "fuzzy_search", "context"],
+                        "plugins": ["builtin-local-tools", "builtin-context"]
                       },
                       "level2": {
                         "callables": [
@@ -6386,8 +6386,8 @@
                     "restricted": {
                       "default": {
                         "level1": {
-                          "tools": ["bash", "read", "glob", "grep", "fuzzy_search"],
-                          "plugins": ["builtin-local-tools"]
+                          "tools": ["bash", "read", "glob", "grep", "fuzzy_search", "context"],
+                          "plugins": ["builtin-local-tools", "builtin-context"]
                         },
                         "level2": {
                           "callables": [
@@ -6429,8 +6429,8 @@
                         },
                         "level1": {
                           "default": {
-                            "tools": ["bash", "read", "glob", "grep", "fuzzy_search"],
-                            "plugins": ["builtin-local-tools"]
+                            "tools": ["bash", "read", "glob", "grep", "fuzzy_search", "context"],
+                            "plugins": ["builtin-local-tools", "builtin-context"]
                           },
                           "description": "Direct model-callable tool and plugin allowlists. Entries must also be globally enabled; MCP servers additionally require `allowSubagents: true` in mcp-config.yaml.",
                           "type": "object",
@@ -6546,8 +6546,8 @@
                       },
                       "level1": {
                         "default": {
-                          "tools": ["bash", "read", "glob", "grep", "fuzzy_search"],
-                          "plugins": ["builtin-local-tools"]
+                          "tools": ["bash", "read", "glob", "grep", "fuzzy_search", "context"],
+                          "plugins": ["builtin-local-tools", "builtin-context"]
                         },
                         "description": "Direct model-callable tool and plugin allowlists. Entries must also be globally enabled; MCP servers additionally require `allowSubagents: true` in mcp-config.yaml.",
                         "type": "object",

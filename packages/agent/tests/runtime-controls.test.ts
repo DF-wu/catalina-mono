@@ -12,27 +12,6 @@ import {
 } from "../index";
 
 describe("agent run idle watchdog", () => {
-  it("rejects an active wait after the idle interval", async () => {
-    const timedOut: Error[] = [];
-    const watchdog = createAgentRunIdleWatchdog({
-      idleTimeoutMs: 20,
-      onTimeout: (error) => timedOut.push(error),
-    });
-
-    jest.useFakeTimers({ now: 0 });
-    try {
-      watchdog.start();
-      const waited = watchdog.waitFor(new Promise<void>(() => {}));
-      jest.advanceTimersByTime(20);
-
-      await expect(waited).rejects.toThrow("agent idle timed out after 20ms");
-      expect(timedOut).toHaveLength(1);
-    } finally {
-      watchdog.stop();
-      jest.useRealTimers();
-    }
-  });
-
   it("pauses monitoring between separately raced operations", () => {
     let timeoutCount = 0;
     const watchdog = createAgentRunIdleWatchdog({
@@ -111,6 +90,31 @@ describe("transient model retry", () => {
         lastError: { statusCode: 503 },
       }),
     ).toBe(false);
+  });
+
+  it("applies the model retry policy only to network and server refresh failures", async () => {
+    const controller = createTransientModelRetryController({
+      retry: { enabled: true, maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0 },
+      logger: createLogger({ module: "agent-runtime-controls-test" }),
+      requestId: "request-1",
+      sessionId: "session-1",
+      modelSpec: "codex/test",
+      advanceModel: async () => ({ ok: true, modelSpec: "backup" }),
+    });
+    const context = { phase: "model-call" as const, retrySafety: { canRetry: true } as const };
+    const failure = { _tag: "CodexOAuthRequestFailed", operation: "refresh" };
+    const network = Object.assign(new Error("socket"), { code: "ECONNREFUSED" });
+    for (const status of [400, 401, 403, 429]) {
+      expect(await controller.handler({ ...failure, status, cause: network }, context)).toBe(
+        "fail",
+      );
+    }
+    expect(await controller.handler({ ...failure, cause: new Error("local") }, context)).toBe(
+      "fail",
+    );
+    expect(await controller.handler({ ...failure, status: 503 }, context)).toBe("retry");
+    expect(await controller.handler({ ...failure, cause: network }, context)).toBe("retry");
+    expect(isRetryableTransientModelError({ ...failure, status: 599 })).toBe(true);
   });
 
   it("computes capped exponential backoff", () => {

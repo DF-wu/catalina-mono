@@ -9,6 +9,7 @@ import {
   type ButtonInteraction,
   type CacheWithLimitsOptions,
   type CacheType,
+  type Channel,
   Client,
   EmbedBuilder,
   type GuildMember,
@@ -78,7 +79,11 @@ import {
   type StartTypingOpts,
   type SurfaceAdapter,
 } from "../adapter";
-import { settleSurfaceFallback, type SurfaceFallbackCapture } from "../adapter";
+import {
+  settleSurfaceFallback,
+  type SurfaceChannelScope,
+  type SurfaceFallbackCapture,
+} from "../adapter";
 import { createDiscordEntityMapper, type EntityMapper } from "../../entity/entity-mapper";
 import { DiscordSurfaceStore, type DbDiscordMessageRelation } from "../store/discord-surface-store";
 import { splitByDiscordWindowOldestToNewest } from "./merge-window";
@@ -229,6 +234,7 @@ export function classifyDiscordSurfaceNotFound(
   const classified = classifyDiscordSurfaceError("read-message", error, message);
   return classified instanceof SurfaceMessageNotFound ? classified : null;
 }
+import { isDiscordChannelAllowed } from "./discord-allowlist";
 import { buildDiscordSessionDividerText } from "./discord-session-divider";
 import { formatDiscordMessageRequestId, formatDiscordSlashRequestId } from "../bridge/request-ids";
 import { beginDiscordMessageLatencyTrace } from "../bridge/request-latency-trace";
@@ -237,7 +243,7 @@ import {
   isExplicitDiscordUserMention,
   isRoutableDiscordUserMessage,
   resolveTextSendableChannel,
-  shouldAllowMessage,
+  threadParentId,
   tryEditOrReplyEphemeral,
   tryReplyEphemeral,
 } from "./discord-channel-guards";
@@ -294,12 +300,10 @@ export {
 } from "./discord-session-model";
 
 export type DiscordAdapterOptions = {
-  /** Dependency injection for tests. */
   config?: CoreConfig;
   getConfig?: () => Promise<CoreConfig>;
   customCommands?: CustomCommandManager;
   contextReport?: DiscordContextReportProvider;
-  /** Direct Core fatal-supervisor handoff. */
   reportFatalPanic: (panic: Panic) => void;
 };
 
@@ -510,23 +514,21 @@ async function captureDiscordOperation<T>(
   operation: SurfaceOperation,
   effect: () => Promise<T>,
 ): Promise<SurfaceOperationResult<T>> {
-  {
-    const attempt = await Result.tryPromise({
-      try: async () => {
-        return Result.ok(await effect());
-      },
-      catch: (cause) => ({ restoreCause: () => cause }),
-    });
+  const attempt = await Result.tryPromise({
+    try: async () => {
+      return Result.ok(await effect());
+    },
+    catch: (cause) => ({ restoreCause: () => cause }),
+  });
 
-    if (attempt.isErr()) {
-      const cause = attempt.error.restoreCause();
-      if (Panic.is(cause)) throw cause;
-      const classified = classifyDiscordSurfaceError(operation, cause);
-      if (classified) return Result.err(classified);
-      throw cause;
-    }
-    return attempt.value;
+  if (attempt.isErr()) {
+    const cause = attempt.error.restoreCause();
+    if (Panic.is(cause)) throw cause;
+    const classified = classifyDiscordSurfaceError(operation, cause);
+    if (classified) return Result.err(classified);
+    throw cause;
   }
+  return attempt.value;
 }
 
 async function removeDiscordReaction(
@@ -655,8 +657,6 @@ function getDiscordCacheSnapshot(client: Client | null): DiscordAdapterCacheSnap
 }
 
 function compareDiscordSnowflake(a: string, b: string): number {
-  // Prefer numeric comparison (snowflakes are numeric strings).
-  // Fall back to localeCompare if parsing fails.
   if (/^\d+$/u.test(a) && /^\d+$/u.test(b)) {
     const ai = BigInt(a);
     const bi = BigInt(b);
@@ -1332,8 +1332,7 @@ export class DiscordAdapter
     return this.requestReadSnapshots.run(new Map(), run);
   }
 
-  /** Lightweight Discord API fetch to get a channel's guildId (no history). */
-  async fetchGuildIdForChannel(channelId: string): Promise<string | null> {
+  async fetchChannelScope(channelId: string): Promise<SurfaceChannelScope | null> {
     const client = this.client;
     if (!client) {
       throw new DiscordAdapterUnavailable({ message: "DiscordAdapter not connected" });
@@ -1348,7 +1347,7 @@ export class DiscordAdapter
     const ch = selectResultValueOr(fetched, null);
     if (!ch) return null;
 
-    return ch && "guildId" in ch ? ch.guildId : null;
+    return { guildId: "guildId" in ch ? ch.guildId : null, parentChannelId: threadParentId(ch) };
   }
 
   async startOutput(
@@ -1660,8 +1659,8 @@ export class DiscordAdapter
   }
 
   /**
-   * Posts a relay message as plain content with a Discord nonce. The relay row is written first
-   * under that nonce, so the gateway event can be recognized even before the send returns.
+   * The relay row is written first under that nonce, so the gateway event can be recognized even
+   * before the send returns.
    */
   async sendRelayMessage(input: {
     readonly channelId: string;
@@ -2441,7 +2440,6 @@ export class DiscordAdapter
           const liveName = (u.globalName ?? u.username) || undefined;
           const userName = cachedName ?? liveName;
 
-          // Best-effort: keep the name caches warm for entity mapping.
           store.upsertUserName({
             userId: u.id,
             username: u.username,
@@ -2508,13 +2506,7 @@ export class DiscordAdapter
     }
 
     const guildId = "guildId" in ch ? ch.guildId : null;
-    if (
-      !shouldAllowMessage({
-        cfg,
-        channelId: discordRef.channelId,
-        guildId,
-      })
-    ) {
+    if (!this.isAllowedChannel(cfg, { channelId: discordRef.channelId, guildId, channel: ch })) {
       return Result.err(
         new SurfacePermissionDenied({
           platform: "discord",
@@ -2758,46 +2750,6 @@ export class DiscordAdapter
     };
   }
 
-  async getUnRead(sessionRef: SessionRef): Promise<SurfaceOperationResult<SurfaceMessage[]>> {
-    const refResult = discordSessionRefResult("get-unread", sessionRef);
-    const refError = refResult.match({ ok: () => null, err: (error) => error });
-    if (refError) return Result.err(refError);
-    const storeResult = this.storeResult();
-    const storeError = storeResult.match({ ok: () => null, err: (error) => error });
-    if (storeError) {
-      return Result.err(
-        new SurfaceUnavailable({
-          platform: "discord",
-          operation: "get-unread",
-          message: storeError.message,
-        }),
-      );
-    }
-    const store = selectResultValue(storeResult);
-    const discordRef = selectResultValue(refResult);
-
-    const rs = store.getOrInitReadState(discordRef.channelId);
-
-    // Best-effort: fetch a recent window and filter locally.
-    const recent = await this.listMsg(sessionRef, { limit: 100 });
-    const recentError = recent.match({ ok: () => null, err: (error) => error });
-    if (recentError) return Result.err(recentError);
-
-    const unread = selectResultValue(recent).filter((m) => {
-      if (m.deleted) return false;
-      if (m.ts > rs.last_read_ts) return true;
-      if (m.ts < rs.last_read_ts) return false;
-      return compareDiscordSnowflake(m.ref.messageId, rs.last_read_message_id) > 0;
-    });
-
-    unread.sort((a, b) => {
-      if (a.ts !== b.ts) return a.ts - b.ts;
-      return compareDiscordSnowflake(a.ref.messageId, b.ref.messageId);
-    });
-
-    return Result.ok(unread);
-  }
-
   async markRead(
     sessionRef: SessionRef,
     upToMsgRef?: MsgRef,
@@ -2875,8 +2827,6 @@ export class DiscordAdapter
     return Result.ok(undefined);
   }
 
-  // --- internals ---
-
   private clientResult(): ResultType<Client, DiscordAdapterUnavailable> {
     if (this.client) return Result.ok(this.client);
     return Result.err(new DiscordAdapterUnavailable({ message: "DiscordAdapter not connected" }));
@@ -2946,8 +2896,8 @@ export class DiscordAdapter
   }
 
   /**
-   * The relay record of a message this bot posted, if Core wrote one. A gateway event may arrive
-   * before the send returned the message id, so an unbound row is matched by its nonce here.
+   * A gateway event may arrive before the send returned the message id, so an unbound row is
+   * matched by its nonce here.
    */
   private relayFor(msg: Message): DiscordRelayRaw | undefined {
     const store = this.store;
@@ -2971,7 +2921,6 @@ export class DiscordAdapter
     return discordRelayFromRow(pending, bot);
   }
 
-  /** A relay message is admitted as the linked Discord user; every other message as its author. */
   private surfaceAuthor(msg: Message, relay: DiscordRelayRaw | undefined) {
     if (!relay) return { userId: msg.author.id, userName: getDisplayName(msg) };
     const known = this.store?.getUserName(relay.discordUserId);
@@ -3177,6 +3126,22 @@ export class DiscordAdapter
     });
   }
 
+  private async admitComponentInteraction(
+    interaction: ModalSubmitInteraction<CacheType> | ButtonInteraction<CacheType>,
+  ): Promise<boolean> {
+    await this.reloadCoreConfigIfNeeded();
+
+    const cfg = this.cfg;
+    if (!cfg) {
+      await tryReplyEphemeral(interaction, "Bot is not ready yet.");
+      return false;
+    }
+    const { channelId, guildId, channel } = interaction;
+    if (channelId && this.isAllowedChannel(cfg, { channelId, guildId, channel })) return true;
+    await tryReplyEphemeral(interaction, "Not allowed in this channel.");
+    return false;
+  }
+
   private async onQuestionModalSubmit(
     interaction: ModalSubmitInteraction<CacheType>,
     token: string,
@@ -3217,11 +3182,31 @@ export class DiscordAdapter
   private getParentChannelIdFromInteractionChannel(
     interaction: ChatInputCommandInteraction<CacheType> | AutocompleteInteraction<CacheType>,
   ): string | undefined {
-    const channel = interaction.channel;
-    if (!channel) return undefined;
-    if (!("isThread" in channel) || typeof channel.isThread !== "function") return undefined;
-    if (!channel.isThread()) return undefined;
-    return channel.parentId ?? undefined;
+    if (!interaction.channelId) return undefined;
+    return this.resolveParentChannelId(interaction.channelId, interaction.channel) ?? undefined;
+  }
+
+  /** Discord can omit the channel or a thread's parent here, so the store fills the gap. */
+  private resolveParentChannelId(
+    channelId: string,
+    channel: Parameters<typeof threadParentId>[0],
+  ): string | null {
+    const isKnownNonThread = channel && !("isThread" in channel && channel.isThread());
+    if (isKnownNonThread) return null;
+    return threadParentId(channel) ?? this.store?.getSession(channelId)?.parent_channel_id ?? null;
+  }
+
+  private isAllowedChannel(
+    cfg: CoreConfig,
+    input: {
+      readonly channelId: string;
+      readonly guildId: string | null;
+      readonly channel: Parameters<typeof threadParentId>[0];
+    },
+  ): boolean {
+    const { channelId, guildId, channel } = input;
+    const parentChannelId = this.resolveParentChannelId(channelId, channel);
+    return isDiscordChannelAllowed(cfg, { channelId, parentChannelId, guildId });
   }
 
   private getEffectiveSessionModelOverride(input: {
@@ -3284,13 +3269,14 @@ export class DiscordAdapter
       return;
     }
 
+    if (!interaction.isModalSubmit() && !interaction.isButton()) return;
+    if (!(await this.admitComponentInteraction(interaction))) return;
+
     if (interaction.isModalSubmit()) {
       const token = parseDiscordQuestionModalCustomId(interaction.customId);
       if (token) await this.onQuestionModalSubmit(interaction, token);
       return;
     }
-
-    if (!interaction.isButton()) return;
 
     const actionId = parseDiscordActionCustomId(interaction.customId);
     if (actionId) {
@@ -3402,7 +3388,6 @@ export class DiscordAdapter
       messageId: interaction.message?.id ?? undefined,
     });
 
-    // Acknowledge quickly; actual cancellation is handled asynchronously via the bus.
     await tryReplyEphemeral(interaction, "Cancel requested.");
   }
 
@@ -3424,7 +3409,7 @@ export class DiscordAdapter
       return;
     }
 
-    if (!shouldAllowMessage({ cfg, channelId, guildId })) {
+    if (!this.isAllowedChannel(cfg, { channelId, guildId, channel: interaction.channel })) {
       await tryReplyEphemeral(interaction, "Not allowed in this channel.");
       return;
     }
@@ -3463,7 +3448,7 @@ export class DiscordAdapter
     const app = client.application;
     if (!app) return;
 
-    // Ensure the application is fetched (discord.js sometimes lazily loads it).
+    // discord.js sometimes lazily loads the application.
     settleSurfaceFallback(
       await Result.tryPromise({
         try: () => app.fetch(),
@@ -3537,9 +3522,7 @@ export class DiscordAdapter
       type: ApplicationCommandType.Message as const,
     };
 
-    // Force-sync (bulk overwrite) so stale commands are removed.
-    // This is intentional: we treat the current code's command list as the
-    // source of truth for this application.
+    // Bulk overwrite so stale commands are removed.
     const desired = [
       slashDefinition,
       modelSlashDefinition,
@@ -3571,8 +3554,7 @@ export class DiscordAdapter
       });
     }
 
-    // Global-only strategy: clear guild-scoped commands to avoid duplicate
-    // entries in Discord command pickers.
+    // Clear guild-scoped commands to avoid duplicate entries in Discord command pickers.
     const fetchedGuilds = settleSurfaceFallback(
       await Result.tryPromise({
         try: () => client.guilds.fetch(),
@@ -3661,7 +3643,6 @@ export class DiscordAdapter
     const self = this.self;
 
     if (!cfg || !client || !self) {
-      // Not ready; best-effort ack.
       await tryReplyEphemeral(interaction, "Bot is not ready yet.");
       return;
     }
@@ -3686,7 +3667,7 @@ export class DiscordAdapter
       return;
     }
 
-    if (!shouldAllowMessage({ cfg, channelId, guildId })) {
+    if (!this.isAllowedChannel(cfg, { channelId, guildId, channel: interaction.channel })) {
       await tryReplyEphemeral(interaction, "Not allowed in this channel.");
       return;
     }
@@ -3875,7 +3856,7 @@ export class DiscordAdapter
       await tryReplyEphemeral(interaction, "This command must be used in a channel.");
       return;
     }
-    if (!shouldAllowMessage({ cfg, channelId, guildId })) {
+    if (!this.isAllowedChannel(cfg, { channelId, guildId, channel: interaction.channel })) {
       await tryReplyEphemeral(interaction, "Not allowed in this channel.");
       return;
     }
@@ -3950,7 +3931,12 @@ export class DiscordAdapter
     await this.reloadCoreConfigIfNeeded();
 
     const cfg = this.cfg;
-    if (!cfg) {
+    const { channelId: sessionId, guildId, channel } = interaction;
+    if (
+      !cfg ||
+      !sessionId ||
+      !this.isAllowedChannel(cfg, { channelId: sessionId, guildId, channel })
+    ) {
       settleSurfaceFallback(
         await Result.tryPromise({
           try: () => interaction.respond([]),
@@ -3979,16 +3965,8 @@ export class DiscordAdapter
       return;
     }
 
-    const sessionId = interaction.channelId;
     const parentChannelId = this.getParentChannelIdFromInteractionChannel(interaction);
-    const current = sessionId
-      ? this.getSessionModelRef({
-          cfg,
-          sessionId,
-          parentChannelId,
-          guildId: interaction.guildId,
-        })
-      : cfg.models.main.model;
+    const current = this.getSessionModelRef({ cfg, sessionId, parentChannelId, guildId });
 
     const choices: Array<{ name: string; value: string }> = [];
     if (aliases.includes(current) && current.toLowerCase().includes(query)) {
@@ -4025,7 +4003,7 @@ export class DiscordAdapter
       return;
     }
 
-    if (!shouldAllowMessage({ cfg, channelId, guildId })) {
+    if (!this.isAllowedChannel(cfg, { channelId, guildId, channel: interaction.channel })) {
       await tryReplyEphemeral(interaction, "Not allowed in this channel.");
       return;
     }
@@ -4144,10 +4122,10 @@ export class DiscordAdapter
     if (!msg) return null;
 
     if (
-      !shouldAllowMessage({
-        cfg,
+      !this.isAllowedChannel(cfg, {
         channelId: input.channelId,
         guildId: msg.guildId,
+        channel: messageChannel,
       })
     ) {
       return null;
@@ -4211,10 +4189,9 @@ export class DiscordAdapter
     const ch = await client.channels.fetch(input.channelId);
     if (!ch || !("messages" in ch) || !ch.messages?.fetch) return [];
 
-    // Allowlist is channel/guild scoped; for list operations the channel is authoritative.
     const guildId = "guildId" in ch ? ch.guildId : null;
 
-    if (!shouldAllowMessage({ cfg, channelId: input.channelId, guildId })) {
+    if (!this.isAllowedChannel(cfg, { channelId: input.channelId, guildId, channel: ch })) {
       return [];
     }
 
@@ -4241,7 +4218,6 @@ export class DiscordAdapter
       return await this.resolveRequestReadSnapshots(messages);
     }
 
-    // Default / before-cursor: page backwards using `before`.
     const out: Message[] = [];
     let before = input.beforeMessageId;
 
@@ -4258,7 +4234,7 @@ export class DiscordAdapter
 
       out.push(...page);
 
-      // `res.values()` yields newest->oldest; the last entry is the oldest.
+      // `res.values()` yields newest->oldest.
       before = page[page.length - 1]!.id;
     }
 
@@ -4279,8 +4255,7 @@ export class DiscordAdapter
 
     const channelName = getChannelName(msg.channel);
 
-    const parentChannelId =
-      "isThread" in msg.channel && msg.channel.isThread() ? msg.channel.parentId : null;
+    const parentChannelId = this.resolveParentChannelId(channelId, msg.channel);
 
     const sessionKind = resolveDiscordSessionKind(
       "isDMBased" in msg.channel &&
@@ -4291,7 +4266,7 @@ export class DiscordAdapter
 
     this.upsertMessageRelationFromDiscordMessage(msg);
 
-    // Keep lightweight metadata caches warm (names/sessions), but do not cache message bodies.
+    // Do not cache message bodies.
     store.upsertSession({
       channelId,
       guildId: guildId ?? undefined,
@@ -4400,8 +4375,7 @@ export class DiscordAdapter
     const client = this.client;
     if (!cfg || !store || !client) return;
 
-    // Only route real user chat messages, and relays Core posted for another surface, to the
-    // request router. We still want to record lightweight metadata (names/sessions) for context.
+    // Unrouted messages still record lightweight metadata (names/sessions) for context.
     const relay = msg.author.bot ? this.relayFor(msg) : undefined;
     const shouldEmitAdapterEvent = relay
       ? isDiscordChatLikeMessage(msg)
@@ -4410,7 +4384,7 @@ export class DiscordAdapter
     const guildId = msg.guildId;
     const channelId = msg.channelId;
 
-    if (!shouldAllowMessage({ cfg, channelId, guildId })) {
+    if (!this.isAllowedChannel(cfg, { channelId, guildId, channel: msg.channel })) {
       this.logger.debug("message ignored (not allowlisted)", {
         channelId,
         guildId,
@@ -4451,8 +4425,7 @@ export class DiscordAdapter
 
     const channelName = getChannelName(msg.channel);
 
-    const parentChannelId =
-      "isThread" in msg.channel && msg.channel.isThread() ? msg.channel.parentId : null;
+    const parentChannelId = this.resolveParentChannelId(channelId, msg.channel);
 
     const sessionKind = resolveDiscordSessionKind(
       "isDMBased" in msg.channel &&
@@ -4513,7 +4486,6 @@ export class DiscordAdapter
       updatedTs: Date.now(),
     });
 
-    // Mentioned users
     for (const [id, u] of msg.mentions.users) {
       const member = msg.mentions.members?.get(id);
       const displayName =
@@ -4661,14 +4633,13 @@ export class DiscordAdapter
 
     const guildId = msg.guildId;
     const channelId = msg.channelId;
-    if (!shouldAllowMessage({ cfg, channelId, guildId })) return;
+    if (!this.isAllowedChannel(cfg, { channelId, guildId, channel: msg.channel })) return;
 
     this.upsertMessageRelationFromDiscordMessage(msg);
 
     const channelName = getChannelName(msg.channel);
 
-    const parentChannelId =
-      "isThread" in msg.channel && msg.channel.isThread() ? msg.channel.parentId : null;
+    const parentChannelId = this.resolveParentChannelId(channelId, msg.channel);
 
     const sessionKind = resolveDiscordSessionKind(
       "isDMBased" in msg.channel &&
@@ -4749,7 +4720,7 @@ export class DiscordAdapter
           type: msg.type,
           typeName: getDiscordMessageTypeName(msg),
           isChat: isDiscordChatLikeMessage(msg),
-          // Best-effort: Discord update event may not expose channel type reliably.
+          // Discord update event may not expose channel type reliably.
           isDMBased: sessionKind === "dm",
           mentionsBot: false,
           replyToBot: false,
@@ -4778,10 +4749,9 @@ export class DiscordAdapter
     const store = this.store;
     if (!cfg || !store) return;
 
-    // We only persist immutable relation metadata + deletion state (no message body cache).
     let guildId: string | null = msg?.guildId ?? null;
+    let channel: Channel | null = msg?.channel ?? null;
 
-    // If we didn't get a guild id from the event, best-effort resolve from channel.
     if (!guildId) {
       const client = this.client;
       const fetched = client
@@ -4794,10 +4764,11 @@ export class DiscordAdapter
         : Result.ok(null);
       const ch = selectResultValueOr(fetched, null);
       guildId = ch && "guildId" in ch ? ch.guildId : null;
+      channel = ch;
     }
 
     // Allowlist check should still apply even when Discord sends partial delete events.
-    if (!shouldAllowMessage({ cfg, channelId, guildId })) return;
+    if (!this.isAllowedChannel(cfg, { channelId, guildId, channel })) return;
 
     store.markMessageRelationDeleted({
       channelId,
@@ -4847,7 +4818,7 @@ export class DiscordAdapter
 
     const channelId = msg.channelId;
     const guildId = msg.guildId;
-    if (!shouldAllowMessage({ cfg, channelId, guildId })) return;
+    if (!this.isAllowedChannel(cfg, { channelId, guildId, channel: msg.channel })) return;
 
     if (userId && userName) {
       store.upsertUserName({
@@ -4903,7 +4874,7 @@ export class DiscordAdapter
 
     const channelId = msg.channelId;
     const guildId = msg.guildId;
-    if (!shouldAllowMessage({ cfg, channelId, guildId })) return;
+    if (!this.isAllowedChannel(cfg, { channelId, guildId, channel: msg.channel })) return;
 
     if (userId && userName) {
       store.upsertUserName({

@@ -65,8 +65,8 @@ export const MODEL_PROVIDER_OPTIONS_DESCRIPTION =
   'Optional provider options for the selected model, as JSON. Examples: { "speed": "fast" } on Anthropic models, { "serviceTier": "priority" } on OpenAI models, { "settings": { "fastMode": true } } on claude-code models. Look up a model with model_catalog to see the options it accepts; check the provider\'s documentation when an option is unclear.';
 
 /**
- * Agent-supplied provider options. Tool input is JSON, and each value is checked against the
- * selected provider's option schema; a recursive JSON schema here would trip some tool APIs.
+ * Each value is checked against the selected provider's option schema; a recursive JSON schema here
+ * would trip some tool APIs.
  */
 export const modelProviderOptionsInputSchema = z
   .record(z.string(), z.unknown())
@@ -166,10 +166,7 @@ function createSubagentDelegateInputSchema(params: {
   });
 }
 
-/**
- * Why an agent's model, reasoning, and provider options cannot run a child, or undefined when
- * they can. Options are checked against the provider of the selected model, or the main model.
- */
+/** Returns why the selection cannot run a child, or undefined when it can. */
 export function subagentModelSelectionIssue(
   config: CoreConfig,
   selection: { model?: string; reasoning?: ModelReasoningEffort; options?: JSONObject },
@@ -199,7 +196,6 @@ export function subagentModelSelectionIssue(
   });
 }
 
-/** Profiles a run may grant to its children: every profile for primary, otherwise those within its own. */
 export function delegablePermissionProfiles(
   config: CoreConfig,
   currentRunProfile: string,
@@ -452,14 +448,13 @@ export type SubagentDelegationRegistration = {
   initialMessages: ModelMessage[];
   modelOverride?: string;
   reasoningOverride?: ModelReasoningEffort;
-  /** Provider options for the child's model, before validation against its provider. */
+  /** Not yet validated against the child model's provider. */
   providerOptionsOverride?: JSONObject;
   authenticatedOrigin?: AuthenticatedSurfaceOrigin;
 };
 
 export type SubagentRequestContext = RequestContextLike;
 
-/** Builds the child request, session, and headers for one subagent assignment. */
 export function buildSubagentDelegationRegistration(input: {
   readonly ctx: SubagentRequestContext;
   readonly toolCallId: string;
@@ -469,7 +464,6 @@ export function buildSubagentDelegationRegistration(input: {
   readonly task: string;
   readonly title?: string;
   readonly idleTimeoutMs: number;
-  /** The child's depth. */
   readonly depth: number;
   readonly modelOverride?: string;
   readonly reasoningOverride?: ModelReasoningEffort;
@@ -558,7 +552,7 @@ export function subagentTools(params: {
   config: CoreConfig;
   modelPresets?: Readonly<Record<string, AgentSelectableModelPreset>>;
   delegatePromptOverlay?: string;
-  /** The run also has the orchestrate tool for reading, messaging, and stopping children. */
+  contextAvailable?: boolean;
   orchestrateAvailable?: boolean;
   onDelegate?: (registration: SubagentDelegationRegistration) => Promise<SubagentDelegationHandle>;
 }) {
@@ -589,10 +583,13 @@ export function subagentTools(params: {
     "When no such work remains, call skip_reply with the reason you are waiting.",
     ...(params.orchestrateAvailable
       ? [
-          "The result's workflowRunId identifies this assignment. Pass it to orchestrate to read the subagent's progress, send it a message, or interrupt it.",
-          "When new work builds on what a finished subagent already read or changed, continue that subagent with orchestrate send and its id, so it keeps its context. This tool always starts a new subagent with empty context; use it when the work needs a fresh read, such as a review of another subagent's work.",
+          "The result's workflowRunId identifies this assignment. Pass it as ref to orchestrate to send the subagent a message or interrupt it.",
+          "When new work builds on what a finished subagent already read or changed, continue that subagent with orchestrate send and its ref, so it keeps its context. This tool always starts a new subagent with empty context; use it when the work needs a fresh read, such as a review of another subagent's work.",
         ]
       : ["Do not call tools only to wait or check the subagent status."]),
+    ...(params.contextAvailable
+      ? ["Pass workflowRunId as ref to context read to see the subagent's progress."]
+      : []),
     "The runtime keeps the request open. It resumes you when a subagent_result arrives.",
     "Wait for all deferred results before you send the final response to the user.",
     "Use all relevant subagent results in the final response.",

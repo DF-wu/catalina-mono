@@ -101,13 +101,14 @@ describe("WebNativeCache", () => {
     await otherTab.deleteDraft(scope, withdrawal.threadId);
 
     const remove = IDBObjectStore.prototype.delete;
-    const deleting = spyOn(IDBObjectStore.prototype, "delete").mockImplementation(
-      function (this: IDBObjectStore, key) {
-        const request = remove.call(this, key);
-        if (this.name === "drafts") this.transaction.abort();
-        return request;
-      },
-    );
+    const deleting = spyOn(IDBObjectStore.prototype, "delete").mockImplementation(function (
+      this: IDBObjectStore,
+      key,
+    ) {
+      const request = remove.call(this, key);
+      if (this.name === "drafts") this.transaction.abort();
+      return request;
+    });
     try {
       expect(await reloaded.finishWithdrawal(scope, withdrawal, restored)).toBeUndefined();
     } finally {
@@ -520,6 +521,31 @@ test("local draft discovery survives reload and excludes server drafts and other
   expect(await third.listLocalDrafts({ ...scope, principalId: "other" })).toHaveLength(1);
 });
 
+test("deleting a draft leaves other drafts intact in a read already in progress", async () => {
+  const factory = new IDBFactory();
+  const writer = cache(factory);
+  await writer.saveDraft(scope, "draft:kept", { text: "kept", skillIds: [] });
+  await writer.saveDraft(scope, "draft:deleted", { text: "deleted", skillIds: [] });
+  const reader = cache(factory);
+  const kept = reader.readDraft(scope, "draft:kept");
+  const deleted = reader.readDraft(scope, "draft:deleted");
+  const listed = reader.listLocalDrafts(scope);
+  await reader.deleteDraft(scope, "draft:deleted");
+  expect((await kept).text).toBe("kept");
+  expect((await deleted).text).toBe("");
+  expect((await listed).map(({ threadId }) => threadId)).toEqual(["draft:kept"]);
+});
+
+test("a draft list read in progress omits a conversation removed meanwhile", async () => {
+  const drafts = cache();
+  await drafts.saveDraft(scope, "kept", { text: "kept", skillIds: [] });
+  await drafts.saveDraft(scope, "removed", { text: "removed", skillIds: [] });
+  const listed = drafts.listDraftedThreads(scope);
+  const removal = drafts.remove(scope, "removed");
+  expect(await listed).toEqual(new Set(["kept"]));
+  await removal;
+});
+
 test("local drafts remain scoped and cloned when IndexedDB is unavailable", async () => {
   const first = cache(null);
   await first.saveDraft(scope, "draft:local", { text: "Unsent", skillIds: ["skill"] });
@@ -743,7 +769,6 @@ test("the sidebar reads every conversation with an unsent reply in one transacti
   transactions.mockRestore();
 });
 
-/** Stands in for the page the cache listens to while `run` settles. */
 async function withPage(
   run: (page: { hide: () => void; leave: () => void }) => Promise<void>,
 ): Promise<void> {

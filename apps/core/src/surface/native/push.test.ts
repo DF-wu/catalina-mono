@@ -221,6 +221,23 @@ test("a question left pending when the run ends pushes once, not again as a comp
   await f.push.stop();
 });
 
+test("a device whose session expired gets no notifications", async () => {
+  const sent: string[] = [];
+  const f = fixture(async ({ endpoint }) => {
+    sent.push(endpoint);
+    return { statusCode: 201, body: "", headers: {} };
+  });
+  const signedOut = "https://fcm.googleapis.com/fcm/send/signed-out";
+  f.push.subscribe("alice", { ...f.subscription, endpoint: signedOut }).unwrap();
+  f.db.run(
+    "INSERT INTO native_web_sessions(token_hash,id,user_id,provider_user_id,provider_session_id,user_agent,last_used_at,expires_at,provider_checked_at,push_endpoint) VALUES('hash','web_1','alice','alice','sess_1','',0,1,0,?)",
+    [signedOut],
+  );
+  f.push.posted(f.thread.id);
+  await f.push.stop();
+  expect(sent).toEqual([f.subscription.endpoint]);
+});
+
 test("expired subscriptions are removed", async () => {
   const f = fixture(async () => {
     throw new WebPushError("gone", 410, {}, "", "https://fcm.googleapis.com/x");
@@ -603,7 +620,7 @@ test("an old timer cannot notify a newer completed turn or resend its primary pu
 });
 
 test("steering from another device does not replace the turn's originating device", async () => {
-  using clock = escalationClock();
+  using _clock = escalationClock();
   const f = stagedFixture();
   f.store
     .setActiveRun(f.thread.id, 0, f.store.getInput(f.receipt.inputId).unwrap().requestId)

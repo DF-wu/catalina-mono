@@ -81,7 +81,6 @@ async function run(command: string[], cwd: string): Promise<void> {
 
 export type PreviousRelease = { tag: string; root: string };
 
-/** A ready checkout of the previous release, cached under node_modules/.cache by tag. */
 export async function previousRelease(): Promise<PreviousRelease> {
   const tag = await previousTag();
   const root = path.join(REPO_ROOT, "node_modules/.cache/lilac-e2e-previous", tag);

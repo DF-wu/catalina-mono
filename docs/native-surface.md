@@ -131,6 +131,12 @@ For a remote installation, put the native listener behind HTTPS and set `publicU
 `allowedOrigins` to the externally visible origin. Auth uses the configured public URL; arbitrary
 forwarded headers cannot change it.
 
+Local login allows five failed attempts per minute for each client address. When the direct connection
+comes from a private address, Core takes the client address from the last `X-Forwarded-For` entry, so the
+reverse proxy must append it. Without that header, all clients behind the proxy share one limit. Core also
+allows at most 100 failed attempts per minute through a proxy that supplies a valid address in that header, in
+case it passes on forged addresses. Public IPv6 clients share a limit per `/64` network.
+
 For frontend development, run `bun run dev:web`. It starts the deterministic browser fixture and Vite
 on free ports and prints the web URL, login and seeded thread links. `--replace` stops the dev servers on
 ports 5173 and 8789 and starts there instead. `--clerk` uses Clerk authentication with the keys in
@@ -140,9 +146,9 @@ when the Clerk instance has more than one user.
 The first browser-fixture launch generates a local database snapshot under
 `.cache/native-browser-fixture`. Later launches copy it into a fresh temporary directory and refresh
 relative timestamps. Dev-session changes never modify the snapshot. Changes to the seed, Core/shared
-source, dependency lockfile, or Bun version generate a new snapshot automatically. Remove
-`.cache/native-browser-fixture` to discard saved snapshots. Authentication and workflow views are
-initialized separately on each launch; the snapshots contain only generated chat data.
+source, dependency lockfile, or Bun version generate a new snapshot automatically and prune all but the
+five newest. Remove `.cache/native-browser-fixture` to discard saved snapshots. Authentication and
+workflow views are initialized separately on each launch; the snapshots contain only generated chat data.
 
 To develop against a real Core installation, run `bun --cwd=apps/web run dev`. Vite proxies `/api` and
 WebSocket upgrades to `http://127.0.0.1:8789`; `LILAC_WEB_BACKEND_URL` overrides that development
@@ -163,6 +169,29 @@ Only the publishable key reaches the browser. The web build does not embed insta
 Settings → Account embeds Clerk's profile and security controls, including connected accounts.
 Local-password installations keep the name and avatar editor. Thread preferences and the access
 summary are in Settings → Options.
+
+### Clerk session lifetime
+
+After a Clerk sign-in, Core issues its own session in an HttpOnly cookie. The session lasts 90 days and
+extends while the device is in use, so Clerk's session limit (7 days on its free plan) does not sign a
+device out. Sessions survive Core restarts. Chrome caps every cookie at 400 days, which extending resets.
+
+Settings → Account lists the devices that hold a session, named from their browser and system, with their
+last use accurate to about an hour. Safari on iPad identifies itself as macOS.
+
+Core asks Clerk once a day whether the account still exists and is not banned. A deleted or banned account
+loses its sessions at that check, up to 25 hours after its last one. If Clerk is unreachable the session
+continues and Core checks again later. Revoking a session in Clerk's dashboard or profile page does not end
+the Lilac session on that device. Use the sign-out buttons in Settings → Account instead. They end the Lilac
+session and the device's Clerk session and remove its push subscription, for one device or for all of them.
+Signing out one device also ends the account's Clerk sessions and push subscriptions that belong to no listed
+device, because they could be that device's. A listed device restores its own push subscription when it next
+connects. A browser that has not opened Lilac since the upgrade is not listed yet and signs in once more.
+
+Clerk's profile controls need a live Clerk session, so Settings → Account can ask for another sign-in while
+the rest of Lilac stays signed in.
+
+### Clerk accounts and enrollment
 
 Clerk account creation and Lilac enrollment are separate steps:
 
@@ -189,8 +218,8 @@ and data authority. Human author attribution remains separate.
 
 Invite only people trusted to use this Core installation. Thread sharing controls native UI access
 and modification, but agent conversation search and automatic recall can read other retained native
-threads and allowlisted Discord conversations. Restricted tool access does not make conversation
-memory private between users. See [Surface tools](#surface-tools) for the retrieval scope.
+threads and allowlisted Discord conversations. Runs in restricted safety mode search and recall only
+their own conversation, but a trusted run can still read what a restricted user wrote. See [Surface tools](#surface-tools) for the retrieval scope.
 
 ## Settings and updates
 
@@ -594,6 +623,10 @@ they still control native UI access and conversation modification. Deleted, rewo
 and ephemeral native content is excluded. Explicit `participantId` filters remain available; automatic
 participant filtering applies only within Discord when the request originates there.
 
+Agents search and read the same content through the `context` tool, which also covers exact message
+text. In restricted safety mode, `context` and automatic recall stay within the run's own
+conversation.
+
 Search supports lexical, semantic, and hybrid retrieval with shared ranking and `minScore` behavior.
 Use `surface: native` or `surface: discord` to restrict a search. Compact results, metadata, reads, and
 automatic recall include `surface`. Native conversation-memory IDs use `native:<threadId>` and can be
@@ -670,9 +703,6 @@ resource origins or native recovery checkpoint fields. Drain work and keep a con
 switching binaries.
 
 ## Diagnostics and compatibility
-
-See [verification evidence and limits](native-surface-verification.md) for deployment, authentication,
-terminal/browser checks and the previous performance baseline.
 
 Backend, shared clients and display projection use native protocol version 1. Update the server and
 clients together. Older web tabs retain assets until reload; terminal clients report an incompatible

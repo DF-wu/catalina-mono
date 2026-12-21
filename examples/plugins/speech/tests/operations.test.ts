@@ -323,16 +323,14 @@ test.each(["cancelled", "unavailable"] as const)(
     // Inject the failure after bytes have reached the real destination file.
     await using probe = await fs.open(path.join(temporary.path, "unrelated"), "wx");
     const prototype: FileHandle = Object.getPrototypeOf(probe);
-    using write = spyOn(prototype, "writeFile").mockImplementationOnce(
-      async function (this: FileHandle) {
-        await this.write(bytes.subarray(0, 8));
-        expect((await fs.readdir(temporary.path)).some((name) => name.endsWith(".wav"))).toBe(
-          false,
-        );
-        if (failureKind === "cancelled") controller.abort();
-        throw new Error("simulated write failure");
-      },
-    );
+    using write = spyOn(prototype, "writeFile").mockImplementationOnce(async function (
+      this: FileHandle,
+    ) {
+      await this.write(bytes.subarray(0, 8));
+      expect((await fs.readdir(temporary.path)).some((name) => name.endsWith(".wav"))).toBe(false);
+      if (failureKind === "cancelled") controller.abort();
+      throw new Error("simulated write failure");
+    });
     const result = await synthesize({ text: "example", format: "wav" }, service, {
       context: { cwd: temporary.path },
       signal: controller.signal,

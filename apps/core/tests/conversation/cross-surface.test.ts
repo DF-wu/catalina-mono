@@ -22,6 +22,8 @@ import {
 } from "../../src/conversation/thread-service";
 import { ConversationThread } from "../../src/tool-server/tools/conversation-thread";
 import { maybeBuildAutoInjectedThreadSearchMessages } from "../../src/surface/bridge/bus-agent-runner";
+import { migratedNativeDb } from "../helpers/migrated-native-dbs";
+import { migratedSearchDb } from "../helpers/migrated-search-db";
 
 let dir: string;
 let db: Database;
@@ -45,7 +47,7 @@ let duringEmbedding: (() => void) | undefined;
 beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), "lilac-cross-surface-"));
   now = Date.now() - 7_200_000;
-  db = new Database(path.join(dir, "native.db"));
+  db = new Database(migratedNativeDb(path.join(dir, "native.db")));
   native = new NativeStore(db, () => now);
   native.initialize().unwrap();
   for (const id of ["owner", "alice", "bob"])
@@ -58,7 +60,7 @@ beforeEach(async () => {
         toolMode: "full",
       })
       .unwrap();
-  discord = new DiscordSearchStore(path.join(dir, "search.db"));
+  discord = new DiscordSearchStore(migratedSearchDb(path.join(dir, "search.db")));
   index = new ConversationThreadStore(path.join(dir, "search.db"), {
     nativeDbPath: path.join(dir, "native.db"),
   });
@@ -811,6 +813,8 @@ test("a thread with several subjects is recalled per entry and points at each st
   expect(await search("billing")).toMatchObject([
     { threadId: ref, entryId: `${ref}#1`, offset: 1, title: "billing invoice" },
   ]);
+  const { messages } = (await service.read({ threadId: ref })).unwrap();
+  expect((await search("billing"))[0]!.anchors?.subjectMessageId).toBe(messages[1]!.messageId);
   const [staleBilling] = index.search({ query: "billing" }).unwrap();
   // An ordinal outside the transcript leaves the entry pointing at the thread start.
   expect(await search("vacation")).toMatchObject([{ threadId: ref, entryId: `${ref}#2` }]);

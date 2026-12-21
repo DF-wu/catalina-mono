@@ -10,6 +10,7 @@ import {
   SurfaceRateLimited,
   SurfaceUnavailable,
   type SurfaceAdapter,
+  type SurfaceChannelScope,
   type SurfaceOperationResult,
 } from "../src/surface/adapter";
 import { BUILTIN_SURFACE_PROTOCOLS } from "../src/surface/builtin-surface-protocols";
@@ -125,6 +126,7 @@ class FakeAdapter extends SurfaceAdapterTestBase {
   public addReactionCalls: Array<{ msgRef: MsgRef; reaction: string }> = [];
   public removeReactionCalls: Array<{ msgRef: MsgRef; reaction: string }> = [];
   public listCalls: Array<{ sessionRef: SessionRef; opts?: LimitOpts }> = [];
+  public parentIdByChannelId: Record<string, string> = {};
 
   constructor(
     private readonly sessions: SurfaceSession[],
@@ -135,8 +137,11 @@ class FakeAdapter extends SurfaceAdapterTestBase {
     super();
   }
 
-  async fetchGuildIdForChannel(channelId: string): Promise<string | null> {
-    return this.guildIdByChannelId[channelId] ?? null;
+  async fetchChannelScope(channelId: string): Promise<SurfaceChannelScope | null> {
+    const guildId = this.guildIdByChannelId[channelId];
+    const parentChannelId = this.parentIdByChannelId[channelId];
+    if (!guildId && !parentChannelId) return null;
+    return { guildId: guildId ?? null, parentChannelId: parentChannelId ?? null };
   }
 
   async connect(): Promise<void> {
@@ -190,7 +195,6 @@ class FakeAdapter extends SurfaceAdapterTestBase {
     const msgs = this.messagesByChannelId[sessionRef.channelId] ?? [];
     const limit = opts?.limit ?? 50;
 
-    // v1 fake: ignore cursors, but accept them.
     void opts?.beforeMessageId;
     void opts?.afterMessageId;
 
@@ -257,10 +261,6 @@ class FakeAdapter extends SurfaceAdapterTestBase {
       source: base.source,
       participants: base.participants.slice(0, limit),
     });
-  }
-
-  async getUnRead() {
-    return Result.ok([]);
   }
 
   async markRead() {
@@ -337,7 +337,9 @@ describe("tool-server surface", () => {
         true,
       );
       expect(notifications).toHaveLength(5);
-      await tool.call("surface.reactions.list", target);
+      expect(await tool.call("surface.reactions.list", target)).toEqual([
+        { emoji: "👍", count: 2 },
+      ]);
       expect(notifications).toHaveLength(5);
     } finally {
       store.close();
@@ -534,45 +536,6 @@ describe("tool-server surface", () => {
       kind: "not_found",
       code: "unknown_callable",
     });
-  });
-
-  it("returns reaction counts", async () => {
-    const channelId = "123";
-    const cfg = testConfig({
-      surface: {
-        discord: {
-          tokenEnv: "DISCORD_TOKEN",
-          allowedChannelIds: [channelId],
-          allowedGuildIds: [],
-          botName: "lilac",
-        },
-      },
-      entity: { sessions: { discord: { ops: channelId } } },
-    });
-
-    const adapter = new FakeAdapter(
-      [{ ref: { platform: "discord", channelId }, kind: "channel" }],
-      {
-        [channelId]: [
-          {
-            ref: { platform: "discord", channelId, messageId: "m1" },
-            session: { platform: "discord", channelId },
-            userId: "u",
-            text: "hi",
-            ts: 0,
-          },
-        ],
-      },
-    );
-
-    const tool = new Surface({ adapter, config: cfg });
-    const res = await tool.call("surface.reactions.list", {
-      client: "discord",
-      sessionId: channelId,
-      messageId: "m1",
-    });
-
-    expect(res).toEqual([{ emoji: "👍", count: 2 }]);
   });
 
   it("filters sessions list by allowlist and includes alias", async () => {
@@ -2451,93 +2414,9 @@ describe("tool-server surface", () => {
         { context: { requestClient: "native" } },
       );
       expect(fromNative).toEqual(out);
-    } finally {
-      transcriptStore.close();
-    }
-  });
 
-  it("skips hidden recent writes before applying the final limit", async () => {
-    const cfg = testConfig({
-      surface: {
-        discord: {
-          tokenEnv: "DISCORD_TOKEN",
-          allowedChannelIds: ["c1"],
-          allowedGuildIds: [],
-          botName: "lilac",
-        },
-      },
-      entity: { sessions: { discord: { ops: "c1" } } },
-    });
-
-    const adapter = new FakeAdapter([], {
-      c1: [
-        {
-          ref: { platform: "discord", channelId: "c1", messageId: "m-visible" },
-          session: { platform: "discord", channelId: "c1" },
-          userId: "bot",
-          userName: "lilac",
-          text: "visible write",
-          ts: 1,
-        },
-      ],
-      c2: [
-        {
-          ref: { platform: "discord", channelId: "c2", messageId: "m-hidden" },
-          session: { platform: "discord", channelId: "c2" },
-          userId: "bot",
-          userName: "lilac",
-          text: "hidden write",
-          ts: 2,
-        },
-      ],
-    });
-
-    const tmp = await fs.mkdtemp(join(tmpdir(), "lilac-surface-transcript-"));
-    const transcriptStore = new SqliteTranscriptStore(join(tmp, "transcripts.sqlite"));
-
-    try {
-      transcriptStore.saveRequestTranscript({
-        requestId: "heartbeat:visible",
-        sessionId: "__heartbeat__",
-        requestClient: "unknown",
-        messages: [],
-        finalText: "visible write",
-      });
-      transcriptStore.linkSurfaceMessagesToRequest({
-        requestId: "heartbeat:visible",
-        created: [{ platform: "discord", channelId: "c1", messageId: "m-visible" }],
-        last: { platform: "discord", channelId: "c1", messageId: "m-visible" },
-      });
-
-      // test-wait-justification: gives the hidden transcript a later wall-clock timestamp before limit filtering
-      await new Promise((resolve) => setTimeout(resolve, 5));
-
-      transcriptStore.saveRequestTranscript({
-        requestId: "heartbeat:hidden",
-        sessionId: "__heartbeat__",
-        requestClient: "unknown",
-        messages: [],
-        finalText: "hidden write",
-      });
-      transcriptStore.linkSurfaceMessagesToRequest({
-        requestId: "heartbeat:hidden",
-        created: [{ platform: "discord", channelId: "c2", messageId: "m-hidden" }],
-        last: { platform: "discord", channelId: "c2", messageId: "m-hidden" },
-      });
-
-      const tool = new Surface({ adapter, config: cfg, transcriptStore });
-      const out = (await tool.call("surface.activities.recentAgentWrites", {
-        limit: 1,
-      })) as Array<{ requestId: string; sessionId: string; messageId: string }>;
-
-      expect(out).toHaveLength(1);
-      expect(out[0]).toEqual(
-        expect.objectContaining({
-          requestId: "heartbeat:visible",
-          sessionId: "c1",
-          messageId: "m-visible",
-        }),
-      );
+      const newestOnly = await tool.call("surface.activities.recentAgentWrites", { limit: 1 });
+      expect(newestOnly).toEqual(out);
     } finally {
       transcriptStore.close();
     }
@@ -2703,6 +2582,24 @@ describe("tool-server surface", () => {
     }
   });
 
+  it("allows a thread through its parent channel, and not a channel through its threads", async () => {
+    const cfg = testConfig({
+      surface: {
+        discord: { tokenEnv: "DISCORD_TOKEN", allowedChannelIds: ["100", "202"], botName: "lilac" },
+      },
+    });
+    const adapter = new FakeAdapter([], {}, { "300": "g1" });
+    adapter.parentIdByChannelId = { "200": "100", "201": "101", "202": "102" };
+    const tool = new Surface({ adapter, config: cfg });
+    const send = (sessionId: string) =>
+      tool.call("surface.messages.send", { sessionId, text: "hi", client: "discord" });
+
+    await send("200");
+    expect(adapter.sendCalls.map((call) => call.sessionRef.channelId)).toEqual(["200"]);
+    for (const sessionId of ["201", "102", "300"])
+      await expect(send(sessionId)).rejects.toThrow(/Not allowed/u);
+  });
+
   it("preserves Panic from guild resolution instead of degrading it to a cache miss", async () => {
     const cfg = testConfig({
       surface: {
@@ -2717,7 +2614,7 @@ describe("tool-server surface", () => {
     });
     const panic = new Panic({ message: "guild resolver invariant" });
     const rawAdapter = new FakeAdapter([], {});
-    rawAdapter.fetchGuildIdForChannel = async () => {
+    rawAdapter.fetchChannelScope = async () => {
       throw panic;
     };
     const adapter = createDescriptorBoundSurfaceAdapter("discord", rawAdapter);

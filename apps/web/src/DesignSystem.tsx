@@ -49,6 +49,7 @@ import {
   NotificationSettingsDemo,
   ConfigFormDemo,
   McpServerSetupDemo,
+  SignedInDevicesDemo,
 } from "./design-system/SettingsDemos";
 const deferredSource = {
   target: { kind: "thread" as const, threadId: "design-system" },
@@ -183,6 +184,9 @@ export default function DesignSystem() {
               </Section>
               <Section id="notifications" title="Notifications">
                 <NotificationSettingsDemo />
+              </Section>
+              <Section id="sessions" title="Signed-in devices">
+                <SignedInDevicesDemo />
               </Section>
               <Section id="deployment" title="Deployment settings">
                 <DeploymentSettingsDemo />

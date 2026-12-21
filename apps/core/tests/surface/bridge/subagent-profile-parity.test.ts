@@ -41,19 +41,16 @@ describe("subagent permission profile prompts", () => {
     }
     expect(
       selectWorkspaceSystemPrompt({
-        profile: "primary",
-        primarySystemPrompt: "primary",
-        workerSystemPrompt: "worker",
-      }),
-    ).toBe("primary");
-  });
-
-  it("falls back to the primary prompt when a worker prompt has not been loaded", () => {
-    expect(
-      selectWorkspaceSystemPrompt({
         profile: "full",
         primarySystemPrompt: "primary",
         workerSystemPrompt: "",
+      }),
+    ).toBe("primary");
+    expect(
+      selectWorkspaceSystemPrompt({
+        profile: "primary",
+        primarySystemPrompt: "primary",
+        workerSystemPrompt: "worker",
       }),
     ).toBe("primary");
   });
@@ -111,16 +108,16 @@ describe("subagent permission profile prompts", () => {
       baseSystemPrompt: "base",
       profile: "full",
       profileConfig,
-      conversation: { threadId: "thread-1" },
+      conversation: { threadRef: "native:thread-1" },
     });
-    expect(direct).toContain("The user's conversation thread id is thread-1.");
+    expect(direct).toContain("The user's conversation thread is native:thread-1.");
     expect(direct).not.toContain("delegated this task");
 
     const nested = buildSystemPromptForProfile({
       baseSystemPrompt: "base",
       profile: "full",
       profileConfig,
-      conversation: { threadId: "thread-1", parentRunId: "wfrun:subagent:parent" },
+      conversation: { threadRef: "native:thread-1", parentRunId: "wfrun:subagent:parent" },
     });
     expect(nested).toContain("The subagent run that delegated this task is wfrun:subagent:parent.");
   });
@@ -145,7 +142,10 @@ describe("subagent permission profile prompts", () => {
         messages: [],
         safetyMode: "trusted",
         sessionId: "child-session",
-        subagentConversation: { threadId: "origin-thread", parentRunId: "wfrun:subagent:parent" },
+        subagentConversation: {
+          threadRef: "native:origin-thread",
+          parentRunId: "wfrun:subagent:parent",
+        },
       });
       const blobStore = (await createMemoryBlobStore()).unwrap();
       const binding = prepareCoreProviderBinding({
@@ -157,7 +157,9 @@ describe("subagent permission profile prompts", () => {
       });
       await blobStore.close({ deadlineAtMs: Date.now() + 1_000 });
 
-      expect(binding.agentSystem).toContain("The user's conversation thread id is origin-thread.");
+      expect(binding.agentSystem).toContain(
+        "The user's conversation thread is native:origin-thread.",
+      );
       expect(binding.agentSystem).toContain(
         "The subagent run that delegated this task is wfrun:subagent:parent.",
       );
@@ -192,16 +194,16 @@ describe("subagent permission profile prompts", () => {
       resolveSubagentConversation({
         workflows,
         runId,
-        threadId: "thread-1",
+        threadRef: "native:thread-1",
         onReadError: (error) => errors.push(error),
       });
 
     expect(resolve("wfrun:subagent:child")).toEqual({
-      threadId: "thread-1",
+      threadRef: "native:thread-1",
       parentRunId: "wfrun:subagent:parent",
     });
-    expect(resolve("wfrun:subagent:direct")).toEqual({ threadId: "thread-1" });
-    expect(resolve("wfrun:subagent:scripted-child")).toEqual({ threadId: "thread-1" });
+    expect(resolve("wfrun:subagent:direct")).toEqual({ threadRef: "native:thread-1" });
+    expect(resolve("wfrun:subagent:scripted-child")).toEqual({ threadRef: "native:thread-1" });
     expect(errors).toEqual([]);
   });
 
@@ -221,10 +223,10 @@ describe("subagent permission profile prompts", () => {
       resolveSubagentConversation({
         workflows,
         runId: "wfrun:subagent:child",
-        threadId: "thread-1",
+        threadRef: "native:thread-1",
         onReadError: (error) => errors.push(error),
       }),
-    ).toEqual({ threadId: "thread-1" });
+    ).toEqual({ threadRef: "native:thread-1" });
     expect(errors).toEqual([failure]);
   });
 });

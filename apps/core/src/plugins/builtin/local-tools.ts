@@ -28,8 +28,8 @@ import { parseSshCwdTarget } from "../../ssh/ssh-cwd";
 import { applyPatchTool } from "../../tools/apply-patch";
 import { parsePatchResult } from "../../tools/apply-patch/apply-patch-core";
 import { bashToolWithCwd } from "../../tools/bash";
-import { fsTool } from "../../tools/fs/fs";
-import { readRemoteMedia } from "../../tools/fs/remote-media-download";
+import { fsTool, type ReadRemoteMedia } from "../../tools/fs/fs";
+import { readPublicRemoteMedia, readRemoteMedia } from "../../tools/fs/remote-media-download";
 import {
   subagentTools,
   type SubagentDelegationHandle,
@@ -83,6 +83,7 @@ const coreToolRequestMetadataSchema = z
     readFileDirectAudioSupported: z.boolean().optional(),
     readFileDirectVideoSupported: z.boolean().optional(),
     controlCapability: z.string().optional(),
+    heartbeat: z.boolean().optional(),
     onSubagentDelegate: z.custom<DelegateHandler>(isDelegateHandler).optional(),
     onActivity: z.custom<AgentActivityHandler>(isAgentActivityHandler).optional(),
   })
@@ -118,6 +119,13 @@ function canReadRemoteMedia(context: CoreToolBuildContext): boolean {
   return isWebFetchAllowedForNativeProfile({ config, profileName: context.runProfile });
 }
 
+function remoteMediaReader(context: CoreToolBuildContext): ReadRemoteMedia | undefined {
+  if (!canReadRemoteMedia(context)) return undefined;
+  return context.requestContext?.safetyMode === "restricted"
+    ? (input) => readPublicRemoteMedia(input)
+    : readRemoteMedia;
+}
+
 function getFsTools(context: CoreToolBuildContext): ReturnType<typeof fsTool> {
   const cached = localFsToolsByBuildContext.get(context);
   if (cached) return cached;
@@ -133,7 +141,7 @@ function getFsTools(context: CoreToolBuildContext): ReturnType<typeof fsTool> {
     readFileDirectPdfSupported: directMediaSupport.pdf,
     readFileDirectAudioSupported: directMediaSupport.audio,
     readFileDirectVideoSupported: directMediaSupport.video,
-    readRemoteMedia: canReadRemoteMedia(context) ? readRemoteMedia : undefined,
+    readRemoteMedia: remoteMediaReader(context),
     maxOutputBytes: context.runtime.config?.tools.output.maxPreviewBytes,
     maxInlineMediaBytesPerPart: context.runtime.config?.tools.media.maxInlineBytesPerPart,
     maxInlineMediaBytesTotal: context.runtime.config?.tools.media.maxInlineBytesTotal,
@@ -524,6 +532,7 @@ export const BUILTIN_LEVEL1_TOOLS = {
         config: runtime.config,
         modelPresets: runtime.config.models.def,
         delegatePromptOverlay: runtime.config.agent.subagents.delegatePromptOverlay,
+        contextAvailable: getLevel1ToolSpecs().has("context"),
         orchestrateAvailable: getLevel1ToolSpecs().has("orchestrate"),
         onDelegate: requestContext ? getDelegateHandler(requestContext) : undefined,
       }).subagent_delegate;

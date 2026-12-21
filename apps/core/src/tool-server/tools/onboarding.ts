@@ -273,22 +273,20 @@ const allInputSchema = z.object({
 });
 
 async function pathExecutable(p: string): Promise<boolean> {
-  {
-    const attempt = await Result.tryPromise({
-      try: async () => {
-        await fs.access(p, fsConstants.X_OK);
-        return true;
-      },
-      catch: captureError,
-    });
+  const attempt = await Result.tryPromise({
+    try: async () => {
+      await fs.access(p, fsConstants.X_OK);
+      return true;
+    },
+    catch: captureError,
+  });
 
-    if (attempt.isErr()) {
-      const cause = attempt.error.cause;
-      if (Panic.is(cause)) return preserveToolPanic(cause);
-      return false;
-    }
-    return attempt.value;
+  if (attempt.isErr()) {
+    const cause = attempt.error.cause;
+    if (Panic.is(cause)) return preserveToolPanic(cause);
+    return false;
   }
+  return attempt.value;
 }
 
 async function findSystemChromiumExecutable(): Promise<string | null> {
@@ -318,21 +316,19 @@ async function findSystemChromiumExecutable(): Promise<string | null> {
 }
 
 function isRootUser(): boolean {
-  {
-    const attempt = Result.try({
-      try: () => {
-        return typeof process.getuid === "function" && process.getuid() === 0;
-      },
-      catch: captureError,
-    });
+  const attempt = Result.try({
+    try: () => {
+      return typeof process.getuid === "function" && process.getuid() === 0;
+    },
+    catch: captureError,
+  });
 
-    if (attempt.isErr()) {
-      const cause = attempt.error.cause;
-      if (Panic.is(cause)) return preserveToolPanic(cause);
-      return false;
-    }
-    return attempt.value;
+  if (attempt.isErr()) {
+    const cause = attempt.error.cause;
+    if (Panic.is(cause)) return preserveToolPanic(cause);
+    return false;
   }
+  return attempt.value;
 }
 
 async function ensurePlaywrightChromiumInstalled(options: {
@@ -414,8 +410,7 @@ type DefaultInstallStep = {
 };
 
 function normalizeDataDir(dataDir: string): string {
-  // Keep relative paths stable by resolving against CWD.
-  // In Docker, this is typically /app.
+  // In Docker, CWD is typically /app.
   return path.resolve(process.cwd(), dataDir);
 }
 
@@ -458,7 +453,7 @@ function resolveVcsPaths(dataDir: string): {
     dataDir: resolved,
     gitConfigGlobal: path.join(resolved, ".gitconfig"),
     secretDir,
-    // Store unencrypted signing keys under secret/.
+    // Holds unencrypted signing keys.
     gnupgHome: path.join(secretDir, "gnupg"),
     xdgConfigHome: path.join(resolved, ".config"),
     tmpDir: path.join(resolved, "tmp"),

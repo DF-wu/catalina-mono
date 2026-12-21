@@ -18,6 +18,8 @@ Keep a compact existence map for tools hidden behind the `tools` CLI. Add detail
 - `mcp.*` manages configured MCP servers. Load the `mcp-management` skill before changing them.
 - Programmatic and scheduled workflows are documented by `workflow-authoring`; load it before using those APIs.
 
+To look something up in earlier conversations, use the `context` tool. `discovery.search`, `conversation.thread.*`, and `surface.*` return conversation data to scripts and cover what `context` does not, such as participants and reactions.
+
 ### Optional speech plugin
 
 Check `tools --list` for `speech.transcribe` and `speech.synthesize`. Each callable requires operator setup and a trusted request. Use `tools --help speech.transcribe` or `tools --help speech.synthesize` for the available inputs.
@@ -46,4 +48,4 @@ jq -e '{paths: [.path], mimeTypes: [.mimeType]}' <<<"$audio" | tools attachment.
 
 ## Conversation links
 
-Use conversation tools first for Lilac reference links (`/?ref=...`, including absolute links on this installation), Discord message URLs, and Telegram `t.me/c/...` links. Load `surface.help` for URL parsing and retrieval rules.
+Open native and Discord conversation links with `context` before trying `fetch` or a browser. `/?ref=<surface>:<id>&message=<messageId>`, including absolute links on this installation, is `context` ref `<surface>:<id>#<messageId>`. `https://discord.com/channels/<guildId>/<channelId>/<messageId>` is `discord:<channelId>#<messageId>`. Discord reads show posted messages only. For Telegram `t.me/c/...` links, GitHub and other reference links, or without `context`, load `surface.help` for the URL parsing and retrieval rules. Expand Telegram recall entries with `conversation.thread.read` using the original thread ID and offset when present.

@@ -22,7 +22,6 @@ export type AppProps = {
   ) => Promise<void>;
   resourceUrl: (resourceId: string) => string;
   onLogout: () => Promise<void>;
-  sessionControl?: ReactNode;
   accountProfile?: ReactNode;
   /** Clerk deployments add people by their Clerk user ID; local sign-in has no such ID. */
   authProvider?: "local" | "clerk";
@@ -77,7 +76,6 @@ export type ComposerSubmission = {
   reasoning?: ModelReasoning;
   command?: { id: string; arguments: string };
   attachments: Attachment[];
-  /** Answers this pending question with the whole message. */
   questionReply?: { messageId: string; token: string };
 };
 export type ChatCommon = Pick<AppProps, "client" | "scope" | "resourceUrl" | "upload"> & {

@@ -18,7 +18,7 @@ async function* readBlocks(reader: ReadableStreamDefaultReader<Uint8Array>, samp
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
-    for (let offset = 0; offset < value.length; ) {
+    for (let offset = 0; offset < value.length;) {
       const length = Math.min(block.length - size, value.length - offset);
       block.set(value.subarray(offset, offset + length), size);
       offset += length;

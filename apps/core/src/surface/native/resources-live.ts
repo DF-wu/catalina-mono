@@ -1,3 +1,4 @@
+import { parseReferenceHref } from "@stanley2058/lilac-client-protocol";
 import { nativeSessionId } from "./native-protocol";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type { Root, RootContent } from "mdast";
@@ -20,6 +21,7 @@ import type { SessionSafetyMode } from "../session-policy";
 import type { NativeThreadRecord, NativeUser } from "./codec";
 import { NATIVE_TEXT_PREVIEW_BYTES, textPreview } from "./resource-preview";
 import { nativeFailure, type NativeStoreFailure } from "./errors";
+import { isCostlyMarkdown } from "./markdown-cost";
 
 type NativeFileError = NativeStoreFailure | PersistedDataError;
 type NativeFileResult<T> = ResultType<T, NativeFileError>;
@@ -48,6 +50,7 @@ export class NativeLiveFileService {
           path: string,
           cwd?: string,
         ): NativeFileResult<PublishedNativePath>;
+        ensureDirectThread(actorId: string): NativeFileResult<{ readonly id: string }>;
       };
       filesystem: FileSystem;
       toolRoot: string;
@@ -59,7 +62,12 @@ export class NativeLiveFileService {
     );
   }
 
-  async resolve(actorId: string, threadId: string, inputPath: string, signal?: AbortSignal) {
+  async resolve(
+    actorId: string,
+    threadId: string | undefined,
+    inputPath: string,
+    signal?: AbortSignal,
+  ) {
     return Result.gen(async function* () {
       const reference = yield* this.publish(actorId, threadId, inputPath);
       const file = yield* Result.await(this.read(actorId, reference.id, signal, true));
@@ -73,8 +81,8 @@ export class NativeLiveFileService {
   }
 
   /**
-   * Reads a whole file with the file access of the run that named it. A restricted run reads only
-   * from its own session directory, even when the thread starter has broader access.
+   * A restricted run reads only from its own session directory, even when the thread starter has
+   * broader access.
    */
   async readRunFile(
     actorId: string,
@@ -120,13 +128,19 @@ export class NativeLiveFileService {
     }, this);
   }
 
+  /** Without a thread, trusted users browse the workspace. Restricted files live in a thread. */
   private threadFileRoot(
     actorId: string,
-    threadId: string,
+    threadId: string | undefined,
   ): NativeFileResult<{ readonly restricted: boolean; readonly root: string }> {
     return Result.gen(function* () {
-      const thread = yield* this.dependencies.native.authorizeThread(actorId, threadId, true);
       const actor = yield* this.dependencies.native.getUser(actorId);
+      if (threadId === undefined) {
+        if (actor.toolMode === "restricted")
+          return Result.err(nativeFailure("forbidden", "Start a conversation to browse files"));
+        return Result.ok({ restricted: false, root: this.dependencies.toolRoot });
+      }
+      const thread = yield* this.dependencies.native.authorizeThread(actorId, threadId, true);
       const starter = yield* this.dependencies.native.getUser(thread.starterId);
       if (actor.toolMode === "restricted" && starter.toolMode !== "restricted")
         return Result.err(nativeFailure("forbidden", "File browsing is outside your tool access"));
@@ -135,11 +149,11 @@ export class NativeLiveFileService {
     }, this);
   }
 
-  private editorPath(actorId: string, threadId: string, inputPath: string) {
+  private editorPath(actorId: string, threadId: string | undefined, inputPath: string) {
     return Result.gen(async function* () {
       const { restricted, root } = yield* this.threadFileRoot(actorId, threadId);
       const path = posix.resolve(root, inputPath);
-      const sessionId = nativeSessionId(threadId);
+      const sessionId = threadId === undefined ? undefined : nativeSessionId(threadId);
       const resolved = yield* resolveToolPathForRequestContextResult({
         cwd: root,
         inputPath: path,
@@ -175,7 +189,7 @@ export class NativeLiveFileService {
     });
   }
 
-  /** Runs `task` after earlier saves of `key`; `task` must resolve with a Result instead of rejecting. */
+  /** `task` must resolve with a Result instead of rejecting. */
   private exclusive<T>(key: string, task: () => Promise<T>): Promise<T> {
     const run = (this.saves.get(key) ?? Promise.resolve()).then(task);
     const tail = run.then(() => {
@@ -185,7 +199,7 @@ export class NativeLiveFileService {
     return run;
   }
 
-  async tree(actorId: string, threadId: string) {
+  async tree(actorId: string, threadId: string | undefined) {
     return Result.gen(async function* () {
       const location = yield* Result.await(this.editorPath(actorId, threadId, "."));
       const listing = await this.dependencies.filesystem.glob({
@@ -207,7 +221,7 @@ export class NativeLiveFileService {
     }, this);
   }
 
-  async document(actorId: string, threadId: string, inputPath: string) {
+  async document(actorId: string, threadId: string | undefined, inputPath: string) {
     return Result.gen(async function* () {
       const location = yield* Result.await(this.editorPath(actorId, threadId, inputPath));
       const read = await this.dependencies.filesystem.readFileBytes({
@@ -233,7 +247,7 @@ export class NativeLiveFileService {
 
   async saveDocument(
     actorId: string,
-    input: { threadId: string; path: string; text: string; expectedRevision: string },
+    input: { threadId?: string; path: string; text: string; expectedRevision: string },
   ) {
     return Result.gen(async function* () {
       if (Buffer.byteLength(input.text) > 262_144 || input.text.includes("\0"))
@@ -272,7 +286,7 @@ export class NativeLiveFileService {
 
   private publish(
     actorId: string,
-    threadId: string,
+    threadId: string | undefined,
     inputPath: string,
   ): NativeFileResult<PublishedNativePath> {
     return Result.gen(function* () {
@@ -281,13 +295,15 @@ export class NativeLiveFileService {
         cwd,
         inputPath,
         context: {
-          sessionId: nativeSessionId(threadId),
+          ...(threadId === undefined ? {} : { sessionId: nativeSessionId(threadId) }),
           safetyMode: restricted ? "restricted" : "trusted",
         },
       }).mapError(() => nativeFailure("forbidden", "File path is outside this thread's access"));
       // Restricted paths stay virtual so the existing reader applies its session sandbox mapping once.
       const path = restricted ? posix.resolve(cwd, inputPath) : resolved;
-      return this.dependencies.native.registerPublishedPath(actorId, threadId, path, cwd);
+      // A published path belongs to a thread, and only the caller can read their own DM.
+      const ownerId = threadId ?? (yield* this.dependencies.native.ensureDirectThread(actorId)).id;
+      return this.dependencies.native.registerPublishedPath(actorId, ownerId, path, cwd);
     }, this);
   }
 
@@ -449,6 +465,7 @@ async function openRunPreviewSegment(
   );
 }
 
+/** Publishes the files a reply links. Markdown that would stall Core to parse stays as written. */
 export function rewriteNativePublishedFileLinks(input: {
   text: string;
   threadId: string;
@@ -461,6 +478,7 @@ export function rewriteNativePublishedFileLinks(input: {
     cwd?: string,
   ) => NativeFileResult<PublishedNativePath>;
 }): NativeFileResult<string> {
+  if (isCostlyMarkdown(input.text)) return Result.ok(input.text);
   const links: { start: number; end: number; marker: number; path: string }[] = [];
   function inspect(node: Root | RootContent): void {
     if (node.type === "link" || node.type === "image") {
@@ -487,6 +505,7 @@ export function rewriteNativePublishedFileLinks(input: {
 }
 
 function publishedFilesystemPath(url: string): string | null {
+  if (url.startsWith("/?") && parseReferenceHref(url)) return null;
   if (url.startsWith("/") && !url.startsWith("//")) return url;
   if (url.startsWith("./") || url.startsWith("../")) return url;
   if (!url.startsWith("file://") || !URL.canParse(url)) return null;

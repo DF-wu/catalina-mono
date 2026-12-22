@@ -42,6 +42,14 @@ The Send Now entry includes [Catalina #165](https://github.com/DF-wu/catalina-mo
 
 ## Retained fixes and integration behavior
 
+After the pinned snapshot, [Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) changes
+Native transcript link repair from a single synchronous sweep to pages that yield to the event loop.
+Core decodes one turn at a time and skips writes for fully linked projections. It still checks
+ownership and visits retained records on each full pass.
+When syncing upstream, keep the [runtime tests](../apps/core/tests/surface/native/integration.test.ts)
+for progress between pages and for a live reply on a later page protecting its checkpoint.
+[Recovery and costs](./native-surface.md#persistence-and-rollback)
+
 | Area | Effect at the pinned tips | Evidence or next check |
 | --- | --- | --- |
 | Native checkpoint rollback | Removes discarded out-of-order text from SQLite and client replay, compacts part indexes, preserves reactions and replacement edits on surviving messages, and reconciles tracked Discord copies, including newly visible text within the mirror budget. Clips mirrored text at Unicode code-point boundaries. | Keep recovery and mirror regressions when updating shared coalescing or replay. [Recovery](./native-surface.md#persistence-and-rollback) · [Downgrade](../MIGRATIONS.md#native-output-recovery-frontier) · [Catalina #163](https://github.com/DF-wu/catalina-mono/pull/163) |

@@ -374,14 +374,18 @@ describe("native runtime integration", () => {
         return page;
       });
       const refs = () => replies.map((entry) => transcript.listSurfaceMessagesForRequest(entry));
+      const write = spyOn(transcript, "linkSurfaceMessagesToRequest");
       (await runtime.maintain()).unwrap();
+      expect(write).toHaveBeenCalledTimes(35);
       expect(progress).toEqual([16, "yield", 16, "yield", 3]);
       const expected = replies.map(({ channelId, messageId }) => [
         { platform: "native" as const, channelId, messageId },
       ]);
       expect(refs()).toEqual(expected);
       progress.length = 0;
+      write.mockClear();
       (await runtime.maintain()).unwrap();
+      expect(write).not.toHaveBeenCalled();
       expect(progress).toEqual([16, "yield", 16, "yield", 3]);
       expect(refs()).toEqual(expected);
       expect(read).not.toHaveBeenCalled();
@@ -412,6 +416,38 @@ describe("native runtime integration", () => {
       expect(transcript.listSurfaceMessagesForRequest({ requestId })).toEqual([last]);
     } finally {
       read.mockRestore();
+      await fixture.close();
+    }
+  });
+
+  test("maintenance matches active refs by channel and never revives a tombstoned reply", async () => {
+    const fixture = await createNativeIntegrationFixture();
+    const { store, transcript, runtime } = fixture;
+    try {
+      const thread = store.createThread("owner", { commandId: "source" }).unwrap();
+      const other = store.createThread("owner", { commandId: "other" }).unwrap();
+      const receipt = store.acceptInput("owner", nativePrompt(thread.id, "Question")).unwrap();
+      const input = store.getInput(receipt.inputId).unwrap();
+      const { requestId } = input;
+      store.settleInput(input.id, "admitted").unwrap();
+      store.markInputCompleted(input.id).unwrap();
+      store
+        .appendMessage(thread.id, 0, input.turnId!, {
+          id: "reply",
+          role: "assistant",
+          metadata: { authorId: "lilac" },
+          parts: [{ type: "text", text: "Answer" }],
+        })
+        .unwrap();
+      const unrelated = { platform: "native" as const, channelId: other.id, messageId: "reply" };
+      const current = { ...unrelated, channelId: thread.id };
+      transcript.linkSurfaceMessagesToRequest({ requestId, created: [unrelated], last: unrelated });
+      (await runtime.maintain()).unwrap();
+      expect(transcript.listSurfaceMessagesForRequest({ requestId })).toEqual([unrelated, current]);
+      transcript.unlinkSurfaceMessage(current).unwrap();
+      (await runtime.maintain()).unwrap();
+      expect(transcript.listSurfaceMessagesForRequest({ requestId })).toEqual([unrelated]);
+    } finally {
       await fixture.close();
     }
   });

@@ -679,7 +679,7 @@ access to the operator token, just like the container command.
 
 Back up `native-surface.db` together with Core's transcript, resource, request-delivery and agent-run
 stores and managed blob data. Use the normal coordinated shutdown or a consistent SQLite backup;
-copying a live database without its WAL can lose accepted work.
+copying only a live database file can lose accepted work.
 
 Native input receipts and upload readiness are durable before execution admission. Native output
 uses a managed nonexpiring event topic; projection receipts make replay idempotent. Agent-run
@@ -695,14 +695,18 @@ fragments or their incomplete flags.
 Core coalesces adjacent streamed text into parts of at most 8,192 UTF-16 code units. The terminal and
 reference previews join adjacent text parts verbatim and keep attachment boundaries.
 
-Core reads complete stored messages when it rebuilds transcript links at startup. Messages with more
-than 128 parts need no migration. Clients receive them in pages of at most 128 parts per message.
+Core decodes one input and its complete turn at a time, including during startup and cross-page
+repairs. It checks that stored IDs agree before trusting a projected reply. A full rebuild still
+collects link IDs for the whole history, not the decoded message bodies. Messages with more than
+128 parts need no migration. Clients receive them in pages of at most 128 parts per message.
 
 Core links new output and delivered sends immediately. Each minute, maintenance aims to finish one
 pass over retained inputs and send groups. It reads up to 16 records of each kind per page, finishes
 the page's reads and writes, then yields to the event loop. Each source stops at its own initial
 highest ID and stays finished until the next pass. The next pass catches late links and changes
-behind the cursor.
+behind the cursor. Maintenance skips writes when all projected IDs already have active Native links
+for that request and thread. Otherwise it reads the links again after the insert attempt: an existing
+mapping can belong to another request or have been deleted. Repair does not revive deleted links.
 
 This favors timely recovery over reducing total work: a full pass still visits all retained records
 of both kinds. After five seconds, maintenance resumes unfinished work on the next tick so other

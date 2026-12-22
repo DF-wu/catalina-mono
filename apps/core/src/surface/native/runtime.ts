@@ -506,7 +506,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     return allowed ? resources.scopedAccess(principal.userId) : undefined;
   };
 
-  function linkAndFindStale(links: ProjectedMessageLink[]) {
+  function linkAndFindStale(links: ProjectedMessageLink[], incremental: boolean) {
     return Result.gen(function* () {
       const unknown = new Map<string, Map<string, string>>();
       for (const link of links) {
@@ -524,13 +524,24 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
         const last = created.at(-1);
         const captured = Result.try({
           try: () => {
+            const readRefs = () =>
+              options.transcript.listSurfaceMessagesForRequest({ requestId: link.requestId });
+            if (incremental && last) {
+              const refs = readRefs();
+              const active = new Set(
+                refs
+                  .filter((ref) => ref.platform === "native" && ref.channelId === link.threadId)
+                  .map((ref) => ref.messageId),
+              );
+              if (link.messageIds.every((id) => active.has(id))) return refs;
+            }
             if (last)
               options.transcript.linkSurfaceMessagesToRequest({
                 requestId: link.requestId,
                 created,
                 last,
               });
-            return options.transcript.listSurfaceMessagesForRequest({ requestId: link.requestId });
+            return readRefs();
           },
           catch: captureError,
         });
@@ -568,11 +579,11 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
       const { links, next } = incremental
         ? yield* store.projectedMessageLinkPage(projectionProgress)
         : { links: yield* store.listProjectedMessageLinks(requestId), next: undefined };
-      let stale = yield* linkAndFindStale(links);
+      let stale = yield* linkAndFindStale(links, incremental);
       if (incremental && stale.length) {
         const transcriptIds = [...new Set(stale.map((ref) => ref.requestId))];
         const complete = yield* store.listProjectedMessageLinks({ transcriptIds });
-        stale = yield* linkAndFindStale(complete);
+        stale = yield* linkAndFindStale(complete, incremental);
       }
       for (const { threadId, messageId } of stale)
         yield* options.transcript

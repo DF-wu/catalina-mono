@@ -47,12 +47,12 @@ apps/core/src/surface/native/adapter.ts  # identifies text replacement edits for
 apps/core/src/surface/native/conversation-attachments.ts  # reads HEIF uploads that the browser labels as generic binary files
 apps/core/src/surface/native/execution.ts  # returns a missed Send Now steer to its queue position only when delivery is known unread
 apps/core/src/surface/native/installation.ts  # reads unresolved steer delivery IDs from existing Native storage when the surface is disabled
-apps/core/src/surface/native/runtime.ts  # composes the opt-in fork-owned Discord recorder at native ingress and shutdown
-apps/core/src/surface/native/store-surface.ts  # remaps checkpoint provenance when a reaction refresh moves display parts
-apps/core/src/surface/native/store.ts  # committed display notifications, durable Discord child routing, revoked-steer admission, assistant attribution, and provenance updates for surface edits
+apps/core/src/surface/native/runtime.ts  # composes the opt-in Discord recorder and yields between checkpoint-safe transcript link repair pages
+apps/core/src/surface/native/store-surface.ts  # remaps checkpoint provenance on reaction refresh and batches authorized message existence checks
+apps/core/src/surface/native/store.ts  # committed display notifications, durable Discord child routing, revoked-steer admission, assistant attribution, surface edit provenance, and paged transcript projections
 apps/core/src/surface/native/rpc-services.ts  # exposes Native queue withdrawal through the authenticated service
 apps/core/src/surface/native/rpc.ts  # binds the authenticated queue-withdrawal RPC
-apps/core/src/surface/native/store-review.test.ts  # verifies persisted and replayed checkpoint rollback across the text chunk boundary
+apps/core/src/surface/native/store-review.test.ts  # verifies checkpoint rollback across text chunks, projection ownership, and full link rebuilds
 apps/core/src/surface/native/store.test.ts  # covers queue withdrawal racing preparation and checks its scope and receipt
 
 apps/core/src/surface/types.ts  # adds "telegram" to the closed SessionRef/MsgRef unions
@@ -133,7 +133,7 @@ docs/core-config-migrations.md  # documents configuration upgrades for fork feat
 docs/docker-deployment.md  # documents container identity variants and optional native Discord recording setup
 docs/heartbeat.md  # clarifies that the fork's Telegram surface is not a heartbeat default destination
 docs/installation.md  # distinguishes Catalina Mono releases and documents variant-specific data ownership
-docs/native-surface.md  # documents fork-only Discord recording and read-aloud setup and behavior
+docs/native-surface.md  # documents fork-only Discord recording, read-aloud setup and behavior, and transcript link recovery costs
 package.json  # Catalina Mono private workspace name and fork lint, format, typecheck and footprint commands
 packages/agent/adapters/ai-sdk/adapter.ts  # executes parsed local tool calls on nonstandard finish reasons
 packages/agent/auto-compaction.ts  # applies the existing current-input boundary in compaction preflight; selection policy is owned by this upstream module
@@ -302,7 +302,7 @@ apps/core/src/surface/native/output.ts  # publish optional Native reply usage in
 apps/core/src/surface/native/store-client.test.ts  # cover persisted and replayed Native reply usage
 apps/core/tests/surface/bridge/bus-agent-runner-recovery.test.ts  # verify terminal usage while preserving Native silent replies
 apps/core/tests/surface/native/integration-history.test.ts  # covers competing queued withdrawal from two sockets
-apps/core/tests/surface/native/integration.test.ts  # covers Native reply usage, Send Now and queued steer recovery through the production runtime
+apps/core/tests/surface/native/integration.test.ts  # covers Native reply usage, Send Now, queued steer recovery, and cooperative transcript link repair through the production runtime
 apps/web/src/agent-work-fixtures.ts  # show complete and partial reply usage in the design-system conversation
 apps/web/src/components/TimelineTurn.tsx  # attaches Native usage to replies or terminal status and mounts read aloud in the message toolbar
 apps/web/tests/agent-work-demo.test.tsx  # cover reply usage controls and silent turns in the conversation renderer

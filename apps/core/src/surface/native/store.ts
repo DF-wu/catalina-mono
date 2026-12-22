@@ -126,6 +126,15 @@ type ReplayConversation = Pick<
 >;
 
 type StoredRow = NativePersistedRow & { id: string; position: number };
+type ProjectionRow = NativePersistedRow & {
+  id: string;
+  thread_id: string;
+  thread_payload_id: string;
+  turn_id: string;
+  turn_thread_id: string | null;
+  turn_version: number;
+  turn_json: string | null;
+};
 
 export type NativeDisplayCommit = {
   threadId: string;
@@ -4787,45 +4796,46 @@ export class NativeStore {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
         const filters = projectionFilters(selection);
-        const inputs = yield* this.readRows(
-          `SELECT i.* FROM native_records i JOIN native_records t ON t.kind='thread' AND t.id=i.thread_id
-         JOIN native_records r ON r.kind='turn' AND r.id=json_extract(i.data_json,'$.value.turnId') AND r.thread_id=i.thread_id
-         WHERE i.kind='input' AND json_extract(i.data_json,'$.value.mode')!='steer'
-         AND json_extract(t.data_json,'$.value.deleted')=0 ${filters.input}`,
-          filters.inputParams,
-        );
-        const turnIds = inputs.flatMap((input) =>
-          input.kind === "input" && input.value.turnId ? [input.value.turnId] : [],
-        );
-        const turns = yield* this.readRows(
-          "SELECT * FROM native_records WHERE kind='turn' AND id IN (SELECT value FROM json_each(?))",
-          [JSON.stringify(turnIds)],
-        );
-        const messages = new Map<string, string[]>();
-        for (const turn of turns) {
-          if (turn.kind !== "turn") continue;
-          messages.set(
-            turn.value.turnId,
-            turn.value.messages.filter(isLinkableServiceMessage).map((message) => message.id),
-          );
-        }
         const links: ProjectedMessageLink[] = [];
-        for (const input of inputs) {
-          if (input.kind !== "input" || !input.value.turnId) continue;
-          const messageIds = messages.get(input.value.turnId);
-          if (!messageIds) continue;
+        using inputs = this.db.prepare<ProjectionRow, string[]>(
+          `SELECT i.id,i.thread_id,i.format_version,i.data_json,json_extract(t.data_json,'$.value.id') AS thread_payload_id,
+                  r.id AS turn_id,r.thread_id AS turn_thread_id,r.format_version AS turn_version,r.data_json AS turn_json
+           FROM native_records i JOIN native_records t ON t.kind='thread' AND t.id=i.thread_id
+           JOIN native_records r ON r.kind='turn' AND r.id=json_extract(i.data_json,'$.value.turnId')
+           WHERE i.kind='input' AND json_extract(i.data_json,'$.value.mode')!='steer'
+           AND json_extract(t.data_json,'$.value.deleted')=0 ${filters.input}`,
+        );
+        for (const row of inputs.iterate(...filters.inputParams)) {
+          const { value: input } = yield* decodeNativeRecord(row);
+          const { value: turn } = yield* decodeNativeRecord({
+            format_version: row.turn_version,
+            data_json: row.turn_json,
+          });
+          if (
+            input.kind !== "input" ||
+            input.value.id !== row.id ||
+            input.value.threadId !== row.thread_id ||
+            row.thread_payload_id !== row.thread_id ||
+            row.turn_thread_id !== row.thread_id ||
+            input.value.turnId !== row.turn_id ||
+            turn.kind !== "turn" ||
+            turn.value.turnId !== row.turn_id
+          )
+            return Result.err(nativeFailure("invalid", "Native projection identity mismatch"));
           links.push({
             requestId: input.value.requestId,
             threadId: input.value.threadId,
-            messageIds,
+            messageIds: turn.value.messages
+              .filter(isLinkableServiceMessage)
+              .map((message) => message.id),
             currentTurn: true,
           });
         }
-        const groups = yield* this.readRows(
+        using groups = this.db.prepare<NativePersistedRow, string[]>(
           `SELECT * FROM native_records WHERE kind='send-group' AND json_extract(data_json,'$.value.delivered')=1 ${filters.group}`,
-          filters.groupParams,
         );
-        for (const group of groups) {
+        for (const row of groups.iterate(...filters.groupParams)) {
+          const { value: group } = yield* decodeNativeRecord(row);
           if (group.kind !== "send-group") continue;
           links.push({
             requestId: group.value.transcriptRequestId ?? group.value.requestId,

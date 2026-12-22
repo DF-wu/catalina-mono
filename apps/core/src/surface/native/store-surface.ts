@@ -71,6 +71,32 @@ export class NativeSurfaceStore {
     });
   }
 
+  missingMessageIds(
+    actorId: string,
+    threadId: string,
+    ids: Set<string>,
+  ): NativeStoreResult<Set<string>> {
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        yield* this.store.authorizeThread(actorId, threadId);
+        const missing = new Set(ids);
+        for (const filter of ["AND r.id IN (SELECT value FROM json_each(?2))", ""]) {
+          if (!missing.size) break;
+          const rows = this.db
+            .query<MessageRow, [string, string]>(
+              `${MESSAGE_SELECT} ${filter} AND json_extract(m.value,'$.id') IN (SELECT value FROM json_each(?2))`,
+            )
+            .all(threadId, JSON.stringify([...missing]));
+          for (const row of rows) {
+            const found = yield* decodeMessageRow(row);
+            missing.delete(found.message.id);
+          }
+        }
+        return Result.ok(missing);
+      }, this),
+    );
+  }
+
   /** With `view`, a message that view would not show reads as missing. */
   readMessage(
     actorId: string,

@@ -41,6 +41,11 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 
 ## 保留的修正與整合行為
 
+在固定版本快照之後，[Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) 將 Native 對話紀錄連結的修復作業從一次同步掃描改為分頁處理，每頁之間將控制權交還事件迴圈。
+Core 每次只解碼一個回合，投影訊息的連結都有效時便略過寫入。每輪完整掃描仍會核對歸屬，並走訪所有保留的紀錄。
+同步上游時，請保留[執行階段測試](../apps/core/tests/surface/native/integration.test.ts)，確認分頁之間能執行其他工作，且後續頁面仍有有效回覆時，不會誤刪其 checkpoint。
+[復原方式與成本](./native-surface.md#persistence-and-rollback)
+
 | 領域 | 固定版本間的行為差異 | 依據或維護檢查 |
 | --- | --- | --- |
 | Native checkpoint 回滾 | 從 SQLite 與客戶端 replay 移除失序且應捨棄的文字，重新排列片段索引，保留存續訊息的表情反應和替換文字。同步已追蹤的 Discord 副本，並在長度預算內補上回滾後露出的文字。截斷時以 Unicode 碼位為界。 | 更新共用文字合併或 replay 時，保留復原與鏡像回歸測試。[復原](./native-surface.md#persistence-and-rollback) · [降版](../MIGRATIONS.md#native-output-recovery-frontier) · [Catalina #163](https://github.com/DF-wu/catalina-mono/pull/163) |

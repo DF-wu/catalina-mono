@@ -67,6 +67,49 @@ import { wireActivityPart, wireChange, wireMessage } from "./activity-text";
 
 export type NativeStoreError = NativeStoreFailure | PersistedDataError;
 export type NativeStoreResult<T> = ResultType<T, NativeStoreError>;
+type ProjectionCursor = { after: string; through: string };
+export type ProjectionProgress = { inputs?: ProjectionCursor; groups?: ProjectionCursor };
+export type ProjectedMessageLink = {
+  requestId: string;
+  threadId: string;
+  messageIds: string[];
+  currentTurn?: true;
+};
+const PROJECTION_PAGE_SIZE = 16;
+type ProjectionSelection =
+  | string
+  | { inputs: string[]; groups: string[] }
+  | { transcriptIds: string[] };
+
+function projectionFilters(selection?: ProjectionSelection) {
+  if (!selection) return { input: "", inputParams: [], group: "", groupParams: [] };
+  if (typeof selection === "string")
+    return {
+      input: "AND json_extract(i.data_json,'$.value.requestId')=?",
+      inputParams: [selection],
+      group:
+        "AND (json_extract(data_json,'$.value.requestId')=? OR json_extract(data_json,'$.value.transcriptRequestId')=?)",
+      groupParams: [selection, selection],
+    };
+  if ("transcriptIds" in selection) {
+    const ids = JSON.stringify(selection.transcriptIds);
+    return {
+      input:
+        "AND json_extract(i.data_json,'$.value.requestId') IN (SELECT value FROM json_each(?))",
+      inputParams: [ids],
+      group:
+        "AND COALESCE(json_extract(data_json,'$.value.transcriptRequestId'),json_extract(data_json,'$.value.requestId')) IN (SELECT value FROM json_each(?))",
+      groupParams: [ids],
+    };
+  }
+  return {
+    input: "AND i.id IN (SELECT value FROM json_each(?))",
+    inputParams: [JSON.stringify(selection.inputs)],
+    group: "AND id IN (SELECT value FROM json_each(?))",
+    groupParams: [JSON.stringify(selection.groups)],
+  };
+}
+
 const REPLAY_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const REPLAY_BYTE_CAP = 128 * 1024 * 1024;
 const WINDOW_BYTES = 224 * 1024;
@@ -4702,35 +4745,85 @@ export class NativeStore {
     }, this);
   }
 
+  private projectionPage(kind: "input" | "send-group", cursor?: ProjectionCursor) {
+    const through =
+      cursor?.through ??
+      this.db
+        .query<{ id: string }, [string]>(
+          "SELECT id FROM native_records WHERE kind=? ORDER BY id DESC LIMIT 1",
+        )
+        .get(kind)?.id ??
+      "";
+    const rows = this.db
+      .query<{ id: string }, [string, string, string, number]>(
+        "SELECT id FROM native_records WHERE kind=? AND id>? AND id<=? ORDER BY id LIMIT ?",
+      )
+      .all(kind, cursor?.after ?? "", through, PROJECTION_PAGE_SIZE + 1);
+    const ids = rows.slice(0, PROJECTION_PAGE_SIZE).map((row) => row.id);
+    const next = rows.length > PROJECTION_PAGE_SIZE ? { after: ids.at(-1)!, through } : undefined;
+    return { ids, next };
+  }
+
+  projectedMessageLinkPage(progress?: ProjectionProgress) {
+    return nativeStoreTransaction(this.db, () => {
+      const inputs =
+        !progress || progress.inputs ? this.projectionPage("input", progress?.inputs) : undefined;
+      const groups =
+        !progress || progress.groups
+          ? this.projectionPage("send-group", progress?.groups)
+          : undefined;
+      const next =
+        inputs?.next || groups?.next ? { inputs: inputs?.next, groups: groups?.next } : undefined;
+      return this.listProjectedMessageLinks({
+        inputs: inputs?.ids ?? [],
+        groups: groups?.ids ?? [],
+      }).map((links) => ({ links, next }));
+    });
+  }
+
   listProjectedMessageLinks(
-    requestId?: string,
-  ): NativeStoreResult<Array<{ requestId: string; threadId: string; messageIds: string[] }>> {
+    selection?: ProjectionSelection,
+  ): NativeStoreResult<ProjectedMessageLink[]> {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
+        const filters = projectionFilters(selection);
         const inputs = yield* this.readRows(
           `SELECT i.* FROM native_records i JOIN native_records t ON t.kind='thread' AND t.id=i.thread_id
+         JOIN native_records r ON r.kind='turn' AND r.id=json_extract(i.data_json,'$.value.turnId') AND r.thread_id=i.thread_id
          WHERE i.kind='input' AND json_extract(i.data_json,'$.value.mode')!='steer'
-         AND json_extract(t.data_json,'$.value.deleted')=0
-         AND (? = '' OR json_extract(i.data_json,'$.value.requestId')=?)`,
-          [requestId ?? "", requestId ?? ""],
+         AND json_extract(t.data_json,'$.value.deleted')=0 ${filters.input}`,
+          filters.inputParams,
         );
-        const links: Array<{ requestId: string; threadId: string; messageIds: string[] }> = [];
+        const turnIds = inputs.flatMap((input) =>
+          input.kind === "input" && input.value.turnId ? [input.value.turnId] : [],
+        );
+        const turns = yield* this.readRows(
+          "SELECT * FROM native_records WHERE kind='turn' AND id IN (SELECT value FROM json_each(?))",
+          [JSON.stringify(turnIds)],
+        );
+        const messages = new Map<string, string[]>();
+        for (const turn of turns) {
+          if (turn.kind !== "turn") continue;
+          messages.set(
+            turn.value.turnId,
+            turn.value.messages.filter(isLinkableServiceMessage).map((message) => message.id),
+          );
+        }
+        const links: ProjectedMessageLink[] = [];
         for (const input of inputs) {
           if (input.kind !== "input" || !input.value.turnId) continue;
-          const turn = yield* this.readRecord("turn", input.value.turnId);
-          if (turn?.kind !== "turn") continue;
-          const messageIds = turn.value.messages
-            .filter(isLinkableServiceMessage)
-            .map((message) => message.id);
+          const messageIds = messages.get(input.value.turnId);
+          if (!messageIds) continue;
           links.push({
             requestId: input.value.requestId,
             threadId: input.value.threadId,
             messageIds,
+            currentTurn: true,
           });
         }
         const groups = yield* this.readRows(
-          "SELECT * FROM native_records WHERE kind='send-group' AND json_extract(data_json,'$.value.delivered')=1 AND (?='' OR json_extract(data_json,'$.value.requestId')=? OR json_extract(data_json,'$.value.transcriptRequestId')=?)",
-          [requestId ?? "", requestId ?? "", requestId ?? ""],
+          `SELECT * FROM native_records WHERE kind='send-group' AND json_extract(data_json,'$.value.delivered')=1 ${filters.group}`,
+          filters.groupParams,
         );
         for (const group of groups) {
           if (group.kind !== "send-group") continue;

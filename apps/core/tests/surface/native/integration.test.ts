@@ -3,7 +3,8 @@ import { projectNativeOutput } from "../../../src/surface/native/output-projecti
 import { Attachment } from "../../../src/tool-server/tools/attachment";
 import { readFile, rm } from "node:fs/promises";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { NativeSurfaceStore } from "../../../src/surface/native/store-surface";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -336,6 +337,198 @@ describe("native runtime integration", () => {
           serverOwnedRequest: false,
         }),
       ).toBeUndefined();
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("maintenance yields between pages, finishes one pass and prunes only missing refs", async () => {
+    const fixture = await createNativeIntegrationFixture();
+    const { store, transcript, runtime } = fixture;
+    const read = spyOn(NativeSurfaceStore.prototype, "readMessage");
+    try {
+      const replies = Array.from({ length: 35 }, (_, index) => {
+        const thread = store.createThread("owner", { commandId: `create-${index}` }).unwrap();
+        const receipt = store.acceptInput("owner", nativePrompt(thread.id, "Question")).unwrap();
+        const input = store.getInput(receipt.inputId).unwrap();
+        store.settleInput(input.id, "admitted").unwrap();
+        store.markInputCompleted(input.id).unwrap();
+        const messageId = `answer-${index}`;
+        store
+          .appendMessage(thread.id, 0, input.turnId!, {
+            id: messageId,
+            role: "assistant",
+            metadata: { authorId: "lilac" },
+            parts: [{ type: "text", text: "Answer" }],
+          })
+          .unwrap();
+        return { requestId: input.requestId, channelId: thread.id, messageId };
+      });
+      const progress: (number | string)[] = [];
+      const readPage = store.projectedMessageLinkPage.bind(store);
+      spyOn(store, "projectedMessageLinkPage").mockImplementation((cursor) => {
+        const page = readPage(cursor);
+        if (page.isErr()) return page;
+        progress.push(page.value.links.length);
+        if (page.value.next) setImmediate(() => progress.push("yield"));
+        return page;
+      });
+      const refs = () => replies.map((entry) => transcript.listSurfaceMessagesForRequest(entry));
+      (await runtime.maintain()).unwrap();
+      expect(progress).toEqual([16, "yield", 16, "yield", 3]);
+      const expected = replies.map(({ channelId, messageId }) => [
+        { platform: "native" as const, channelId, messageId },
+      ]);
+      expect(refs()).toEqual(expected);
+      progress.length = 0;
+      (await runtime.maintain()).unwrap();
+      expect(progress).toEqual([16, "yield", 16, "yield", 3]);
+      expect(refs()).toEqual(expected);
+      expect(read).not.toHaveBeenCalled();
+
+      const { requestId, channelId, messageId } = replies[0]!;
+      transcript
+        .saveRequestTranscript({
+          requestId,
+          sessionId: `native:${channelId}`,
+          requestClient: "native",
+          messages: [],
+          finalText: "Answer",
+        })
+        .unwrap();
+      const ref = { platform: "native" as const, channelId, messageId };
+      expect(transcript.getTranscriptBySurfaceMessage(ref).unwrap()?.requestId).toBe(requestId);
+      store.updateSurfaceMessage("owner", channelId, messageId, null).unwrap();
+      store
+        .postMessage("owner", channelId, {
+          id: "standalone",
+          role: "assistant",
+          parts: [{ type: "text", text: "Keep" }],
+        })
+        .unwrap();
+      const last = { ...ref, messageId: "standalone" };
+      transcript.linkSurfaceMessagesToRequest({ requestId, created: [last], last });
+      (await runtime.maintain()).unwrap();
+      expect(transcript.listSurfaceMessagesForRequest({ requestId })).toEqual([last]);
+    } finally {
+      read.mockRestore();
+      await fixture.close();
+    }
+  });
+
+  test("maintenance restores a later-page reply before unlinking a checkpoint's last stale send", async () => {
+    const fixture = await createNativeIntegrationFixture();
+    const { store, transcript, runtime } = fixture;
+    const clock = spyOn(performance, "now").mockReturnValue(0);
+    try {
+      const source = store.createThread("owner", { commandId: "source" }).unwrap();
+      const destination = store.createThread("owner", { commandId: "destination" }).unwrap();
+      const inputs = Array.from({ length: 17 }, () => {
+        const receipt = store.acceptInput("owner", nativePrompt(source.id, "Question")).unwrap();
+        const input = store.getInput(receipt.inputId).unwrap();
+        store.settleInput(input.id, "admitted").unwrap();
+        store.markInputCompleted(input.id).unwrap();
+        return input;
+      });
+      const { requestId, turnId } = inputs.reduce((left, right) =>
+        left.id > right.id ? left : right,
+      );
+      const sessionId = `native:${source.id}`;
+      transcript
+        .saveRequestTranscript({
+          requestId,
+          sessionId,
+          requestClient: "native",
+          messages: [],
+          contextMeta: { type: "compaction", formatVersion: 1 },
+        })
+        .unwrap();
+      transcript.reconcileNativeTranscriptReferences({ sessionId, requestIds: [] }).unwrap();
+      store
+        .queueSurfaceSend(
+          "owner",
+          destination.id,
+          "send-origin",
+          {
+            id: "stale",
+            role: "assistant",
+            parts: [{ type: "text", text: "Send" }],
+          },
+          false,
+          { transcriptRequestId: requestId },
+        )
+        .unwrap();
+      store.settleSurfaceSends("send-origin").unwrap();
+      runtime.flushSurfaceSends().unwrap();
+      store.updateSurfaceMessage("owner", destination.id, "stale", null).unwrap();
+      store
+        .appendMessage(source.id, 0, turnId!, {
+          id: "reply",
+          role: "assistant",
+          metadata: { authorId: "lilac" },
+          parts: [{ type: "text", text: "Answer" }],
+        })
+        .unwrap();
+      const refs = () => transcript.listSurfaceMessagesForRequest({ requestId });
+      expect(refs()).toEqual([
+        { platform: "native", channelId: destination.id, messageId: "stale" },
+      ]);
+      const readPage = store.projectedMessageLinkPage.bind(store);
+      const groupsPerPage: number[] = [];
+      spyOn(store, "projectedMessageLinkPage").mockImplementation((cursor) => {
+        const page = readPage(cursor);
+        if (page.isErr()) return page;
+        groupsPerPage.push(page.value.links.filter((link) => !link.currentTurn).length);
+        clock.mockReturnValue(6_000);
+        return page;
+      });
+      (await runtime.maintain()).unwrap();
+      expect(groupsPerPage).toEqual([1]);
+      expect(transcript.getLatestTranscriptBySession({ sessionId }).unwrap()?.requestId).toBe(
+        requestId,
+      );
+      expect(refs()).toEqual([{ platform: "native", channelId: source.id, messageId: "reply" }]);
+
+      store.updateSurfaceMessage("owner", source.id, "reply", null).unwrap();
+      (await runtime.maintain()).unwrap();
+      expect(groupsPerPage).toEqual([1, 0]);
+      expect(refs()).toEqual([]);
+      expect(transcript.getLatestTranscriptBySession({ sessionId }).unwrap()).toBeNull();
+    } finally {
+      clock.mockRestore();
+      await fixture.close();
+    }
+  });
+
+  test("maintenance does not trust deleted messages in delivered send groups", async () => {
+    const fixture = await createNativeIntegrationFixture();
+    const { store, transcript, runtime } = fixture;
+    try {
+      const thread = store.createThread("owner", { commandId: "destination" }).unwrap();
+      const requestId = "transcript-request";
+      for (const id of ["first", "last"]) {
+        store
+          .queueSurfaceSend(
+            "owner",
+            thread.id,
+            "origin",
+            { id, role: "assistant", parts: [{ type: "text", text: id }] },
+            false,
+            { transcriptRequestId: requestId },
+          )
+          .unwrap();
+      }
+      store.settleSurfaceSends("origin").unwrap();
+      runtime.flushSurfaceSends().unwrap();
+      const ids = () =>
+        transcript.listSurfaceMessagesForRequest({ requestId }).map((ref) => ref.messageId);
+      expect(ids()).toEqual(["first", "last"]);
+      store.updateSurfaceMessage("owner", thread.id, "last", null).unwrap();
+      (await runtime.maintain()).unwrap();
+      expect(ids()).toEqual(["first"]);
+      store.updateSurfaceMessage("owner", thread.id, "first", null).unwrap();
+      (await runtime.maintain()).unwrap();
+      expect(ids()).toEqual([]);
     } finally {
       await fixture.close();
     }

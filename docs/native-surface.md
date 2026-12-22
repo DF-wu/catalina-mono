@@ -698,6 +698,23 @@ reference previews join adjacent text parts verbatim and keep attachment boundar
 Core reads complete stored messages when it rebuilds transcript links at startup. Messages with more
 than 128 parts need no migration. Clients receive them in pages of at most 128 parts per message.
 
+Core links new output and delivered sends immediately. Each minute, maintenance aims to finish one
+pass over retained inputs and send groups. It reads up to 16 records of each kind per page, finishes
+the page's reads and writes, then yields to the event loop. Each source stops at its own initial
+highest ID and stays finished until the next pass. The next pass catches late links and changes
+behind the cursor.
+
+This favors timely recovery over reducing total work: a full pass still visits all retained records
+of both kinds. After five seconds, maintenance resumes unfinished work on the next tick so other
+maintenance can run. The budget is checked between pages, not during a page. Only cursor IDs are
+kept in memory; startup still rebuilds all links.
+
+Core checks references outside the current turn against the live thread. A delivered send group alone
+does not prove that its messages still exist. When maintenance finds a stale reference, it restores
+links from all inputs and delivered groups for the affected transcript before unlinking, even across
+pages. This keeps a live reply on a later page from losing its checkpoint. Checking an unknown
+message can scan its thread, and stale cleanup can scan send groups beyond the page limit.
+
 See [MIGRATIONS.md](../MIGRATIONS.md) before downgrading. Older builds do not understand native refs,
 resource origins or native recovery checkpoint fields. Drain work and keep a consistent backup before
 switching binaries.

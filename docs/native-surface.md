@@ -711,13 +711,18 @@ mapping can belong to another request or have been deleted. Repair does not revi
 This favors timely recovery over reducing total work: a full pass still visits all retained records
 of both kinds. After five seconds, maintenance resumes unfinished work on the next tick so other
 maintenance can run. The budget is checked between pages, not during a page. Only cursor IDs are
-kept in memory; startup still rebuilds all links.
+kept in memory; startup still rebuilds all links. Once ingress shutdown begins, new maintenance
+calls return immediately and a pass yielding between pages exits before further store access.
 
 Core checks references outside the current turn against the live thread. A delivered send group alone
-does not prove that its messages still exist. When maintenance finds a stale reference, it restores
-links from all inputs and delivered groups for the affected transcript before unlinking, even across
-pages. This keeps a live reply on a later page from losing its checkpoint. Checking an unknown
-message can scan its thread, and stale cleanup can scan send groups beyond the page limit.
+does not prove that its messages still exist. Repair rejects a delivered group if its record ID or
+thread ID differs from its stored payload. Core looks up posted turns by message ID, then uses
+the request index to find input turns for remaining replies, even on another page. Both checks
+require a matching message in the authorized thread. Only unresolved IDs need a batched scan of
+that thread. Before removing a stale link, maintenance restores links from all inputs and delivered
+groups for the affected transcript, even across pages. Immediate repair does the same when the
+send originated from a different request than the one that owns the transcript. This protects a
+live reply's checkpoint. Stale cleanup can scan send groups beyond the page limit.
 
 See [MIGRATIONS.md](../MIGRATIONS.md) before downgrading. Older builds do not understand native refs,
 resource origins or native recovery checkpoint fields. Drain work and keep a consistent backup before

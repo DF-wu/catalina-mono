@@ -53,9 +53,13 @@ The Send Now entry includes [Catalina #165](https://github.com/DF-wu/catalina-mo
 After the pinned snapshot, [Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) changes
 Native transcript link repair from a single synchronous sweep to pages that yield to the event loop.
 Core decodes one turn at a time and skips writes for fully linked projections. It still checks
-ownership and visits retained records on each full pass.
+ownership and visits retained records on each full pass. For delivered sends and replies in the
+same thread, keep the [indexed lookups](../apps/core/src/surface/native/store-review.test.ts) by
+message and request ID across pages. Only unresolved IDs need a thread scan.
+Repair validates send-group and thread IDs and protects the transcript owner's checkpoint even
+when a different request triggers immediate repair.
 When syncing upstream, keep the [runtime tests](../apps/core/tests/surface/native/integration.test.ts)
-for progress between pages and for a live reply on a later page protecting its checkpoint.
+for shutdown between pages, late replies on the next pass and checkpoint protection across pages.
 [Recovery and costs](./native-surface.md#persistence-and-rollback)
 
 | Area | Effect at the pinned tips | Evidence or next check |

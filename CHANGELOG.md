@@ -11,6 +11,13 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — Native delivered-send lookups.** Transcript repair checks healthy sends and replies
+  by key across pages and rejects inconsistent send-group IDs. Immediate sends preserve the
+  transcript owner's checkpoint when the origin differs. Maintenance skips work after ingress stops.
+  [Recovery](docs/native-surface.md#persistence-and-rollback) ·
+  [#172](https://github.com/DF-wu/catalina-mono/pull/172) · Follow-up to
+  [#170](https://github.com/DF-wu/catalina-mono/pull/170).
+
 - **Changed — Upstream sync.** Core loads the [Rust workflow parser](DEVELOPMENT.md#workflow-parser)
   at startup. The [Rust architecture gate](scripts/architecture/README.md#permanent-rules) now runs
   the syntax checks. Catalina uses the upstream repeated-condition rule unchanged, accepting its

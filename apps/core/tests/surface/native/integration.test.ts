@@ -4,6 +4,7 @@ import { Attachment } from "../../../src/tool-server/tools/attachment";
 import { readFile, rm } from "node:fs/promises";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { describe, expect, spyOn, test } from "bun:test";
+import type { NativeStore } from "../../../src/surface/native/store";
 import { NativeSurfaceStore } from "../../../src/surface/native/store-surface";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -160,6 +161,16 @@ test.each(["prompt", "followup"] as const)(
     }
   },
 );
+
+function maintenanceInputs(store: NativeStore, threadId: string) {
+  return Array.from({ length: 17 }, () => {
+    const receipt = store.acceptInput("owner", nativePrompt(threadId, "Question")).unwrap();
+    const input = store.getInput(receipt.inputId).unwrap();
+    store.settleInput(input.id, "admitted").unwrap();
+    store.markInputCompleted(input.id).unwrap();
+    return input;
+  }).sort((left, right) => left.id.localeCompare(right.id));
+}
 
 describe("native runtime integration", () => {
   test("routes model usage through native output into the synced turn", async () => {
@@ -452,23 +463,95 @@ describe("native runtime integration", () => {
     }
   });
 
-  test("maintenance restores a later-page reply before unlinking a checkpoint's last stale send", async () => {
+  test("maintenance stops at the page boundary before accessing closed stores", async () => {
+    const fixture = await createNativeIntegrationFixture();
+    const { store, runtime } = fixture;
+    const schedule = globalThis.setImmediate;
+    const paused = Promise.withResolvers<() => void>();
+    let closing: Promise<void> | undefined;
+    try {
+      const thread = store.createThread("owner", { commandId: "source" }).unwrap();
+      maintenanceInputs(store, thread.id);
+      const page = spyOn(store, "projectedMessageLinkPage");
+      const reconcile = spyOn(runtime.resources, "reconcileReferences");
+      const prune = spyOn(store, "pruneReplay");
+      const immediate = spyOn(globalThis, "setImmediate").mockImplementationOnce(
+        Object.assign((resume: () => void) => schedule(() => paused.resolve(resume)), schedule),
+      );
+      const maintenance = runtime.maintain();
+      const resume = await paused.promise.finally(() => immediate.mockRestore());
+      closing = fixture.close();
+      await closing;
+      resume();
+      (await maintenance).unwrap();
+      (await runtime.maintain()).unwrap();
+      expect(page).toHaveBeenCalledTimes(1);
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(prune).not.toHaveBeenCalled();
+    } finally {
+      if (!closing) await fixture.close();
+    }
+  });
+
+  test("maintenance checks a mixed send before its input page and catches a late reply next pass", async () => {
+    const fixture = await createNativeIntegrationFixture();
+    const { store, transcript, runtime } = fixture;
+    const clock = spyOn(performance, "now").mockReturnValue(0);
+    const lookup = spyOn(NativeSurfaceStore.prototype, "missingMessageIds");
+    try {
+      const thread = store.createThread("owner", { commandId: "source" }).unwrap();
+      const inputs = maintenanceInputs(store, thread.id);
+      const first = inputs[0]!;
+      const last = inputs.at(-1)!;
+      const message = (id: string) => ({
+        id,
+        role: "assistant" as const,
+        metadata: { authorId: "lilac" },
+        parts: [{ type: "text" as const, text: id }],
+      });
+      store.appendMessage(thread.id, 0, last.turnId!, message("reply")).unwrap();
+      store.queueSurfaceSend("owner", thread.id, last.requestId, message("send"), true).unwrap();
+      store.settleSurfaceSends(last.requestId).unwrap();
+      runtime.flushSurfaceSends().unwrap();
+      lookup.mockClear();
+      const refs = (requestId: string) =>
+        transcript.listSurfaceMessagesForRequest({ requestId }).map((ref) => ref.messageId);
+      const page = store.projectedMessageLinkPage.bind(store);
+      spyOn(store, "projectedMessageLinkPage").mockImplementationOnce((cursor) => {
+        clock.mockReturnValue(6_000);
+        return page(cursor);
+      });
+      (await runtime.maintain()).unwrap();
+      expect(lookup).toHaveBeenCalledWith(
+        "owner",
+        thread.id,
+        new Map([
+          ["reply", last.requestId],
+          ["send", last.requestId],
+        ]),
+      );
+      expect(refs(last.requestId).sort()).toEqual(["reply", "send"]);
+      store.appendMessage(thread.id, 0, first.turnId!, message("late")).unwrap();
+      (await runtime.maintain()).unwrap();
+      expect(refs(first.requestId)).toEqual([]);
+      (await runtime.maintain()).unwrap();
+      expect(refs(first.requestId)).toEqual(["late"]);
+      expect(refs(last.requestId).sort()).toEqual(["reply", "send"]);
+    } finally {
+      lookup.mockRestore();
+      clock.mockRestore();
+      await fixture.close();
+    }
+  });
+
+  test.each(["maintenance", "immediate alias"])("%s protects a live checkpoint", async (mode) => {
     const fixture = await createNativeIntegrationFixture();
     const { store, transcript, runtime } = fixture;
     const clock = spyOn(performance, "now").mockReturnValue(0);
     try {
       const source = store.createThread("owner", { commandId: "source" }).unwrap();
       const destination = store.createThread("owner", { commandId: "destination" }).unwrap();
-      const inputs = Array.from({ length: 17 }, () => {
-        const receipt = store.acceptInput("owner", nativePrompt(source.id, "Question")).unwrap();
-        const input = store.getInput(receipt.inputId).unwrap();
-        store.settleInput(input.id, "admitted").unwrap();
-        store.markInputCompleted(input.id).unwrap();
-        return input;
-      });
-      const { requestId, turnId } = inputs.reduce((left, right) =>
-        left.id > right.id ? left : right,
-      );
+      const { requestId, turnId } = maintenanceInputs(store, source.id).at(-1)!;
       const sessionId = `native:${source.id}`;
       transcript
         .saveRequestTranscript({
@@ -509,6 +592,28 @@ describe("native runtime integration", () => {
       expect(refs()).toEqual([
         { platform: "native", channelId: destination.id, messageId: "stale" },
       ]);
+      if (mode === "immediate alias") {
+        store
+          .queueSurfaceSend(
+            "owner",
+            source.id,
+            "send-origin",
+            {
+              id: "other",
+              role: "assistant",
+              parts: [{ type: "text", text: "Other" }],
+            },
+            false,
+          )
+          .unwrap();
+        store.settleSurfaceSends("send-origin").unwrap();
+        runtime.flushSurfaceSends().unwrap();
+        expect(transcript.getLatestTranscriptBySession({ sessionId }).unwrap()?.requestId).toBe(
+          requestId,
+        );
+        expect(refs()).toEqual([{ platform: "native", channelId: source.id, messageId: "reply" }]);
+        return;
+      }
       const readPage = store.projectedMessageLinkPage.bind(store);
       const groupsPerPage: number[] = [];
       spyOn(store, "projectedMessageLinkPage").mockImplementation((cursor) => {

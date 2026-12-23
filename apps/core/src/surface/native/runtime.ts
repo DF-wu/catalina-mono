@@ -559,11 +559,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
       for (const [threadId, owners] of unknown) {
         if (!owners.size) continue;
         const thread = yield* store.getThreadRecord(threadId);
-        const missing = yield* surface.missingMessageIds(
-          thread.starterId,
-          threadId,
-          new Set(owners.keys()),
-        );
+        const missing = yield* surface.missingMessageIds(thread.starterId, threadId, owners);
         for (const messageId of missing)
           stale.push({ threadId, messageId, requestId: owners.get(messageId)! });
       }
@@ -580,10 +576,13 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
         ? yield* store.projectedMessageLinkPage(projectionProgress)
         : { links: yield* store.listProjectedMessageLinks(requestId), next: undefined };
       let stale = yield* linkAndFindStale(links, incremental);
-      if (incremental && stale.length) {
+      if (
+        stale.length &&
+        (incremental || (requestId && stale.some((ref) => ref.requestId !== requestId)))
+      ) {
         const transcriptIds = [...new Set(stale.map((ref) => ref.requestId))];
         const complete = yield* store.listProjectedMessageLinks({ transcriptIds });
-        stale = yield* linkAndFindStale(complete, incremental);
+        stale = yield* linkAndFindStale(complete, true);
       }
       for (const { threadId, messageId } of stale)
         yield* options.transcript
@@ -996,6 +995,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   }
   async function maintain() {
     return Result.gen(async function* () {
+      if (ingressStopping) return Result.ok(undefined);
       const config = options.getConfig();
       const maxAge = (yield* store.getDeployment()).settings.storageRetentionMaxAgeMs;
       if (maxAge !== null) {

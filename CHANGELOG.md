@@ -11,6 +11,12 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — Native delivered-send lookups.** Transcript repair checks healthy sends and replies
+  by key across pages and rejects inconsistent send-group IDs. Immediate sends preserve the
+  transcript owner's checkpoint when the origin differs. Maintenance skips work after ingress stops.
+  [Recovery](docs/native-surface.md#persistence-and-rollback) · Follow-up to
+  [#170](https://github.com/DF-wu/catalina-mono/pull/170).
+
 - **Fixed — Native transcript maintenance.** Core yields between pages of transcript link repairs
   instead of blocking other connections for a full pass. [Recovery](docs/native-surface.md#persistence-and-rollback) ·
   [#170](https://github.com/DF-wu/catalina-mono/pull/170).

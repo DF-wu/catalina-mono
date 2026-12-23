@@ -17,6 +17,14 @@ Schema 8 keeps Discord mirror reservations alongside web sessions. Discord reads
 relay control stays disabled, and Telegram recall rechecks chat access. The upstream Rust analyzer
 checks wrapped Result handlers and distinguishes reassigned values without relaxing the CI gates.
 
+[Catalina #171](https://github.com/DF-wu/catalina-mono/pull/171) integrates Lilac `331e3f1f`.
+Core requires the upstream [Rust workflow parser](../DEVELOPMENT.md#workflow-parser). Catalina tests
+that it loads as the configured container user. The upstream Rust analyzer replaces the TypeScript
+syntax plugin. Catalina uses the upstream [repeated-condition rule](../scripts/architecture/native/src/syntax/branches.rs)
+unchanged rather than porting the safeguards from [#119](https://github.com/DF-wu/catalina-mono/pull/119).
+It can flag a repeated condition as redundant even when an initialized `var` writes to the binding,
+a getter returns a different value, a destructured binding shadows a constant, or implicit coercion changes the result.
+
 ## Roadmap summary
 
 - **Upstream PRs** · 8 merged, 4 closed unmerged, and 0 open from this fork. [Verified PR history](#upstream-contributions)

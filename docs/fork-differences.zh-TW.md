@@ -16,6 +16,12 @@
 不開放跨平台轉送控制；讀取 Telegram 對話記憶時會再次檢查聊天室權限。上游 Rust 分析器會檢查經過包裝的
 Result 處理函式，並區分重新賦值前後的結果，保留原有 CI 檢查。
 
+[Catalina #171](https://github.com/DF-wu/catalina-mono/pull/171) 同步至 Lilac `331e3f1f`。
+Core 啟動時必須載入上游的 [Rust 工作流程解析器](../DEVELOPMENT.md#workflow-parser)。Catalina 會用設定的容器帳號驗證載入結果。
+上游以 Rust 分析器取代 TypeScript 語法外掛。Catalina 直接採用上游的[重複條件規則](../scripts/architecture/native/src/syntax/branches.rs)，
+不移植 [#119](https://github.com/DF-wu/catalina-mono/pull/119) 的防誤報邏輯。當 `var` 初始化改寫既有變數、getter 回傳不同值、
+解構綁定遮蔽外層常數，或隱式型別轉換改變結果時，分析器仍可能誤判重複條件為多餘。
+
 ## 路線圖摘要
 
 - **上游 PR** · 本 fork 有 8 個已合併、4 個未合併即關閉、0 個仍開啟。[已查證的 PR 紀錄](#上游貢獻)

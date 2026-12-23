@@ -18,6 +18,12 @@ When a PR is available, replace the temporary source-commit reference with its P
   [#172](https://github.com/DF-wu/catalina-mono/pull/172) · Follow-up to
   [#170](https://github.com/DF-wu/catalina-mono/pull/170).
 
+- **Changed — Upstream sync.** Core loads the [Rust workflow parser](DEVELOPMENT.md#workflow-parser)
+  at startup. The [Rust architecture gate](scripts/architecture/README.md#permanent-rules) now runs
+  the syntax checks. Catalina uses the upstream repeated-condition rule unchanged, accepting its
+  [known false positives](docs/fork-differences.md).
+  [#171](https://github.com/DF-wu/catalina-mono/pull/171).
+
 - **Fixed — Native transcript maintenance.** Core yields between pages of transcript link repairs
   instead of blocking other connections for a full pass. [Recovery](docs/native-surface.md#persistence-and-rollback) ·
   [#170](https://github.com/DF-wu/catalina-mono/pull/170).

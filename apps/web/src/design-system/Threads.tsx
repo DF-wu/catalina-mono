@@ -32,6 +32,7 @@ import {
   noop,
   Section,
   Specimen,
+  DemoThreadActions,
 } from "./shared";
 
 export function Threads() {
@@ -74,10 +75,14 @@ export function Threads() {
                 selected={selected === state}
                 onSelect={() => setSelected(state)}
                 actions={
-                  threadActions(
-                    { title, state, onSettle: () => setAction("Settle selected") },
-                    touch,
-                  ).actions
+                  touch ? (
+                    threadActions(
+                      { title, state, onSettle: () => setAction("Settle selected") },
+                      touch,
+                    ).actions
+                  ) : (
+                    <DemoThreadActions onAction={setAction} />
+                  )
                 }
               />
             </div>

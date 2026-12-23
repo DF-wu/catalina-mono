@@ -6,6 +6,7 @@ import type {
   WorkflowRunSummary,
 } from "@stanley2058/lilac-client-protocol";
 import logo from "../assets/logo.svg";
+import { ThreadSettleButton } from "../components/ThreadSettleButton";
 import { toolActivities } from "../generated/tool-activities";
 
 export const sections = [
@@ -401,4 +402,7 @@ export function Specimen({
       <div className="ds-specimen-body">{children}</div>
     </div>
   );
+}
+export function DemoThreadActions({ onAction }: { onAction: (label: string) => void }) {
+  return <ThreadSettleButton onClick={() => onAction("Settle selected")} />;
 }

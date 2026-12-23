@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { Check, Ellipsis, Undo2, X, type LucideIcon } from "lucide-react";
+import { ThreadSettleButton } from "./ThreadSettleButton";
 import { IconButton } from "./ui";
 import { Button } from "./ui/button";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "./ui/dialog";
@@ -93,15 +94,12 @@ export function threadActions(
         </IconButton>
       ) : null}
       {settle ? (
-        <IconButton
-          className="thread-settle-button rounded-xl"
-          label={`${settle.label} ${title || "conversation"}`}
-          tooltip={settle.label}
+        <ThreadSettleButton
+          settled={settled}
+          title={title}
           disabled={settle.disabled}
           onClick={settle.onClick}
-        >
-          <settle.icon className="size-[var(--ui-icon-size)]" />
-        </IconButton>
+        />
       ) : null}
     </>
   );

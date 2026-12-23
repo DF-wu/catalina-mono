@@ -9,6 +9,20 @@ export const sidebarLabels = { pinned: "Pinned", active: "Active", settled: "Set
 export type QueueThread = { id: string; source?: NativeThread };
 export type ThreadQueues = Record<SidebarSection, QueueThread[]>;
 export type ThreadMove = NativeRpcInputs["sidebar"]["move"];
+export function settleUndo(queues: ThreadQueues, move: ThreadMove): ThreadMove | undefined {
+  if (move.section !== "settled") return;
+  const { threadId } = move;
+  const section = queueSection(queues, threadId);
+  if (!section || section === "settled") return;
+  const rows = queues[section];
+  const index = rows.findIndex((row) => row.id === threadId);
+  const previous = rows[index - 1];
+  if (previous?.source) return { threadId, section, afterId: previous.id };
+  const next = rows[index + 1];
+  if (next?.source) return { threadId, section, beforeId: next.id };
+  return { threadId, section, atStart: true };
+}
+
 export function moveInQueues(queues: ThreadQueues, move: ThreadMove): ThreadQueues {
   const thread = sidebarSections
     .flatMap((section) => queues[section])

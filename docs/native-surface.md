@@ -283,9 +283,17 @@ thread is created on the first Send. Draft text survives reloads, while unsent f
 The composer supports basic Markdown formatting. On desktop, Enter sends and Shift+Enter adds a
 line break. On touch devices, Enter adds a line break and the send button submits the draft.
 Attachments appear as inline file chips. Drafts restored after reload require missing files
-to be reattached or removed before sending. Sidebar rows show the starter and activity time; rename,
-archive and delete replace the timestamp on hover or focus. A completed indicator remains until the
-latest settled turn is visible in the foreground tab. Working and failed runs have separate states.
+to be reattached or removed before sending. Sidebar rows show the starter and activity time.
+A completed indicator remains until the latest settled turn is visible in the foreground tab.
+Working and failed runs have separate states.
+
+On a screen without hover, tap **…** beside a conversation to see its title and actions, including
+**Settle**, **Unsettle** and **Discard draft** when available. Tap **Cancel** to leave it unchanged.
+Hold the row to reorder it. On desktop, hover or focus the row for quick actions, or open its context
+menu. After settling, you have about six seconds or until your next move in this sidebar to choose
+**Undo**. It tries to restore the section and position shown here before settling, including a pinned
+position. If you move the same conversation in another tab or device before this sidebar refreshes,
+**Undo** can overwrite that move. If the saved neighbor changes sections, **Undo** can fail.
 
 Settling or archiving a conversation stops its background jobs without telling the agent, as deleting
 it does. Settling is a per-user preference, so it stops jobs only when that person has edit access.

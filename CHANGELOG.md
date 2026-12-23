@@ -11,6 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — Native conversation actions.** On touch screens, open **…** to settle a conversation
+  or discard a draft. Undo restores the previous position on touch and desktop.
+  [Conversation behavior](docs/native-surface.md#conversation-behavior) ·
+  [#173](https://github.com/DF-wu/catalina-mono/pull/173).
+
 - **Fixed — Native delivered-send lookups.** Transcript repair checks healthy sends and replies
   by key across pages and rejects inconsistent send-group IDs. Immediate sends preserve the
   transcript owner's checkpoint when the origin differs. Maintenance skips work after ingress stops.

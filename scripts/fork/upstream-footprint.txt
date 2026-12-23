@@ -282,6 +282,18 @@ apps/web/src/keybindings.ts  # ignores the retired dictation field in saved v1 b
 apps/web/tests/keybindings.test.ts  # verifies compatibility with saved v1 bindings from the fork
 apps/web/src/design-system/Controls.tsx  # renders production keyboard shortcut settings in the gallery
 
+# --- Native conversation actions (PR #173)
+apps/web/src/components/SidebarQueue.tsx  # offers six-second Undo after a successful Settle and invalidates it on later moves
+apps/web/src/components/SidebarThread.tsx  # shares permitted menu actions with the touch sheet and leaves long-press to reorder
+apps/web/src/components/ThreadQueueDemo.tsx  # exercises the production touch sheet for draggable conversations and drafts
+apps/web/src/components/ThreadSelect.tsx  # keeps touches on row actions and their portaled sheet from starting a drag
+apps/web/src/components/thread-card.css  # reserves space for the no-hover trigger without hiding thread status or time
+apps/web/src/components/ui/toast.tsx  # disables swipe dismissal for Settle Undo without changing other toasts
+apps/web/src/design-system/Threads.tsx  # shows the titled touch sheet and disabled Settle for working and waiting specimens
+apps/web/src/sidebar-order.ts  # derives the reverse move from the original section and neighboring persisted rows
+apps/web/src/theme/tokens.css  # defines the shared 44px minimum target for the trigger and sheet buttons
+apps/web/tests/sidebar-order.test.ts  # checks Undo restores active and pinned order without anchoring to local drafts
+
 # --- Catalina Mono branding
 apps/web/index.html  # Catalina Mono browser title
 apps/web/public/apple-touch-icon.png  # Catalina Mono Apple home-screen icon

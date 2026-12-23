@@ -106,26 +106,13 @@
   .thread-card .thread-unread-dot {
     top: calc(var(--ui-space-unit) * 1.5 + 0.625rem);
   }
+  .thread-card-copy:has(.thread-card-actions) {
+    min-height: var(--ui-control-touch);
+    padding-right: calc(var(--ui-control-touch) + var(--ui-space-unit) * 2);
+  }
   .thread-card .thread-card-actions {
-    margin-left: auto;
-    position: static;
-    translate: none;
-    background: transparent;
     opacity: 1;
     pointer-events: auto;
-  }
-  /* Touch rows show actions inline; a running thread shows its status there instead. */
-  .thread-card:is([data-state="working"], [data-state="waiting"]):not([data-settled])
-    .thread-settle-button,
-  .thread-card:is([data-state="working"], [data-state="waiting"]):not([data-settled])
-    .thread-card-actions:not(:has(> :not(.thread-settle-button))) {
-    display: none;
-  }
-  .thread-card-actions .thread-settle-button {
-    width: auto;
-    gap: var(--ui-space-unit);
-    padding-inline: var(--ui-space-unit);
-    font-size: var(--ui-text-xs);
   }
   .thread-card:has(.thread-card-actions) .thread-card-status,
   .thread-card:has(.thread-card-actions) .thread-card-meta time {

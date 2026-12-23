@@ -11,6 +11,7 @@ import { ExternalMessages } from "../components/ExternalMessages";
 import { ExternalSkeleton } from "../components/ExternalSidebar";
 import { Skeleton } from "../components/ui/skeleton";
 import { ThreadCard } from "../components/ThreadSelect";
+import { threadActions, useTouchActions } from "../components/ThreadActions";
 import { ViewSwitcher } from "../components/ViewSwitcher";
 import { WorkflowSidebarRow } from "../components/WorkflowSidebar";
 import {
@@ -31,10 +32,10 @@ import {
   noop,
   Section,
   Specimen,
-  DemoThreadActions,
 } from "./shared";
 
 export function Threads() {
+  const touch = useTouchActions();
   const [selected, setSelected] = useState("working");
   const [workflowOpen, setWorkflowOpen] = useState(false);
   const [action, setAction] = useState("");
@@ -72,7 +73,12 @@ export function Threads() {
                 state={state}
                 selected={selected === state}
                 onSelect={() => setSelected(state)}
-                actions={<DemoThreadActions onAction={setAction} />}
+                actions={
+                  threadActions(
+                    { title, state, onSettle: () => setAction("Settle selected") },
+                    touch,
+                  ).actions
+                }
               />
             </div>
           ))}

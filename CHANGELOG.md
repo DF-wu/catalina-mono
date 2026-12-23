@@ -11,6 +11,10 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — Native conversation actions.** On touch screens, open **…** to settle a conversation
+  or discard a draft. Undo restores the previous position on touch and desktop.
+  [Conversation behavior](docs/native-surface.md#conversation-behavior).
+
 - **Fixed — Native transcript maintenance.** Core yields between pages of transcript link repairs
   instead of blocking other connections for a full pass. [Recovery](docs/native-surface.md#persistence-and-rollback) ·
   [#170](https://github.com/DF-wu/catalina-mono/pull/170).

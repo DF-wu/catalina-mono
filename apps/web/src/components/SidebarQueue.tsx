@@ -1,7 +1,7 @@
 import { useThreadTargets } from "../shortcuts";
 import { SidebarNewThread } from "./SidebarEmptyState";
 import { useEventCallback } from "../use-event-callback";
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
 import {
   useInfiniteQuery,
@@ -19,7 +19,14 @@ import type {
 import { useWorkspace } from "../workspace-context";
 import { sidebarOptions, settledCountOptions, refreshSidebar } from "../sidebar-queries";
 import { useNativeOnline } from "../queries";
-import { moveInQueues, sidebarSections, type ThreadMove, sidebarSnapshot } from "../sidebar-order";
+import {
+  moveInQueues,
+  queueSection,
+  settleUndo,
+  sidebarSections,
+  type ThreadMove,
+  sidebarSnapshot,
+} from "../sidebar-order";
 import { SidebarThread } from "./SidebarThread";
 import { ThreadQueue } from "./ThreadQueue";
 import { toast } from "./ui/toast";
@@ -125,6 +132,47 @@ export const SidebarQueue = memo(function SidebarQueue({
     onMutate: () => queries.cancelQueries({ queryKey: ["sidebar"] }),
     onSettled: () => refreshSidebar(queries),
   });
+  const moveDisabled = !online || !pinned.data || !active.data || move.isPending;
+  const undo = useRef<{ id: string; restore: ThreadMove } | undefined>(undefined);
+  const clearUndo = useEventCallback(() => {
+    if (!undo.current) return;
+    toast.close(undo.current.id);
+    undo.current = undefined;
+  });
+  useEffect(() => clearUndo, [clearUndo]);
+  useEffect(() => {
+    if (!undo.current) return;
+    const section = queueSection(queues, undo.current.restore.threadId);
+    if (!online || (section && section !== "settled")) clearUndo();
+  }, [online, queues, clearUndo]);
+  const restoreMove = useEventCallback((restore: ThreadMove) => {
+    if (moveDisabled || undo.current?.restore !== restore) return;
+    clearUndo();
+    move.mutate(restore);
+  });
+  const applyMove = useEventCallback((input: ThreadMove) => {
+    if (moveDisabled) return;
+    clearUndo();
+    const restore = settleUndo(queues, input);
+    move.mutate(input, {
+      onSuccess: () => {
+        if (!restore) return;
+        const id = toast.add({
+          title: "Conversation settled",
+          timeout: 6000,
+          onClose: () => {
+            if (undo.current?.restore === restore) undo.current = undefined;
+          },
+          data: { swipeable: false },
+          actionProps: {
+            children: "Undo",
+            onClick: () => restoreMove(restore),
+          },
+        });
+        undo.current = { id, restore };
+      },
+    });
+  });
   const visible = move.isPending ? moveInQueues(queues, move.variables) : queues;
   const visibleTotals = { ...totals };
   if (move.isPending)
@@ -181,14 +229,14 @@ export const SidebarQueue = memo(function SidebarQueue({
   const rename = useEventCallback((id: string, title: string) => onRename(id, title));
   const archive = useEventCallback((id: string, archived: boolean) => onArchive(id, archived));
   const settle = useEventCallback((id: string, section: SidebarSection) =>
-    move.mutate({
+    applyMove({
       threadId: id,
       section: section === "settled" ? "active" : "settled",
       atStart: true,
     }),
   );
   const pin = useEventCallback((id: string, section: SidebarSection) =>
-    move.mutate({
+    applyMove({
       threadId: id,
       section: section === "pinned" ? "active" : "pinned",
       atStart: true,
@@ -205,7 +253,7 @@ export const SidebarQueue = memo(function SidebarQueue({
       }
       queues={visible}
       totals={visibleTotals}
-      disabled={!online || move.isPending}
+      disabled={moveDisabled}
       loading={sidebarSections.some((section) => sections[section].isFetching)}
       // The first pages replace the fallback list in place instead of shuffling its rows.
       animateChanges={loaded}
@@ -215,7 +263,7 @@ export const SidebarQueue = memo(function SidebarQueue({
       }}
       settledOpen={settledOpen}
       onSettledOpen={setSettledOpen}
-      onMove={(input) => move.mutate(input)}
+      onMove={applyMove}
       renderThread={(entry, section) => (
         <SidebarThread
           id={entry.id}
@@ -226,7 +274,7 @@ export const SidebarQueue = memo(function SidebarQueue({
           section={section}
           onSettle={settle}
           onPin={pin}
-          settleDisabled={!online || move.isPending}
+          settleDisabled={moveDisabled}
           onSelect={select}
           onRename={rename}
           onRegenerateTitle={onRegenerateTitle}

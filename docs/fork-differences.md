@@ -42,6 +42,10 @@ The Send Now entry includes [Catalina #165](https://github.com/DF-wu/catalina-mo
 
 ## Retained fixes and integration behavior
 
+Native Web keeps Settle, Unsettle and draft discard behind a titled action sheet on no-hover
+devices. Preserve touch reordering and position-aware Undo on both touch and desktop when syncing
+the [conversation sidebar](./native-surface.md#conversation-behavior).
+
 After the pinned snapshot, [Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) changes
 Native transcript link repair from a single synchronous sweep to pages that yield to the event loop.
 Core decodes one turn at a time and skips writes for fully linked projections. It still checks

@@ -4,12 +4,50 @@ import {
   dropAction,
   moveInQueues,
   queueSection,
+  settleUndo,
   type ThreadQueues,
 } from "../src/sidebar-order";
 const queues = (): ThreadQueues => ({
   pinned: [{ id: "p" }],
   active: [{ id: "a" }, { id: "b" }, { id: "c" }],
   settled: [{ id: "s" }],
+});
+describe("settle undo", () => {
+  const entry = (id: string) => ({
+    id,
+    source: {
+      id,
+      title: id,
+      starterId: "owner",
+      archived: false,
+      updatedAt: 1,
+      revision: 1,
+      capabilities: { read: true, edit: true, share: true },
+    },
+  });
+  for (const section of ["pinned", "active"] as const) {
+    test(`restores the original ${section} gap without anchoring to a draft`, () => {
+      const original = queues();
+      original[section] = [entry("first"), entry("middle"), entry("last")];
+      if (section === "active") original.active.unshift({ id: "draft:local" });
+      for (const threadId of ["first", "middle", "last"]) {
+        const move = { threadId, section: "settled" as const, atStart: true };
+        const restore = settleUndo(original, move)!;
+        expect(restore.afterId).not.toBe("draft:local");
+        expect(moveInQueues(moveInQueues(original, move), restore)).toEqual(original);
+      }
+    });
+  }
+  test("only offers undo for a new transition into Settled", () => {
+    expect(settleUndo(queues(), { threadId: "p", section: "settled" })).toEqual({
+      threadId: "p",
+      section: "pinned",
+      atStart: true,
+    });
+    expect(settleUndo(queues(), { threadId: "s", section: "settled" })).toBeUndefined();
+    expect(settleUndo(queues(), { threadId: "s", section: "active" })).toBeUndefined();
+    expect(settleUndo(queues(), { threadId: "missing", section: "settled" })).toBeUndefined();
+  });
 });
 describe("sidebar drag previews", () => {
   test("opens the exact target gap without mutating settled server data", () => {

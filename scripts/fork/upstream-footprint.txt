@@ -240,8 +240,6 @@ packages/utils/builtin-skills/visualize/scripts/build.ts  # PR119: decodes HTML 
 scripts/architecture/native/src/result_matches.rs  # PR119: checks wrapped Result continuations and distinguishes reassigned values after evaluating the RHS
 scripts/architecture/fixtures/real-libraries/result-continuation.ts  # PR119: fixtures for parenthesized and satisfies-wrapped handlers
 scripts/build-remote-runner.ts  # PR119: aligns Cargo output and copy paths and keeps macOS linker inputs stable in the target cache
-scripts/oxlint-plugins/production-syntax.mts  # PR119: avoids redundant-condition false positives for initialized var and getter reads
-scripts/oxlint-plugins/production-syntax.test.mts  # PR119: covers var writes and unstable member conditions
 apps/core/tests/surface/bridge/bus-agent-runner-core-primary.test.ts  # PR119: isolates the compaction fixture system prompt from operator-owned global skills while retaining real compaction
 apps/core/tests/tool-server-skills.test.ts  # PR119: asserts invocation-cwd skill results independently of unrelated global discovery warnings
 apps/core/tests/tool-server/ssh.test.ts  # PR119: gives the SSH child fixture its real stdin pipe contract when testing stream and exit failures

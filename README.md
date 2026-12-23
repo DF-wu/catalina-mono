@@ -130,10 +130,12 @@ For the guided installer, provider authentication, terminal-only access, and nat
 
 ### Core: Run from Source
 
-Install the dependencies and prepare a reachable Redis instance:
+Install the dependencies, [build the workflow parser](./DEVELOPMENT.md#workflow-parser) with Cargo,
+and prepare a reachable Redis instance:
 
 ```bash
 bun install
+bun run build:workflow-parser
 docker run --rm -d --name lilac-source-redis -p 127.0.0.1:6380:6379 redis:7-alpine
 
 export REDIS_URL=redis://127.0.0.1:6380

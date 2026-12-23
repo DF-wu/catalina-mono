@@ -4831,12 +4831,17 @@ export class NativeStore {
             currentTurn: true,
           });
         }
-        using groups = this.db.prepare<NativePersistedRow, string[]>(
+        using groups = this.db.prepare<StoredRow & { thread_id: string }, string[]>(
           `SELECT * FROM native_records WHERE kind='send-group' AND json_extract(data_json,'$.value.delivered')=1 ${filters.group}`,
         );
         for (const row of groups.iterate(...filters.groupParams)) {
           const { value: group } = yield* decodeNativeRecord(row);
-          if (group.kind !== "send-group") continue;
+          if (
+            group.kind !== "send-group" ||
+            group.value.id !== row.id ||
+            group.value.threadId !== row.thread_id
+          )
+            return Result.err(nativeFailure("invalid", "Native send group identity mismatch"));
           links.push({
             requestId: group.value.transcriptRequestId ?? group.value.requestId,
             threadId: group.value.threadId,

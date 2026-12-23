@@ -59,6 +59,56 @@ function fixture() {
 }
 
 describe("native store adversarial regressions", () => {
+  test("healthy sends and their input replies visit only the requested records", () => {
+    const { db, store, thread, submit } = fixture();
+    try {
+      const surface = new NativeSurfaceStore(db, store);
+      const message = (id: string) => ({
+        id,
+        role: "assistant" as const,
+        parts: [{ type: "text" as const, text: id }],
+      });
+      const inputs = Array.from({ length: 48 }, (_, index) => {
+        const input = store.getInput(submit(`input-${index}`).inputId).unwrap();
+        store.settleInput(input.id, "admitted").unwrap();
+        store.markInputCompleted(input.id).unwrap();
+        return input;
+      });
+      const { requestId, turnId } = inputs[0]!;
+      store.appendMessage(thread.id, 0, turnId!, message("reply")).unwrap();
+      store.queueSurfaceSend("owner", thread.id, requestId, message("send"), true).unwrap();
+      store.settleSurfaceSends(requestId).unwrap();
+      store.deliverSurfaceSends().unwrap();
+      const other = store.createThread("owner", { commandId: "other" }).unwrap();
+      store.postMessage("owner", other.id, message("elsewhere")).unwrap();
+
+      const visits: string[] = [];
+      db.function("visit_record", (kind: string, id: string) => {
+        if (kind === "turn" || kind === "input") visits.push(id);
+        return 1;
+      });
+      db.run(`CREATE TEMP VIEW native_records AS
+        SELECT * FROM main.native_records WHERE visit_record(kind,id)`);
+      const owners = new Map([["send", requestId]]);
+      const missing = () => surface.missingMessageIds("owner", thread.id, owners).unwrap();
+      expect(missing().size).toBe(0);
+      expect(visits).toEqual(["send"]);
+      visits.length = 0;
+      owners.set("reply", requestId);
+      expect(missing().size).toBe(0);
+      expect(visits.sort()).toEqual(["send", inputs[0]!.id, turnId!].sort());
+
+      visits.length = 0;
+      owners.set("reply", inputs[1]!.requestId);
+      owners.set("elsewhere", requestId + "-unknown");
+      owners.set("deleted", requestId + "-unknown");
+      expect(missing()).toEqual(new Set(["elsewhere", "deleted"]));
+      expect(visits.filter((id) => id === inputs[2]!.turnId)).toHaveLength(1);
+    } finally {
+      store.close();
+    }
+  });
+
   test("projection rebuild and checkpoint repair cover more than one page in message order", () => {
     const { db, store, thread, submit } = fixture();
     try {
@@ -128,6 +178,32 @@ describe("native store adversarial regressions", () => {
         [thread.id, input.turnId!],
       );
       expect(store.listProjectedMessageLinks().isErr()).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("projection rejects delivered groups with mismatched record or thread IDs", () => {
+    const { db, store, thread } = fixture();
+    try {
+      store
+        .queueSurfaceSend(
+          "owner",
+          thread.id,
+          "origin",
+          { id: "sent", role: "assistant", parts: [{ type: "text", text: "Send" }] },
+          true,
+        )
+        .unwrap();
+      store.settleSurfaceSends("origin").unwrap();
+      store.deliverSurfaceSends().unwrap();
+      expect(store.listProjectedMessageLinks("origin").unwrap()).toHaveLength(1);
+      db.run("UPDATE native_records SET thread_id='other' WHERE kind='send-group'");
+      expect(store.projectedMessageLinkPage().isErr()).toBe(true);
+      db.run("UPDATE native_records SET thread_id=?,id='wrong' WHERE kind='send-group'", [
+        thread.id,
+      ]);
+      expect(store.listProjectedMessageLinks("origin").isErr()).toBe(true);
     } finally {
       store.close();
     }

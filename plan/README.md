@@ -33,6 +33,10 @@ promises to implement:
   as metadata. Using the filename as a hint there would expand which generic attachments Core downloads.
 - The memory collector can finish a probe after all known workers answer, before a newly started
   worker replies. That worker may be absent from later samples if the same response order repeats.
+- A config patch that edits two blocks with different nonstandard indent widths can reformat untouched lines.
+  `applyConfigPatch` tries one indentation shift for the whole patch. Values stay correct.
+- A config patch that edits both ends of a file with more than about 2,000 lines loses the original spacing between
+  the edits, because `commonConfigLines` leaves a region over `LCS_LIMIT` unpaired.
 
 From the November 2026 audit:
 

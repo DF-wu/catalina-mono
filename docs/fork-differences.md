@@ -17,6 +17,14 @@ Schema 8 keeps Discord mirror reservations alongside web sessions. Discord reads
 relay control stays disabled, and Telegram recall rechecks chat access. The upstream Rust analyzer
 checks wrapped Result handlers and distinguishes reassigned values without relaxing the CI gates.
 
+[Catalina #171](https://github.com/DF-wu/catalina-mono/pull/171) integrates Lilac `331e3f1f`.
+Core requires the upstream [Rust workflow parser](../DEVELOPMENT.md#workflow-parser). Catalina tests
+that it loads as the configured container user. The upstream Rust analyzer replaces the TypeScript
+syntax plugin. Catalina uses the upstream [repeated-condition rule](../scripts/architecture/native/src/syntax/branches.rs)
+unchanged rather than porting the safeguards from [#119](https://github.com/DF-wu/catalina-mono/pull/119).
+It can flag a repeated condition as redundant even when an initialized `var` writes to the binding,
+a getter returns a different value, a destructured binding shadows a constant, or implicit coercion changes the result.
+
 ## Roadmap summary
 
 - **Upstream PRs** · 8 merged, 4 closed unmerged, and 0 open from this fork. [Verified PR history](#upstream-contributions)
@@ -49,9 +57,13 @@ the [conversation sidebar](./native-surface.md#conversation-behavior).
 After the pinned snapshot, [Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) changes
 Native transcript link repair from a single synchronous sweep to pages that yield to the event loop.
 Core decodes one turn at a time and skips writes for fully linked projections. It still checks
-ownership and visits retained records on each full pass.
+ownership and visits retained records on each full pass. For delivered sends and replies in the
+same thread, keep the [indexed lookups](../apps/core/src/surface/native/store-review.test.ts) by
+message and request ID across pages. Only unresolved IDs need a thread scan.
+Repair validates send-group and thread IDs and protects the transcript owner's checkpoint even
+when a different request triggers immediate repair.
 When syncing upstream, keep the [runtime tests](../apps/core/tests/surface/native/integration.test.ts)
-for progress between pages and for a live reply on a later page protecting its checkpoint.
+for shutdown between pages, late replies on the next pass and checkpoint protection across pages.
 [Recovery and costs](./native-surface.md#persistence-and-rollback)
 
 | Area | Effect at the pinned tips | Evidence or next check |

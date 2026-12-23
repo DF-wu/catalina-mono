@@ -163,6 +163,9 @@ mount_owner=$(docker exec "$container_name" /usr/bin/stat --format='%u:%g' /mnt/
 docker exec --user "$runtime_user" "$container_name" /usr/local/bin/bun -e \
   'await import("./apps/core/src/surface/native/runtime.ts")' >/dev/null || \
   fail "native runtime dependencies are incomplete"
+docker exec --user "$runtime_user" "$container_name" /usr/local/bin/bun -e \
+  'const { parseWorkflowDefinition } = await import("./apps/core/src/workflow/workflow-parser.ts"); if (parseWorkflowDefinition("").status !== "ok") process.exit(1)' >/dev/null || \
+  fail "workflow parser did not load"
 
 for path in /app /usr/local/bin/bun /usr/local/bin/tools /usr/local/bin/tools-worker \
   /usr/local/bin/tools-build-id /usr/local/bin/tools-build-info.json \

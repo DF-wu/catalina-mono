@@ -16,6 +16,12 @@
 不開放跨平台轉送控制；讀取 Telegram 對話記憶時會再次檢查聊天室權限。上游 Rust 分析器會檢查經過包裝的
 Result 處理函式，並區分重新賦值前後的結果，保留原有 CI 檢查。
 
+[Catalina #171](https://github.com/DF-wu/catalina-mono/pull/171) 同步至 Lilac `331e3f1f`。
+Core 啟動時必須載入上游的 [Rust 工作流程解析器](../DEVELOPMENT.md#workflow-parser)。Catalina 會用設定的容器帳號驗證載入結果。
+上游以 Rust 分析器取代 TypeScript 語法外掛。Catalina 直接採用上游的[重複條件規則](../scripts/architecture/native/src/syntax/branches.rs)，
+不移植 [#119](https://github.com/DF-wu/catalina-mono/pull/119) 的防誤報邏輯。當 `var` 初始化改寫既有變數、getter 回傳不同值、
+解構綁定遮蔽外層常數，或隱式型別轉換改變結果時，分析器仍可能誤判重複條件為多餘。
+
 ## 路線圖摘要
 
 - **上游 PR** · 本 fork 有 8 個已合併、4 個未合併即關閉、0 個仍開啟。[已查證的 PR 紀錄](#上游貢獻)
@@ -46,7 +52,9 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 
 在固定版本快照之後，[Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) 將 Native 對話紀錄連結的修復作業從一次同步掃描改為分頁處理，每頁之間將控制權交還事件迴圈。
 Core 每次只解碼一個回合，投影訊息的連結都有效時便略過寫入。每輪完整掃描仍會核對歸屬，並走訪所有保留的紀錄。
-同步上游時，請保留[執行階段測試](../apps/core/tests/surface/native/integration.test.ts)，確認分頁之間能執行其他工作，且後續頁面仍有有效回覆時，不會誤刪其 checkpoint。
+同一討論串內已送達的訊息和回覆即使分屬不同頁，Core 也會先依訊息 ID 和請求 ID [查詢索引](../apps/core/src/surface/native/store-review.test.ts)，只有仍找不到的 ID 才需要掃描討論串。
+修復時會核對傳送群組和討論串的 ID。即使觸發即時修復的請求與對話紀錄所屬的請求不同，也會保留後者仍有效的 checkpoint。
+同步上游時，請保留[執行階段測試](../apps/core/tests/surface/native/integration.test.ts)，確認分頁之間可安全停止、下一輪能補上游標後方遲到的回覆，且後續頁面仍有有效回覆時，不會誤刪其 checkpoint。
 [復原方式與成本](./native-surface.md#persistence-and-rollback)
 
 | 領域 | 固定版本間的行為差異 | 依據或維護檢查 |

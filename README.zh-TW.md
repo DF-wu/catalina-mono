@@ -121,10 +121,11 @@ curl -fsS http://localhost:8080/readyz
 
 ### Core：從 source 執行
 
-先安裝 dependencies 並準備可連線的 Redis：
+先安裝相依套件，用 Cargo [建置工作流程解析器](./DEVELOPMENT.md#workflow-parser)，並準備可連線的 Redis：
 
 ```bash
 bun install
+bun run build:workflow-parser
 docker run --rm -d --name lilac-source-redis -p 127.0.0.1:6380:6379 redis:7-alpine
 
 export REDIS_URL=redis://127.0.0.1:6380

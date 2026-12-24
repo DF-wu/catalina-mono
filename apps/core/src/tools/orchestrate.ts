@@ -70,7 +70,7 @@ function createOrchestrateInputSchema(
       .max(512)
       .optional()
       .describe(
-        "send, interrupt: the target, as context returns it. wfrun:… for a subagent or workflow run (subagent_delegate's workflowRunId), native:<threadId>, discord:<channelId>, or discord:<channelId>:<messageId>.",
+        "send, interrupt: the target, as context returns it. wfrun:… for a subagent or workflow run (subagent_delegate's workflowRunId), or native:<threadId> for a native thread.",
       ),
     message: z
       .string()
@@ -164,6 +164,8 @@ export type OrchestrateToolOptions = {
 };
 
 const logger = createLogger({ module: "tool:orchestrate" });
+// Only serializes live decisions within one runtime; existing receipts own durable replay.
+const keyedSubagentSends = new WeakMap<DurableWorkflowStore, Map<string, Promise<void>>>();
 
 type SurfaceThreadRef = ThreadRef & { readonly kind: "native" | "discord" };
 
@@ -398,7 +400,7 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
         task: input.message,
         ...(input.commandId
           ? {
-              childRequestId: `sub:${requestContext.requestId}${followUpKeySuffix(input.commandId)}`,
+              childRequestId: `sub:${sha256(target.childSessionId).slice(0, 40)}${followUpKeySuffix(input.commandId)}`,
             }
           : {}),
         ...(target.title ? { title: target.title } : {}),
@@ -444,6 +446,34 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
   async function sendSubagent(run: WorkflowRun, input: SendInput, toolCallId: string) {
     return Result.gen(async function* () {
       yield* authorizeSubagentControl(run);
+      if (!input.commandId)
+        return Result.ok(yield* Result.await(decideSubagentSend(run, input, toolCallId)));
+      const workflows = yield* requireWorkflows();
+      let pending = keyedSubagentSends.get(workflows);
+      if (!pending) {
+        pending = new Map();
+        keyedSubagentSends.set(workflows, pending);
+      }
+      const childSessionId =
+        run.completionTarget.kind === "live_parent"
+          ? run.completionTarget.childSessionId
+          : run.runId;
+      const key = JSON.stringify([requestContext.sessionId, childSessionId, input.commandId]);
+      const previous = pending.get(key);
+      const released = Promise.withResolvers<void>();
+      pending.set(key, released.promise);
+      using cleanup = new DisposableStack();
+      cleanup.defer(() => {
+        if (pending.get(key) === released.promise) pending.delete(key);
+        released.resolve();
+      });
+      await previous;
+      return Result.ok(yield* Result.await(decideSubagentSend(run, input, toolCallId)));
+    });
+  }
+
+  async function decideSubagentSend(run: WorkflowRun, input: SendInput, toolCallId: string) {
+    return Result.gen(async function* () {
       const mode = input.mode ?? "auto";
       const operation = yield* latestAgentOperation(run);
       // A keyed retry returns what the first attempt did, even if the child has changed state.
@@ -464,6 +494,8 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
   ): Promise<ResultType<ThreadAccess, TargetError>> {
     if (options.runProfile !== "primary")
       return denied("Only a primary run can message or stop another thread");
+    if (ref.kind !== requestContext.requestClient)
+      return denied("Cannot message or stop a thread on another surface");
     return await targets.requireThreadAccess(ref.kind);
   }
 
@@ -594,9 +626,7 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
       .andThen((target) => {
         if (target.kind !== "discord" || target.itemId === undefined) return Result.ok(target);
         if (parseDiscordMessageTarget(target.id)) return Result.ok(target);
-        return invalid(
-          `${ref} is a place in a channel. Use discord:<channelId> for the channel, or discord:<channelId>:<messageId> to continue the thread through that message`,
-        );
+        return invalid(`${ref} is a place in a channel. Use context to read posted messages`);
       });
   }
 
@@ -657,9 +687,7 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
           ]
         : []),
       "You can act on the subagents this conversation launched. A primary run can also interrupt workflow runs, which accept no messages, and act on other threads its user can write to. To start a subagent, use subagent_delegate.",
-      "Discord threads are reachable only from native runs with a linked Discord account.",
-      "- send posts a bot mention. To discord:<channelId>, it starts a new thread in mention-mode channels, behind any running request, and joins the channel conversation in active-mode channels and DMs. To discord:<channelId>:<messageId>, it continues the Lilac thread that a reply to that message continues. While the channel runs a request, mode steer steers it whichever ref you name. mode queue is unavailable.",
-      "- interrupt stops the channel's running request, as its Cancel button does.",
+      "Discord channels are read-only. Use context to read posted messages.",
     ].join("\n"),
     inputSchema,
     execute: async (input, { toolCallId }) => {

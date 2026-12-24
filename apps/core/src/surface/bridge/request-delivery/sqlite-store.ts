@@ -618,6 +618,8 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
     readonly terminalAt: number;
     readonly transportCommitRequired: boolean;
     readonly finalReplayDeadline?: number;
+    readonly requirePublishedPrepared?: true;
+    readonly acceptExistingTerminal?: true;
   }): ResultType<RequestDeliveryTerminalizeResult, RequestDeliveryStoreError> {
     if (
       !requiredTimestamp(input.terminalAt) ||
@@ -639,10 +641,23 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
       (): ResultType<RequestDeliveryTerminalizeResult, RequestDeliveryStoreError> => {
         const row = this.#selectRow(input.requestDeliveryId);
         if (!row) return Result.err(this.#missing(input.requestDeliveryId));
+        if (
+          input.requirePublishedPrepared &&
+          (row.state !== "prepared" || row.publication_stream_id === null)
+        )
+          return Result.err(
+            new RequestDeliveryInvalidTransition({
+              requestDeliveryId: row.request_delivery_id,
+              from: row.state,
+              to: "terminal",
+              message: "Only an unaccepted published delivery can be abandoned here",
+            }),
+          );
         if (row.state === "terminal") {
           return this.#decodeTerminal(row).andThen((record) =>
-            isDeepStrictEqual(record.outcome, input.outcome) &&
-            record.finalReplayDeadline === input.finalReplayDeadline
+            input.acceptExistingTerminal ||
+            (isDeepStrictEqual(record.outcome, input.outcome) &&
+              record.finalReplayDeadline === input.finalReplayDeadline)
               ? Result.ok({ status: "already-terminal", record } as const)
               : Result.err(
                   new RequestDeliveryConflict({
@@ -1077,16 +1092,18 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
 
   deleteEligibleTombstones(input?: {
     readonly limit?: number;
+    readonly retainDeliveryIds?: readonly string[];
   }): ResultType<number, RequestDeliveryStoreError> {
     return transaction(
       this.#database,
       "delete-tombstones",
       (): ResultType<number, RequestDeliveryStoreError> => {
         const ids = this.#database
-          .query<{ request_delivery_id: string }, [number]>(
+          .query<{ request_delivery_id: string }, [string, number]>(
             `SELECT request_delivery_id FROM request_delivery_records AS record
            WHERE state = 'terminal'
              AND input_cleanup_json = '[]'
+             AND request_delivery_id NOT IN (SELECT value FROM json_each(?))
              AND (
                transport_commit_required = 0 OR (
                  transport_committed_at IS NOT NULL AND publication_stream_id IS NOT NULL
@@ -1098,7 +1115,10 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
              )
            ORDER BY terminal_at, request_delivery_id LIMIT ?`,
           )
-          .all(Math.max(1, Math.min(1_000, input?.limit ?? 100)));
+          .all(
+            JSON.stringify(input?.retainDeliveryIds ?? []),
+            Math.max(1, Math.min(1_000, input?.limit ?? 100)),
+          );
         for (const row of ids) {
           this.#database.run("DELETE FROM request_delivery_records WHERE request_delivery_id = ?", [
             row.request_delivery_id,
@@ -1127,6 +1147,7 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
 
   deleteExpiredReceipts(input: {
     readonly publishedBefore: number;
+    readonly retainDeliveryIds?: readonly string[];
   }): ResultType<number, RequestDeliveryStoreError> {
     return transaction(
       this.#database,
@@ -1137,9 +1158,10 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
             `DELETE FROM request_delivery_receipts WHERE request_delivery_id IN (
                SELECT request_delivery_id FROM request_delivery_receipts
                WHERE published_at < ?
+                 AND request_delivery_id NOT IN (SELECT value FROM json_each(?))
                ORDER BY published_at, request_delivery_id LIMIT ?
              )`,
-            [input.publishedBefore, 1_000],
+            [input.publishedBefore, JSON.stringify(input.retainDeliveryIds ?? []), 1_000],
           ).changes,
         ),
     );

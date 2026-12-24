@@ -1,4 +1,5 @@
 import type { RewindAttempt } from "./rewind-draft";
+import type { QueuedWithdrawal } from "./cache";
 import { createStore } from "zustand/vanilla";
 import {
   draftThreadTitle,
@@ -12,6 +13,10 @@ type DraftState = {
   rewinds: Map<string, RewindAttempt>;
   claimRewind: (threadId: string, target: string, draftKey?: string) => RewindAttempt | undefined;
   setRewind: (threadId: string, owner: symbol, attempt?: RewindAttempt) => void;
+  withdrawals: Map<string, QueuedWithdrawal>;
+  setWithdrawal: (threadId: string, attempt?: QueuedWithdrawal) => void;
+  sendingQueued: Map<string, string>;
+  setSendingQueued: (threadId: string, inputId?: string) => void;
   localDrafts: Map<string, DraftThread>;
   summaries: DraftSummary[];
   ids: string[];
@@ -41,6 +46,20 @@ export function createDraftStore() {
       if (attempt) rewinds.set(threadId, attempt);
       else rewinds.delete(threadId);
       set({ rewinds });
+    },
+    withdrawals: new Map(),
+    setWithdrawal(threadId, attempt) {
+      const withdrawals = new Map(get().withdrawals);
+      if (attempt) withdrawals.set(threadId, attempt);
+      else withdrawals.delete(threadId);
+      set({ withdrawals });
+    },
+    sendingQueued: new Map(),
+    setSendingQueued(threadId, inputId) {
+      const sendingQueued = new Map(get().sendingQueued);
+      if (inputId) sendingQueued.set(threadId, inputId);
+      else sendingQueued.delete(threadId);
+      set({ sendingQueued });
     },
     localDrafts: new Map([[first.id, first]]),
     summaries: [],

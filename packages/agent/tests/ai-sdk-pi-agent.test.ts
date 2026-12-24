@@ -50,11 +50,13 @@ type StreamPart =
     ? PART
     : never;
 
-function finish(reason: "stop" | "tool-calls"): StreamPart {
+type ModelStreamUsage = Extract<StreamPart, { type: "finish" }>["usage"];
+
+function finish(reason: "stop" | "tool-calls", usage: ModelStreamUsage = zeroUsage()): StreamPart {
   return {
     type: "finish",
     finishReason: { unified: reason, raw: reason },
-    usage: zeroUsage(),
+    usage,
   };
 }
 
@@ -96,8 +98,8 @@ function streamOf(...chunks: StreamPart[]) {
   return { stream: simulateReadableStream({ chunks }) };
 }
 
-function textStream(id: string, text: string) {
-  return streamOf(...textParts(id, text), finish("stop"));
+function textStream(id: string, text: string, usage?: ModelStreamUsage) {
+  return streamOf(...textParts(id, text), finish("stop", usage));
 }
 
 function toolCallStream(toolCallId: string, toolName: string) {
@@ -133,6 +135,80 @@ function gate() {
     },
   };
 }
+
+describe("AiSdkPiAgent model response usage", () => {
+  it("distinguishes Claude Code's absent usage from reported zero cache reads", async () => {
+    for (const raw of [
+      undefined,
+      { input_tokens: 12, output_tokens: 2, cache_read_input_tokens: 0 },
+    ]) {
+      const model = new MockLanguageModelV4({
+        provider: "claude-code",
+        doStream: async () =>
+          textStream("answer", "done", {
+            ...zeroUsage(),
+            ...(raw === undefined
+              ? {}
+              : {
+                  raw,
+                  inputTokens: { total: 12, noCache: 12, cacheRead: 0, cacheWrite: 0 },
+                  outputTokens: { total: 2, reasoning: undefined, text: undefined },
+                }),
+          }),
+      });
+      const agent = new AiSdkPiAgent({ system: "test", model });
+      const observed: unknown[] = [];
+      agent.subscribe((event) => {
+        if (event.type === "model_usage") observed.push(event.usage);
+      });
+      await agent.prompt("question");
+      expect(observed).toHaveLength(1);
+      if (raw === undefined) {
+        expect(observed[0]).toBeUndefined();
+      } else {
+        expect(observed[0]).toMatchObject({
+          inputTokenDetails: { cacheReadTokens: 0, cacheWriteTokens: undefined },
+        });
+      }
+    }
+  });
+
+  it.each([
+    ["openai.chat", { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 }],
+    [
+      "google.generative-ai",
+      { promptTokenCount: 12, candidatesTokenCount: 3, totalTokenCount: 15 },
+    ],
+  ] as const)(
+    "keeps %s field coverage and suppresses derived text tokens",
+    async (provider, raw) => {
+      const model = new MockLanguageModelV4({
+        provider,
+        doStream: async () =>
+          textStream("answer", "done", {
+            inputTokens: { total: 12, noCache: 12, cacheRead: 0, cacheWrite: undefined },
+            outputTokens: { total: 3, text: 3, reasoning: 0 },
+            raw,
+          }),
+      });
+      const agent = new AiSdkPiAgent({ system: "test", model });
+      const observed: unknown[] = [];
+      agent.subscribe((event) => {
+        if (event.type === "model_usage") observed.push(event.usage);
+      });
+      await agent.prompt("question");
+      expect(observed).toMatchObject([
+        {
+          inputTokens: 12,
+          outputTokens: 3,
+          totalTokens: 15,
+          inputTokenDetails: { cacheReadTokens: undefined, noCacheTokens: undefined },
+          outputTokenDetails: { reasoningTokens: undefined, textTokens: undefined },
+        },
+      ]);
+    },
+  );
+});
 
 function retryableApiCallError(): APICallError {
   return new APICallError({
@@ -546,6 +622,203 @@ describe("AiSdkPiAgent model spec tracking", () => {
     const output = await successfulToolOutput(agent, "call the cyclic tool");
 
     expect(output).toEqual({ type: "error-text", value: "[tool result is not JSON-serializable]" });
+  });
+
+  it("executes parsed tool calls when the provider reports finish reason other", async () => {
+    const model = new MockLanguageModelV4({
+      doStream: [
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: "tool-call",
+                toolCallId: "call-1",
+                toolName: "test_tool",
+                input: "{}",
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "other", raw: "other" },
+                usage: zeroUsage(),
+              },
+            ],
+          }),
+        },
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "text-1" },
+              { type: "text-delta", id: "text-1", delta: "done" },
+              { type: "text-end", id: "text-1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: zeroUsage(),
+              },
+            ],
+          }),
+        },
+      ],
+    });
+
+    let executions = 0;
+    const agent = new AiSdkPiAgent({
+      system: "test",
+      model,
+      tools: {
+        test_tool: tool({
+          description: "records execution",
+          inputSchema: jsonSchema({
+            type: "object",
+            additionalProperties: false,
+          }),
+          execute: () => {
+            executions += 1;
+            return { ok: true };
+          },
+        }),
+      },
+    });
+
+    await agent.prompt("call the test tool");
+
+    expect(executions).toBe(1);
+    expect(agent.state.messages.at(-1)).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: "done" }],
+    });
+    expect(
+      agent.state.messages.some((message) => {
+        if (message.role !== "tool") return false;
+        const part = message.content[0];
+        return part?.type === "tool-result" && part.toolCallId === "call-1";
+      }),
+    ).toBe(true);
+  });
+
+  it("executes only valid local siblings once when other accompanies malformed and provider-executed calls", async () => {
+    const model = new MockLanguageModelV4({
+      doStream: [
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              ...["local-1", "local-2"].map((toolCallId) => ({
+                type: "tool-call" as const,
+                toolCallId,
+                toolName: "read",
+                input: "{}",
+              })),
+              {
+                type: "tool-call",
+                toolCallId: "malformed",
+                toolName: "read",
+                input: "{",
+              },
+              {
+                type: "tool-call",
+                toolCallId: "provider-call",
+                toolName: "remote",
+                input: "{}",
+                providerExecuted: true,
+              },
+              {
+                type: "tool-result",
+                toolCallId: "provider-call",
+                toolName: "remote",
+                result: "provider output",
+                providerExecuted: true,
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "other", raw: "unusual_finish" },
+                usage: zeroUsage(),
+              },
+            ],
+          }),
+        },
+        textStream("done", "done"),
+      ],
+    });
+    const executions: string[] = [];
+    const agent = new AiSdkPiAgent({
+      system: "test",
+      model,
+      tools: {
+        read: tool({
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: (_input, { toolCallId }) => {
+            executions.push(toolCallId);
+            return `local output ${toolCallId}`;
+          },
+        }),
+        remote: tool({
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: (): string => {
+            throw new Error("Provider-executed calls must not execute locally");
+          },
+        }),
+      },
+    });
+    await agent.prompt("run the parallel calls");
+    expect(executions.toSorted()).toEqual(["local-1", "local-2"]);
+    expect(model.doStreamCalls).toHaveLength(2);
+    const serialized = JSON.stringify(agent.state.messages);
+    expect(serialized).toContain("provider output");
+    expect(serialized).toContain("local output local-1");
+    expect(serialized).toContain("local output local-2");
+    const results = agent.state.messages.flatMap((message) => {
+      if (message.role !== "tool") return [];
+      return message.content.filter((part) => part.type === "tool-result");
+    });
+    expect(results.filter((part) => part.toolCallId === "local-1")).toHaveLength(1);
+    expect(results.filter((part) => part.toolCallId === "local-2")).toHaveLength(1);
+    expect(results.find((part) => part.toolCallId === "malformed")?.output.type).toBe("error-text");
+  });
+
+  it("recovers length truncation without executing its parsed local calls", async () => {
+    const model = new MockLanguageModelV4({
+      doStream: [
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "tool-call", toolCallId: "truncated", toolName: "read", input: "{}" },
+              {
+                type: "finish",
+                finishReason: { unified: "length", raw: "length" },
+                usage: zeroUsage(),
+              },
+            ],
+          }),
+        },
+        textStream("recovery", "recovered without execution"),
+      ],
+    });
+    let executions = 0;
+    const agent = new AiSdkPiAgent({
+      system: "test",
+      model,
+      tools: {
+        read: tool({
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: () => {
+            executions += 1;
+            return "unexpected execution";
+          },
+        }),
+      },
+    });
+    await agent.prompt("read safely");
+    expect(executions).toBe(0);
+    expect(model.doStreamCalls).toHaveLength(2);
+    const toolMessage = agent.state.messages.find((message) => message.role === "tool");
+    expect(toolMessage?.content[0]).toMatchObject({
+      toolCallId: "truncated",
+      output: { type: "error-text", value: expect.stringContaining("truncated") },
+    });
+    expect(agent.state.messages.at(-1)).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: "recovered without execution" }],
+    });
   });
 
   it("serializes non-finite successful tool outputs through JSON fallback", async () => {

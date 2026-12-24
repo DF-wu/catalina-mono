@@ -445,11 +445,28 @@ export const nativeContract = {
       .input(mutationInput.extend({ runId: runIdentitySchema.optional() }))
       .output(successSchema),
     queue: procedure
-      .input(threadIdInput)
+      .input(threadIdInput.extend({ includeSendNow: z.literal(true).optional() }))
       .output(z.strictObject({ items: z.array(queuedInputSchema).max(128) })),
+    sendQueuedNow: procedure
+      .input(
+        threadIdInput.extend({
+          historyGeneration: mutationInput.shape.historyGeneration,
+          runId: runIdentitySchema,
+          inputId: identitySchema,
+        }),
+      )
+      .output(successSchema),
     removeQueued: procedure
       .input(mutationInput.extend({ inputId: identitySchema }))
       .output(successSchema),
+    withdrawQueued: procedure.input(mutationInput.extend({ inputId: identitySchema })).output(
+      z.strictObject({
+        text: nativeInputSchema.shape.text,
+        skillIds: nativeInputSchema.shape.skillIds,
+        command: nativeInputSchema.shape.command,
+        attachments: z.array(resourceDisplaySchema.omit({ state: true, error: true })).max(32),
+      }),
+    ),
   },
   appearance: {
     themes: procedure.input(z.strictObject({})).output(themeCatalogSchema),

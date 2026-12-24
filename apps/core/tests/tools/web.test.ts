@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, jest } from "bun:test";
 import { createLogger } from "@stanley2058/lilac-utils";
+import type { OpenAICompatibleServers } from "@stanley2058/lilac-utils/openai-compatible-servers";
 import type { ServerToolResult } from "@stanley2058/lilac-plugin-runtime";
-import { Result } from "better-result";
+import { Panic, Result } from "better-result";
 
 import { fetchPublicUrl, resolvePublicAddress } from "../../src/surface/native/public-resource";
 import { Web, type WebDependencies } from "../../src/tool-server/tools/web";
 import {
   createDefaultWebSearchProviders,
+  OpenAIWebSearchProvider,
   type WebSearchProvider,
 } from "../../src/tool-server/tools/web-search";
 import { FirecrawlPermitPool } from "../../src/tool-server/tools/web-search/firecrawl-permit-pool";
@@ -64,6 +66,7 @@ const emptyEnvironment: WebProviderEnvironment = {
   firecrawl: {},
   exa: {},
   tavily: {},
+  openai: {},
 };
 
 const baseWebDependencies: WebDependencies = {
@@ -72,6 +75,7 @@ const baseWebDependencies: WebDependencies = {
     extractProviders: [],
     fetchMode: "auto",
     firecrawlPolicy: undefined,
+    openaiPolicy: undefined,
   }),
   getProviderEnvironment: () => emptyEnvironment,
   createSearchProviders: createDefaultWebSearchProviders,
@@ -108,6 +112,7 @@ function createTool(
         extractProviders: providers.map((provider) => provider.id),
         fetchMode: params.mode ?? "auto",
         firecrawlPolicy: params.firecrawlPolicy,
+        openaiPolicy: undefined,
       })),
     getProviderEnvironment: params.getProviderEnvironment ?? (() => emptyEnvironment),
     createSearchProviders: () => providers,
@@ -225,6 +230,63 @@ describe("web tool direct fetch", () => {
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
+  it("gives Content-Length cancellation failure precedence and preserves its identity", async () => {
+    const failure = new Error("header response cancellation failed");
+    const body = new ReadableStream<Uint8Array>({
+      cancel: () => Promise.reject(failure),
+    });
+    const direct = createDirectHttpPageAcquisition({
+      pageContent: new PageContent(),
+      fetch: mockFetch(
+        async () =>
+          new Response(body, {
+            headers: {
+              "content-length": String(5 * 1024 * 1024 + 1),
+              "content-type": "text/plain",
+            },
+          }),
+      ),
+    });
+
+    await expect(direct.acquire({ url: "https://example.com/oversized" })).rejects.toBe(failure);
+  });
+
+  it("preserves streamed overflow cancellation failure identity", async () => {
+    const failure = new Error("stream cancellation failed");
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(5 * 1024 * 1024 + 1));
+      },
+      cancel: () => Promise.reject(failure),
+    });
+    const direct = createDirectHttpPageAcquisition({
+      pageContent: new PageContent(),
+      fetch: mockFetch(
+        async () => new Response(body, { headers: { "content-type": "text/plain" } }),
+      ),
+    });
+
+    await expect(direct.acquire({ url: "https://example.com/streamed" })).rejects.toBe(failure);
+  });
+
+  it("preserves Panic from streamed overflow cancellation", async () => {
+    const panic = new Panic({ message: "stream cancellation invariant" });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(5 * 1024 * 1024 + 1));
+      },
+      cancel: () => Promise.reject(panic),
+    });
+    const direct = createDirectHttpPageAcquisition({
+      pageContent: new PageContent(),
+      fetch: mockFetch(
+        async () => new Response(body, { headers: { "content-type": "text/plain" } }),
+      ),
+    });
+
+    await expect(direct.acquire({ url: "https://example.com/streamed" })).rejects.toBe(panic);
+  });
+
   it("falls back to simple extraction for large html pages", async () => {
     const html = [
       "<!doctype html><html><head><title>Large Page</title></head><body>",
@@ -248,6 +310,20 @@ describe("web tool direct fetch", () => {
 });
 
 describe("web tool mode orchestration", () => {
+  it("rejects unexpected acquisition defects", async () => {
+    const defect = new TypeError("invalid direct acquisition state");
+    const tool = createTool({
+      mode: "fetch",
+      direct: async () => {
+        throw defect;
+      },
+    });
+
+    await expect(tool.call("fetch", { url: "https://example.com", mode: "fetch" })).rejects.toBe(
+      defect,
+    );
+  });
+
   it("maps expected acquisition failures to semantic errors", async () => {
     const tool = createTool({
       mode: "fetch",
@@ -704,9 +780,64 @@ describe("web provider extraction", () => {
     });
     expect(calls).toEqual(["tavily"]);
   });
+  it("skips search-only providers for extraction", async () => {
+    const calls: string[] = [];
+    const tool = createTool({
+      providers: [configuredProvider("openai"), configuredProvider("tavily")],
+      extract: async (providerId) => {
+        calls.push(providerId);
+        return { isError: false, content: content("Extracted by tavily.") };
+      },
+    });
+    await expect(
+      toolValue(tool.call("fetch", { url: "https://example.com", mode: "provider-only" })),
+    ).resolves.toMatchObject({ isError: false, content: "Extracted by tavily." });
+    expect(calls).toEqual(["tavily"]);
+
+    const searchOnly = createTool({
+      providers: [configuredProvider("openai")],
+      extract: async (providerId) => {
+        calls.push(providerId);
+        throw new Error("extract must not run for a search-only provider");
+      },
+    });
+    await expect(
+      searchOnly.call("fetch", { url: "https://example.com", mode: "provider-only" }),
+    ).resolves.toMatchObject({
+      status: "error",
+      error: {
+        message:
+          "web.extract is unavailable: configured providers are search-only (openai); add tavily, exa, or firecrawl.",
+      },
+    });
+    expect(calls).toEqual(["tavily"]);
+  });
 });
 
 describe("web search and permits", () => {
+  it("falls back when the OpenAI HTTP response completed but all hosted searches failed", async () => {
+    const server = startServer(() =>
+      Response.json({
+        status: "completed",
+        output: [{ type: "web_search_call", status: "failed" }],
+      }),
+    );
+    const recovered = [
+      { url: "https://example.com", title: "Recovered", content: "Found by fallback", score: null },
+    ];
+    const tool = createTool({
+      providers: [
+        new OpenAIWebSearchProvider({
+          apiKey: "test-key",
+          baseUrl: `http://127.0.0.1:${server.port}/v1`,
+        }),
+        configuredProvider("tavily", async () => recovered),
+      ],
+    });
+
+    await expect(toolValue(tool.call("search", { query: "fallback" }))).resolves.toEqual(recovered);
+  });
+
   it("preserves the terminal status category in an aggregated fallback failure", async () => {
     const tool = createTool({
       providers: [
@@ -728,6 +859,134 @@ describe("web search and permits", () => {
           "web.search failed across fallback providers: tavily: primary provider failed | exa: resource absent",
       },
     });
+  });
+
+  it("preserves Panic identity from search providers", async () => {
+    const panic = new Panic({ message: "search provider invariant" });
+    const tool = createTool({
+      providers: [
+        configuredProvider("exa", async () => {
+          throw panic;
+        }),
+      ],
+    });
+
+    const [settled] = await Promise.allSettled([tool.call("search", { query: "panic" })]);
+    expect(settled).toEqual({ status: "rejected", reason: panic });
+  });
+
+  it("builds the openai search provider from the resolved tools.web.openai.model", async () => {
+    const seen: Parameters<WebDependencies["createSearchProviders"]>[0][] = [];
+    const tool = new Web({
+      ...baseWebDependencies,
+      loadWebToolConfig: async () => ({
+        extractProviders: ["openai"],
+        fetchMode: "auto",
+        firecrawlPolicy: undefined,
+        openaiPolicy: { model: "openai-compatible/gpt-5.6-terra", searchContextSize: "high" },
+      }),
+      getProviderEnvironment: () => ({
+        ...emptyEnvironment,
+        openai: { apiKey: "openai-key", baseUrl: "https://api.openai.com/v1" },
+        openaiCompatible: { apiKey: "compat-key", baseUrl: "http://gateway.internal/v1" },
+      }),
+      createSearchProviders: (config) => {
+        seen.push(config);
+        return [configuredProvider("openai")];
+      },
+    });
+
+    await tool.call("search", { query: "compatible" });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.openai).toEqual({
+      apiKey: "compat-key",
+      baseUrl: "http://gateway.internal/v1",
+      model: "gpt-5.6-terra",
+      searchContextSize: "high",
+    });
+  });
+
+  it("leaves the openai search provider unconfigured when its model cannot run web_search", async () => {
+    const seen: Parameters<WebDependencies["createSearchProviders"]>[0][] = [];
+    const tool = new Web({
+      ...baseWebDependencies,
+      loadWebToolConfig: async () => ({
+        extractProviders: ["openai"],
+        fetchMode: "auto",
+        firecrawlPolicy: undefined,
+        openaiPolicy: { model: "anthropic/claude-sonnet-5", searchContextSize: "medium" },
+      }),
+      getProviderEnvironment: () => ({
+        ...emptyEnvironment,
+        openai: { apiKey: "openai-key" },
+      }),
+      createSearchProviders: (config) => {
+        seen.push(config);
+        return createDefaultWebSearchProviders(config);
+      },
+    });
+
+    await expect(tool.call("search", { query: "sonnet" })).resolves.toMatchObject({
+      status: "error",
+      error: { message: expect.stringContaining("OPENAI_API_KEY is not configured") },
+    });
+    expect(seen[0]?.openai).toEqual({ apiKey: undefined });
+  });
+
+  it("deduplicates invalid OpenAI search diagnostics and reports a changed resolution error", async () => {
+    const logger = createLogger({ module: "web-search-refresh-test" });
+    const logError = jest.spyOn(logger, "logError").mockImplementation(() => undefined);
+    let namedServers: OpenAICompatibleServers = {
+      search: { baseUrl: "https://search.example.test/v1" },
+    };
+    const tool = new Web({
+      ...baseWebDependencies,
+      createLogger: () => logger,
+      loadWebToolConfig: async () => ({
+        extractProviders: ["openai"],
+        fetchMode: "auto",
+        firecrawlPolicy: undefined,
+        openaiPolicy: { model: "openai-compatible/search/", searchContextSize: "medium" },
+        openAICompatibleServers: namedServers,
+      }),
+    });
+    const diagnostics = () =>
+      logError.mock.calls.filter(
+        ([message]) =>
+          message ===
+          "web.search provider 'openai' is unavailable: tools.web.openai.model cannot run web_search",
+      );
+    try {
+      for (let call = 0; call < 2; call += 1) {
+        expect((await tool.call("search", { query: "invalid" })).isErr()).toBe(true);
+      }
+      expect(diagnostics()).toHaveLength(1);
+      expect(JSON.stringify(diagnostics())).toContain("without a model");
+      namedServers = {};
+      for (let call = 0; call < 2; call += 1) {
+        expect((await tool.call("search", { query: "changed error" })).isErr()).toBe(true);
+      }
+      expect(diagnostics()).toHaveLength(2);
+      expect(JSON.stringify(diagnostics().at(-1))).toContain("OPENAI_COMPATIBLE_BASE_URL");
+    } finally {
+      logError.mockRestore();
+    }
+  });
+
+  it("preserves Panic from web config loading", async () => {
+    const panic = new Panic({ message: "web config invariant" });
+    const tool = createTool({
+      loadWebToolConfig: async () => {
+        throw panic;
+      },
+    });
+
+    const [settled] = await Promise.allSettled([
+      tool.call("fetch", { url: "https://example.com", mode: "fetch" }),
+    ]);
+    expect(settled?.status).toBe("rejected");
+    if (settled?.status === "rejected") expect(Panic.is(settled.reason)).toBe(true);
   });
 
   it("retries the same search provider before fallback on retriable errors", async () => {
@@ -772,6 +1031,94 @@ describe("web search and permits", () => {
       error: { kind: "denied", message: "401 unauthorized" },
     });
     expect(calls).toEqual(["tavily"]);
+  });
+
+  it.each(["openai/gpt-5.6", "openai-compatible/gpt-5.6-terra"])(
+    "accepts a %s search result after 10 seconds and before 30 seconds",
+    async (model) => {
+      jest.useFakeTimers({ now: 0 });
+      const started = deferred<AbortSignal>();
+      const completed = deferred<readonly []>();
+      const search = jest.fn(
+        async (
+          _input: Parameters<WebSearchProvider["search"]>[0],
+          options: Parameters<WebSearchProvider["search"]>[1],
+        ) => {
+          started.resolve(options!.signal!);
+          return completed.promise;
+        },
+      );
+      const tool = new Web({
+        ...baseWebDependencies,
+        loadWebToolConfig: async () => ({
+          extractProviders: ["openai"],
+          fetchMode: "auto",
+          firecrawlPolicy: undefined,
+          openaiPolicy: { model, searchContextSize: "medium" },
+        }),
+        getProviderEnvironment: () => ({
+          ...emptyEnvironment,
+          openai: { apiKey: "openai-test-key" },
+          openaiCompatible: {
+            apiKey: "compatible-test-key",
+            baseUrl: "http://gateway.internal/v1",
+          },
+        }),
+        createSearchProviders: (config) => {
+          expect(config.openai?.apiKey).toBe(
+            model.startsWith("openai-compatible/") ? "compatible-test-key" : "openai-test-key",
+          );
+          return [configuredProvider("openai", search)];
+        },
+      });
+
+      const pending = tool.call("search", { query: "slow hosted search" });
+      const signal = await started.promise;
+      jest.advanceTimersByTime(20_000);
+      expect(signal.aborted).toBe(false);
+      completed.resolve([]);
+
+      await expect(toolValue(pending)).resolves.toEqual([]);
+      expect(search).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("gives OpenAI two 30-second attempts before falling back to 10-second attempts", async () => {
+    jest.useFakeTimers({ now: 0 });
+    const starts = Array.from({ length: 4 }, () => deferred<AbortSignal>());
+    const calls: string[] = [];
+    const tool = createTool({
+      providers: ["openai", "exa"].map((id) =>
+        configuredProvider(id, async (_input, options) => {
+          const start = starts[calls.length]!;
+          calls.push(id);
+          start.resolve(options!.signal!);
+          return new Promise(() => {});
+        }),
+      ),
+    });
+
+    const pending = tool.call("search", { query: "stall OpenAI then fallback" });
+    for (const [index, start] of starts.entries()) {
+      const signal = await start.promise;
+      const duration = index < 2 ? 30_000 : 10_000;
+      jest.advanceTimersByTime(duration - 1);
+      expect(signal.aborted).toBe(false);
+      expect(calls).toHaveLength(index + 1);
+      jest.advanceTimersByTime(1);
+      expect(signal.aborted).toBe(true);
+    }
+
+    expect(calls).toEqual(["openai", "openai", "exa", "exa"]);
+    await expect(pending).resolves.toMatchObject({
+      status: "error",
+      error: {
+        kind: "timeout",
+        code: "web_timeout",
+        message:
+          "web.search failed across fallback providers: openai: Web search timed out after 30000ms. | exa: Web search timed out after 10000ms.",
+      },
+    });
   });
 
   it("gives each provider two independent 10-second attempts", async () => {
@@ -1287,6 +1634,224 @@ describe("fetch URL protocols", () => {
         );
         expect(result.isErr()).toBe(true);
       }
+    }
+  });
+});
+
+describe("Responses search endpoint integration", () => {
+  it.each(["empty", "unreadable"] as const)(
+    "requires explicit opt-in for hosted search when provider configuration is %s",
+    async (state) => {
+      const models: string[] = [];
+      const server = startServer(async (request) => {
+        const body = await request.json();
+        models.push(body.model);
+        return Response.json({
+          status: "completed",
+          output: [{ type: "web_search_call", status: "completed" }],
+        });
+      });
+      let requested = false;
+      const tool = new Web({
+        ...baseWebDependencies,
+        loadWebToolConfig: async () => {
+          if (!requested && state === "unreadable") throw new Error("config unavailable");
+          return {
+            extractProviders: requested ? ["openai"] : [],
+            fetchMode: "auto",
+            firecrawlPolicy: undefined,
+            openaiPolicy: undefined,
+          };
+        },
+        getProviderEnvironment: () => ({
+          ...emptyEnvironment,
+          openai: { baseUrl: `${server.url}v1`, apiKey: "official-test-key" },
+        }),
+      });
+
+      expect((await tool.call("search", { query: "no opt-in" })).isErr()).toBe(true);
+      expect(models).toEqual([]);
+      requested = true;
+      await expect(toolValue(tool.call("search", { query: "opted in" }))).resolves.toEqual([]);
+      expect(models).toEqual(["gpt-5-mini"]);
+
+      requested = false;
+      expect((await tool.call("search", { query: "opt-in unavailable" })).isErr()).toBe(true);
+      expect(models).toEqual(["gpt-5-mini"]);
+    },
+  );
+
+  it("keeps Tavily first when no search provider is requested", async () => {
+    const paths: string[] = [];
+    const server = startServer((request) => {
+      paths.push(new URL(request.url).pathname);
+      return Response.json({
+        query: "default provider",
+        follow_up_questions: null,
+        answer: null,
+        images: [],
+        results: [
+          { url: "https://example.test", title: "Source", content: "Tavily result", score: 1 },
+        ],
+        response_time: 0,
+      });
+    });
+    const tool = new Web({
+      ...baseWebDependencies,
+      getProviderEnvironment: () => ({
+        ...emptyEnvironment,
+        tavily: { apiBaseUrl: server.url.toString(), apiKey: "tavily-test-key" },
+        openai: { baseUrl: `${server.url}v1`, apiKey: "official-test-key" },
+      }),
+    });
+
+    await expect(toolValue(tool.call("search", { query: "default provider" }))).resolves.toEqual([
+      { url: "https://example.test", title: "Source", content: "Tavily result", score: 1 },
+    ]);
+    expect(paths).toEqual(["/search"]);
+  });
+
+  it.each(["bare", "official", "legacy", "named"] as const)(
+    "uses %s endpoint selection and preserves citations",
+    async (selection) => {
+      const requests: { path: string; authorization: string | null; body: any }[] = [];
+      const server = startServer(async (request) => {
+        requests.push({
+          path: new URL(request.url).pathname,
+          authorization: request.headers.get("authorization"),
+          body: await request.json(),
+        });
+        return Response.json({
+          status: "completed",
+          output: [
+            { type: "web_search_call", status: "completed" },
+            {
+              type: "message",
+              content: [
+                {
+                  type: "output_text",
+                  text: "Supported fact.",
+                  annotations: [
+                    {
+                      type: "url_citation",
+                      url: "https://example.test/source?utm_source=openai",
+                      title: "Source",
+                      start_index: 0,
+                      end_index: 15,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+      });
+      const originalKey = process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY;
+      process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY = "named-test-key";
+      try {
+        const models = {
+          bare: "model",
+          official: "openai/model",
+          legacy: "openai-compatible/team/model",
+          named: "openai-compatible/search/team/model",
+        };
+        const tool = new Web({
+          ...baseWebDependencies,
+          loadWebToolConfig: async () => ({
+            extractProviders: ["openai"],
+            fetchMode: "auto",
+            firecrawlPolicy: undefined,
+            openaiPolicy: { model: models[selection], searchContextSize: "high" },
+            openAICompatibleServers: {
+              search: {
+                baseUrl: `${server.url}named/v1`,
+                apiKeyEnv: "LILAC_TEST_SEARCH_INTEGRATION_KEY",
+              },
+            },
+          }),
+          getProviderEnvironment: () => ({
+            ...emptyEnvironment,
+            openai: { baseUrl: `${server.url}official/v1`, apiKey: "official-test-key" },
+            openaiCompatible: { baseUrl: `${server.url}legacy/v1`, apiKey: "legacy-test-key" },
+          }),
+        });
+        const results = await toolValue(tool.call("search", { query: "fact" }));
+        expect(requests).toHaveLength(1);
+        const endpoint = selection === "bare" ? "official" : selection;
+        expect(requests[0]).toMatchObject({
+          path: `/${endpoint}/v1/responses`,
+          authorization: `Bearer ${endpoint}-test-key`,
+          body: {
+            model: selection === "bare" || selection === "official" ? "model" : "team/model",
+            tools: [{ type: "web_search", search_context_size: "high" }],
+            store: false,
+            tool_choice: "required",
+          },
+        });
+        expect(results).toMatchObject([
+          {
+            url: "https://example.test/source",
+            title: "Source",
+            content: expect.stringContaining("Supported fact."),
+          },
+        ]);
+      } finally {
+        if (originalKey === undefined) delete process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY;
+        else process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY = originalKey;
+      }
+    },
+  );
+
+  it("refreshes a named endpoint and credentials for the same search model", async () => {
+    const requests: { path: string; authorization: string | null }[] = [];
+    const server = startServer((request) => {
+      requests.push({
+        path: new URL(request.url).pathname,
+        authorization: request.headers.get("authorization"),
+      });
+      return Response.json({
+        status: "completed",
+        output: [{ type: "web_search_call", status: "completed" }],
+      });
+    });
+    const originalKey = process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY;
+    process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY = "first-test-key";
+    let baseUrl = `${server.url}first/v1`;
+    const tool = new Web({
+      ...baseWebDependencies,
+      loadWebToolConfig: async () => ({
+        extractProviders: ["openai"],
+        fetchMode: "auto",
+        firecrawlPolicy: undefined,
+        openaiPolicy: { model: "openai-compatible/search/model", searchContextSize: "medium" },
+        openAICompatibleServers: {
+          search: { baseUrl, apiKeyEnv: "LILAC_TEST_SEARCH_INTEGRATION_KEY" },
+        },
+      }),
+    });
+    try {
+      await tool.call("search", { query: "first" });
+      const retainedStrings = () =>
+        Object.values(tool)
+          .filter((value) => typeof value === "string")
+          .join("\n");
+      expect(retainedStrings()).not.toContain("first-test-key");
+      baseUrl = `${server.url}second/v1`;
+      process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY = "second-test-key";
+      await tool.call("search", { query: "second" });
+      process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY = "rotated-test-key";
+      await tool.call("search", { query: "rotated" });
+      expect(retainedStrings()).not.toContain("rotated-test-key");
+      delete process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY;
+      expect((await tool.call("search", { query: "missing" })).isErr()).toBe(true);
+      expect(requests).toEqual([
+        { path: "/first/v1/responses", authorization: "Bearer first-test-key" },
+        { path: "/second/v1/responses", authorization: "Bearer second-test-key" },
+        { path: "/second/v1/responses", authorization: "Bearer rotated-test-key" },
+      ]);
+    } finally {
+      if (originalKey === undefined) delete process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY;
+      else process.env.LILAC_TEST_SEARCH_INTEGRATION_KEY = originalKey;
     }
   });
 });

@@ -40,6 +40,7 @@ import { now, noop, identities, messageFixtures, Section, Specimen } from "./sha
 import { reactionDemoNames } from "./Threads";
 import { galleryPreviewSrc } from "./ComposerSection";
 import { ThinkingSpinnerDemo } from "./Attachments";
+import { SpeechDemo } from "./SpeechDemo";
 
 export function Messages() {
   const [reactionMessages, setReactionMessages] = useState<DisplayMessage[]>([
@@ -178,6 +179,9 @@ export function Messages() {
             />
           ))}
         </div>
+        <Specimen title="Read aloud">
+          <SpeechDemo />
+        </Specimen>
         <Specimen title="DM rewind">
           <DmRewindDemo />
         </Specimen>
@@ -197,6 +201,8 @@ export function Messages() {
               text="Then write the release notes"
               state="queued"
               label="Follow-up"
+              onReturnToDraft={noop}
+              onSendNow={noop}
               removeLabel="Remove queued message"
               onRemove={noop}
             />
@@ -206,6 +212,9 @@ export function Messages() {
               }
               state="queued"
               label="Follow-up"
+              onReturnToDraft={noop}
+              returningToDraft
+              queueActionsDisabled
               removeLabel="Remove queued message"
               onRemove={noop}
             />

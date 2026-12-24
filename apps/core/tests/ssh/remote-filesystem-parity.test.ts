@@ -1,4 +1,14 @@
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -64,13 +74,14 @@ async function writeTree(root: string) {
 }
 
 beforeAll(async () => {
-  tempDir = await mkdtemp(path.join(tmpdir(), "lilac-remote-fs-parity-"));
+  tempDir = await realpath(await mkdtemp(path.join(tmpdir(), "lilac-remote-fs-parity-")));
   tree = path.join(tempDir, "tree");
   const remoteHome = path.join(tempDir, "home");
   const binDir = path.join(tempDir, "bin");
   await mkdir(remoteHome, { recursive: true });
   await mkdir(binDir, { recursive: true });
   await writeTree(tree);
+  await symlink("plain.txt", path.join(tree, "plain-alias.txt"));
   denyPaths = [path.join(tree, "secret")];
   const ssh = path.join(binDir, "ssh");
   await writeFile(
@@ -228,13 +239,20 @@ describe("remote filesystem parity", () => {
         { patterns: ["src/**"] },
         { patterns: ["*.txt"] },
         { patterns: ["**/*.ts", "!**/*.test.ts"] },
+        { patterns: ["./**/*.ts", "!./**/*.test.ts"] },
+        { patterns: ["././src/*", "!././src/lib"] },
         { patterns: ["src/*"], mode: "detailed" },
         { patterns: [".config/*"] },
         { patterns: ["**/node_modules/**"] },
         { patterns: ["linked/*"] },
+        { patterns: ["./linked/*"] },
+        { patterns: ["././linked/*"] },
+        { patterns: ["linked/*"], mode: "detailed" },
+        { patterns: ["./linked/*"], mode: "detailed" },
         { patterns: ["**/*.{ts,md}"] },
         { patterns: ["src/lib/"] },
         { patterns: ["+(src|docs)/**"] },
+        { patterns: ["./+(src|docs)/**", "!./src/lib/**"] },
         { patterns: ["**/*.json"], mode: "detailed" },
         { patterns: ["secret/**"] },
         { patterns: [path.join(tree, "docs/*.md")] },
@@ -265,6 +283,63 @@ describe("remote filesystem parity", () => {
   );
 
   it(
+    "preserves literal-root exclude behavior across native and fallback globbing",
+    async () => {
+      for (const patterns of [
+        ["src/lib/*.ts", "!src"],
+        ["src/lib/+(util).ts", "!src"],
+        ["src/lib/*.ts", "!src/lib"],
+        ["src/lib/+(util).ts", "!src/lib"],
+      ]) {
+        for (const mode of ["default", "detailed"] as const) {
+          const input = { patterns, mode };
+          const expected = withoutBackend(await local().glob(input));
+          const actual = withoutBackend(
+            unwrap(await remoteGlob({ host: HOST, cwd: tree, denyPaths, ...input })),
+          );
+          const sorted = (value: typeof expected) =>
+            value.mode === "default"
+              ? { ...value, paths: [...value.paths].sort() }
+              : {
+                  ...value,
+                  entries: [...value.entries].sort((a, b) => a.path.localeCompare(b.path)),
+                };
+          expect({ input, result: sorted(actual) }).toEqual({ input, result: sorted(expected) });
+          expect(expected.error).toBeUndefined();
+          const count =
+            expected.mode === "default" ? expected.paths.length : expected.entries.length;
+          expect(count).toBe(patterns[1] === "!src/lib" ? 0 : patterns[0]?.includes("+(") ? 1 : 2);
+        }
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "caps explicit directory-symlink roots like the local walker in both modes",
+    async () => {
+      const root = path.join(tempDir, "capped-linked-glob");
+      await mkdir(path.join(root, "target"), { recursive: true });
+      await writeFile(path.join(root, "target/child.txt"), "child\n");
+      await symlink("target", path.join(root, "linked"));
+      const denyPaths = [path.join(root, "denied")];
+      for (const pattern of ["linked/*", "./linked/*", "././linked/*"]) {
+        for (const mode of ["default", "detailed"] as const) {
+          for (const maxEntries of [1, 2]) {
+            const input = { patterns: [pattern], mode, maxEntries };
+            const expected = withoutBackend(await new FileSystem(root, { denyPaths }).glob(input));
+            const actual = withoutBackend(
+              unwrap(await remoteGlob({ host: HOST, cwd: root, denyPaths, ...input })),
+            );
+            expect({ input, result: actual }).toEqual({ input, result: expected });
+          }
+        }
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
     "greps the same matches",
     async () => {
       const cases: {
@@ -284,6 +359,8 @@ describe("remote filesystem parity", () => {
         { pattern: "util", fileExtensions: ["ts"] },
         { pattern: "beta", mode: "hashline" },
         { pattern: "gamma", cwd: path.join(tree, "plain.txt"), mode: "hashline" },
+        { pattern: "gamma", cwd: path.join(tree, "plain-alias.txt"), mode: "detailed" },
+        { pattern: "gamma", cwd: path.join(tree, "plain-alias.txt"), mode: "hashline" },
         { pattern: "emoji", cwd: path.join(tree, "unicode.txt"), mode: "detailed" },
         { pattern: "x", cwd: path.join(tree, "long.txt"), mode: "hashline" },
         { pattern: "nothing-matches-this" },
@@ -425,6 +502,143 @@ describe("remote filesystem parity", () => {
       expect(await readFile(path.join(remoteTree, "plain.txt"), "utf8")).toBe(
         await readFile(path.join(localTree, "plain.txt"), "utf8"),
       );
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "keeps dangling symlinks in default glob paths without inventing metadata",
+    async () => {
+      const root = path.join(tempDir, "dangling-glob");
+      await mkdir(path.join(root, "first"), { recursive: true });
+      await mkdir(path.join(root, "other"));
+      await symlink("missing.txt", path.join(root, "first/dangling.txt"));
+      await writeFile(path.join(root, "other/present.txt"), "present\n");
+      const patterns = ["first/*.txt", "other/*.txt"];
+      const denyPaths = [path.join(root, "denied")];
+      for (const mode of ["default", "detailed"] as const) {
+        for (const maxEntries of [1, 10]) {
+          const expected = withoutBackend(
+            await new FileSystem(root, { denyPaths }).glob({ patterns, mode, maxEntries }),
+          );
+          const actual = withoutBackend(
+            unwrap(
+              await remoteGlob({ host: HOST, cwd: root, patterns, mode, maxEntries, denyPaths }),
+            ),
+          );
+          expect(actual).toEqual(expected);
+        }
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "keeps fallback default paths independent from matched metadata errors",
+    async () => {
+      const root = path.join(tempDir, "loop-glob");
+      await mkdir(root);
+      await symlink("loop.txt", path.join(root, "loop.txt"));
+      await writeFile(path.join(root, "present.txt"), "present\n");
+      for (const patterns of [["*.txt"], ["+(loop|present).txt"], ["+(present).txt"]]) {
+        for (const mode of ["default", "detailed"] as const) {
+          const expected = withoutBackend(await local(root).glob({ patterns, mode }));
+          const actual = withoutBackend(
+            unwrap(await remoteGlob({ host: HOST, cwd: root, patterns, mode, denyPaths })),
+          );
+          const sorted = (value: typeof expected) =>
+            value.mode === "default" ? { ...value, paths: [...value.paths].sort() } : value;
+          expect({ patterns, mode, result: sorted(actual) }).toEqual({
+            patterns,
+            mode,
+            result: sorted(expected),
+          });
+        }
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "resolves relative paths from the physical remote cwd",
+    async () => {
+      const root = path.join(tempDir, "symlink-cwd");
+      const physical = path.join(root, "physical/work");
+      const logical = path.join(root, "logical/work");
+      await mkdir(physical, { recursive: true });
+      await mkdir(path.dirname(logical));
+      await symlink(physical, logical);
+      await writeFile(path.join(root, "physical/target.txt"), "physical\n");
+      await writeFile(path.join(root, "logical/target.txt"), "logical\n");
+      const input = { path: "../target.txt" };
+      const expected = await local(physical).readFile(input);
+      const actual = unwrap(
+        await remoteReadTextFile({ host: HOST, cwd: logical, input, denyPaths }),
+      );
+      expect(actual).toEqual(expected);
+
+      const patch = [
+        "*** Begin Patch",
+        "*** Add File: ../created.txt",
+        "+physical patch",
+        "*** End Patch",
+      ].join("\n");
+      const applied = await remoteApplyPatch({ host: HOST, cwd: logical, patchText: patch });
+      expect(applied.ok).toBeTrue();
+      expect(await readFile(path.join(root, "physical/created.txt"), "utf8")).toBe(
+        "physical patch",
+      );
+      await expect(readFile(path.join(root, "logical/created.txt"), "utf8")).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "reports an unavailable cwd before reading or applying a patch",
+    async () => {
+      const cwd = path.join(tempDir, "missing-cwd");
+      const read = await remoteReadTextFile({
+        host: HOST,
+        cwd,
+        input: { path: "target.txt" },
+        denyPaths,
+      });
+      expect(read.isErr()).toBeTrue();
+      if (read.isErr()) expect(read.error.message).toContain("ENOENT");
+      const applied = await remoteApplyPatch({
+        host: HOST,
+        cwd,
+        patchText: "*** Begin Patch\n*** Add File: target.txt\n+blocked\n*** End Patch",
+      });
+      expect(applied.ok).toBeFalse();
+      if (!applied.ok) expect(applied.error).toContain("ENOENT");
+      await expect(readFile(path.join(cwd, "target.txt"), "utf8")).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "rejects a regular file cwd before a patch can write outside it",
+    async () => {
+      const root = path.join(tempDir, "patch-file-cwd");
+      await mkdir(root);
+      const cwd = path.join(root, "file.txt");
+      await writeFile(cwd, "original");
+      const applied = await remoteApplyPatch({
+        host: HOST,
+        cwd,
+        patchText: "*** Begin Patch\n*** Add File: ../escaped.txt\n+blocked\n*** End Patch",
+      });
+      expect(applied.ok).toBeFalse();
+      if (!applied.ok) expect(applied.error).toContain("ENOTDIR");
+      await expect(readFile(path.join(root, "escaped.txt"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect(await readFile(cwd, "utf8")).toBe("original");
     },
     TEST_TIMEOUT_MS,
   );

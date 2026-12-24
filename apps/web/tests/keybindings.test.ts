@@ -124,6 +124,28 @@ test("bindings persist independently for each installation and user; failures ke
   }
 });
 
+test("retired dictation bindings are ignored without resetting saved shortcuts", () => {
+  const custom = { code: "KeyQ", mod: true, alt: true, shift: true };
+  const bindings = { ...defaultKeybindings, settings: null, sidebar: custom };
+  for (const holdToDictate of [custom, null, false]) {
+    const raw = JSON.stringify({ version: 1, bindings: { ...bindings, holdToDictate } });
+    expect(decodeKeybindings(raw)).toEqual(bindings);
+  }
+  const unknown = JSON.stringify({
+    version: 1,
+    bindings: { ...bindings, holdToDictate: custom, unknown: null },
+  });
+  expect(decodeKeybindings(unknown)).toBe(defaultKeybindings);
+});
+
+test("an own __proto__ field in saved bindings is rejected", () => {
+  const raw = JSON.stringify({
+    version: 1,
+    bindings: { ...defaultKeybindings, settings: null, holdToDictate: null, ["__proto__"]: null },
+  });
+  expect(decodeKeybindings(raw)).toBe(defaultKeybindings);
+});
+
 test("held thread slots survive live reordering without selecting removed threads", () => {
   const original = Array.from({ length: 12 }, (_, index) => `thread-${index}`);
   const held = original.slice(0, 10);

@@ -1,6 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import {
@@ -11,6 +17,7 @@ import {
 } from "../apps/remote-runner/index";
 
 const RUNNER_DIR = path.resolve(import.meta.dir, "../apps/remote-runner");
+const TARGET_DIR = path.join(RUNNER_DIR, "target");
 
 function usage(): never {
   throw new Error("Usage: bun scripts/build-remote-runner.ts [--all | --target <triple>...]");
@@ -64,16 +71,23 @@ function cargoEnvKey(target: Target, name: string): string {
 // `-mmacosx-version-min` and applies its own default (macOS 15) unless the target names a version.
 const MACOS_MIN_VERSION = "11.0";
 
+function writeLinkerInput(file: string, content: string): void {
+  if (existsSync(file) && readFileSync(file, "utf8") === content) return;
+  writeFileSync(file, content);
+}
+
 // Linking macOS binaries off a Mac uses zig as the linker. Rust's standard library links libiconv,
 // which zig does not ship, so a text stub stands in for the system library at link time.
 function zigMacosLinkerEnv(target: Target): Record<string, string> {
   if (!hasCommand("zig", ["version"])) {
     throw new Error(`Building ${target} on this machine needs zig on PATH`);
   }
-  const workDir = mkdtempSync(path.join(tmpdir(), "lilac-remote-zig-"));
+  // Cargo fingerprints linker paths and flags; keep them inside its persistent target cache.
+  const workDir = path.join(TARGET_DIR, "zig-linker", target);
+  mkdirSync(workDir, { recursive: true });
   const zigArch = target.startsWith("aarch64") ? "aarch64" : "x86_64";
   const linker = path.join(workDir, "cc");
-  writeFileSync(
+  writeLinkerInput(
     linker,
     [
       "#!/bin/sh",
@@ -87,7 +101,7 @@ function zigMacosLinkerEnv(target: Target): Record<string, string> {
     ].join("\n"),
   );
   chmodSync(linker, 0o755);
-  writeFileSync(
+  writeLinkerInput(
     path.join(workDir, "libiconv.tbd"),
     [
       "--- !tapi-tbd",
@@ -119,13 +133,23 @@ function build(target: Target) {
   if (hasCommand("rustup")) run("rustup", ["target", "add", target]);
   run(
     "cargo",
-    ["build", "--release", "--locked", "--target", target, "--bin", BINARY_NAME],
+    [
+      "build",
+      "--release",
+      "--locked",
+      "--target-dir",
+      TARGET_DIR,
+      "--target",
+      target,
+      "--bin",
+      BINARY_NAME,
+    ],
     linkerEnv(target),
   );
   const outputDir = path.join(DIST_DIR, target);
   mkdirSync(outputDir, { recursive: true });
   const output = path.join(outputDir, BINARY_NAME);
-  copyFileSync(path.join(RUNNER_DIR, "target", target, "release", BINARY_NAME), output);
+  copyFileSync(path.join(TARGET_DIR, target, "release", BINARY_NAME), output);
   chmodSync(output, 0o755);
   console.log(`built ${path.relative(process.cwd(), output)}`);
 }

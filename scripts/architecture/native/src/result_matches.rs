@@ -288,9 +288,13 @@ impl Cx<'_> {
     }
 
     fn handler_object_consumer(&mut self, handlers: Node) -> Option<Node> {
-        let parent = handlers.up();
+        let mut parent = handlers.up();
+        while unwrap_expression(parent) == handlers {
+            parent = parent.up();
+        }
         if is_call_expression(parent) {
-            return (self.result_continuation_match(parent) == Some(handlers)).then_some(parent);
+            let argument = self.result_continuation_match(parent)?;
+            return (unwrap_expression(argument) == handlers).then_some(parent);
         }
         if !is_variable_declaration(parent) {
             return None;
@@ -326,23 +330,33 @@ impl Cx<'_> {
     }
 
     pub fn analyze_repeated_result_matches(&mut self, source_file: SourceFile) {
-        let mut matched: Set<Symbol> = Set::default();
-        for &call in &self.source_index(source_file).calls {
-            let Some(input) = self.matched_result_name(call) else {
-                continue;
-            };
-            let Some(symbol) = self.canonical_symbol_at(input) else {
-                continue;
-            };
-            if matched.insert(symbol) {
-                continue;
-            }
+        self.visit_result_matches(source_file.node(), &mut Set::default());
+    }
+
+    fn visit_result_matches(&mut self, node: Node, matched: &mut Set<Symbol>) {
+        if node.is_from_jsdoc() && is_type_node(node) {
+            return;
+        }
+        if is_call_expression(node)
+            && let Some(input) = self.matched_result_name(node)
+            && let Some(symbol) = self.canonical_symbol_at(input)
+            && !matched.insert(symbol)
+        {
             self.report(
                 "architecture/no-repeated-result-match",
-                call,
+                node,
                 format!("better-result {} is matched more than once.", input.txt()),
                 "Settle the Result once with Result.gen, or with an `if (result.isErr())` guard on the immutable local followed by `result.value`.",
             );
+        }
+        each_child(node, |child| self.visit_result_matches(child, matched));
+        if is_assignment(node) {
+            let target = unwrap_expression(left(node));
+            if is_identifier(target)
+                && let Some(symbol) = self.canonical_symbol_at(target)
+            {
+                matched.remove(&symbol);
+            }
         }
     }
 

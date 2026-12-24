@@ -410,7 +410,14 @@ export class RequestDeliveryCoordinator<
             ok: (outcome) => outcome.disposition === "park",
             err: () => false,
           });
-          if (parked) this.#activity?.requestSettled(requestDeliveryId);
+          if (parked) {
+            this.#activity?.requestSettled(requestDeliveryId);
+            const closed = this.#store.load(requestDeliveryId).match({
+              ok: (entry) => entry.state === "terminal",
+              err: () => false,
+            });
+            if (closed) return Result.ok({ disposition: "commit", reason: "already-terminal" });
+          }
           return handled;
         },
       })();
@@ -458,15 +465,13 @@ export class RequestDeliveryCoordinator<
     readonly outcome: RequestDeliveryTerminalOutcome;
     readonly finalReplayDeadline?: number;
     readonly transportCommitRequired?: boolean;
+    readonly requirePublishedPrepared?: true;
+    readonly acceptExistingTerminal?: true;
   }): Promise<ResultType<RequestDeliveryTerminalizeResult, RequestDeliveryStoreError>> {
     const terminalized = this.#store.terminalize({
-      requestDeliveryId: input.requestDeliveryId,
-      outcome: input.outcome,
+      ...input,
       terminalAt: this.#now(),
       transportCommitRequired: input.transportCommitRequired ?? true,
-      ...(input.finalReplayDeadline === undefined
-        ? {}
-        : { finalReplayDeadline: input.finalReplayDeadline }),
     });
     return terminalized.match<
       () => Promise<ResultType<RequestDeliveryTerminalizeResult, RequestDeliveryStoreError>>
@@ -482,7 +487,11 @@ export class RequestDeliveryCoordinator<
 
   async recoverPreparedPublications(
     publisher: RequestDeliveryPublisher<TEnvelope>,
-    input?: { readonly limit?: number },
+    input?: {
+      readonly limit?: number;
+      readonly include?: (envelope: TEnvelope) => boolean;
+      readonly shouldContinue?: () => boolean;
+    },
   ): Promise<ResultType<PreparedPublicationRecoverySummary, RequestDeliveryStoreError>> {
     let published = 0;
     let alreadyPublished = 0;
@@ -491,7 +500,7 @@ export class RequestDeliveryCoordinator<
     const failures: Error[] = [];
     const limit = Math.max(1, Math.min(1_000, input?.limit ?? 100));
     let after: { readonly createdAt: number; readonly requestDeliveryId: string } | undefined;
-    for (;;) {
+    while (input?.shouldContinue?.() !== false) {
       const selected = this.#store.listPreparedForPublication({
         limit,
         ...(after ? { after } : {}),
@@ -508,6 +517,8 @@ export class RequestDeliveryCoordinator<
       });
       if (page.kind === "error") return Result.err(page.error);
       for (const record of page.records) {
+        if (input?.shouldContinue?.() === false) break;
+        if (input?.include && !input.include(record.envelope)) continue;
         const recovery = await this.#publishPrepared(record, publisher);
         recovery.match({
           err: (error) => failures.push(error),
@@ -623,6 +634,7 @@ export class RequestDeliveryCoordinator<
   async maintain(input?: {
     readonly now?: number;
     readonly limit?: number;
+    readonly readRetainedDeliveryIds?: () => readonly string[] | undefined;
   }): Promise<ResultType<RequestDeliveryMaintenanceSummary, RequestDeliveryStoreError>> {
     const now = input?.now ?? this.#now();
     const limit = input?.limit;
@@ -659,19 +671,32 @@ export class RequestDeliveryCoordinator<
       outputObjectsDeleted += 1;
     }
 
-    return this.#store.deleteEligibleTombstones({ limit }).andThen((tombstonesDeleted) =>
-      this.#store
-        .deleteExpiredReceipts({
-          publishedBefore: now - REQUEST_DELIVERY_RECEIPT_RETENTION_MS,
-        })
-        .map((receiptsDeleted) => ({
-          inputObjectsDeleted,
-          outputObjectsDeleted,
-          tombstonesDeleted,
-          receiptsDeleted,
-          failures,
-        })),
-    );
+    // Read after asynchronous cleanup so newly admitted Native steers are included.
+    const retainDeliveryIds = input?.readRetainedDeliveryIds?.();
+    if (input?.readRetainedDeliveryIds && !retainDeliveryIds)
+      return Result.ok({
+        inputObjectsDeleted,
+        outputObjectsDeleted,
+        tombstonesDeleted: 0,
+        receiptsDeleted: 0,
+        failures,
+      });
+    return this.#store
+      .deleteEligibleTombstones({ limit, retainDeliveryIds })
+      .andThen((tombstonesDeleted) =>
+        this.#store
+          .deleteExpiredReceipts({
+            publishedBefore: now - REQUEST_DELIVERY_RECEIPT_RETENTION_MS,
+            retainDeliveryIds,
+          })
+          .map((receiptsDeleted) => ({
+            inputObjectsDeleted,
+            outputObjectsDeleted,
+            tombstonesDeleted,
+            receiptsDeleted,
+            failures,
+          })),
+      );
   }
 
   async #handlePrepared(

@@ -1,3 +1,4 @@
+import { TemporaryTranscriptStore } from "../../helpers/migrated-native-dbs";
 import { migratedWorkflowDb } from "../../helpers/migrated-workflow-db";
 import { createNativeOutputPublisher } from "../../../src/surface/native/output";
 import { DurableWorkflowStore } from "../../../src/workflow/durable-workflow-store";
@@ -15,7 +16,7 @@ import {
   type NativeOutputEvent,
 } from "@stanley2058/lilac-event-bus";
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
-import { APICallError, jsonSchema, tool, type ModelMessage, type ToolSet } from "ai";
+import { APICallError, jsonSchema, tool, type ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { Result } from "better-result";
 import { AiSdkPiAgent } from "@stanley2058/lilac-agent";
@@ -36,6 +37,8 @@ import {
   createInMemoryRawBus,
   deferred,
   observeRequestLifecycle,
+  publishRunnerRequest,
+  getRequestTranscript,
   corePrimaryTestPluginManager,
 } from "./bus-agent-runner-test-support";
 import { useTestBlobStore } from "./bus-agent-runner-test-support";
@@ -305,130 +308,238 @@ describe("startBusAgentRunner production path", () => {
     expect(requestMessageCache.getOrigin(requestId)).toBeUndefined();
   });
 
-  const runRejectedMediaScenario = async (input: {
-    readonly name: string;
-    readonly rejects: (prompt: string) => boolean;
-  }) => {
-    const config = parseCoreConfigV2ToUniversal({});
-    config.models.main = { model: "openai/rejects-pdf" };
-    config.models.capability = {
-      ...FICTIONAL_OPENAI_MODELS,
-      overrides: {
-        "openai/rejects-pdf": {
-          attachment: true,
-          limit: { context: 128_000, output: 16_384 },
-          modalities: { input: ["text", "image", "pdf"], output: ["text"] },
+  it.each([true, false])(
+    "keeps canonical media durable when PDF support is known: %s",
+    async (knownCapability) => {
+      const config = parseCoreConfigV2ToUniversal({
+        configVersion: 2,
+        models: {
+          main: { model: "openai/media-view-fixture" },
+          ...(knownCapability
+            ? {
+                capability: {
+                  overrides: {
+                    "openai/media-view-fixture": {
+                      inherit: "openai/gpt-4o",
+                      attachment: true,
+                      modalities: { input: ["text", "image"] },
+                    },
+                  },
+                },
+              }
+            : {}),
         },
-      },
-    };
-    config.agent.retry = { enabled: false, maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0 };
-    const pluginManager = corePrimaryTestPluginManager(() => undefined);
-    const prompts: string[] = [];
-    let activeAgent: AiSdkPiAgent<ToolSet> | undefined;
-    await using harness = await startScriptedRunner({
-      config,
-      pluginManager,
-      createAgent: (options) => {
-        activeAgent = new AiSdkPiAgent({
-          ...options,
-          messages: [
-            {
-              role: "user",
-              content: [
-                { type: "text", text: "earlier upload" },
-                {
-                  type: "file",
-                  mediaType: "application/pdf",
-                  filename: "accepted.pdf",
-                  data: { type: "data", data: "JVBERi0xLjQ=" },
-                },
-              ],
+      });
+      const store = new TemporaryTranscriptStore();
+      const bus = createLilacBus(createInMemoryRawBus());
+      const pluginManager = corePrimaryTestPluginManager(() => undefined);
+      const prompts: string[] = [];
+      const imageData = "iVBORw0KGgo=";
+      const pdfData = "JVBERi0=";
+      let activeAgent: AiSdkPiAgent | undefined;
+      const runner = await startBusAgentRunner({
+        bus,
+        config,
+        pluginManager,
+        transcriptStore: store,
+        subscriptionId: "durable-media-view",
+        nativeExecution: {
+          validate: () => Result.ok({ safetyMode: "trusted" }),
+          settled: async () => Result.ok(undefined),
+        },
+        reportFatalPanic: () => undefined,
+        issueControlCapability: () => ({ capability: "test", principal: null }),
+        createAgent: (options) => {
+          activeAgent = new AiSdkPiAgent({
+            ...options,
+            messages: [
+              {
+                role: "user",
+                content: [
+                  { type: "image", image: imageData, mediaType: "image/png" },
+                  {
+                    type: "file",
+                    data: pdfData,
+                    mediaType: "application/pdf",
+                    filename: "fixture.pdf",
+                  },
+                ],
+              },
+              ...(options.messages ?? []),
+            ],
+            model: new MockLanguageModelV4({
+              doStream: async (call) => {
+                prompts.push(JSON.stringify(call.prompt));
+                return level1TextStep("Media view checked");
+              },
+            }),
+          });
+          return activeAgent;
+        },
+      });
+      const requestId = "native:durable-media-view:1";
+      const requestDeliveryId = crypto.randomUUID();
+      const lifecycle = await observeRequestLifecycle(bus, requestId);
+      try {
+        await publishRunnerRequest({
+          bus,
+          requestId,
+          requestDeliveryId,
+          sessionId: "native:durable-media-view",
+          requestClient: "native",
+          text: "Review the attachments",
+          raw: {
+            native: {
+              requestId,
+              requestDeliveryId,
+              threadId: "durable-media-view",
+              authorUserId: "owner",
+              starterUserId: "owner",
+              turnId: "turn",
+              inputId: "input",
+              historyGeneration: 0,
             },
-            { role: "assistant", content: "noted" },
-            {
-              role: "user",
-              content: [
-                { type: "text", text: "new upload" },
-                {
-                  type: "file",
-                  mediaType: "application/pdf",
-                  filename: "bulletin.pdf",
-                  data: { type: "data", data: "JVBERi0xLjc=" },
-                },
-              ],
+            authenticatedActor: { platform: "native", userId: "owner" },
+            authenticatedOrigin: {
+              platform: "native",
+              userId: "owner",
+              messageRef: {
+                platform: "native",
+                channelId: "durable-media-view",
+                messageId: "input",
+              },
             },
-            ...(options.messages ?? []),
+          },
+        });
+        await expect(lifecycle.terminal).resolves.toBe("resolved");
+        await runner.waitForIdle();
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0]).toContain(imageData);
+        expect(prompts[0]?.includes(pdfData)).toBe(!knownCapability);
+        expect(prompts[0]?.includes("unsupported_provider")).toBe(knownCapability);
+        expect(JSON.stringify(activeAgent?.state.messages)).toContain(pdfData);
+        const saved = getRequestTranscript(store, { requestId });
+        expect(saved).not.toBeNull();
+        expect(JSON.stringify(saved?.messages)).not.toContain("attachment_omitted");
+        expect(JSON.stringify(saved?.messages)).toContain("fixture.pdf");
+      } finally {
+        await lifecycle.stop();
+        await runner.stop();
+        await pluginManager.destroy();
+        await bus.close();
+        store.close();
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "an unrelated HTTP 400",
+      statusCode: 400,
+      message: "Invalid request option",
+      withPdf: false,
+    },
+    {
+      name: "an ambiguous PDF rejection",
+      statusCode: 415,
+      message: "This PDF input is unsupported",
+      withPdf: true,
+    },
+  ])(
+    "preserves canonical media after $name without retrying stripped input",
+    async ({ statusCode, message, withPdf }) => {
+      const config = parseCoreConfigV2ToUniversal({});
+      config.models.main = { model: "openai/rejected-media" };
+      config.agent.retry = { enabled: false, maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0 };
+      const bus = createLilacBus(createInMemoryRawBus());
+      const pluginManager = corePrimaryTestPluginManager(() => undefined);
+      const imageData =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=";
+      const media: ModelMessage[] = [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Retain the image and inspect any document" },
+            {
+              type: "file",
+              mediaType: "image/png",
+              filename: "supported.png",
+              data: { type: "data", data: imageData },
+            },
+            ...(withPdf
+              ? [
+                  {
+                    type: "file" as const,
+                    mediaType: "application/pdf",
+                    filename: "rejected.pdf",
+                    data: { type: "data" as const, data: "JVBERi0=" },
+                  },
+                ]
+              : []),
           ],
-          model: new MockLanguageModelV4({
-            modelId: "rejects-pdf",
-            doStream: async (call) => {
-              const prompt = JSON.stringify(call.prompt);
-              prompts.push(prompt);
-              if (input.rejects(prompt))
+        },
+      ];
+      const prompts: string[] = [];
+      let activeAgent: AiSdkPiAgent | undefined;
+      let canonicalAtFirstCall: ModelMessage[] | undefined;
+      const runner = await startBusAgentRunner({
+        bus,
+        subscriptionId: "preserve-rejected-media",
+        reportFatalPanic: () => undefined,
+        issueControlCapability: () => ({ capability: "test-capability", principal: null }),
+        config,
+        pluginManager,
+        createAgent: (options) => {
+          activeAgent = new AiSdkPiAgent({
+            ...options,
+            messages: [
+              ...structuredClone(media),
+              { role: "assistant", content: "noted" },
+              ...(options.messages ?? []),
+            ],
+            model: new MockLanguageModelV4({
+              modelId: "rejected-media",
+              doStream: async (call) => {
+                canonicalAtFirstCall ??= structuredClone(activeAgent!.state.messages);
+                prompts.push(JSON.stringify(call.prompt));
                 throw new APICallError({
-                  message: "This file format is not supported for this request.",
+                  message,
                   url: "https://api.openai.com/v1/responses",
                   requestBodyValues: {},
-                  statusCode: 400,
+                  statusCode,
                   isRetryable: false,
                 });
-              return level1TextStep("read without the pdf");
-            },
-          }),
+              },
+            }),
+          });
+          return activeAgent;
+        },
+      });
+      const requestId = "discord:preserve-rejected-media:message";
+      const lifecycle = await observeRequestLifecycle(bus, requestId);
+      try {
+        await publishRunnerRequest({
+          bus,
+          requestId,
+          sessionId: "preserve-rejected-media",
+          requestClient: "discord",
+          text: "inspect the attachments",
         });
-        return activeAgent;
-      },
-    });
-    const { runner } = harness;
-    const requestId = `discord:${input.name}:message`;
-    const lifecycle = await harness.observe(requestId);
-    await harness.publish({
-      requestId,
-      sessionId: input.name,
-      requestClient: "discord",
-      text: "summarize the bulletin",
-    });
-    const terminal = await lifecycle.terminal;
-    await runner.waitForIdle();
-    return { terminal, prompts, canonical: JSON.stringify(activeAgent?.state.messages) };
-  };
-
-  it("retries without the latest-turn attachments a provider rejects", async () => {
-    const result = await runRejectedMediaScenario({
-      name: "rejected-input-media",
-      rejects: (prompt) => prompt.includes("JVBERi0xLjc="),
-    });
-    expect(result.terminal).toBe("resolved");
-    expect(result.prompts).toHaveLength(2);
-    expect(result.prompts[1]).toContain(
-      'attachment_omitted filename=\\"bulletin.pdf\\" mime=\\"application/pdf\\" code=\\"provider_rejected\\"',
-    );
-    expect(result.prompts[1]).toContain("This file format is not supported for this request.");
-    expect(result.prompts[1]).toContain("JVBERi0xLjQ=");
-    expect(result.canonical).toContain("JVBERi0xLjc=");
-    expect(result.canonical).not.toContain("attachment_omitted");
-  });
-
-  it("retries a replayed earlier attachment the provider rejects", async () => {
-    const result = await runRejectedMediaScenario({
-      name: "rejected-replayed-media",
-      rejects: (prompt) => prompt.includes("JVBERi0xLjQ="),
-    });
-    expect(result.terminal).toBe("resolved");
-    expect(result.prompts).toHaveLength(3);
-    expect(result.prompts[2]).toContain('attachment_omitted filename=\\"accepted.pdf\\"');
-    expect(result.canonical).toContain("JVBERi0xLjQ=");
-  });
-
-  it("fails once every attachment is omitted and the provider still rejects", async () => {
-    const result = await runRejectedMediaScenario({
-      name: "rejected-input-unrelated",
-      rejects: () => true,
-    });
-    expect(result.terminal).toBe("failed");
-    expect(result.prompts).toHaveLength(3);
-    expect(result.prompts[2]).not.toContain('"type":"file"');
-  });
+        await expect(lifecycle.terminal).resolves.toBe("failed");
+        await runner.waitForIdle();
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0]).toContain(imageData);
+        if (withPdf) expect(prompts[0]).toContain("JVBERi0=");
+        expect(canonicalAtFirstCall).toBeDefined();
+        expect(activeAgent?.state.messages).toEqual(canonicalAtFirstCall);
+      } finally {
+        await lifecycle.stop();
+        await runner.stop();
+        await pluginManager.destroy();
+        await bus.close();
+      }
+    },
+  );
 
   it.each(["followUp", "steer"] as const)(
     "keeps the initiator and updates tool context for different-user %s",

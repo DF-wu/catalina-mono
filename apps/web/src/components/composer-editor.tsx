@@ -34,6 +34,7 @@ import {
   useRef,
   useState,
   type Ref,
+  type RefObject,
 } from "react";
 import {
   Bold,
@@ -99,6 +100,7 @@ import {
   type CompletionRange,
 } from "./composer-tiptap";
 import { caretRefreshKey, composerCaretRefresh } from "./composer-caret-refresh";
+import { removeComposerResourceLinks } from "./composer-markdown";
 import { composerDictation, markEditorDictation, type DictationMark } from "./composer-dictation";
 import { isHeicImage } from "../attachment-image";
 import { displayImageUrl } from "../http";
@@ -108,6 +110,7 @@ export {
   composerSubmission,
   remapComposerAttachments,
   resolveComposerAttachments,
+  restoreLinkedMessageAttachments,
   restoreMessageAttachments,
 } from "./composer-markdown";
 const emptyAttachments: readonly Attachment[] = [];
@@ -189,16 +192,35 @@ const AttachmentContext = createContext<{
 }>({ attachments: emptyAttachments, disabled: false });
 
 function AttachmentElement(props: NodeViewProps) {
+  const key = props.node.attrs.attachmentKey as string;
+  const { attachments } = useContext(AttachmentContext);
+  return (
+    <NodeViewWrapper as="span" className="composer-attachment-node inline">
+      <ComposerFileChip
+        attachment={attachments.find((item) => item.key === key)}
+        fallbackName={props.node.attrs.name as string}
+        onRemove={() => {
+          props.deleteNode();
+          props.editor.commands.focus();
+        }}
+      />
+    </NodeViewWrapper>
+  );
+}
+
+function ComposerFileChip({
+  attachment,
+  fallbackName,
+  onRemove,
+}: {
+  attachment: Attachment | undefined;
+  fallbackName: string;
+  onRemove: () => void;
+}) {
   const workspace = useOptionalWorkspace();
   const context = useContext(AttachmentContext);
-  const metadata = {
-    key: props.node.attrs.attachmentKey as string,
-    name: props.node.attrs.name as string,
-  };
-  const key = metadata.key ?? "";
-  const attachment = context.attachments.find((item) => item.key === key);
   const file = attachment?.file ?? attachment?.reference;
-  const name = file?.name ?? metadata.name;
+  const name = file?.name ?? fallbackName;
   const [preview, setPreview] = useState(false);
   const unavailable = attachment && context.available?.(attachment) === false;
   const state = unavailable ? "missing" : (attachment?.state ?? "missing");
@@ -223,7 +245,7 @@ function AttachmentElement(props: NodeViewProps) {
     ready && attachment?.resourceId && heic ? displayImageUrl(target.href) : attachment?.preview,
   );
   return (
-    <NodeViewWrapper as="span" className="composer-attachment-node inline">
+    <>
       <FileActions disabled={!ready} target={target} onPreview={() => setPreview(true)}>
         <Tooltip>
           <TooltipTrigger
@@ -268,19 +290,12 @@ function AttachmentElement(props: NodeViewProps) {
               <IconButton
                 label={`Retry ${name}`}
                 disabled={context.disabled}
-                onClick={() => context.retry?.(key)}
+                onClick={() => attachment && context.retry?.(attachment.key)}
               >
                 <RotateCcw />
               </IconButton>
             ) : null}
-            <IconButton
-              label={`Remove ${name}`}
-              disabled={context.disabled}
-              onClick={() => {
-                props.deleteNode();
-                props.editor.commands.focus();
-              }}
-            >
+            <IconButton label={`Remove ${name}`} disabled={context.disabled} onClick={onRemove}>
               <X />
             </IconButton>
           </TooltipTrigger>
@@ -288,7 +303,7 @@ function AttachmentElement(props: NodeViewProps) {
         </Tooltip>
       </FileActions>
       {preview ? <FileTargetPreview target={target} onClose={() => setPreview(false)} /> : null}
-    </NodeViewWrapper>
+    </>
   );
 }
 
@@ -394,7 +409,7 @@ export type ComposerEditorProps = {
   typeToFocus?: boolean;
   attachments?: readonly Attachment[];
   skills?: readonly ComposerSkill[];
-  onRemoveAttachment?: (key: string) => void;
+  onRemoveAttachment?: (key: string, text?: string) => void;
   onRetryAttachment?: (key: string) => void;
   onPasteAttachments?: (
     attachments: readonly Attachment[],
@@ -483,16 +498,26 @@ function pasteComposerAttachments(
 // the editor from the current draft when the composer is revealed, before stale effects can run.
 const ComposerEditor = memo(function ComposerEditor(props: ComposerEditorProps) {
   const [generation, setGeneration] = useState(0);
+  const selection = useRef<{ documentKey?: string; text: string; from: number; to: number }>(
+    undefined,
+  );
   useLayoutEffect(() => () => setGeneration((value) => value + 1), []);
-  return <ComposerEditorInstance key={generation} {...props} />;
+  return <ComposerEditorInstance key={generation} {...props} savedSelection={selection} />;
 });
-const ComposerEditorInstance = memo(function ComposerEditorInstance(props: ComposerEditorProps) {
+const ComposerEditorInstance = memo(function ComposerEditorInstance(
+  props: ComposerEditorProps & {
+    savedSelection: RefObject<
+      { documentKey?: string; text: string; from: number; to: number } | undefined
+    >;
+  },
+) {
   // TipTap builds the editor once, and its callbacks read the latest props through a ref.
   "use no memo";
   const workspace = useOptionalWorkspace();
   const localClipboard = useRef({});
   const clipboardScope = workspace?.drafts ?? localClipboard.current;
   const [openCitation, setOpenCitation] = useState<OpenCitation>();
+  const [initialSelection] = useState(() => props.savedSelection.current);
   const current = useRef(props);
   current.current = props;
   const lastText = useRef(props.text);
@@ -666,9 +691,29 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(props: Compo
     },
     onSelectionUpdate: ({ editor, transaction }) => {
       if (transaction.getMeta(caretRefreshKey)) return;
-      current.current.onPrefix(composerCompletionPrefix(editor));
+      const p = current.current;
+      p.savedSelection.current = {
+        documentKey: p.documentKey,
+        text: writeComposerDocument(editor.state.doc),
+        from: editor.state.selection.from,
+        to: editor.state.selection.to,
+      };
+      p.onPrefix(composerCompletionPrefix(editor));
     },
   });
+  useLayoutEffect(() => {
+    if (
+      !editor ||
+      !initialSelection ||
+      initialSelection.documentKey !== props.documentKey ||
+      initialSelection.text !== props.text
+    )
+      return;
+    editor.commands.setTextSelection({
+      from: Math.min(initialSelection.from, editor.state.doc.content.size),
+      to: Math.min(initialSelection.to, editor.state.doc.content.size),
+    });
+  }, [editor]);
   useEffect(() => {
     if (!editor || !props.documentKey || props.disabled || props.loadingDraft) return;
     return registerCitationComposer(props.documentKey, (citation, anchor) => {
@@ -756,7 +801,11 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(props: Compo
       }
     });
     if (transaction.docChanged) editor.view.dispatch(transaction);
-    const rejected = insertNewEditorAttachments(editor, attachments, seenAttachments.current);
+    const rejected = insertNewEditorAttachments(
+      editor,
+      attachments.filter((attachment) => !attachment.reference?.separate),
+      seenAttachments.current,
+    );
     for (const attachment of rejected) {
       current.current.onRemoveAttachment?.(attachment.key);
       const name = (attachment.file ?? attachment.reference).name;
@@ -822,8 +871,18 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(props: Compo
     const focused = document.activeElement;
     if (focused instanceof Element && focused.closest('input, textarea, [contenteditable="true"]'))
       return;
+    const saved = initialSelection;
+    if (saved && saved.documentKey === props.documentKey && saved.text === props.text) {
+      editor.commands.setTextSelection({
+        from: Math.min(saved.from, editor.state.doc.content.size),
+        to: Math.min(saved.to, editor.state.doc.content.size),
+      });
+      editor.commands.focus();
+      return;
+    }
     editor.commands.focus("end");
   }, [editor, props.documentKey, props.loadingDraft, props.disabled, props.autoFocus]);
+  const separateFiles = attachments.filter((attachment) => attachment.reference?.separate);
   return (
     <AttachmentContext
       value={{
@@ -849,6 +908,28 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(props: Compo
         <EditorDisabledContext value={props.disabled}>
           <EditorContent editor={editor} />
         </EditorDisabledContext>
+        {separateFiles.length ? (
+          <div className="flex flex-wrap gap-1 px-2 pt-1">
+            {separateFiles.map((attachment) => (
+              <ComposerFileChip
+                key={attachment.key}
+                attachment={attachment}
+                fallbackName="File"
+                onRemove={() => {
+                  const text = lastText.current;
+                  const revised = attachment.resourceId
+                    ? removeComposerResourceLinks(text, attachment.resourceId)
+                    : text;
+                  props.onRemoveAttachment?.(
+                    attachment.key,
+                    revised === text ? undefined : revised,
+                  );
+                  editor?.commands.focus();
+                }}
+              />
+            ))}
+          </div>
+        ) : null}
       </CitationEditorContext>
     </AttachmentContext>
   );

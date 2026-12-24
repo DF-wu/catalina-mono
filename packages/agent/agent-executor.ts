@@ -2826,6 +2826,7 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
       case "agent_start":
       case "agent_end":
       case "inputs_applied":
+      case "model_usage":
       case "steering_delivery_failed":
       case "messages_reset":
         return;
@@ -2860,6 +2861,7 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
         return;
       case "usage":
         this.runTotalUsage = sumLanguageModelUsage(this.runTotalUsage, event.usage);
+        this.emit({ type: "model_usage", usage: event.reportedUsage });
         return;
       case "message":
         this.emit({

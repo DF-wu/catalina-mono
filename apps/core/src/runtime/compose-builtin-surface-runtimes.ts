@@ -11,7 +11,7 @@ import {
   createDiscordSurfaceRuntimeDescriptor,
 } from "../surface/discord/discord-runtime-descriptor";
 import type { DiscordQuestionAnswerSource } from "../surface/discord/discord-question-port";
-import type { DiscordRelayPort, DiscordRouterView } from "../surface/discord/discord-relay";
+import type { DiscordRouterView } from "../surface/discord/discord-relay";
 import {
   createConfiguredGithubSurfaceRuntimeDescriptor,
   createGithubRelayPolicy,
@@ -25,6 +25,10 @@ import {
   startGithubWebhookServer,
   type GithubPublishedRequestLookup,
 } from "../github/webhook/github-webhook-server";
+import {
+  createTelegramSurfaceRuntimeEntry,
+  type TelegramSurfaceRuntimeInput,
+} from "../surface/telegram/telegram-surface-runtime";
 
 type BuiltinSurfaceRuntimeLogger = {
   debug(message: string, context: Readonly<Record<string, unknown>>): void;
@@ -37,11 +41,11 @@ export type ComposeBuiltinSurfaceRuntimesInput = {
   readonly discordEnabled?: boolean;
   readonly nativeDescriptor?: SurfaceRuntimeDescriptor<"native">;
   readonly discordQuestionAnswers?: DiscordQuestionAnswerSource;
-  readonly discordMessageRelay?: DiscordRelayPort;
   readonly discordRouter?: DiscordRouterView;
   readonly githubAdapter: SurfaceAdapter;
   readonly descriptorBoundDiscordEventSource: SurfaceAdapterEventSource;
   readonly discordHealth?: SurfaceRuntimeHealthPort;
+  readonly telegram?: TelegramSurfaceRuntimeInput;
   readonly bus: LilacBus;
   readonly blobStore: BlobStore;
   readonly subscriptionPrefix: string;
@@ -68,7 +72,7 @@ export function composeBuiltinSurfaceRuntimes(input: ComposeBuiltinSurfaceRuntim
               ? { questionAnswers: input.discordQuestionAnswers }
               : {}),
             ...(input.discordHealth ? { health: input.discordHealth } : {}),
-            ...(input.discordMessageRelay ? { messageRelay: input.discordMessageRelay } : {}),
+            // Relay control stays unbound until destination actor authority is defined.
             ...(input.discordRouter ? { router: input.discordRouter } : {}),
             transcriptStore: input.getTranscriptStore,
             adapterIngress: {
@@ -155,5 +159,17 @@ export function composeBuiltinSurfaceRuntimes(input: ComposeBuiltinSurfaceRuntim
         };
       },
     }),
+    ...(input.telegram
+      ? [
+          createTelegramSurfaceRuntimeEntry(input.telegram, {
+            bus: input.bus,
+            blobStore: input.blobStore,
+            subscriptionId,
+            getTranscriptStore: input.getTranscriptStore,
+            logger: input.logger,
+            reportFatalError: input.reportFatalError,
+          }),
+        ]
+      : []),
   ]);
 }

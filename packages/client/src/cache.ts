@@ -1,7 +1,7 @@
 import type { ReplayCheckpoint, TurnSlot } from "@stanley2058/lilac-client-protocol";
 
 // The shared decoder owns the effective projection version. Callers keep their existing scope shape.
-export const CACHE_PROJECTION_VERSION = 3;
+export const CACHE_PROJECTION_VERSION = 4;
 
 export type CacheScope = {
   installationId: string;
@@ -22,8 +22,8 @@ export type CachePatch = {
 };
 
 /**
- * `missing` means the cache held no checkpoint for an incremental patch, such as after eviction, and
- * dropped it. The caller commits the thread's full state as a replace so it caches again.
+ * `missing` means the cache held no readable checkpoint for an incremental patch, such as after
+ * eviction, and dropped it. The caller commits the thread's full state as a replace so it caches again.
  */
 export type CacheCommitOutcome = "missing" | void;
 

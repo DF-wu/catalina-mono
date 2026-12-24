@@ -27,6 +27,7 @@
   --ui-text-2xl: 1.5rem;
   --ui-text-hero: 3rem;
   --ui-control-compact: 1.75rem;
+  --ui-control-touch: max(44px, 2.75rem);
   --ui-swatch-size: 2rem;
   --ui-swatch-step: 0.625rem;
   --ui-swatch-fan: 1.75rem;

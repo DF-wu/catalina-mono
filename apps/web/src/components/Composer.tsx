@@ -1,4 +1,5 @@
 import type { ComposerReplacement } from "./composer-tiptap";
+import type { WithdrawnInput } from "../cache";
 import { ModelSelector } from "./ModelSelector";
 import type { ModelReasoning } from "@stanley2058/lilac-client-protocol";
 import { toast } from "./ui/toast";
@@ -27,6 +28,7 @@ import {
   ALargeSmall,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
   CircleAlert,
   Forward,
   ListPlus,
@@ -68,6 +70,8 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 import { Popover, PopoverTrigger, PopoverContent } from "./ui/popover";
@@ -94,6 +98,7 @@ import { inputDeliveryOptions } from "../input-mode";
 export type ComposerProps = Partial<Pick<ChatCommon, "client" | "scope" | "catalog">> & {
   text: string;
   documentKey?: string;
+  dictationDisabled?: boolean;
   replacement?: ComposerReplacement;
   onReplacementApplied?: () => void;
   loadingDraft?: boolean;
@@ -102,6 +107,7 @@ export type ComposerProps = Partial<Pick<ChatCommon, "client" | "scope" | "catal
   skillIds: string[];
   onSkills: (ids: string[]) => void;
   commandId?: string;
+  withdrawnInput?: WithdrawnInput;
   onCommand: (id: string | undefined) => void;
   onText: (text: string) => void;
   attachments: readonly Attachment[];
@@ -112,7 +118,7 @@ export type ComposerProps = Partial<Pick<ChatCommon, "client" | "scope" | "catal
   ) => Attachment[] | undefined;
   attachmentAvailable?: (attachment: Attachment) => boolean;
   attachmentDisabled?: boolean;
-  onRemoveAttachment: (key: string) => void;
+  onRemoveAttachment: (key: string, text?: string) => void;
   onRetryAttachment: (key: string) => void;
   active: boolean;
   canCancel: boolean;
@@ -145,6 +151,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       ? `Steer ${agent.displayName}, or queue a follow-up…`
       : `Message ${agent.displayName}…`);
   const input = useRef<ComposerEditorHandle>(null);
+  const [mode, setMode] = useState<"steer" | "followup">("steer");
   const fileInput = useRef<HTMLInputElement>(null);
   const pasteAsText = useRef(false);
   const insertingCompletion = useRef<"hide" | "keep">(undefined);
@@ -169,6 +176,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   // changes reach the editor in a layout effect, before paint.
   const editorReady = !!editorValue && editorValue.documentKey === props.documentKey;
   const currentText = editorReady ? editorValue.text : text;
+  const withdrawnInput = currentText === text ? props.withdrawnInput : undefined;
+  const restoredArguments = withdrawnInput?.commandArguments;
   const updatePlainText = useCallback(
     (plainText: string, text: string) =>
       setEditorValue((current) =>
@@ -195,6 +204,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     setMenuHidden(false);
     setArgumentError(undefined);
     setDragging(false);
+    setMode("steer");
   }
   const dropProps = useRef(props);
   const dictationClient = useRef(client);
@@ -215,7 +225,10 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const dictating = useStore(dictation.store, (state) => state.phase !== "idle");
   const recording = useStore(dictation.store, isRecordingPhase);
   // A transcript belongs to the draft it was recorded for; leaving that draft discards it.
-  useEffect(() => () => dictation.dispose(), [dictation, props.documentKey]);
+  useLayoutEffect(
+    () => () => dictation.dispose(),
+    [dictation, props.documentKey, props.replacement],
+  );
   useEffect(() => {
     if (!props.windowDrop) return;
     return installWindowFileDrop(window, {
@@ -232,7 +245,13 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       (entry) => plainText.trim() === `/${entry.name}` || plainText.startsWith(`/${entry.name} `),
     ) ?? [];
   const unambiguous = matching.length === 1 ? matching[0] : undefined;
-  const command = commandId ? matching.find((entry) => entry.id === commandId) : unambiguous;
+  const typedCommand = commandId ? matching.find((entry) => entry.id === commandId) : unambiguous;
+  const command =
+    restoredArguments !== undefined
+      ? catalog?.commands.find(
+          (entry) => entry.id === commandId && (entry.kind === "custom" || entry.id === "compact"),
+        )
+      : typedCommand;
   const custom = command?.kind === "custom" ? command : undefined;
   const queueOnly = !!custom || command?.id === "compact";
   const commandArguments = custom?.arguments?.length ? custom.arguments : undefined;
@@ -309,7 +328,13 @@ export const Composer = memo(function Composer(props: ComposerProps) {
 
   const answer = props.answer;
   const hasDraft = currentText.length > 0 || attachments.length > 0;
-  const empty = !currentText.trim() && attachments.length === 0;
+  const empty = !currentText.trim() && attachments.length === 0 && restoredArguments === undefined;
+  const dictationDisabled =
+    disabled ||
+    !!props.dictationDisabled ||
+    !!props.submitting ||
+    !!props.loadingDraft ||
+    !editorReady;
   function submit(followup = false) {
     if (disabled || props.offline || !editorReady || props.submitting) return;
     if (dictating) {
@@ -336,6 +361,13 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       answer.onAdvance();
       return;
     }
+    if (restoredArguments !== undefined && !command) {
+      toast.add({
+        title: "The restored command is unavailable. Edit the draft to send it.",
+        type: "error",
+      });
+      return;
+    }
     if (!commandId && matching.length > 1) {
       toast.add({ title: "Choose the command from the menu to resolve its name.", type: "error" });
       return;
@@ -346,7 +378,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       return;
     }
     const invalidArgument =
-      custom && commandArguments
+      restoredArguments === undefined && custom && commandArguments
         ? validateCommandArguments(commandArguments, plainText.slice(custom.name.length + 2))
         : undefined;
     if (invalidArgument) {
@@ -368,14 +400,28 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     }
     let submittedCommand: { id: string; arguments: string } | undefined;
     if (custom)
-      submittedCommand = { id: custom.id, arguments: plainText.slice(custom.name.length + 2) };
+      submittedCommand = {
+        id: custom.id,
+        arguments: restoredArguments ?? plainText.slice(custom.name.length + 2),
+      };
     if (command?.id === "compact")
-      submittedCommand = { id: "compact", arguments: plainText.slice("/compact".length).trim() };
-    const requested = followup ? "followup" : "steer";
+      submittedCommand = {
+        id: "compact",
+        arguments: restoredArguments ?? plainText.slice("/compact".length).trim(),
+      };
+    const hasInlineFiles = attachments.some((attachment) => !attachment.reference?.separate);
+    const hasSeparateFiles = attachments.some((attachment) => attachment.reference?.separate);
+    const requested = followup ? "followup" : mode;
     const delivery = inputDeliveryOptions(active, requested, props.modelId, queueOnly);
     props.onSubmit({
-      text: input.current?.submissionText() ?? text,
-      ...(attachments.length ? { attachmentText: input.current?.draftText() ?? text } : {}),
+      text:
+        withdrawnInput?.text ??
+        (hasSeparateFiles && !hasInlineFiles
+          ? currentText
+          : (input.current?.submissionText() ?? text)),
+      ...(hasInlineFiles && !withdrawnInput
+        ? { attachmentText: input.current?.draftText() ?? text }
+        : {}),
       skillIds,
       mode: delivery.mode === "prompt" ? requested : delivery.mode,
       modelId: delivery.modelId,
@@ -554,6 +600,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     const chosen = catalog?.commands.find((entry) => entry.id === commandId);
     if (
       chosen &&
+      (!props.withdrawnInput || value !== text) &&
       visibleText.trim() !== `/${chosen.name}` &&
       !visibleText.startsWith(`/${chosen.name} `)
     )
@@ -801,7 +848,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
           <ComposerDictation
             client={client}
             dictation={dictation}
-            disabled={disabled}
+            disabled={dictationDisabled || !!props.offline}
             attachmentDisabled={props.attachmentDisabled}
           />
           {recording ? null : (
@@ -811,6 +858,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               empty={empty}
               canCancel={props.canCancel && !dictating}
               queueOnly={queueOnly}
+              mode={mode}
+              onMode={setMode}
               blocked={
                 disabled || !!props.offline || !editorReady || !!props.submitting || dictating
               }
@@ -853,17 +902,17 @@ function useQueueModifier(enabled: boolean) {
 type SendAction = "send" | "next" | "steer" | "queue" | "interrupt";
 
 function sendAction(
-  props: Pick<SendButtonProps, "active" | "answer" | "empty" | "canCancel" | "queueOnly">,
+  props: Pick<SendButtonProps, "active" | "answer" | "empty" | "canCancel" | "queueOnly" | "mode">,
   held: boolean,
 ): SendAction {
   switch (true) {
     case !!props.answer:
       return props.answer.last ? "send" : "next";
-    case !props.active:
-      return "send";
     case props.empty && props.canCancel:
       return "interrupt";
-    case props.queueOnly || held:
+    case !props.active:
+      return "send";
+    case props.queueOnly || held || props.mode === "followup":
       return "queue";
     default:
       return "steer";
@@ -892,6 +941,8 @@ type SendButtonProps = {
   canCancel: boolean;
   /** Custom commands and /compact always queue during a run. */
   queueOnly: boolean;
+  mode: "steer" | "followup";
+  onMode: (mode: "steer" | "followup") => void;
   /** Sending is unavailable for a reason other than an empty draft. */
   blocked: boolean;
   onSubmit: (followup: boolean) => void;
@@ -903,7 +954,7 @@ const ComposerSendButton = memo(function ComposerSendButton(props: SendButtonPro
   const action = sendAction(props, held);
   const modifier = isMacKeyboard() ? "Cmd" : "Ctrl";
   const label = sendLabel(action, props);
-  const runControl = action === "steer" || (action === "queue" && !props.queueOnly);
+  const runControl = props.active && !props.answer && !props.queueOnly && props.mode === "steer";
   const ready = props.answer ? !props.empty || props.answer.ready : !props.empty;
   if (action === "interrupt")
     return (
@@ -917,28 +968,60 @@ const ComposerSendButton = memo(function ComposerSendButton(props: SendButtonPro
       </IconButton>
     );
   return (
-    <IconButton
-      label={label}
-      tooltip={
-        runControl ? (
-          `Click to steer, ${modifier}-click or ${modifier}+Enter to queue`
-        ) : (
-          <>
-            {label}
-            <Kbd>Enter</Kbd>
-          </>
-        )
-      }
-      aria-keyshortcuts={
-        runControl ? `Enter ${isMacKeyboard() ? "Meta" : "Control"}+Enter` : "Enter"
-      }
-      variant="default"
-      className="rounded-full"
-      disabled={props.blocked || !ready}
-      onClick={(event) => props.onSubmit(isQueueModifier(event))}
-    >
-      {sendIcon(action)}
-    </IconButton>
+    <>
+      {(props.active && !props.answer) || props.canCancel ? (
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={<IconButton label="Send options" className="rounded-full" />}
+          >
+            <ChevronDown />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" side="top" className="w-auto min-w-40">
+            {props.active && !props.answer ? (
+              <DropdownMenuRadioGroup
+                value={props.queueOnly ? "followup" : props.mode}
+                onValueChange={(value) => props.onMode(value === "followup" ? "followup" : "steer")}
+              >
+                <DropdownMenuRadioItem value="steer" disabled={props.queueOnly} closeOnClick>
+                  Steer
+                </DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="followup" disabled={props.queueOnly} closeOnClick>
+                  Queue follow-up
+                </DropdownMenuRadioItem>
+              </DropdownMenuRadioGroup>
+            ) : null}
+            {props.canCancel ? (
+              <DropdownMenuItem variant="destructive" onClick={props.onInterrupt}>
+                <Square />
+                Interrupt run
+              </DropdownMenuItem>
+            ) : null}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : null}
+      <IconButton
+        label={label}
+        tooltip={
+          runControl ? (
+            `Click to steer, ${modifier}-click or ${modifier}+Enter to queue`
+          ) : (
+            <>
+              {label}
+              <Kbd>Enter</Kbd>
+            </>
+          )
+        }
+        aria-keyshortcuts={
+          runControl ? `Enter ${isMacKeyboard() ? "Meta" : "Control"}+Enter` : "Enter"
+        }
+        variant="default"
+        className="rounded-full"
+        disabled={props.blocked || !ready}
+        onClick={(event) => props.onSubmit(isQueueModifier(event))}
+      >
+        {sendIcon(action)}
+      </IconButton>
+    </>
   );
 });
 

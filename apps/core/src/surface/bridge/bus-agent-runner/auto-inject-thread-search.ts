@@ -6,6 +6,8 @@ import { Result, type Result as ResultType } from "better-result";
 import type { CoreConfig } from "@stanley2058/lilac-utils";
 import { env, isRecord, opaqueErrorMessage } from "@stanley2058/lilac-utils";
 import { buildSyntheticToolCallId } from "@stanley2058/lilac-agent";
+import type { AdapterPlatform } from "@stanley2058/lilac-event-bus";
+import type { ConversationSurface } from "../../../conversation/thread-store";
 import {
   createConversationThreadAutoInjectUsageAccumulator,
   type ConversationThreadAutoInjectUsageAccumulator,
@@ -60,14 +62,14 @@ type AutoInjectedThreadSubject = {
 };
 
 type AutoInjectedThreadLocation = {
-  surface: "discord" | "native";
+  surface: ConversationSurface;
   threadId: string;
   /** The `conversation.thread.read` offset where the recalled subject starts. */
   offset?: number;
 };
 
 export type AutoInjectedThreadSearchPayload = {
-  /** A run with the context tool gets a ref; any other gets `conversation.thread.read` arguments. */
+  /** When every entry has a context ref, use refs. Otherwise use `conversation.thread.read` arguments. */
   entries: Array<AutoInjectedThreadSubject & ({ ref: string } | AutoInjectedThreadLocation)>;
 };
 
@@ -189,7 +191,7 @@ function formatAutoInjectedThreadSearchResult(
   const brief = formatAutoInjectedThreadBrief(result.brief);
   const channelId = result.session?.channelId;
   return {
-    ...(channelId
+    ...(channelId && result.surface !== "telegram"
       ? {
           ref: formatThreadRef(
             result.surface,
@@ -268,6 +270,16 @@ function formatInjectedThreadTimeRange(input: { start: string; end: string }): s
   return `${start} - ${end}`;
 }
 
+/**
+ * Surface label for conversation recall. Only surfaces with an indexed history
+ * are named; everything else searches as Discord, the un-prefixed default.
+ */
+export function conversationSurfaceOfRequestClient(client: AdapterPlatform): ConversationSurface {
+  if (client === "native") return "native";
+  if (client === "telegram") return "telegram";
+  return "discord";
+}
+
 async function publishAutoInjectToolStatusBestEffort(
   params: {
     publishToolStatus: (update: AutoInjectToolStatusUpdate) => Promise<void>;
@@ -305,7 +317,7 @@ function notifyAutoInjectObserverBestEffort(
 }
 
 type AutoInjectedThreadSearchParams = {
-  surface?: "discord" | "native";
+  surface?: ConversationSurface;
   cfg: CoreConfig;
   conversationThreads?: ConversationThreadToolService;
   requestId: string;

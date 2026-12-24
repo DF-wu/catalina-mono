@@ -221,6 +221,10 @@ export function createTrustedRun(
   mixedEditing = false,
   operationIdleTimeoutMs = 2000,
   originUserId: string | null = "user-1",
+  origin: { client: "discord" | "telegram"; sessionId: string } = {
+    client: "discord",
+    sessionId: "channel-1",
+  },
 ) {
   const inputSchema = {
     type: "object",
@@ -271,8 +275,8 @@ export function createTrustedRun(
       argsSha256: canonicalJsonSha256(args),
       origin: {
         requestId: "origin-1",
-        sessionId: "channel-1",
-        client: "discord",
+        sessionId: origin.sessionId,
+        client: origin.client,
         userId: originUserId,
         projectCwd: canonicalWorkspaceRoot,
       },

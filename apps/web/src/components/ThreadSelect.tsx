@@ -181,6 +181,7 @@ export function ThreadCard({
           {actions ? (
             <span
               data-ui="thread-card-actions"
+              onTouchStart={(event) => event.stopPropagation()}
               className="thread-card-actions absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center opacity-0 pointer-events-none rounded-md"
             >
               {actions}

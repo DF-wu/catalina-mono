@@ -43,6 +43,7 @@ import {
 } from "@stanley2058/lilac-utils";
 import { Result, type Result as ResultType } from "better-result";
 import type { NativeOutputProjectionState } from "./output-projection-codec";
+import { reviseSurfaceMessageProjection } from "./output-projection";
 import { configureSqliteConnection } from "../../shared/sqlite";
 import { nativeThreadCapabilities, type NativeThreadGrant } from "./authority";
 import {
@@ -135,6 +136,12 @@ type ProjectionRow = NativePersistedRow & {
   turn_json: string | null;
 };
 
+export type NativeDisplayCommit = {
+  threadId: string;
+  reset: boolean;
+  changes: LiveUpdate["changes"];
+};
+
 function nativeSqliteFailure(cause: Error): NativeStoreFailure | undefined {
   const classified = classifyBunSqliteError(cause);
   if (!classified) return undefined;
@@ -190,6 +197,22 @@ function admittedInputMode(
     default:
       return input.mode;
   }
+}
+
+function isWithdrawableFollowup(input: NativeInputRecord): boolean {
+  // Preparation assigns a turn before admission. Requeued steers have cleared their run ID.
+  return (
+    input.mode === "followup" &&
+    !!input.runId &&
+    !input.turnId &&
+    !input.questionReply &&
+    input.completedAt === undefined &&
+    (input.state === "queued" || input.state === "uploading")
+  );
+}
+
+function isSendableFollowup(input: NativeInputRecord): boolean {
+  return isWithdrawableFollowup(input) && !input.command;
 }
 
 function nativeTextParts(text: string): DisplayMessage["parts"] {
@@ -297,6 +320,13 @@ type NativeAcceptInputOptions = {
 };
 
 export class NativeStore {
+  private readonly displayListeners = new Set<(commit: NativeDisplayCommit) => void>();
+  private readonly displayCommits = new Map<
+    string,
+    { revision: number; data: string; commit: NativeDisplayCommit }
+  >();
+  private displayBytes = 0;
+  private displayCommitScheduled = false;
   private readonly listeners = new Set<(threadId: string) => void>();
   private readonly pendingNotifications = new Set<string>();
   private notificationScheduled = false;
@@ -316,6 +346,48 @@ export class NativeStore {
   }
   subscribeChanges(listener: (threadId: string) => void): () => void {
     return this.subscribe(listener);
+  }
+  // Process-local and bounded: the persisted replay row proves the outer transaction committed.
+  subscribeCommittedDisplay(listener: (commit: NativeDisplayCommit) => void): () => void {
+    this.displayListeners.add(listener);
+    return () => {
+      this.displayListeners.delete(listener);
+    };
+  }
+
+  private queueDisplayCommit(revision: number, data: string, commit: NativeDisplayCommit): void {
+    if (this.displayListeners.size === 0) return;
+    const key = `${commit.threadId}:${revision}`;
+    const previous = this.displayCommits.get(key);
+    const bytes = this.displayBytes - (previous?.data.length ?? 0) + data.length;
+    if ((!previous && this.displayCommits.size >= 128) || bytes > 2 * 1024 * 1024) return;
+    this.displayCommits.set(key, { revision, data, commit });
+    this.displayBytes = bytes;
+    if (this.displayCommitScheduled) return;
+    this.displayCommitScheduled = true;
+    queueMicrotask(() => this.flushDisplayCommits());
+  }
+
+  private flushDisplayCommits(): void {
+    const pending = [...this.displayCommits.values()];
+    this.displayCommits.clear();
+    this.displayBytes = 0;
+    this.displayCommitScheduled = false;
+    if (this.displayListeners.size === 0) return;
+    for (const entry of pending) {
+      const persisted = Result.try({
+        try: () =>
+          this.db
+            .query<{ data_json: string }, [string, number]>(
+              "SELECT data_json FROM native_changes WHERE thread_id=? AND revision=?",
+            )
+            .get(entry.commit.threadId, entry.revision),
+        catch: () => null,
+      }).match({ ok: (value) => value, err: () => null });
+      if (persisted?.data_json !== entry.data) continue;
+      for (const listener of this.displayListeners)
+        Result.try({ try: () => listener(entry.commit), catch: () => null });
+    }
   }
   notifyDisplayChanged(threadId: string): void {
     this.notify(threadId);
@@ -384,6 +456,7 @@ export class NativeStore {
         CREATE TABLE IF NOT EXISTS native_push_keys (id INTEGER PRIMARY KEY CHECK(id=1),public_key TEXT NOT NULL,private_key TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS native_push_subscriptions (endpoint TEXT PRIMARY KEY,user_id TEXT NOT NULL,p256dh TEXT NOT NULL,auth TEXT NOT NULL,completion INTEGER NOT NULL,failure INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS native_model_favorites (user_id TEXT NOT NULL,model_id TEXT NOT NULL,PRIMARY KEY(user_id,model_id));
+        CREATE TABLE IF NOT EXISTS native_discord_threads (destination_key TEXT NOT NULL,native_thread_id TEXT NOT NULL,discord_thread_id TEXT,PRIMARY KEY(destination_key,native_thread_id));
         CREATE TABLE IF NOT EXISTS native_web_sessions (token_hash TEXT PRIMARY KEY,id TEXT NOT NULL UNIQUE,user_id TEXT NOT NULL,provider_user_id TEXT NOT NULL,provider_session_id TEXT NOT NULL UNIQUE,user_agent TEXT NOT NULL,last_used_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,provider_checked_at INTEGER NOT NULL,push_endpoint TEXT);
         PRAGMA user_version = 8;`);
       this.db.run(`
@@ -404,6 +477,8 @@ export class NativeStore {
 
   close(): void {
     this.listeners.clear();
+    this.displayListeners.clear();
+    this.displayCommits.clear();
     this.db.close();
   }
 
@@ -433,6 +508,56 @@ export class NativeStore {
         "INSERT INTO native_records(kind,id,thread_id,position,updated_at,format_version,data_json) VALUES(?,?,?,?,?,1,?) ON CONFLICT(kind,id) DO UPDATE SET thread_id=excluded.thread_id,position=excluded.position,updated_at=excluded.updated_at,data_json=excluded.data_json",
       )
       .run(record.kind, id, threadId ?? null, position, this.now(), JSON.stringify(record));
+  }
+
+  readDiscordMirrorThread(
+    destination: string,
+    threadId: string,
+  ): NativeStoreResult<{ discordThreadId: string | null } | null> {
+    return nativeStoreTransaction(this.db, () => {
+      const row = this.db
+        .query<{ discordThreadId: string | null }, [string, string]>(
+          "SELECT discord_thread_id AS discordThreadId FROM native_discord_threads WHERE destination_key=? AND native_thread_id=?",
+        )
+        .get(destination, threadId);
+      return Result.ok(row);
+    });
+  }
+
+  reserveDiscordMirrorThread(destination: string, threadId: string): NativeStoreResult<boolean> {
+    return nativeStoreTransaction(this.db, () => {
+      const inserted = this.db
+        .query(
+          "INSERT OR IGNORE INTO native_discord_threads(destination_key,native_thread_id) VALUES(?,?)",
+        )
+        .run(destination, threadId);
+      return Result.ok(inserted.changes === 1);
+    });
+  }
+
+  settleDiscordMirrorThread(
+    destination: string,
+    threadId: string,
+    discordThreadId: string | null,
+  ): NativeStoreResult<void> {
+    return nativeStoreTransaction(this.db, () => {
+      if (discordThreadId === null) {
+        this.db
+          .query(
+            "DELETE FROM native_discord_threads WHERE destination_key=? AND native_thread_id=? AND discord_thread_id IS NULL",
+          )
+          .run(destination, threadId);
+        return Result.ok();
+      }
+      if (!/^\d{1,20}$/.test(discordThreadId))
+        return Result.err(nativeFailure("invalid", "Invalid Discord mirror thread identity"));
+      this.db
+        .query(
+          "UPDATE native_discord_threads SET discord_thread_id=? WHERE destination_key=? AND native_thread_id=? AND discord_thread_id IS NULL",
+        )
+        .run(discordThreadId, destination, threadId);
+      return Result.ok();
+    });
   }
 
   initializeDeployment(settings: NativeDeploymentSettings): NativeStoreResult<void> {
@@ -1503,6 +1628,12 @@ export class NativeStore {
         data,
       );
     this.notify(thread.id);
+    if (!("parentThreadId" in thread))
+      this.queueDisplayCommit(next.revision, data, {
+        threadId: next.id,
+        reset: kind === "rewind" || kind === "delete" || boundedChanges !== wired,
+        changes: boundedChanges,
+      });
     return next;
   }
 
@@ -2299,30 +2430,7 @@ export class NativeStore {
           resolvedModelRequest: activeInput?.resolvedModelRequest,
         };
         if (accepted.turnId) {
-          yield* this.appendMessage(thread.id, thread.historyGeneration, accepted.turnId, {
-            id: accepted.messageId,
-            role: "user",
-            metadata: {
-              authorId: accepted.authorId,
-              createdAt: accepted.createdAt,
-              inputId: accepted.id,
-              inputMode: "steer",
-            },
-            parts: [
-              ...nativeTextParts(accepted.text),
-              ...uploads.map((upload) => ({
-                type: "data-resource" as const,
-                id: upload.id,
-                data: {
-                  resourceId: upload.id,
-                  name: upload.filename,
-                  mediaType: upload.mediaType,
-                  size: upload.size,
-                  state: upload.state,
-                },
-              })),
-            ],
-          });
+          yield* this.appendSteerMessage(accepted, accepted.turnId, uploads);
           thread = yield* this.getThreadRecord(thread.id);
         }
       }
@@ -2355,6 +2463,37 @@ export class NativeStore {
     }, this);
   }
 
+  private appendSteerMessage(
+    input: NativeInputRecord,
+    turnId: string,
+    uploads: readonly NativeUploadRecord[],
+  ): NativeStoreResult<void> {
+    return this.appendMessage(input.threadId, input.historyGeneration, turnId, {
+      id: input.messageId,
+      role: "user",
+      metadata: {
+        authorId: input.authorId,
+        createdAt: input.createdAt,
+        inputId: input.id,
+        inputMode: "steer",
+      },
+      parts: [
+        ...nativeTextParts(input.text),
+        ...uploads.map((upload) => ({
+          type: "data-resource" as const,
+          id: upload.id,
+          data: {
+            resourceId: upload.id,
+            name: upload.filename,
+            mediaType: upload.mediaType,
+            size: upload.size,
+            state: upload.state,
+          },
+        })),
+      ],
+    });
+  }
+
   acceptInput(
     actorId: string,
     input: NativeInput,
@@ -2381,7 +2520,7 @@ export class NativeStore {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
         let input = yield* this.getInput(inputId);
-        const thread = yield* nullableAuthority(
+        let thread = yield* nullableAuthority(
           this.authorizeThread(input.initiatingUserId, input.threadId, true),
         );
         if (!thread) {
@@ -2402,31 +2541,35 @@ export class NativeStore {
         )
           return Result.ok(null);
         if (input.mode === "steer" && input.runId !== thread.activeRunId) {
-          // A converted follow-up is admitted from fresh input and thread records.
-          // Whether the runner read a person's steer is unknown here, so only automatic steers move.
-          if (yield* this.requeueMissedSteer(input.id, "automatic"))
-            return this.prepareInput(input.id);
-          yield* this.settleInput(input.id, "target-ended");
-          return Result.ok(null);
+          // A promoted steer starts without a turn. Preparation assigns both its turn and tool mode
+          // before admission can publish it. A direct steer may already have a turn at submission.
+          const unread =
+            input.state === "queued" &&
+            (!input.turnId || (input.pinnedToolMode !== undefined && !input.questionReply));
+          const scope = unread ? "any" : "automatic";
+          const requeued =
+            input.state === "admitted" ? null : yield* this.requeueMissedSteer(input.id, scope);
+          if (!requeued) {
+            yield* this.settleInput(input.id, "target-ended");
+            return Result.ok(null);
+          }
+          input = requeued;
+          thread = yield* this.getThreadRecord(thread.id);
+        }
+        if (input.mode !== "steer" && !thread.activeRunId) {
+          // Include unresolved steers before every full turn, including a converted one.
+          const pending = yield* this.listPendingInputs(thread.id);
+          if (pending.some((item) => item.position < input.position)) return Result.ok(null);
         }
         if (input.state === "admitted") return Result.ok(input);
-        const uploads = yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)));
+        if (input.mode !== "steer" && thread.activeRunId) return Result.ok(null);
+        const uploads = yield* this.findInputUploads(input);
+        if (!uploads) {
+          yield* this.settleInput(input.id, "failed");
+          return Result.ok(null);
+        }
         if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri))
           return Result.ok(null);
-        const pending = yield* this.listPendingInputs(thread.id);
-        if (
-          input.mode !== "steer" &&
-          pending.some((item) => item.mode !== "steer" && item.position < input.position)
-        )
-          return Result.ok(null);
-        if (input.mode !== "steer" && thread.activeRunId) return Result.ok(null);
-        let pinnedToolMode = starter.toolMode;
-        if (input.mode === "steer" && input.runId) {
-          const activeInput = yield* this.getInputByRequestId(input.runId);
-          if (!activeInput?.pinnedToolMode)
-            return Result.err(nativeFailure("stale", "Active run authority is unavailable"));
-          pinnedToolMode = activeInput.pinnedToolMode;
-        }
         for (const upload of uploads) {
           const origin = yield* nullableAuthority(
             this.authorizeThread(starter.id, upload.threadId),
@@ -2434,6 +2577,15 @@ export class NativeStore {
           if (origin) continue;
           yield* this.settleInput(input.id, "failed");
           return Result.ok(null);
+        }
+        let pinnedToolMode = starter.toolMode;
+        if (input.mode === "steer" && input.runId) {
+          const activeInput = yield* this.getInputByRequestId(input.runId);
+          if (!activeInput?.pinnedToolMode || !activeInput.turnId)
+            return Result.err(nativeFailure("stale", "Active run authority is unavailable"));
+          pinnedToolMode = activeInput.pinnedToolMode;
+          if (!input.turnId) yield* this.appendSteerMessage(input, activeInput.turnId, uploads);
+          input = { ...input, turnId: activeInput.turnId };
         }
         if (!input.turnId) {
           input = this.createInputTurn(thread, input, uploads);
@@ -2472,6 +2624,12 @@ export class NativeStore {
           input.historyGeneration !== thread.historyGeneration ||
           thread.deleted ||
           thread.mutationPending
+        )
+          return Result.ok(null);
+        if (
+          !(yield* nullableAuthority(
+            this.authorizeThread(input.initiatingUserId, input.threadId, true),
+          ))
         )
           return Result.ok(null);
         if (input.turnId) {
@@ -3061,9 +3219,53 @@ export class NativeStore {
           );
           current = this.bump(current, "upload", id, changes);
         }
-        if (current.revision === thread.revision) this.bump(current, "upload", id);
+        if (current.revision === thread.revision) current = this.bump(current, "upload", id);
+        if (next.state === "ready") yield* this.queueUploadedFollowups(current, id);
         return Result.ok(next);
       }, this),
+    );
+  }
+
+  private queueUploadedFollowups(
+    thread: NativeThreadRecord,
+    resourceId: string,
+  ): NativeStoreResult<void> {
+    return Result.gen(function* () {
+      const pending = yield* this.listPendingInputs(thread.id);
+      let current = thread;
+      for (const input of pending) {
+        if (
+          input.mode !== "followup" ||
+          input.state !== "uploading" ||
+          !input.attachmentIds.includes(resourceId)
+        )
+          continue;
+        const uploads = yield* this.findInputUploads(input);
+        if (!uploads) {
+          yield* this.settleInput(input.id, "failed");
+          current = yield* this.getThreadRecord(thread.id);
+          continue;
+        }
+        if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri)) continue;
+        this.writeRecord(
+          input.id,
+          { kind: "input", value: { ...input, state: "queued" } },
+          thread.id,
+          input.position,
+        );
+        current = this.bump(current, "input", input.id);
+      }
+      return Result.ok(undefined);
+    }, this);
+  }
+
+  private findInputUploads(
+    input: NativeInputRecord,
+  ): NativeStoreResult<NativeUploadRecord[] | null> {
+    return Result.all(input.attachmentIds.map((id) => this.getUpload(id))).tryRecover((error) =>
+      error._tag === "NativeStoreFailure" && error.code === "not-found"
+        ? Result.ok(null)
+        : Result.err(error),
     );
   }
 
@@ -3392,28 +3594,188 @@ export class NativeStore {
     );
   }
 
-  listQueuedInputs(actorId: string, threadId: string): NativeStoreResult<QueuedInput[]> {
+  listQueuedInputs(
+    actorId: string,
+    threadId: string,
+    includeSendNow?: boolean,
+  ): NativeStoreResult<QueuedInput[]> {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
-        yield* this.authorizeThread(actorId, threadId);
+        const thread = yield* this.authorizeThread(actorId, threadId);
         const inputs = yield* this.listPendingInputs(threadId);
-        return Result.ok(
-          inputs
-            .filter((input) => input.state !== "admitted")
-            .map((input) => ({
-              ...inputReceipt(input),
-              authorId: input.authorId,
-              text: input.text.slice(0, 4096),
-              mode: input.mode,
-              createdAt: input.createdAt,
-            })),
+        const items: QueuedInput[] = [];
+        for (const input of inputs) {
+          if (input.state === "admitted") continue;
+          const canWithdraw =
+            input.authorId === actorId &&
+            input.initiatingUserId === actorId &&
+            isWithdrawableFollowup(input);
+          const sendCandidate =
+            includeSendNow &&
+            thread.activeRunId &&
+            !thread.mutationPending &&
+            canWithdraw &&
+            !input.command;
+          const canSendNow =
+            sendCandidate &&
+            (yield* this.checkSendNowAttachments(input, thread.starterId)
+              .map(() => true)
+              .tryRecover((error) =>
+                error._tag === "NativeStoreFailure" &&
+                (error.code === "conflict" ||
+                  error.code === "forbidden" ||
+                  error.code === "not-found")
+                  ? Result.ok(false)
+                  : Result.err(error),
+              ));
+          items.push({
+            ...inputReceipt(input),
+            authorId: input.authorId,
+            text: input.text.slice(0, 4096),
+            mode: input.mode,
+            createdAt: input.createdAt,
+            ...(canWithdraw ? { canWithdraw: true as const } : {}),
+            ...(canSendNow ? { canSendNow: true as const } : {}),
+          });
+        }
+        return Result.ok(items);
+      }, this),
+    );
+  }
+
+  private checkSendNowAttachments(
+    input: NativeInputRecord,
+    starterId: string,
+  ): NativeStoreResult<void> {
+    return Result.gen(function* () {
+      const uploads = yield* this.findInputUploads(input);
+      if (!uploads)
+        return Result.err(nativeFailure("conflict", "A queued attachment is unavailable"));
+      for (const upload of uploads) {
+        yield* this.authorizeThread(input.initiatingUserId, upload.threadId);
+        yield* this.authorizeThread(starterId, upload.threadId);
+        if (upload.state !== "ready" || !upload.resourceUri)
+          return Result.err(nativeFailure("conflict", "A queued attachment is unavailable"));
+      }
+      return Result.ok(undefined);
+    }, this);
+  }
+
+  sendQueuedNow(
+    actorId: string,
+    request: NativeRpcInputs["runs"]["sendQueuedNow"],
+  ): NativeStoreResult<void> {
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const thread = yield* this.authorizeThread(actorId, request.threadId, true);
+        const input = yield* this.getInput(request.inputId);
+        if (
+          input.threadId !== thread.id ||
+          input.authorId !== actorId ||
+          input.initiatingUserId !== actorId
+        )
+          return Result.err(
+            nativeFailure("forbidden", "Queued message belongs to another conversation or author"),
+          );
+        if (
+          thread.mutationPending ||
+          input.historyGeneration !== request.historyGeneration ||
+          thread.historyGeneration !== request.historyGeneration ||
+          thread.activeRunId !== request.runId
+        )
+          return Result.err(nativeFailure("stale", "The active run changed"));
+        if (!isSendableFollowup(input))
+          return Result.err(
+            nativeFailure("conflict", "This message is no longer eligible for Send Now"),
+          );
+        const active = yield* this.getInputByRequestId(request.runId);
+        if (
+          !active?.turnId ||
+          !active.pinnedToolMode ||
+          active.threadId !== thread.id ||
+          active.state !== "admitted" ||
+          active.completedAt !== undefined
+        )
+          return Result.err(nativeFailure("stale", "The active run is unavailable"));
+        yield* this.checkSendNowAttachments(input, thread.starterId);
+        this.writeRecord(
+          input.id,
+          {
+            kind: "input",
+            value: { ...input, mode: "steer", runId: request.runId, state: "queued" },
+          },
+          thread.id,
+          input.position,
         );
+        this.bump(thread, "input", input.id, []);
+        return Result.ok(undefined);
       }, this),
     );
   }
 
   removeQueuedInput(actorId: string, inputId: string): NativeStoreResult<void> {
     return this.removeInput(actorId, inputId);
+  }
+
+  private cancelFollowupForDraft(
+    input: NativeInputRecord,
+    uploads: readonly NativeUploadRecord[],
+    thread: NativeThreadRecord,
+  ): NativeStoreResult<NativeMutationResult> {
+    if (thread.historyGeneration !== input.historyGeneration || thread.mutationPending)
+      return Result.err(nativeFailure("stale", "Thread history is changing"));
+    if (!isWithdrawableFollowup(input))
+      return Result.err(nativeFailure("conflict", "This message is no longer queued for editing"));
+    if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri))
+      return Result.err(
+        nativeFailure("conflict", "Wait for the queued message's attachments to finish uploading"),
+      );
+    return this.settleInput(input.id, "canceled").map(() => ({
+      threadId: input.threadId,
+      inputId: input.id,
+    }));
+  }
+
+  withdrawQueuedInput(
+    actorId: string,
+    request: NativeRpcInputs["runs"]["withdrawQueued"],
+  ): NativeStoreResult<NativeRpcOutputs["runs"]["withdrawQueued"]> {
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const thread = yield* this.authorizeThread(actorId, request.threadId, true);
+        const input = yield* this.getInput(request.inputId);
+        if (
+          input.threadId !== thread.id ||
+          input.authorId !== actorId ||
+          input.initiatingUserId !== actorId
+        )
+          return Result.err(
+            nativeFailure("forbidden", "Queued message belongs to another conversation or author"),
+          );
+        if (input.historyGeneration !== request.historyGeneration)
+          return Result.err(nativeFailure("stale", "Message belongs to an older thread history"));
+
+        const uploads = yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)));
+        for (const upload of uploads) yield* this.authorizeThread(actorId, upload.threadId);
+        yield* this.command(
+          actorId,
+          request.commandId,
+          { operation: "withdraw-queued", ...request },
+          () => this.cancelFollowupForDraft(input, uploads, thread),
+        );
+        return Result.ok({
+          text: input.text,
+          skillIds: input.skillIds,
+          command: input.command,
+          attachments: uploads.map((upload) => ({
+            id: upload.id,
+            name: upload.filename,
+            mediaType: upload.mediaType,
+            size: upload.size,
+          })),
+        });
+      }, this),
+    );
   }
 
   beginOutputAttempt(requestId: string): NativeStoreResult<{
@@ -3751,9 +4113,8 @@ export class NativeStore {
           resolvedModelRequest,
         });
         const accepted = yield* this.getInput(receipt.inputId);
-        // A queued input has no turn until it is admitted, and a steer joins the active turn as
-        // input; only an input that already opened its own turn takes the caller's display.
-        if (message && accepted.mode !== "steer" && accepted.turnId)
+        // Queued inputs have no turn yet; an admitted steer keeps its input metadata below.
+        if (message && accepted.turnId)
           yield* this.updateSurfaceMessage(actorId, input.threadId, receipt.messageId, {
             ...message,
             id: receipt.messageId,
@@ -3989,6 +4350,7 @@ export class NativeStore {
     threadId: string,
     messageId: string,
     message: DisplayMessage | null,
+    partUpdate?: "reactions" | "replace-text",
   ): NativeStoreResult<void> {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
@@ -4021,7 +4383,12 @@ export class NativeStore {
         const slot = { ...record.value, messages };
         const index = record.value.messages.findIndex((entry) => entry.id === messageId);
         const previous = record.value.messages[index];
-        const projection = clearEditedTextSegments(record.projection, messageId, previous, message);
+        const projection = reviseSurfaceMessageProjection(
+          record.projection,
+          previous,
+          message,
+          partUpdate,
+        );
         this.writeRecord(
           slot.turnId,
           { ...record, value: slot, ...(projection ? { projection } : {}) },
@@ -4713,37 +5080,6 @@ function streamExchanges(messages: readonly DisplayMessage[]): DisplayMessage[][
     else exchanges.at(-1)?.push(message);
   }
   return exchanges;
-}
-
-function clearEditedTextSegments(
-  projection: NativeOutputProjectionState | undefined,
-  messageId: string,
-  previous: DisplayMessage | undefined,
-  next: DisplayMessage | null,
-): NativeOutputProjectionState | undefined {
-  if (!projection || !previous || !next) return projection;
-  return {
-    ...projection,
-    messages: projection.messages.map((entry) => {
-      if (entry.messageId !== messageId) return entry;
-      return {
-        ...entry,
-        parts: entry.parts.map((part) => {
-          if (part.kind !== "text" || !part.segments) return part;
-          const prevPart = previous.parts[part.partIndex];
-          const nextPart = next.parts[part.partIndex];
-          if (
-            prevPart?.type === "text" &&
-            nextPart?.type === "text" &&
-            prevPart.text === nextPart.text
-          )
-            return part;
-          const { segments: _segments, ...withoutSegments } = part;
-          return withoutSegments;
-        }),
-      };
-    }),
-  };
 }
 
 function messageText(message: DisplayMessage) {

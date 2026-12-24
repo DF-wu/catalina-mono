@@ -1,3 +1,5 @@
+import type { OpenAIWebSearchConfig } from "@stanley2058/lilac-utils/core-config/openai-web-search";
+import type { OpenAICompatibleServers } from "@stanley2058/lilac-utils/openai-compatible-servers";
 import type { Logger } from "@stanley2058/simple-module-logger";
 import {
   createLogger,
@@ -24,6 +26,7 @@ import {
   type WebSearchProviderId,
   type WebSearchResult,
 } from "./web-search";
+import { prepareOpenAIWebSearchProvider } from "./web-search/openai-web-search-model";
 import {
   FirecrawlPermitPool,
   FirecrawlPermitQueueTimedOut,
@@ -55,6 +58,7 @@ import {
 import {
   createProviderPageExtractor,
   type ProviderPageExtractor,
+  supportsPageExtraction,
   type WebProviderEnvironment,
 } from "./web/provider-page-extraction";
 import { linkPreviewUrl, resolvePublicAddress } from "../../surface/native/public-resource";
@@ -121,6 +125,8 @@ type WebToolConfig = {
   extractProviders: readonly WebSearchProviderId[];
   fetchMode: GetPageMode;
   firecrawlPolicy: FirecrawlPermitPolicy | undefined;
+  openaiPolicy: OpenAIWebSearchConfig | undefined;
+  openAICompatibleServers?: OpenAICompatibleServers;
 };
 
 const RETRIABLE_WEB_PROVIDER_ERROR_PATTERNS = [
@@ -151,6 +157,8 @@ async function loadDefaultWebToolConfig(): Promise<WebToolConfig> {
     extractProviders: config.tools.web.extract.providers,
     fetchMode: config.tools.web.fetch.mode,
     firecrawlPolicy: config.tools.web.firecrawl,
+    openaiPolicy: config.tools.web.openai,
+    openAICompatibleServers: config.models.providers?.openaiCompatible ?? {},
   };
 }
 
@@ -167,6 +175,14 @@ function getDefaultWebProviderEnvironment(): WebProviderEnvironment {
     tavily: {
       apiKey: env.tools.web.tavilyApiKey,
       apiBaseUrl: env.tools.web.tavilyApiBaseUrl,
+    },
+    openai: {
+      apiKey: env.providers.openai.apiKey,
+      baseUrl: env.providers.openai.baseUrl,
+    },
+    openaiCompatible: {
+      apiKey: env.providers.openaiCompatible.apiKey,
+      baseUrl: env.providers.openaiCompatible.baseUrl,
     },
   };
 }
@@ -302,12 +318,11 @@ function webFailure(error: unknown, signal?: AbortSignal): ServerToolFailure {
 function classifySearchAttemptFailure(
   cause: Error | Panic,
   timedOut: boolean,
+  timeoutMs: number,
   callerSignal?: AbortSignal,
 ): WebSearchFailure {
   if (Panic.is(cause)) preserveToolPanic(cause);
-  const error = timedOut
-    ? new Error(`Web search timed out after ${WEB_SEARCH_ATTEMPT_TIMEOUT_MS}ms.`)
-    : cause;
+  const error = timedOut ? new Error(`Web search timed out after ${timeoutMs}ms.`) : cause;
   const failure = webFailure(error, callerSignal);
   return {
     kind: "failure",
@@ -321,9 +336,11 @@ async function searchWithDeadline(
   input: z.output<typeof webSearchInputSchema>,
   callerSignal?: AbortSignal,
 ): Promise<WebSearchProviderOutcome> {
+  // Fork: Responses search (including compatible routes) gets 30 seconds per attempt.
+  const timeoutMs = provider.id === "openai" ? 30_000 : WEB_SEARCH_ATTEMPT_TIMEOUT_MS;
   const deadline = new AbortController();
   const signal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
-  const timer = setTimeout(() => deadline.abort(), WEB_SEARCH_ATTEMPT_TIMEOUT_MS);
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
   const searched = await Result.tryPromise({
     try: () => withAbortSignal(signal, () => provider.search(input, { signal })),
     catch: captureWebFailure,
@@ -333,6 +350,7 @@ async function searchWithDeadline(
     return classifySearchAttemptFailure(
       searched.error.cause,
       deadline.signal.aborted,
+      timeoutMs,
       callerSignal,
     );
   }
@@ -509,12 +527,19 @@ export class Web implements ServerTool {
       extractProviders: [],
       fetchMode: "auto",
       firecrawlPolicy: undefined,
+      openaiPolicy: undefined,
     };
 
     const normalizedRequested = config.extractProviders.map((providerId) =>
       providerId.trim().toLowerCase(),
     );
     const environment = this.dependencies.getProviderEnvironment();
+    const openai = prepareOpenAIWebSearchProvider({
+      requested: normalizedRequested.includes("openai"),
+      policy: config.openaiPolicy,
+      environment,
+      openAICompatibleServers: config.openAICompatibleServers,
+    });
     const nextKey = JSON.stringify({
       requested: normalizedRequested,
       fetchMode: config.fetchMode,
@@ -525,12 +550,20 @@ export class Web implements ServerTool {
       hasExaApiKey: Boolean(environment.exa.apiKey),
       hasTavilyApiKey: Boolean(environment.tavily.apiKey),
       tavilyApiBaseUrl: environment.tavily.apiBaseUrl ?? null,
+      openai: openai.cacheKey,
     });
     if (nextKey === this.webSearchProviderKey) return;
     this.webSearchProviderKey = nextKey;
     if (loadedConfig) {
       this.dependencies.firecrawlFetchPermits.configure(config.firecrawlPolicy);
       this.dependencies.firecrawlSearchPermits.configure(config.firecrawlPolicy);
+    }
+
+    if (openai.error) {
+      this.logger.logError(
+        "web.search provider 'openai' is unavailable: tools.web.openai.model cannot run web_search",
+        openai.error,
+      );
     }
 
     const previousIds = this.webSearchProviders.map((provider) => provider.id).join(" -> ") || null;
@@ -543,6 +576,7 @@ export class Web implements ServerTool {
       exa: { baseUrl: environment.exa.baseUrl, apiKey: environment.exa.apiKey },
       tavilyApiKey: environment.tavily.apiKey,
       tavilyApiBaseUrl: environment.tavily.apiBaseUrl,
+      openai: openai.config,
     });
     const resolved = resolveWebSearchProvider({
       requested: config.extractProviders,
@@ -718,15 +752,22 @@ export class Web implements ServerTool {
     opts?: { signal?: AbortSignal },
   ): Promise<WebPageContentResult> {
     const { format = "markdown" } = input;
-    if (this.webSearchProviders.length === 0) {
+    const extractProviders = this.webSearchProviders.filter((provider) =>
+      supportsPageExtraction(provider.id),
+    );
+    if (extractProviders.length === 0) {
       return {
         isError: true,
-        error: this.webSearchProviderError ?? "web.extract is unavailable: no provider configured.",
+        error:
+          this.webSearchProviderError ??
+          (this.webSearchProviders.length > 0
+            ? "web.extract is unavailable: configured providers are search-only (openai); add tavily, exa, or firecrawl."
+            : "web.extract is unavailable: no provider configured."),
       };
     }
 
     const failures: WebProviderFailure[] = [];
-    for (const [index, provider] of this.webSearchProviders.entries()) {
+    for (const [index, provider] of extractProviders.entries()) {
       if (index > 0) {
         this.logger.logInfo(`web.extract retrying with fallback provider '${provider.id}'.`);
       }
@@ -756,7 +797,7 @@ export class Web implements ServerTool {
       if (outcome.kind === "panic") preserveToolPanic(outcome.panic);
       if (outcome.kind === "failure") {
         failures.push({ providerId: provider.id, failure: outcome.failure });
-        if (outcome.retryable && index < this.webSearchProviders.length - 1) {
+        if (outcome.retryable && index < extractProviders.length - 1) {
           this.logger.logInfo(
             `web.extract retryable failure (${provider.id}); falling back to next provider.`,
             formatTaggedErrorForLog(
@@ -796,7 +837,7 @@ export class Web implements ServerTool {
         format === "html" && !supportsHtmlExtractFormat(provider.id);
       if (
         (isRetriableWebProviderError(result.error) || canTryNextProviderForFormat) &&
-        index < this.webSearchProviders.length - 1
+        index < extractProviders.length - 1
       ) {
         this.logger.logInfo(
           `web.extract fallback failure (${provider.id}); falling back to next provider.`,

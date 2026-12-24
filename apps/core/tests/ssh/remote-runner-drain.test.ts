@@ -31,8 +31,7 @@ describe("remote runner output held open after termination", () => {
         expect(result.aborted).toBeTrue();
         expect(result.stdout).toBe("started\n");
         expect(Date.now() - started).toBeLessThan(15_000);
-        // Five seconds for the remote side to finish, then two until SIGKILL and two to drain output.
-        expect(delaysFrom(5_000)).toEqual([5_000, 2_000, 2_000]);
+        expect(delaysFrom(5_000)).toEqual([5_000, 7_000, 2_000, 2_000]);
       } finally {
         const holder = Number(
           (await readFile(path.join(hosts.tempDir, `${host}.holder`), "utf8")).trim(),

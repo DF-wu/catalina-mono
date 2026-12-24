@@ -5,6 +5,9 @@ config upgrades belong in `docs/core-config-migrations.md`; persisted-data, wire
 consequences belong in `MIGRATIONS.md`. Completed and superseded plans are removed after their durable
 facts are incorporated into those documents and remain available in Git history.
 
+Before removing a completed plan, add its outcome, durable-document links, and PR/commit reference to
+[CHANGELOG.md](../CHANGELOG.md), following [development closeout](../DEVELOPMENT.md#change-lifecycle-and-closeout).
+
 ## Active
 
 - [Native remote runner](remote-runner.md): replace the JS SSH runners with a Rust binary that Core
@@ -24,6 +27,12 @@ promises to implement:
 - Core tool-triggered checkpoint deletion depends on receiving the Discord gateway deletion event;
   the deletion tool does not unlink the checkpoint mapping directly.
 - Persistent compaction checkpoints have limited end-to-end deletion and time-based cleanup coverage.
+- Telegram checks allowlists before accepting ingress. Its local outbox can replay previously
+  accepted events after an allowlist changes. Revocation semantics for accepted work need a policy decision.
+- Discord conversation summaries represent `.heic` attachments labeled `application/octet-stream`
+  as metadata. Using the filename as a hint there would expand which generic attachments Core downloads.
+- The memory collector can finish a probe after all known workers answer, before a newly started
+  worker replies. That worker may be absent from later samples if the same response order repeats.
 - A config patch that edits two blocks with different nonstandard indent widths can reformat untouched lines.
   `applyConfigPatch` tries one indentation shift for the whole patch. Values stay correct.
 - A config patch that edits both ends of a file with more than about 2,000 lines loses the original spacing between

@@ -225,7 +225,6 @@ describe("tool server health state", () => {
       const onUnhealthy = mock(() => undefined);
       const health = createToolServerHealthState({
         logger,
-        watchdogFailureThreshold: 2,
         runtimeDiagnosticSampler: () => RUNTIME_SAMPLE,
         onUnhealthy,
       });
@@ -245,6 +244,8 @@ describe("tool server health state", () => {
         { rss: 1534, heapUsed: 169, external: 34 },
         { rss: 1763, heapUsed: 243, external: 20 },
         { rss: 1662, heapUsed: 603, external: 88 },
+        // 2026-11-27 Catalina: retained burst capacity outside the main isolate.
+        { rss: 4284, heapUsed: 286, external: 22 },
       ]) {
         setMemory(memory);
         expect((await memoryCheck(health))?.ok).toBe(true);
@@ -256,7 +257,10 @@ describe("tool server health state", () => {
 
     it("warns without restarting while only rss is elevated, then recovers", async () => {
       const { health, onUnhealthy, warnings } = createWatchedHealth();
-      setMemory({ rss: 1600, heapUsed: 170, external: 40 });
+      setMemory({ rss: 1499, heapUsed: 170, external: 40 });
+      await health.runWatchdog();
+      expect(warnings()).toEqual([]);
+      setMemory({ rss: 1500, heapUsed: 170, external: 40 });
       await health.runWatchdog();
       await health.runWatchdog();
       await health.runWatchdog();
@@ -264,7 +268,10 @@ describe("tool server health state", () => {
       expect(onUnhealthy).not.toHaveBeenCalled();
       expect(warnings()).toEqual(["process rss exceeded warning level"]);
       const active = await health.getSnapshot();
-      expect(active.info.process.lastMemoryIncident?.status).toBe("active");
+      expect(active.info.process.lastMemoryIncident).toMatchObject({
+        status: "active",
+        entry: { memory: { rss: 1500 * MiB }, runtime: RUNTIME_SAMPLE },
+      });
 
       setMemory({ rss: 900, heapUsed: 170, external: 40 });
       await health.runWatchdog();
@@ -272,17 +279,25 @@ describe("tool server health state", () => {
       expect(recovered.info.process.lastMemoryIncident?.status).toBe("recovered");
     });
 
-    it("restarts when the main isolate exceeds its limit with low rss", async () => {
-      const { health, onUnhealthy, warnings } = createWatchedHealth();
-      // heapUsed already includes external in Bun/JSC, so 700 MiB heapUsed + 200 MiB external stays healthy.
-      setMemory({ rss: 1000, heapUsed: 700, external: 200 });
+    it("counts external memory already included in the main heap only once", async () => {
+      const { health, onUnhealthy } = createWatchedHealth();
+      setMemory({ rss: 1000, heapUsed: 767, external: 68 });
+
       expect((await memoryCheck(health))?.ok).toBe(true);
+      await health.runWatchdog();
+      await health.runWatchdog();
+      expect(onUnhealthy).not.toHaveBeenCalled();
+    });
+
+    it("restarts when the main isolate reaches its limit with low rss", async () => {
+      const { health, onUnhealthy, warnings } = createWatchedHealth();
 
       setMemory({ rss: 1000, heapUsed: 768, external: 68 });
       expect(await memoryCheck(health)).toMatchObject({
         ok: false,
         reason: `main isolate memory ${768 * MiB} exceeded limit ${768 * MiB}`,
       });
+      await health.runWatchdog();
       await health.runWatchdog();
       expect(onUnhealthy).not.toHaveBeenCalled();
       await health.runWatchdog();
@@ -292,9 +307,14 @@ describe("tool server health state", () => {
 
     it("does not restart on high process rss when the main isolate is under its limit", async () => {
       const { health, onUnhealthy, warnings } = createWatchedHealth();
+      health.markInitialized(true);
+      health.markListening(true);
       setMemory({ rss: 8192, heapUsed: 322, external: 40 });
 
-      expect((await memoryCheck(health))?.ok).toBe(true);
+      const snapshot = await health.getSnapshot();
+      expect(snapshot.checks.find((check) => check.name === "process.memory")?.ok).toBe(true);
+      expect(snapshot.ready).toBe(true);
+
       await health.runWatchdog();
       await health.runWatchdog();
       await health.runWatchdog();
@@ -307,6 +327,7 @@ describe("tool server health state", () => {
       setMemory({ rss: 1600, heapUsed: 170, external: 40 });
       await health.runWatchdog();
       setMemory({ rss: 1600, heapUsed: 800, external: 40 });
+      await health.runWatchdog();
       await health.runWatchdog();
       await health.runWatchdog();
 

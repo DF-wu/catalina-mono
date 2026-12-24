@@ -281,6 +281,15 @@ function decodeThreadUsage(value: unknown): z.infer<typeof threadUsageSchema> | 
   const parsed = threadUsageSchema.safeParse(value);
   return parsed.success ? parsed.data : undefined;
 }
+async function storedThread(
+  threads: IDBObjectStore,
+  scope: CacheScope,
+  threadId: string,
+): Promise<ThreadRow | undefined> {
+  const row = decodeThread(await idbRequest(threads.get(projectionThreadKey(scope, threadId))));
+  if (row?.scopeKey !== cacheProjectionKey(scope) || row.threadId !== threadId) return undefined;
+  return row;
+}
 async function rebaseThreadRecency(
   threads: IDBObjectStore,
   metadata: z.infer<typeof threadUsageSchema>[],
@@ -465,8 +474,8 @@ export class WebNativeCache implements NativeCache {
     const loaded = await this.attempt(async (db) => {
       const tx = db.transaction(["threads", "slots"], "readwrite");
       const done = completed(tx);
-      const row = decodeThread(await idbRequest(tx.objectStore("threads").get(key)));
-      if (!row || row.scopeKey !== cacheProjectionKey(scope) || row.threadId !== threadId) {
+      const row = await storedThread(tx.objectStore("threads"), scope, threadId);
+      if (!row) {
         await assertCommitted(done);
         return undefined;
       }
@@ -584,13 +593,14 @@ export class WebNativeCache implements NativeCache {
       const done = completed(tx);
       const threads = tx.objectStore("threads");
       const slots = tx.objectStore("slots");
-      const { metadata, updatedAt } = await threadRecency(threads, key);
-      const previous = metadata.find((row) => row.key === key);
+      // Patching a row that reads reject would make its unverified slots readable again.
+      const previous = patch.replace ? undefined : await storedThread(threads, scope, threadId);
       if (!previous && !patch.replace) {
         await assertCommitted(done);
         return "missing" as const;
       }
-      let total = patch.replace ? 0 : (previous?.bytes ?? 0);
+      const { metadata, updatedAt } = await threadRecency(threads, key);
+      let total = previous?.bytes ?? 0;
       if (patch.replace) await deleteIndex(slots, "thread", key);
       for (const id of new Set([...patch.remove, ...patch.put.map((value) => value.slot.slotId)])) {
         const old = patch.replace

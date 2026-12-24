@@ -712,16 +712,19 @@ collects link IDs for the whole history, not the decoded message bodies. Message
 Core links new output and delivered sends immediately. Each minute, maintenance aims to finish one
 pass over retained inputs and send groups. It reads up to 16 records of each kind per page, finishes
 the page's reads and writes, then yields to the event loop. Each source stops at its own initial
-highest ID and stays finished until the next pass. The next pass catches late links and changes
-behind the cursor. Maintenance skips writes when all projected IDs already have active Native links
-for that request and thread. Otherwise it reads the links again after the insert attempt: an existing
-mapping can belong to another request or have been deleted. Repair does not revive deleted links.
+highest ID and stays finished until the next pass. A failed page is retried. The next pass catches
+late links and changes behind the cursor. Maintenance skips writes when all projected IDs already
+have active Native links for that request and thread. Otherwise it reads the links again after the
+insert attempt: an existing mapping can belong to another request or have been deleted. Repair does
+not revive deleted links.
 
 This favors timely recovery over reducing total work: a full pass still visits all retained records
 of both kinds. After five seconds, maintenance resumes unfinished work on the next tick so other
-maintenance can run. The budget is checked between pages, not during a page. Only cursor IDs are
-kept in memory; startup still rebuilds all links. Once ingress shutdown begins, new maintenance
-calls return immediately and a pass yielding between pages exits before further store access.
+maintenance can run. The budget is checked between pages, not during a page: a large turn, a thread
+scan for unresolved IDs, or a scan of send groups during checkpoint repair can take longer. Only
+cursor IDs are kept in memory; startup still rebuilds all links. Once ingress shutdown begins, new
+maintenance calls return immediately and a pass yielding between pages exits before further store
+access.
 
 Core checks references outside the current turn against the live thread. A delivered send group alone
 does not prove that its messages still exist. Repair rejects a delivered group if its record ID or
@@ -731,7 +734,7 @@ require a matching message in the authorized thread. Only unresolved IDs need a 
 that thread. Before removing a stale link, maintenance restores links from all inputs and delivered
 groups for the affected transcript, even across pages. Immediate repair does the same when the
 send originated from a different request than the one that owns the transcript. This protects a
-live reply's checkpoint. Stale cleanup can scan send groups beyond the page limit.
+live reply's checkpoint.
 
 See [MIGRATIONS.md](../MIGRATIONS.md) before downgrading. Older builds do not understand native refs,
 resource origins or native recovery checkpoint fields. Drain work and keep a consistent backup before

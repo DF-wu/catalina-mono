@@ -162,14 +162,14 @@ test.each(["prompt", "followup"] as const)(
   },
 );
 
-function maintenanceInputs(store: NativeStore, threadId: string) {
-  return Array.from({ length: 17 }, () => {
+function maintenanceInputs(store: NativeStore, threadId: string, count = 17) {
+  return Array.from({ length: count }, () => {
     const receipt = store.acceptInput("owner", nativePrompt(threadId, "Question")).unwrap();
     const input = store.getInput(receipt.inputId).unwrap();
     store.settleInput(input.id, "admitted").unwrap();
     store.markInputCompleted(input.id).unwrap();
     return input;
-  }).sort((left, right) => left.id.localeCompare(right.id));
+  }).sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
 }
 
 describe("native runtime integration", () => {
@@ -431,6 +431,53 @@ describe("native runtime integration", () => {
     }
   });
 
+  test("maintenance prunes a later-page reply deleted while yielding between pages", async () => {
+    const fixture = await createNativeIntegrationFixture();
+    const { store, transcript, runtime } = fixture;
+    try {
+      const thread = store.createThread("owner", { commandId: "source" }).unwrap();
+      const replies = maintenanceInputs(store, thread.id, 33).map((input, index) => {
+        const messageId = `answer-${index}`;
+        store
+          .appendMessage(thread.id, 0, input.turnId!, {
+            id: messageId,
+            role: "assistant",
+            metadata: { authorId: "lilac" },
+            parts: [{ type: "text", text: "Answer" }],
+          })
+          .unwrap();
+        return { requestId: input.requestId, channelId: thread.id, messageId };
+      });
+      (await runtime.maintain()).unwrap();
+      const last = replies.at(-1)!;
+      transcript
+        .saveRequestTranscript({
+          requestId: last.requestId,
+          sessionId: `native:${thread.id}`,
+          requestClient: "native",
+          messages: [],
+          finalText: "Answer",
+        })
+        .unwrap();
+      const ref = { platform: "native" as const, channelId: thread.id, messageId: last.messageId };
+      expect(transcript.getTranscriptBySurfaceMessage(ref).unwrap()?.requestId).toBe(
+        last.requestId,
+      );
+      const page = store.projectedMessageLinkPage.bind(store);
+      spyOn(store, "projectedMessageLinkPage").mockImplementationOnce((cursor) => {
+        const result = page(cursor);
+        setImmediate(() =>
+          store.updateSurfaceMessage("owner", thread.id, last.messageId, null).unwrap(),
+        );
+        return result;
+      });
+      (await runtime.maintain()).unwrap();
+      expect(transcript.listSurfaceMessagesForRequest({ requestId: last.requestId })).toEqual([]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("maintenance matches active refs by channel and never revives a tombstoned reply", async () => {
     const fixture = await createNativeIntegrationFixture();
     const { store, transcript, runtime } = fixture;
@@ -540,6 +587,61 @@ describe("native runtime integration", () => {
     } finally {
       lookup.mockRestore();
       clock.mockRestore();
+      await fixture.close();
+    }
+  });
+
+  test("maintenance resolves a send and a later-page reply without parsing unrelated turns", async () => {
+    let db!: import("bun:sqlite").Database;
+    const fixture = await createNativeIntegrationFixture({
+      seed: (_store, _transcript, database) => {
+        db = database;
+      },
+    });
+    const { store, transcript, runtime } = fixture;
+    try {
+      const thread = store.createThread("owner", { commandId: "mixed" }).unwrap();
+      const { requestId, turnId } = maintenanceInputs(store, thread.id).at(-1)!;
+      store
+        .appendMessage(thread.id, 0, turnId!, {
+          id: "reply",
+          role: "assistant",
+          metadata: { authorId: "lilac" },
+          parts: [{ type: "text", text: "Answer" }],
+        })
+        .unwrap();
+      store
+        .queueSurfaceSend(
+          "owner",
+          thread.id,
+          "send-origin",
+          {
+            id: "send",
+            role: "assistant",
+            parts: [{ type: "text", text: "Send" }],
+          },
+          false,
+          { transcriptRequestId: requestId },
+        )
+        .unwrap();
+      store.settleSurfaceSends("send-origin").unwrap();
+      runtime.flushSurfaceSends().unwrap();
+      const ids = () =>
+        transcript.listSurfaceMessagesForRequest({ requestId }).map((ref) => ref.messageId);
+      expect(ids()).toEqual(["reply", "send"]);
+      db.run(
+        "INSERT INTO native_records VALUES ('turn','unrelated',?,-1,9007199254740991,1,'{malformed')",
+        [thread.id],
+      );
+      (await runtime.maintain()).unwrap();
+      expect(ids()).toEqual(["reply", "send"]);
+      db.run("DELETE FROM native_records WHERE kind='turn' AND id='unrelated'");
+      store.updateSurfaceMessage("owner", thread.id, "send", null).unwrap();
+      (await runtime.maintain()).unwrap();
+      expect(ids()).toEqual(["reply"]);
+      (await runtime.maintain()).unwrap();
+      expect(ids()).toEqual(["reply"]);
+    } finally {
       await fixture.close();
     }
   });

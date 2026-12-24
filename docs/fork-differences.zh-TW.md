@@ -22,9 +22,16 @@ Core 啟動時必須載入上游的 [Rust 工作流程解析器](../DEVELOPMENT.
 不移植 [#119](https://github.com/DF-wu/catalina-mono/pull/119) 的防誤報邏輯。當 `var` 初始化改寫既有變數、getter 回傳不同值、
 解構綁定遮蔽外層常數，或隱式型別轉換改變結果時，分析器仍可能誤判重複條件為多餘。
 
+[Catalina #174](https://github.com/DF-wu/catalina-mono/pull/174) 同步至 Lilac `a2bf4331`
+（[Lilac #42](https://github.com/stanley2058/lilac-mono/pull/42)），上游已收錄
+[#170](https://github.com/DF-wu/catalina-mono/pull/170) 與 [#172](https://github.com/DF-wu/catalina-mono/pull/172)
+的分頁 Native 對話紀錄連結修復。共用的 runtime、store、surface store 與 manifest 程式碼與上游一致。
+Catalina 保留 Send Now 關閉與 steer 重試、Discord 鏡像顯示提交，以及額外的 store 與執行階段回歸測試，
+並補入上游的掃描中途刪除與異常回合略過測試。
+
 ## 路線圖摘要
 
-- **上游 PR** · 本 fork 有 8 個已合併、4 個未合併即關閉、0 個仍開啟。[已查證的 PR 紀錄](#上游貢獻)
+- **上游 PR** · 本 fork 在快照基準內有 8 個已合併（快照後另增 [#42](https://github.com/stanley2058/lilac-mono/pull/42)）、4 個未合併即關閉、0 個仍開啟。[已查證的 PR 紀錄](#上游貢獻)
 - **先前列為上游提案候選** · 來源 session 權限與 OpenAI `web.search`。截至本次盤點，兩項都尚未提交，仍供評估。
 - **待討論的維護取捨** · Issue #141 記錄 worker 主動探測與 watchdog 被動快照的取捨，包括 isolate 識別、未回應輪數、快照時效與健康端點延遲。也討論如何調整 Discord 鏡像程式碼的歸屬，同時保留提交、預留及重啟行為。政策議題包括 Telegram outbox 撤權後的行為、Discord 跨 surface 讀取、provider 的結束原因與媒體拒絕處理。其他議題包括具名 provider 的憑證診斷，以及將 fork 回歸測試移出反覆衝突的路徑。[Issue #141](https://github.com/DF-wu/catalina-mono/issues/141)
 
@@ -50,11 +57,14 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 在無法懸停的裝置上，Native Web 將結案、取消結案和捨棄草稿移到顯示對話標題的操作選單。
 同步[對話側欄](./native-surface.md#conversation-behavior)時，請保留觸控拖曳排序，以及在觸控和桌面上復原結案時回到原本位置的功能。
 
-在固定版本快照之後，[Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) 將 Native 對話紀錄連結的修復作業從一次同步掃描改為分頁處理，每頁之間將控制權交還事件迴圈。
-Core 每次只解碼一個回合，投影訊息的連結都有效時便略過寫入。每輪完整掃描仍會核對歸屬，並走訪所有保留的紀錄。
-同一討論串內已送達的訊息和回覆即使分屬不同頁，Core 也會先依訊息 ID 和請求 ID [查詢索引](../apps/core/src/surface/native/store-review.test.ts)，只有仍找不到的 ID 才需要掃描討論串。
-修復時會核對傳送群組和討論串的 ID。即使觸發即時修復的請求與對話紀錄所屬的請求不同，也會保留後者仍有效的 checkpoint。
-同步上游時，請保留[執行階段測試](../apps/core/tests/surface/native/integration.test.ts)，確認分頁之間可安全停止、下一輪能補上游標後方遲到的回覆，且後續頁面仍有有效回覆時，不會誤刪其 checkpoint。
+在固定版本快照之後，[Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) 與
+[#172](https://github.com/DF-wu/catalina-mono/pull/172) 導入分頁 Native 對話紀錄連結修復、單回合串流解碼、
+歸屬與傳送群組 ID 驗證、健康傳送與回覆的索引查詢，以及跨請求 checkpoint 保護。
+這些實作現已透過 [Lilac #42](https://github.com/stanley2058/lilac-mono/pull/42) 與
+[Catalina #174](https://github.com/DF-wu/catalina-mono/pull/174) 與上游共用。
+同步上游時，請在上游覆蓋範圍之外保留額外的 [store 測試](../apps/core/src/surface/native/store-review.test.ts)
+（索引查詢走訪次數、傳送群組 ID 不符）與[執行階段測試](../apps/core/tests/surface/native/integration.test.ts)
+（多討論串選擇性清理、確認關閉後不再存取 store 的停止測試、預算暫停後於下一輪補上游標後方遲到的回覆）。
 [復原方式與成本](./native-surface.md#persistence-and-rollback)
 
 | 領域 | 固定版本間的行為差異 | 依據或維護檢查 |
@@ -89,6 +99,7 @@ Core 每次只解碼一個回合，投影訊息的連結都有效時便略過寫
 | [#36](https://github.com/stanley2058/lilac-mono/pull/36) | 2026-11-11 · [`7b2f0abc`](https://github.com/stanley2058/lilac-mono/commit/7b2f0abcbe7e03d7ef311415b7e634875abca8d6) | 為 webhook 投遞產生具命名空間的穩定 UUIDv8。發布時正規化舊的 workflow 取消識別碼，保留原儲存 key 供完成處理。包含持久 bus 測試。 | 共用 UUID 邏輯。替換時的中斷重試是 Catalina 後續的獨立補丁。[相容性](../MIGRATIONS.md#uuid-request-delivery-identities) |
 | [#39](https://github.com/stanley2058/lilac-mono/pull/39) | 2026-12-08 · [`5dd1d368`](https://github.com/stanley2058/lilac-mono/commit/5dd1d368caba7d08dfeafa8270e0093747a0062a) | Safari 以 Enter 確認 IME 組字時比較編輯器的連續值，使刪除再插入後仍保留草稿。 | 兩端的修正相同。Catalina 保留 [#155](https://github.com/DF-wu/catalina-mono/pull/155) 與 [#156](https://github.com/DF-wu/catalina-mono/pull/156) 的交易回歸測試與整合證據。選取範圍復原另有實作。[Safari 診斷](./safari-ime-draft-loss.md) |
 | [#40](https://github.com/stanley2058/lilac-mono/pull/40) | 2026-12-15 · [`4f231c6f`](https://github.com/stanley2058/lilac-mono/commit/4f231c6fe550696693b13bafe7a5cc7f093f431e) | Turn 內與獨立的訊息紀錄共用片段數無上限的儲存解碼器，包含 130 片段的啟動回歸測試。Replay 傳輸每頁每則訊息仍以 128 片段為限。 | 兩端解碼器相同。Catalina [#162](https://github.com/DF-wu/catalina-mono/pull/162) 先提供修正，[#163](https://github.com/DF-wu/catalina-mono/pull/163) 改採共用版本。回滾投影與 Discord 副本同步仍是 Catalina 的獨立改動。 |
+| [#42](https://github.com/stanley2058/lilac-mono/pull/42) | 2026-12-23 · [`a2bf4331`](https://github.com/stanley2058/lilac-mono/commit/a2bf433196bdc955b01b3a8a453c5b5a20e76f1e) | 分頁讓出事件迴圈的 Native 對話紀錄連結修復、單回合串流解碼、歸屬驗證、健康傳送與回覆的索引查詢，以及跨頁 checkpoint 保護。 | 快照後。兩端正式程式碼已透過 Catalina [#170](https://github.com/DF-wu/catalina-mono/pull/170)、[#172](https://github.com/DF-wu/catalina-mono/pull/172) 與 [#174](https://github.com/DF-wu/catalina-mono/pull/174) 達成一致。Catalina 另保留索引走訪次數、傳送群組不符、確認關閉停止及游標後方遲到回覆回歸測試。 |
 
 ### 未合併即關閉
 

@@ -11,6 +11,16 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — Upstream sync.** Integrated upstream Native transcript link repair
+  ([Lilac #42](https://github.com/stanley2058/lilac-mono/pull/42), `a2bf4331`), matching the
+  runtime behavior already landed in [#170](https://github.com/DF-wu/catalina-mono/pull/170) and
+  [#172](https://github.com/DF-wu/catalina-mono/pull/172) while preserving Send Now shutdown,
+  `retrySteers`, and Discord mirror display commits. Added upstream's mid-sweep deletion and
+  malformed-turn avoidance runtime regressions and consolidated recovery docs.
+  [Recovery](docs/native-surface.md#persistence-and-rollback) ·
+  [Fork differences](docs/fork-differences.md) ·
+  [#174](https://github.com/DF-wu/catalina-mono/pull/174).
+
 - **Fixed — Browser cache checkpoints.** An incremental write no longer patches a cached conversation
   whose stored checkpoint cannot be read. The client replaces the cached conversation in full.
   [Browser cache](docs/native-surface.md#settings-and-updates) ·

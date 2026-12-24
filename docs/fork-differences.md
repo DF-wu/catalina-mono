@@ -25,9 +25,17 @@ unchanged rather than porting the safeguards from [#119](https://github.com/DF-w
 It can flag a repeated condition as redundant even when an initialized `var` writes to the binding,
 a getter returns a different value, a destructured binding shadows a constant, or implicit coercion changes the result.
 
+[Catalina #174](https://github.com/DF-wu/catalina-mono/pull/174) integrates Lilac `a2bf4331`
+([Lilac #42](https://github.com/stanley2058/lilac-mono/pull/42)), which upstreams the paged
+Native transcript link repair from [#170](https://github.com/DF-wu/catalina-mono/pull/170) and
+[#172](https://github.com/DF-wu/catalina-mono/pull/172). Shared runtime, store, surface-store,
+and manifest code matches upstream. Catalina keeps Send Now shutdown and steer retry, Discord
+mirror display commits, and its additional store and runtime regressions alongside upstream's
+mid-sweep deletion and malformed-turn tests.
+
 ## Roadmap summary
 
-- **Upstream PRs** · 8 merged, 4 closed unmerged, and 0 open from this fork. [Verified PR history](#upstream-contributions)
+- **Upstream PRs** · 8 merged (plus [#42](https://github.com/stanley2058/lilac-mono/pull/42) after the snapshot), 4 closed unmerged, and 0 open from this fork. [Verified PR history](#upstream-contributions)
 - **Previously identified upstream candidates** · Origin-session authority and OpenAI `web.search`. Both remain unsubmitted review topics in this snapshot.
 - **Open maintenance review** · Issue #141 tracks active worker probes versus passive watchdog snapshots, including isolate identity, missed rounds, snapshot freshness, and health endpoint latency. It also tracks where to put Discord mirror logic while preserving commit, reservation, and restart behavior. Policy questions include Telegram outbox behavior after access is revoked, Discord cross-surface reads, and provider finish reasons and media rejection. Other review topics include named-provider credential diagnostics and moving fork regressions out of recurring sync conflict paths. [Issue #141](https://github.com/DF-wu/catalina-mono/issues/141)
 
@@ -54,16 +62,16 @@ Native Web keeps Settle, Unsettle and draft discard behind a titled action sheet
 devices. Preserve touch reordering and position-aware Undo on both touch and desktop when syncing
 the [conversation sidebar](./native-surface.md#conversation-behavior).
 
-After the pinned snapshot, [Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) changes
-Native transcript link repair from a single synchronous sweep to pages that yield to the event loop.
-Core decodes one turn at a time and skips writes for fully linked projections. It still checks
-ownership and visits retained records on each full pass. For delivered sends and replies in the
-same thread, keep the [indexed lookups](../apps/core/src/surface/native/store-review.test.ts) by
-message and request ID across pages. Only unresolved IDs need a thread scan.
-Repair validates send-group and thread IDs and protects the transcript owner's checkpoint even
-when a different request triggers immediate repair.
-When syncing upstream, keep the [runtime tests](../apps/core/tests/surface/native/integration.test.ts)
-for shutdown between pages, late replies on the next pass and checkpoint protection across pages.
+After the pinned snapshot, [Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) and
+[#172](https://github.com/DF-wu/catalina-mono/pull/172) introduced paged Native transcript link
+repair, streaming single-turn decoding, ownership and send-group ID validation, indexed lookups for
+healthy sends and replies, and cross-request checkpoint protection. That implementation is now
+shared with upstream via [Lilac #42](https://github.com/stanley2058/lilac-mono/pull/42) and
+[Catalina #174](https://github.com/DF-wu/catalina-mono/pull/174).
+When syncing upstream, keep the additional [store tests](../apps/core/src/surface/native/store-review.test.ts)
+(indexed lookup visit counts, send-group ID mismatches) and [runtime tests](../apps/core/tests/surface/native/integration.test.ts)
+(multi-thread selective pruning, deterministic closed-store shutdown, budget pause/resume with late
+replies behind the cursor) alongside upstream's coverage.
 [Recovery and costs](./native-surface.md#persistence-and-rollback)
 
 | Area | Effect at the pinned tips | Evidence or next check |
@@ -101,6 +109,7 @@ dates. Every linked merge SHA is an ancestor of both pinned mains. [Upstream pul
 | [#36](https://github.com/stanley2058/lilac-mono/pull/36) | 2026-11-11 · [`7b2f0abc`](https://github.com/stanley2058/lilac-mono/commit/7b2f0abcbe7e03d7ef311415b7e634875abca8d6) | Derive stable namespaced UUIDv8 webhook delivery identities and normalize legacy workflow cancellation keys on the wire while preserving stored keys for completion. Includes durable-bus tests. | Shared UUID logic. The later replacement interrupt retry is a separate Catalina patch. [Compatibility](../MIGRATIONS.md#uuid-request-delivery-identities) |
 | [#39](https://github.com/stanley2058/lilac-mono/pull/39) | 2026-12-08 · [`5dd1d368`](https://github.com/stanley2058/lilac-mono/commit/5dd1d368caba7d08dfeafa8270e0093747a0062a) | Compare consecutive editor values when Safari confirms IME text with Enter so the delete/reinsert sequence preserves the draft. | Same fix at both tips. Catalina retains the transaction regression harness and integration evidence from [#155](https://github.com/DF-wu/catalina-mono/pull/155) and [#156](https://github.com/DF-wu/catalina-mono/pull/156). Selection restoration is separate. [Safari diagnosis](./safari-ime-draft-loss.md) |
 | [#40](https://github.com/stanley2058/lilac-mono/pull/40) | 2026-12-15 · [`4f231c6f`](https://github.com/stanley2058/lilac-mono/commit/4f231c6fe550696693b13bafe7a5cc7f093f431e) | Share the unbounded stored-message decoder between turn and standalone records, with a 130-part startup regression. Wire replay remains bounded to 128 parts per message page. | Same decoder at both tips. Catalina [#162](https://github.com/DF-wu/catalina-mono/pull/162) shipped the fix before [#163](https://github.com/DF-wu/catalina-mono/pull/163) adopted upstream's version. Rollback projection and Discord reconciliation remain separate Catalina changes. |
+| [#42](https://github.com/stanley2058/lilac-mono/pull/42) | 2026-12-23 · [`a2bf4331`](https://github.com/stanley2058/lilac-mono/commit/a2bf433196bdc955b01b3a8a453c5b5a20e76f1e) | Paged, yielding Native transcript link repair, streaming single-turn decode, ownership validation, indexed lookups for healthy sends/replies, and cross-page checkpoint protection. | Post-snapshot. Same production code at both tips via Catalina [#170](https://github.com/DF-wu/catalina-mono/pull/170), [#172](https://github.com/DF-wu/catalina-mono/pull/172), and [#174](https://github.com/DF-wu/catalina-mono/pull/174). Catalina retains extra store-visit, send-group mismatch, deterministic shutdown, and behind-cursor late-reply regressions. |
 
 ### Closed Without Merge
 

@@ -274,7 +274,8 @@ revision and use the browser's private cache; changing the avatar changes its UR
 
 The browser caches versioned app assets and scoped conversation projections separately. Private
 API responses never enter the service worker cache. Logout clears cached conversation data. An app update
-offers a Reload button; drafts remain on the device until sent or cleared.
+offers a Reload button; drafts remain on the device until sent or cleared. If a stored conversation
+checkpoint cannot be read, the next update replaces the whole cached conversation instead of patching it.
 
 ## Conversation behavior
 

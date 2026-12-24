@@ -11,6 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — Browser cache checkpoints.** An incremental write no longer patches a cached conversation
+  whose stored checkpoint cannot be read. The client replaces the cached conversation in full.
+  [Browser cache](docs/native-surface.md#settings-and-updates) ·
+  [#115](https://github.com/DF-wu/catalina-mono/issues/115).
+
 - **Fixed — Native conversation actions.** On touch screens, open **…** to settle a conversation
   or discard a draft. Undo restores the previous position on touch and desktop.
   [Conversation behavior](docs/native-surface.md#conversation-behavior) ·

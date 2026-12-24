@@ -22,8 +22,8 @@ export type CachePatch = {
 };
 
 /**
- * `missing` means the cache held no checkpoint for an incremental patch, such as after eviction, and
- * dropped it. The caller commits the thread's full state as a replace so it caches again.
+ * `missing` means the cache held no readable checkpoint for an incremental patch, such as after
+ * eviction, and dropped it. The caller commits the thread's full state as a replace so it caches again.
  */
 export type CacheCommitOutcome = "missing" | void;
 

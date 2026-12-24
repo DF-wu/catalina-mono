@@ -919,6 +919,7 @@ async function storedRows(factory: IDBFactory) {
         updatedAt: number;
         bytes: number;
         threadKey: string;
+        data: unknown;
       }>
     >((resolve, reject) => {
       const request = tx.objectStore(name).getAll();
@@ -1134,4 +1135,120 @@ test("memory hits do not persist touches or scan IndexedDB metadata", async () =
   } finally {
     transactions.mockRestore();
   }
+});
+
+describe("incremental writes over an undecodable stored checkpoint", () => {
+  const initial = patch();
+  initial.put.unshift({
+    revision: 1,
+    slot: {
+      kind: "ready",
+      slotId: "untouched",
+      turnId: "earlier",
+      position: 0,
+      messages: [{ id: "first", role: "user", parts: [{ type: "text", text: "question" }] }],
+    },
+  });
+  const slotTexts = (value: Awaited<ReturnType<WebNativeCache["read"]>>) =>
+    value?.slots.map(({ revision, slot }) => [
+      slot.slotId,
+      revision,
+      slot.kind === "ready" ? slot.messages[0]?.parts[0] : undefined,
+    ]);
+
+  async function damageCheckpoint(factory: IDBFactory): Promise<void> {
+    const raw = await openRaw(factory);
+    const tx = raw.transaction("threads", "readwrite");
+    const done = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    const request = tx.objectStore("threads").openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (cursor) cursor.update({ ...cursor.value, checkpoint: { invalid: true } });
+    };
+    await done;
+    raw.close();
+  }
+  async function expectExactBytes(factory: IDBFactory): Promise<void> {
+    const { threads, slots } = await storedRows(factory);
+    const bytes = slots.map((row) => new TextEncoder().encode(JSON.stringify(row.data)).byteLength);
+    expect(slots.map((row) => row.bytes)).toEqual(bytes);
+    expect(threads.map((row) => row.bytes)).toEqual([bytes.reduce((sum, size) => sum + size, 0)]);
+  }
+
+  test("asks for a full checkpoint, changes nothing, and then accepts the replacement", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    await first.commit(scope, "thread", initial);
+    first.close();
+    await damageCheckpoint(factory);
+    const before = await storedRows(factory);
+
+    const writer = cache(factory);
+    expect(await writer.read(scope, "thread")).toBeUndefined();
+    expect(await writer.commit(scope, "thread", patch(2, "changed"))).toBe("missing");
+    expect(await storedRows(factory)).toEqual(before);
+
+    const full = { ...patch(2, "changed"), replace: true };
+    full.put.unshift(initial.put[0]!);
+    expect(await writer.commit(scope, "thread", full)).toBeUndefined();
+    await expectExactBytes(factory);
+    expect(await writer.commit(scope, "thread", patch(3, "changed again"))).toBeUndefined();
+    await expectExactBytes(factory);
+    writer.close();
+
+    const reopened = await cache(factory).read(scope, "thread");
+    expect(reopened?.checkpoint).toEqual(patch(3).checkpoint);
+    expect(slotTexts(reopened)).toEqual([
+      ["untouched", 1, { type: "text", text: "question" }],
+      ["latest", 3, { type: "text", text: "changed again" }],
+    ]);
+  });
+
+  test("the client caches its full thread again", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    const client = new NativeClient({
+      scope,
+      cache: first,
+      openSocket: () => new WebSocket("ws://unused.invalid"),
+      bootstrap: async () => bootstrap,
+    });
+    const commits = spyOn(first, "commit");
+    const thread = client.thread("thread");
+    thread.replay({
+      kind: "window",
+      checkpoint: initial.checkpoint,
+      slots: initial.put.map(({ slot }) => slot),
+    });
+    await client.loadCached("thread");
+    await damageCheckpoint(factory);
+    thread.update({
+      checkpoint: patch(2).checkpoint,
+      changes: [
+        {
+          kind: "append-text",
+          turnId: "turn",
+          position: 1,
+          messageId: "msg",
+          partIndex: 0,
+          text: " again",
+        },
+      ],
+    });
+    await client.loadCached("thread");
+    await client.dispose();
+    first.close();
+
+    expect(commits.mock.calls.map(([, , { replace }]) => replace)).toEqual([true, false, true]);
+    await expectExactBytes(factory);
+    const reopened = await cache(factory).read(scope, "thread");
+    expect(reopened?.checkpoint).toEqual(patch(2).checkpoint);
+    expect(slotTexts(reopened)).toEqual([
+      ["untouched", 1, { type: "text", text: "question" }],
+      ["latest", 2, { type: "text", text: "hello again" }],
+    ]);
+  });
 });

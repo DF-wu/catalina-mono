@@ -14,7 +14,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 - **Fixed — Upstream conflict reviews.** Scheduled sync waits for open reviews. Manual analysis
   uses the recorded upstream snapshot and current fork baseline. One review comment keeps the
   last brief visible on failure and shows the new brief after a successful retry.
-  [Review snapshots](docs/upstream-sync.md#open-review-snapshots).
+  [Review snapshots](docs/upstream-sync.md#open-review-snapshots) ·
+  [#179](https://github.com/DF-wu/catalina-mono/pull/179).
 
 - **Changed — Code review.** Use Codex as primary reviewer and one included CodeRabbit pass on
   ready code PRs. Disable CodeRabbit automatic approvals and incremental reviews.

@@ -289,7 +289,7 @@ RUN bun run build:web \
 
 FROM deps AS runtime
 WORKDIR /app
-COPY bunfig.toml tsconfig.json ./
+COPY LICENSE bunfig.toml tsconfig.json ./
 COPY apps/core apps/core
 COPY apps/tui apps/tui
 COPY packages/client packages/client

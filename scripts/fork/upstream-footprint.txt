@@ -8,7 +8,7 @@
 .gitignore  # ignores local agent state directories
 .oxfmtrc.json  # ignores local agent state directories
 AGENTS.md  # fork development lifecycle and PR closeout requirements
-Dockerfile  # container identity variants (CONTAINER_USER/UID build args)
+Dockerfile  # container identity variants (CONTAINER_USER/UID build args) and the LICENSE copy in the runtime image
 DEVELOPMENT.md  # Catalina Mono project identity and PR119 bounded SSH cleanup guidance
 LICENSE  # adds MITNC-1.1 for fork contributions above the unchanged upstream MIT text
 MIGRATIONS.md  # F16/F23: offline historical blob cutover, current compatibility and rollback boundaries

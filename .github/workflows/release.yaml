@@ -76,12 +76,16 @@ jobs:
           - image: lilac-mono
             context: .
             dockerfile: Dockerfile
+            licenses: MIT AND LicenseRef-MITNC-1.1
           - image: lilac-computer-gateway
             context: .
             dockerfile: apps/computer-use-gateway/Dockerfile
+            # Gateway and runner contain upstream code only.
+            licenses: MIT
           - image: lilac-computer
             context: packages/computer-use-runner
             dockerfile: packages/computer-use-runner/Dockerfile
+            licenses: MIT
         architecture: [amd64, arm64]
     runs-on: ${{ matrix.architecture == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 120
@@ -116,7 +120,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.release-info.outputs.version }}
-            org.opencontainers.image.licenses=MIT AND LicenseRef-MITNC-1.1
+            org.opencontainers.image.licenses=${{ matrix.licenses }}
           cache-from: type=gha,scope=release-${{ matrix.image }}-${{ matrix.architecture }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.image }}-${{ matrix.architecture }}
 

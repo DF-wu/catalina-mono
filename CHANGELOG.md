@@ -15,7 +15,8 @@ When a PR is available, replace the temporary source-commit reference with its P
   MITNC-1.1 (MIT + No Capture). Code from Lilac Mono stays under MIT with its notice unchanged, and
   versions already published under MIT keep that license. Workspace package manifests inherited from
   upstream keep `MIT` to avoid sync conflicts; the root `LICENSE` defines the scope.
-  [LICENSE](LICENSE) · [README](README.md#license-and-acknowledgements).
+  [LICENSE](LICENSE) · [README](README.md#license-and-acknowledgements) ·
+  [#177](https://github.com/DF-wu/catalina-mono/pull/177).
 
 - **Changed — Upstream sync.** Integrated upstream Native transcript link repair
   ([Lilac #42](https://github.com/stanley2058/lilac-mono/pull/42), `a2bf4331`), matching the

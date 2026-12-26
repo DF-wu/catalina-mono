@@ -76,12 +76,16 @@ jobs:
           - image: lilac-mono
             context: .
             dockerfile: Dockerfile
+            licenses: MIT AND LicenseRef-MITNC-1.1
           - image: lilac-computer-gateway
             context: .
             dockerfile: apps/computer-use-gateway/Dockerfile
+            # Gateway and runner contain upstream code only.
+            licenses: MIT
           - image: lilac-computer
             context: packages/computer-use-runner
             dockerfile: packages/computer-use-runner/Dockerfile
+            licenses: MIT
         architecture: [amd64, arm64]
     runs-on: ${{ matrix.architecture == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 120
@@ -116,7 +120,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.release-info.outputs.version }}
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.licenses=${{ matrix.licenses }}
           cache-from: type=gha,scope=release-${{ matrix.image }}-${{ matrix.architecture }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.image }}-${{ matrix.architecture }}
 
@@ -308,7 +312,7 @@ jobs:
           RUNNER: ${{ needs.image-manifests.outputs.runner }}
         shell: bash
         run: |
-          cp install.sh release/install.sh
+          cp install.sh LICENSE release/
           cd release
           sha256sum lilac-linux-x64 lilac-linux-arm64 lilac-darwin-x64 lilac-darwin-arm64 install.sh > SHA256SUMS
           printf 'Scheduled build from commit %s.\n\nThe standalone installers use these image digests:\n\n- Core: %s\n- Computer-use gateway: %s\n- Computer-use runner: %s\n\nSee the installation guide in the repository for setup instructions.\n' "$GITHUB_SHA" "$CORE" "$GATEWAY" "$RUNNER" > notes.md
@@ -319,7 +323,7 @@ jobs:
           VERSION: ${{ needs.release-info.outputs.version }}
           RELEASE_NAME: ${{ github.repository_id == '1156960791' && 'Catalina Mono' || 'Lilac' }}
         run: |
-          gh release create "$VERSION" --draft --target "$GITHUB_SHA" --title "$RELEASE_NAME $VERSION" --notes-file release/notes.md release/lilac-* release/SHA256SUMS release/install.sh
+          gh release create "$VERSION" --draft --target "$GITHUB_SHA" --title "$RELEASE_NAME $VERSION" --notes-file release/notes.md release/lilac-* release/SHA256SUMS release/install.sh release/LICENSE
           gh release edit "$VERSION" --draft=false --latest
 
       - name: Set up Buildx

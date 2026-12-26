@@ -18,6 +18,14 @@ These rules apply to all tasks. Use the linked documents for detailed rules and 
   that authorization.
 - Stop and ask if a fix needs a new product decision or increases the approved scope.
 
+## Code Review Rules
+
+- Review the exact PR head against its base and approved scope. Prioritize correctness, security,
+  data loss and regressions. Give the location, triggering case, impact and a way to verify each finding.
+- Check upstream intent and retained fork behavior. Flag product decisions and overlapping fork
+  changes for the maintainer. Leave fixes to the original writer.
+  Follow the [review process](DEVELOPMENT.md#code-review).
+
 ## Compatibility And Safety
 
 - You can change private APIs. You can add a wire contract or stored data contract, or change an

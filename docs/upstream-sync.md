@@ -132,8 +132,9 @@ their limits are recorded in [the prompt research note](research/upstream-sync-p
 
 ## Custom model configuration
 
-The workflow pins Claude Code Action **v1.0.243** to commit
-`86d88e619d8e6caf07b5c3944dd14f441c533718` (verified 2026-10-07 Taipei time).
+The workflow pins Claude Code Action **v1.0.298** to commit
+`bbf0250c9672175517039bce8e01e0ec1dfc7b23` for the fix in
+[GHSA-3p87-cmgv-85j2](https://github.com/anthropics/claude-code-action/security/advisories/GHSA-3p87-cmgv-85j2).
 When upgrading, update the SHA and its version comment together.
 
 - `ANTHROPIC_BASE_URL`: `https://llm-api.dfder.tw`. This is the root URL;
@@ -190,7 +191,7 @@ Sources:
 - [Official environment variable reference](https://code.claude.com/docs/en/env-vars)
 - [Official data-usage and telemetry policy](https://code.claude.com/docs/en/data-usage)
 - [Official OpenTelemetry monitoring reference](https://code.claude.com/docs/en/monitoring-usage)
-- [Pinned Claude Action environment forwarding](https://github.com/anthropics/claude-code-action/blob/86d88e619d8e6caf07b5c3944dd14f441c533718/action.yml#L383)
+- [Pinned Claude Action environment forwarding](https://github.com/anthropics/claude-code-action/blob/bbf0250c9672175517039bce8e01e0ec1dfc7b23/action.yml#L400-L403)
 
 Detailed source checks are recorded in [the research note](research/claude-action-telemetry.md).
 

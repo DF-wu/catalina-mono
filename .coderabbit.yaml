@@ -8,7 +8,7 @@ tone_instructions: >-
 reviews:
   profile: chill
   auto_approvals:
-    enabled: true
+    enabled: false
   high_level_summary: false
   poem: false
   in_progress_fortune: false
@@ -17,7 +17,7 @@ reviews:
   suggested_reviewers: false
   auto_review:
     enabled: true
-    auto_incremental_review: true
+    auto_incremental_review: false
     auto_pause_after_reviewed_commits: 0
     drafts: false
     base_branches:

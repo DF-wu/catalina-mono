@@ -116,7 +116,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.release-info.outputs.version }}
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.licenses=MIT AND LicenseRef-MITNC-1.1
           cache-from: type=gha,scope=release-${{ matrix.image }}-${{ matrix.architecture }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.image }}-${{ matrix.architecture }}
 

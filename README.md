@@ -16,7 +16,7 @@ integrations add computer use and GitHub access.
   <a href="https://github.com/DF-wu/catalina-mono/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/DF-wu/catalina-mono/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/stanley2058/lilac-mono"><img alt="Upstream" src="https://img.shields.io/badge/upstream-stanley2058%2Flilac--mono-6f42c1"></a>
   <a href="./package.json"><img alt="Bun 1.4.5" src="https://img.shields.io/badge/Bun-1.4.5-14151a?logo=bun&logoColor=white"></a>
-  <a href="./LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2ea44f"></a>
+  <a href="./LICENSE"><img alt="License: MIT + MITNC-1.1" src="https://img.shields.io/badge/license-MIT%20%2B%20MITNC--1.1-2ea44f"></a>
 </p>
 
 <p align="center">
@@ -335,7 +335,7 @@ See [`AGENTS.md`](./AGENTS.md) for each workspace's build, test, and typecheck c
 
 ## License and Acknowledgements
 
-This repository is released under the [MIT License](./LICENSE), retaining the original upstream authors' copyright and license text.
+Code from Lilac Mono stays under the MIT License with its original copyright notice. DF-wu's contributions to this fork use [MITNC-1.1](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE) (MIT + No Capture), a source-available license that allows commercial use but excludes AI companies that meet its "Excluded Party" conditions. See [LICENSE](./LICENSE) for the scope and both texts.
 
 Thanks to [Lilac Mono’s maintainers](https://github.com/stanley2058/lilac-mono) for the original design and continued development. Catalina Mono is maintained independently.
 

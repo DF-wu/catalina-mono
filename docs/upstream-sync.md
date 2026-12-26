@@ -12,8 +12,9 @@ The job identifies the fork by GitHub repository ID. See the [repository rename 
 
 ## Workflow
 
-1. **Prepare:** checkout fork `main`, fetch upstream, and pin both commit SHAs.
-   Skip when upstream is already included. Otherwise attempt an ordinary merge
+1. **Prepare:** check out fork `main`, fetch upstream, and check for an open
+   review from this fork's `automation/sync-upstream` branch first. With no
+   open review, skip if upstream is already included. Otherwise attempt an ordinary merge
    on `chore/sync-upstream-<run-id>-<attempt>`; no commit is created on `main`.
 2. **Clean merge:** push the candidate branch and call `ci.yml` with its exact
    SHA and the pinned upstream SHA. Reuse source checks, the upstream-footprint
@@ -30,25 +31,43 @@ The job identifies the fork by GitHub repository ID. See the [repository rename 
    against `main` with the built-in token. The PR preserves
    the conflict rather than committing conflict markers. Request review from
    **Catalina-df** and mention **@Catalina-df** in its body when creating the PR.
-   Successful reruns update the bot's existing analysis comment without another
-   mention or review request.
-5. **Read-only analysis:** invoke Claude Action on the pending trial merge.
-   Publish only its final review brief, then abort the local trial merge.
-   If the AI/API fails or returns a blank brief, record the failure in the Action
-   summary and preserve any existing analysis comment. The PR remains available for human review. The
-   reviewer resolves conflicts and validates the integrated result.
+5. **Read-only analysis:** invoke Claude Action on the local trial merge.
+   Publish only the final brief, then abort the local trial merge. Failed or
+   blank analysis fails the run and shows a notice and run link above any
+   previous brief in the same PR comment. A successful retry replaces the
+   notice and old brief with the new brief. The reviewer resolves conflicts
+   and validates the result.
 
-An existing conflict PR takes priority over a clean automatic update. Scheduled
-runs skip analysis when that PR already contains the pinned upstream commit;
-manual runs can request another analysis. New upstream commits use
-fast-forward-only ref updates. Human changes are never overwritten by reset or force-push; a
-non-fast-forward rejection stops the run for manual handling. The analysis
-receives the actual review-head SHA so it can distinguish human changes from
-the raw upstream trial merge.
-When no PR is open, a retained review branch is deleted before reuse only if
-its tip is already fully included in the pinned baseline. This supports the
-repository's disabled automatic branch-deletion setting while preserving all
-integrated human changes in `main`; unmerged work is retained.
+The workflow updates one comment by ID. It checks all comment pages for
+`github-actions[bot]` (ID `41898282`) and the first-line marker
+`<!-- sync-upstream:analysis:v1 -->`. It also recognizes that bot's earlier
+`## 上游衝突分析` heading followed by a blank line at the start of a comment.
+With no match it creates a comment. Multiple matches stop publication for
+manual inspection. Other comments stay untouched.
+
+### Open review snapshots
+
+At creation the workflow records one `<!-- sync-upstream:v1 FULL_SHA -->` line
+in the PR body, using the 40 lowercase hex digits of the original upstream target.
+The workflow never changes that marker, the body or the branch during review.
+Keep the marker intact when editing the description. The target must be an
+ancestor of both the current upstream tip and the actual review head, and the
+local review ref must match GitHub's reported head.
+
+- Scheduled runs report how many commits upstream added since the target in
+  the run summary. They leave the review alone, even if a merge would now be clean.
+- **Run workflow** on `main` repeats the local trial against current fork `main`
+  and the recorded target. Claude sees the actual review head separately so
+  reviewer commits can be assessed. Only a human can finish the integration.
+- If the snapshot is missing, ambiguous or inconsistent, both paths wait and
+  explain why in the summary. A legacy `Upstream target:` line can be stale.
+  Compare the opening run, branch history and reviewer changes. Only if the
+  target is independently confirmed should a maintainer add or restore the
+  single marker and run manually. Otherwise finish the review manually.
+
+With no PR open, the workflow deletes a retained branch only if its tip is
+already in the baseline. It can resume creation at the exact target after an
+interrupted run. Any other unmerged tip requires human inspection.
 
 The built-in `GITHUB_TOKEN` does not trigger normal push/PR workflow events.
 Clean candidates therefore use reusable CI rather than relying on a push event,
@@ -71,15 +90,13 @@ a GitHub App to create or update workflow ... without workflows permission`.
 Earlier successful runs relied on an unrelated branch that happened to carry
 upstream's workflow files.
 
-The conflict step therefore creates the branch with `POST git/refs` and updates
-it with `PATCH git/refs` (`force=false`) using the repository Actions Secret
+The new-PR step creates the branch with `POST git/refs` using the repository Actions Secret
 **`SYNC_UPSTREAM_TOKEN`**. The secret is exposed only in that step's
 environment. It is not written to Git configuration and is not available to the
 Claude step. PR creation, comments, branch deletion, clean candidates and `main`
 updates still use the built-in token. Unlike built-in-token writes, ref writes
 made with this token emit events. No workflow in the fork or upstream trees runs
-on pushes to `automation/sync-upstream`; a fast-forward of an open PR can start
-its normal `pull_request` CI, which GitHub skips while the PR has merge conflicts.
+on pushes to `automation/sync-upstream`. Existing reviews skip the token-bearing step.
 
 The workflow needs access only to `DF-wu/catalina-mono`. Prefer a fine-grained
 personal access token with **Repository access** set to **Only select
@@ -94,7 +111,7 @@ does not narrow the token's permissions. See
 
 To rotate, run
 `gh secret set SYNC_UPSTREAM_TOKEN -R DF-wu/catalina-mono`. If the secret is missing
-or expired, a conflict run that needs to create or advance the branch fails at
+or expired, a conflict run that needs to create the branch fails at
 the ref write before Claude starts.
 
 ## Prompt and authority
@@ -219,7 +236,11 @@ Completions non-streaming probes returned this error, while the live Claude Code
 streaming/tool test succeeded. Check the channel's actual upstream response and
 enterprise-response setting when diagnosing non-streaming failures.
 
-Actionlint v1.7.12 with ShellCheck v0.11.0 validates the synchronization and CI
+Run `bun run test:root ./__tests__/fork-delivery-workflows.test.ts` with Bash and
+`jq` for offline coverage of the workflow scripts. The tests stub Git and GitHub
+and exercise snapshot creation, waiting, reanalysis, failure reporting and publication.
+
+Earlier validation with Actionlint v1.7.12 and ShellCheck v0.11.0 covered the synchronization and CI
 workflows. This does not exercise GitHub permissions or remote Action execution.
 Eight temporary local Git fixtures passed: no-op, clean candidate/publication,
 moved main, real conflicts (including `package.json`), existing review wait,

@@ -3,7 +3,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-type Step = { name: string; run?: string; uses?: string; with?: Record<string, unknown> };
+type Step = {
+  id?: string;
+  if?: string;
+  name: string;
+  run?: string;
+  uses?: string;
+  with?: Record<string, unknown>;
+};
 type Job = {
   concurrency?: { group: string; "cancel-in-progress": boolean };
   needs?: string[];
@@ -162,41 +169,267 @@ test("all CI jobs check out the requested candidate and footprint is strict", as
   expect(ci.jobs["computer-use"]).toBeDefined();
 });
 
-test("ordinary merge conflicts produce a review path without publishing a candidate", async () => {
+const target = "a".repeat(40);
+const latest = "b".repeat(40);
+const reviewer = "c".repeat(40);
+const marker = `<!-- sync-upstream:v1 ${target} -->`;
+
+function openReview(body = marker) {
+  return JSON.stringify([{ number: 42, body, headRefOid: reviewer, isCrossRepository: false }]);
+}
+
+async function syncFixture() {
   const sync = await workflow("sync-upstream.yml");
-  const prepare = sync.jobs.prepare?.steps?.find(
-    (step) => step.name === "Attempt an ordinary Git merge on a candidate branch",
-  );
-  expect(prepare?.run).toBeDefined();
-  const root = await mkdtemp(path.join(tmpdir(), "lilac-sync-conflict-"));
+  const root = await mkdtemp(path.join(tmpdir(), "lilac-sync-"));
   temporaryRoots.push(root);
-  const output = path.join(root, "output");
-  const mutations = path.join(root, "mutations");
   await writeFile(
     path.join(root, "git"),
-    '#!/bin/sh\ncase "$*" in\n"rev-parse origin/main") echo baseline ;;\n"rev-parse upstream/main") echo upstream ;;\n"merge-base --is-ancestor upstream baseline") exit 1 ;;\n"merge --no-ff --no-edit upstream") exit 1 ;;\n"ls-files --unmerged") echo unresolved ;;\npush*|*reset*|*rebase*|*checkout*) printf "%s\\n" "$*" >> "$MUTATIONS"; exit 1 ;;\nesac\n',
+    `#!/bin/sh
+echo "git $*" >> calls
+case "$*" in
+  "rev-parse origin/main") echo "$BASELINE_SHA" ;;
+  "rev-parse upstream/main") echo "$LATEST" ;;
+  "rev-parse origin/$SYNC_BRANCH") echo "$REVIEW_SHA" ;;
+  "rev-parse FETCH_HEAD") echo "$UPSTREAM_SHA" ;;
+  "rev-parse HEAD") echo "$HEAD_SHA" ;;
+  "merge-base --is-ancestor $LATEST $BASELINE_SHA") test "$INCLUDED" = yes ;;
+  "merge-base --is-ancestor $TARGET $REVIEW_SHA"|"merge-base --is-ancestor $TARGET $LATEST") exit 0 ;;
+  "merge-base --is-ancestor "*" HEAD") exit 0 ;;
+  "merge-base "*|"show-ref "*) exit 1 ;;
+  "rev-list --count $TARGET..$LATEST") echo 2 ;;
+  "merge --no-ff "*) test "$CLEAN" = yes ;;
+  "ls-files --unmerged") echo unresolved ;;
+esac
+`,
     { mode: 0o755 },
   );
-  await writeFile(path.join(root, "gh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-  const child = Bun.spawn(["bash", "-eu", "-o", "pipefail", "-c", prepare!.run!], {
-    env: {
-      ...process.env,
-      PATH: `${root}:${process.env.PATH}`,
-      GITHUB_OUTPUT: output,
-      GITHUB_RUN_ID: "1",
-      GITHUB_RUN_ATTEMPT: "1",
-      SYNC_BRANCH: "automation/sync-upstream",
-      EVENT_NAME: "workflow_dispatch",
-      MUTATIONS: mutations,
-    },
-    stdout: "pipe",
-    stderr: "pipe",
+  await writeFile(
+    path.join(root, "gh"),
+    `#!/bin/bash
+echo "gh $*" >> calls
+case "$*" in
+  "pr list "*) jq -c "\${!#}" <<< "$PRS" ;;
+  "pr create "*) echo https://example.invalid/pull/42 ;;
+  "api --method POST repos/owner/repo/git/refs "*) exit 0 ;;
+  "api --paginate repos/owner/repo/issues/42/comments"*) jq -c '.[0:1], .[1:]' comments ;;
+  "api --method POST repos/owner/repo/issues/42/comments "*)
+    jq --rawfile body "\${6#body=@}" '. + [{id: 91, user: {id: 41898282}, body: $body}]' comments > updated && mv updated comments ;;
+  "api --method PATCH repos/owner/repo/issues/comments/"*)
+    jq --rawfile body "\${6#body=@}" --argjson id "\${4##*/}" '(.[] | select(.id == $id)).body = $body' comments > updated && mv updated comments ;;
+  *) exit 1 ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const read = async (name: string) => {
+    const file = Bun.file(path.join(root, name));
+    return (await file.exists()) ? file.text() : "";
+  };
+  const steps = [...sync.jobs.prepare!.steps!, ...sync.jobs.publish!.steps!];
+  async function run(id: string, overrides: Record<string, string> = {}, exitCode = 0) {
+    const step = steps.find((item) => item.id === id || item.name === id);
+    expect(step?.run).toBeDefined();
+    await writeFile(path.join(root, "output"), "");
+    const result = Bun.spawnSync(["bash", "-eu", "-o", "pipefail", "-c", step!.run!], {
+      cwd: root,
+      env: {
+        PATH: `${root}:${process.env.PATH}`,
+        GITHUB_OUTPUT: "output",
+        GITHUB_STEP_SUMMARY: "summary",
+        RUNNER_TEMP: root,
+        GITHUB_RUN_ID: "1",
+        GITHUB_RUN_ATTEMPT: "1",
+        GITHUB_SERVER_URL: "https://example.invalid",
+        GITHUB_REPOSITORY: "owner/repo",
+        GH_REPO: "owner/repo",
+        REF_TOKEN: "",
+        SYNC_BRANCH: "automation/sync-upstream",
+        EVENT_NAME: "schedule",
+        PRS: "[]",
+        TARGET: target,
+        LATEST: latest,
+        REVIEW_SHA: reviewer,
+        UPSTREAM_SHA: target,
+        BASELINE_SHA: "current",
+        HEAD_SHA: "current",
+        PR_NUMBER: "42",
+        ...overrides,
+      },
+    });
+    expect(result.exitCode).toBe(exitCode);
+    return Object.fromEntries(
+      (await read("output"))
+        .trim()
+        .split("\n")
+        .map((line) => line.split("=")),
+    );
+  }
+  return { run, read, steps, root };
+}
+
+test("first conflict opens one pinned review and later schedules only report distance", async () => {
+  const { run, read, steps } = await syncFixture();
+  const first = await run("merge", { LATEST: target });
+  expect(first.mode).toBe("conflict");
+  expect(first.candidate_sha).toBeUndefined();
+  expect(first.existing_pr).toBeUndefined();
+  expect(steps.find((step) => step.id === "create")?.if).toContain("existing_pr == ''");
+  expect((await run("create", { UPSTREAM_SHA: first.upstream_sha! })).number).toBe("42");
+  const body = await read("upstream-sync-pr.md");
+  expect(body).toContain(marker);
+  const initial = await read("calls");
+  expect(initial).toContain(`-f sha=${target}`);
+  expect(initial.match(/gh pr create/g)).toHaveLength(1);
+  expect(initial).not.toContain("git push");
+  const next = await run("merge", { PRS: openReview(body) });
+  expect(next.mode).toBe("waiting");
+  expect(await read("summary")).toContain("2 newer commits");
+  expect((await read("calls")).slice(initial.length)).not.toMatch(
+    /git (merge |switch|push)|gh (api|pr create|pr comment)/,
+  );
+  expect(steps.find((step) => step.id === "claude")?.if).toBe(
+    "steps.merge.outputs.mode == 'conflict'",
+  );
+});
+
+test("manual analysis uses the snapshot and current main even on a clean trial with reviewer commits", async () => {
+  const { run, read } = await syncFixture();
+  const result = await run("merge", {
+    PRS: openReview(),
+    EVENT_NAME: "workflow_dispatch",
+    CLEAN: "yes",
+    INCLUDED: "yes",
   });
-  await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  expect(await child.exited).toBe(0);
-  expect(await Bun.file(output).text()).toContain("mode=conflict");
-  expect(await Bun.file(output).text()).not.toContain("candidate_sha=");
-  expect(await Bun.file(mutations).exists()).toBe(false);
+  expect(result).toEqual({
+    mode: "conflict",
+    existing_pr: "42",
+    upstream_sha: target,
+    baseline_sha: "current",
+    review_sha: reviewer,
+  });
+  const calls = await read("calls");
+  expect(calls).toContain(`git merge --no-ff --no-commit ${target}`);
+  expect(calls).not.toMatch(/git (push|switch)|gh (api|pr create|pr comment)/);
+});
+
+test("legacy prose, duplicate markers and unrelated targets cannot select a review snapshot", async () => {
+  for (const body of [
+    `Upstream target: ${target}`,
+    `${marker}\n${marker}`,
+    marker.replace(target, "d".repeat(40)),
+  ]) {
+    const { run, read } = await syncFixture();
+    const result = await run("merge", {
+      PRS: openReview(body),
+      EVENT_NAME: "workflow_dispatch",
+      INCLUDED: "yes",
+    });
+    expect(result.mode).toBe("waiting");
+    expect(await read("summary")).toContain("Inspect the review head");
+    expect(await read("calls")).not.toMatch(
+      /git (merge |push|switch)|gh (api|pr create|pr comment)/,
+    );
+  }
+});
+
+const analysisMarker = "<!-- sync-upstream:analysis:v1 -->";
+const actionsBot = { id: 41898282 };
+
+async function analysisFixture(comments: { id: number; user: { id: number }; body: string }[]) {
+  const { run, read, root } = await syncFixture();
+  const before = await run("pr");
+  await writeFile(path.join(root, "comments"), JSON.stringify(comments));
+  async function publish(outcome: string, brief: string, exitCode: number) {
+    await writeFile(
+      path.join(root, "result"),
+      JSON.stringify([
+        { type: "assistant", message: "private detail" },
+        { type: "result", subtype: "success", is_error: false, result: brief },
+      ]),
+    );
+    await run(
+      "Publish or update the conflict analysis",
+      {
+        EXPECTED_HEAD: before.head_sha!,
+        EXPECTED_TREE: before.tree_hash!,
+        EXPECTED_INDEX: before.index_hash!,
+        EXECUTION_FILE: "result",
+        CLAUDE_OUTCOME: outcome,
+      },
+      exitCode,
+    );
+    return JSON.parse(await read("comments")) as typeof comments;
+  }
+  return { publish, read };
+}
+
+test("success, failure and retry share one analysis without editing other comments", async () => {
+  const unrelated = [
+    { id: 1, user: { id: 7 }, body: `${analysisMarker}\nCopied by another author` },
+    { id: 2, user: actionsBot, body: "Build report" },
+  ];
+  const { publish, read } = await analysisFixture(unrelated);
+  const first = await publish("success", "First brief", 0);
+  expect(first).toEqual([
+    ...unrelated,
+    { id: 91, user: actionsBot, body: `${analysisMarker}\n## 上游衝突分析\n\nFirst brief\n` },
+  ]);
+  const failed = await publish("failure", "private detail", 1);
+  expect(failed.slice(0, 2)).toEqual(unrelated);
+  expect(failed).toHaveLength(3);
+  expect(failed[2]?.id).toBe(91);
+  expect(failed[2]?.body).toContain("Analysis failed");
+  expect(failed[2]?.body).toContain("https://example.invalid/owner/repo/actions/runs/1");
+  expect(failed[2]?.body).toContain("First brief");
+  expect(failed[2]?.body).not.toContain("private detail");
+  expect(await read("summary")).toContain("Analysis failed");
+  const retry = await publish("success", "Updated brief", 0);
+  expect(retry).toEqual([
+    ...unrelated,
+    { id: 91, user: actionsBot, body: `${analysisMarker}\n## 上游衝突分析\n\nUpdated brief\n` },
+  ]);
+  expect(await read("calls")).not.toMatch(/private detail|--edit-last|pr close|git push/);
+});
+
+test("blank retries retain the legacy brief and leave a later bot comment untouched", async () => {
+  const older = { id: 3, user: actionsBot, body: "## 上游衝突分析\n\nPrevious brief\n" };
+  const later = { id: 4, user: actionsBot, body: "Unrelated automation" };
+  const { publish } = await analysisFixture([older, later]);
+  const failed = await publish("success", "  \n", 1);
+  expect(failed[0]?.body).toContain(older.body);
+  expect(failed[0]?.body).toContain("Analysis failed");
+  expect(failed[1]).toEqual(later);
+  expect(await publish("success", "", 1)).toEqual(failed);
+});
+
+test("ambiguous analysis comments stop publication without writing", async () => {
+  const comments = [1, 2].map((id) => ({
+    id,
+    user: actionsBot,
+    body: `${analysisMarker}\nBrief ${id}`,
+  }));
+  const { publish, read } = await analysisFixture(comments);
+  expect(await publish("success", "Updated brief", 1)).toEqual(comments);
+  expect(await read("calls")).not.toMatch(/--method|pr comment/);
+});
+
+test("clean sync fast-forwards only the candidate returned for verification", async () => {
+  const { run, read } = await syncFixture();
+  const result = await run("merge", { CLEAN: "yes", HEAD_SHA: "verified" });
+  expect(result.mode).toBe("clean");
+  expect(result.candidate_sha).toBe("verified");
+  expect(result.upstream_sha).toBe(latest);
+  await run("Fast-forward main to the verified candidate", {
+    CANDIDATE_SHA: result.candidate_sha!,
+    CANDIDATE_REF: result.candidate_ref!,
+    UPSTREAM_SHA: result.upstream_sha!,
+    HEAD_SHA: "verified",
+  });
+  const calls = await read("calls");
+  expect(calls).toContain("git push origin HEAD:refs/heads/chore/sync-upstream-1-1");
+  expect(calls).toContain("git push origin verified:refs/heads/main");
+  expect(calls).toContain("git push origin --delete chore/sync-upstream-1-1");
+  expect(calls).not.toMatch(/gh (api|pr create|pr comment)/);
 });
 
 test("publication rechecks main after image verification before pushing tags", async () => {

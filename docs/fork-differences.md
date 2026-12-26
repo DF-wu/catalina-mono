@@ -198,8 +198,10 @@ The automated path preserves upstream history with a merge commit on
 `chore/sync-upstream-<run-id>-<attempt>`. Full CI verifies the pinned candidate. A clean pass
 fast-forwards unchanged `main`, deletes the candidate branch, and publishes that SHA. Failed CI or
 moved `main` leaves the candidate for inspection. Git conflicts use `automation/sync-upstream`
-and a human review PR. The workflow reuses a retained conflict branch only when its review is closed
-and its tip is already included in the baseline.
+and a human review PR. Scheduled runs wait while it is open. Manual analysis compares the
+recorded upstream target with current fork `main` and preserves reviewer commits. A failed
+analysis leaves earlier briefs available. After review, only a fully integrated branch can be
+deleted for reuse.
 [Sync workflow and branch lifecycle](./upstream-sync.md#workflow) ·
 [Read-only review authority](./upstream-sync.md#prompt-and-authority)
 

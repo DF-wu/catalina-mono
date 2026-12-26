@@ -163,7 +163,7 @@ Core 的 Bash 與檔案系統檢查、程式化 workflow 政策及工具伺服�
 [合併前](../DEVELOPMENT.md#before-merging) · [合併後](../DEVELOPMENT.md#after-merging) ·
 [退役工作與歷史](../DEVELOPMENT.md#retired-work-and-history)
 
-自動同步保留上游歷史，在 `chore/sync-upstream-<run-id>-<attempt>` 建立合併 commit。完整 CI 驗證固定的候選版本。通過後，若 `main` 仍在原版本，就快轉更新、刪除候選分支並發布該 SHA。CI 失敗或 `main` 已變動時，保留候選分支供檢查。Git 衝突使用 `automation/sync-upstream` 並開 PR 交由人員審查。既有衝突分支只有在審查關閉且分支 tip 已納入基線時才能重用。
+自動同步保留上游歷史，在 `chore/sync-upstream-<run-id>-<attempt>` 建立合併 commit。完整 CI 驗證固定的候選版本。通過後，若 `main` 仍在原版本，就快轉更新、刪除候選分支並發布該 SHA。CI 失敗或 `main` 已變動時，保留候選分支供檢查。Git 衝突使用 `automation/sync-upstream` 並開 PR 交由人員審查。審查期間，排程只回報上游進度。手動分析以固定的上游版本和當前 fork `main` 試合併，保留審查者的提交。分析失敗時保留先前的報告。審查結束且分支 tip 已納入基線後，才會刪除分支供下次使用。
 [同步流程與分支生命週期](./upstream-sync.md#workflow) ·
 [唯讀審查權限](./upstream-sync.md#prompt-and-authority)
 

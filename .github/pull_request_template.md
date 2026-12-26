@@ -5,6 +5,8 @@ Describe the problem and resulting behavior. Link the originating issue or appro
 ## Verification
 
 List the commands actually run, their results, and remaining limitations.
+For code changes, record the base and head SHAs, CI and [review evidence](https://github.com/DF-wu/catalina-mono/blob/main/DEVELOPMENT.md#code-review),
+including any gaps and the independent recheck after fixes.
 
 ## Completion checklist
 

@@ -36,6 +36,31 @@ Pure automated upstream imports are recorded by their merge commits and the exis
 they do not require a changelog-only follow-up PR. Task-specific changes made during integration follow the
 normal recording rules. Summarize significant inherited changes when updating the relevant guides.
 
+### Code review
+
+When a code PR is ready for review, record the base and head SHAs and follow the
+[review rules](AGENTS.md#code-review-rules).
+
+1. Use Codex GitHub Reviewer as the primary reviewer. Check for a pending or completed review
+   on the head before requesting one with the authorized identity.
+   On [#170](https://github.com/DF-wu/catalina-mono/pull/170), the `Catalina-df` request returned
+   a connection prompt. If unlinked, report the gap without switching accounts.
+2. Use one CodeRabbit second pass per ready code PR within included OSS capacity. Check the head,
+   automatic review status and request history first. [Configuration](.coderabbit.yaml) allows
+   automatic review on readiness and disables automatic approvals and incremental reviews.
+   [#175](https://github.com/DF-wu/catalina-mono/pull/175) skipped automatic review below ten stars.
+   After a skip, request one manual pass only if authorized, included capacity is confirmed and
+   there is no prior manual request, active review or completed pass on the PR. Record any gap.
+   Pullfrog is a possible future trial only.
+3. Verify findings against the diff and tests. Resolve disagreements with evidence, never AI votes.
+   Escalate product choices and overlapping fork changes to the maintainer before deciding.
+   The original writer batches confirmed major fixes with regression tests. Have an independent
+   reviewer recheck the fixes and affected paths on the new head.
+4. Link each review to the SHA it covered. Before merging, verify required CI and independent
+   review on the final head. Include the tested merge SHA when CI uses a merge commit. After a
+   push, recheck affected paths without repeating the CodeRabbit pass. A request, skip or stale
+   result cannot satisfy a required review.
+
 ### After merging
 
 1. Confirm the PR merged into the intended base and fetch the latest remote refs. Record the PR and

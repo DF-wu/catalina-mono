@@ -14,12 +14,12 @@ When a PR is available, replace the temporary source-commit reference with its P
 - **Changed — Code review.** Use Codex as primary reviewer and one included CodeRabbit pass on
   ready code PRs. Disable CodeRabbit automatic approvals and incremental reviews.
   [Review process](DEVELOPMENT.md#code-review) · [Configuration](.coderabbit.yaml) ·
-  [Previous settings](https://github.com/DF-wu/catalina-mono/blob/7f2e16e31a9db05cdd5bcea3ef6404786dd50d4a/.coderabbit.yaml).
+  [#178](https://github.com/DF-wu/catalina-mono/pull/178).
 
 - **Fixed — Upstream conflict analysis.** Pin Claude Code Action to v1.0.298 for
   [GHSA-3p87-cmgv-85j2](https://github.com/anthropics/claude-code-action/security/advisories/GHSA-3p87-cmgv-85j2).
   [Sync guide](docs/upstream-sync.md#custom-model-configuration) ·
-  [Action commit](https://github.com/anthropics/claude-code-action/commit/bbf0250c9672175517039bce8e01e0ec1dfc7b23).
+  [#178](https://github.com/DF-wu/catalina-mono/pull/178).
 
 - **Changed — Upstream sync.** Integrated upstream Native transcript link repair
   ([Lilac #42](https://github.com/stanley2058/lilac-mono/pull/42), `a2bf4331`), matching the

@@ -837,9 +837,8 @@ export function createContextTool(options: ContextToolOptions) {
         ? []
         : [
             "- list: this conversation's subagents by default (controllable marks orchestrate-able ones), or user threads/runs with scope='user'.",
-            "Refs: native:<threadId>, discord:<channelId|alias>, discord:<channelId>:<messageId> (reply thread), wfrun:… (#result for output); append #<itemId> to anchor.",
           ]),
-      "Refs: native:<threadId> or discord:<channelId or alias>. Discord reads return only posted messages. wfrun:… is a subagent or workflow run; wfrun:…#result is its result. Append #<item id> to name a place in a thread or run.",
+      "Refs: native:<threadId> or discord:<channelId or alias>. Use discord:<channelId>#<messageId> to anchor a read at a posted message. Discord reads return only posted messages. wfrun:… is a subagent or workflow run; wfrun:…#result is its result. Append #<item id> to name a place in a thread or run.",
     ].join("\n"),
     inputSchema,
     execute: async (input, { toolCallId }) => {

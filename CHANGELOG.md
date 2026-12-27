@@ -13,12 +13,14 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Fixed — Native Send Now.** If a run ends before delivery preparation succeeds, the message
   returns to its queue position. Later turns wait for the runner to finish with an earlier steer.
-  A delayed publication no longer leaves the previous run blocking the queue.
+  A temporary error reading a receipt or stored attachment, or publishing the next message,
+  no longer leaves the previous run blocking the queue.
   [Send Now](docs/native-surface.md#send-now) · [#176](https://github.com/DF-wu/catalina-mono/pull/176).
 
 - **Changed — Upstream sync.** Heartbeats can list configured SSH hosts and run a fixed probe
   that may upload and start the remote runner. Orchestrate help now explains that thread sends
-  and interrupts stay on the originating surface. Model retries
+  and interrupts stay on the originating surface. Context help shows how to anchor a Discord
+  read at a posted message. Model retries
   can omit attachments, and Native uses the updated delivery, transcript recovery and Web cache
   behavior. Redis shutdown, SSH cancellation and remote working directory handling follow Lilac.
   Use Bash for file discovery after removal of `glob` and `fuzzy_search`.

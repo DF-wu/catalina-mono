@@ -1,3 +1,4 @@
+import { nativeFailure } from "@stanley2058/lilac-native-store/errors";
 import { NativeQuestions } from "../src/questions";
 import { describe, expect, spyOn, test } from "bun:test";
 import {
@@ -414,6 +415,44 @@ describe("native execution admission", () => {
         .shareThread("owner", { threadId: f.thread.id, userId: "guest", grant: "read" })
         .unwrap();
       expect(f.execution.runnerLifecycle.validate(f.request()).isErr()).toBe(true);
+    } finally {
+      f.close();
+    }
+  });
+
+  test("a failed delivery lookup after settlement reports the original error", async () => {
+    const failure = new Error("receipt unavailable");
+    let unavailable = false;
+    const f = fixture(undefined, false, () =>
+      unavailable ? Result.err(failure) : Result.ok("owned"),
+    );
+    try {
+      f.submit("first");
+      (await f.execution.kick(f.thread.id)).unwrap();
+      const run = f.request();
+      promote(f);
+      (await f.execution.kick(f.thread.id)).unwrap();
+      unavailable = true;
+      (await f.execution.runnerLifecycle.settled(run, "completed")).unwrap();
+      expect(f.warnings).toEqual([{ message: "Native input admission deferred", error: failure }]);
+      expect(f.warnings[0]?.error).toBe(failure);
+    } finally {
+      f.close();
+    }
+  });
+
+  test("a failure to settle the current input still reaches the runner", async () => {
+    const f = fixture();
+    try {
+      f.submit("first");
+      (await f.execution.kick(f.thread.id)).unwrap();
+      const run = f.request();
+      const failure = nativeFailure("sqlite", "cannot complete input");
+      spyOn(f.store, "markInputCompleted").mockReturnValueOnce(Result.err(failure));
+      const result = await f.execution.runnerLifecycle.settled(run, "completed");
+      expect(result.match({ ok: () => null, err: (error) => error })).toBe(failure);
+      expect(f.warnings).toEqual([]);
+      expect(f.store.getThreadRecord(f.thread.id).unwrap().activeRunId).toBe(run.requestId);
     } finally {
       f.close();
     }

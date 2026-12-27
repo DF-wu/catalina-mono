@@ -406,9 +406,10 @@ returns the eligible message to its original queue position. It gets a fresh del
 follow-up. A prepared or accepted delivery keeps its place until it settles, even if the run
 fails. Later turns in that thread wait. Other threads can continue.
 
-If publishing the next message fails while Core finishes a run, the runner still releases the
-finished run. Core reports the deferred admission and retries through the existing publication
-and maintenance cycles. An earlier queued message keeps its place even when you use Send Now
+Once Core settles a run, the runner releases it even if the next admission fails while reading
+a delivery receipt or stored attachment, or while publishing. Core logs the admission error and
+retries through the existing publication and maintenance cycles. Errors settling the original
+input still reach the runner. An earlier queued message keeps its place even when you use Send Now
 on the second message and both publications have to wait.
 
 A completed, failed or canceled delivery releases the queue without replay. If only a publication
@@ -645,7 +646,8 @@ participant filtering applies only within Discord when the request originates th
 
 With conversation memory enabled, trusted runs can search and read this content through
 `context`, including exact message text. With memory off, a Native user’s linked Discord account
-can still provide access to posted Discord messages. A link or Discord relay record grants no
+can still provide access to posted Discord messages. Use `discord:<channelId>#<messageId>` in
+`context` to read around a posted message. A link or Discord relay record grants no
 Native thread or activity access. In restricted safety mode, `context` and automatic recall stay
 within the run's own conversation. For thread sends and interrupts, `orchestrate` requires the
 target to be on the run's own surface, even with linked accounts.

@@ -12,7 +12,6 @@ import {
 import type { BlobStore } from "@stanley2058/lilac-blob-storage";
 import {
   EventPublishContractInvalid,
-  EventPublishTransportFailed,
   lilacEventTypes,
   type LilacBus,
   type StoredMessageV1,
@@ -890,9 +889,9 @@ export function createNativeExecution(options: {
       yield* completeInput(input, outcome);
       activeCompactions.delete(input.requestId);
       return (await kick(native.threadId)).tryRecover((error) => {
-        if (!EventPublishTransportFailed.is(error)) return Result.err(error);
-        // The runner must release the settled run before a deferred publication can run.
-        options.warn?.("Native input admission deferred", error);
+        // The run has settled. Its runner must be free before the next input can retry.
+        if (!options.warn) return Result.err(error);
+        options.warn("Native input admission deferred", error);
         return Result.ok(undefined);
       });
     });

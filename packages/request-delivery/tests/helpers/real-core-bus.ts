@@ -19,6 +19,7 @@ import {
   RequestDeliveryCoordinator,
   SqliteRequestDeliveryStore,
   coreRequestDeliveryCodecs,
+  type CorePreparedRequestEnvelope,
   createCoreRequestDeliveryAdmission,
   createDurableCoreRequestBus,
   createLilacBusRequestDeliveryPublisher,
@@ -41,7 +42,9 @@ export async function withBusDeadline<T>(
   }
 }
 
-export async function createRealCoreBusFixture() {
+export async function createRealCoreBusFixture(
+  sessionOf?: (envelope: CorePreparedRequestEnvelope) => string,
+) {
   const keyPrefix = `test:core-real-bus:${crypto.randomUUID()}`;
   const directory = await mkdtemp(join(tmpdir(), "lilac-real-bus-"));
   const setupCleanups: Array<() => void | Promise<void>> = [
@@ -70,6 +73,7 @@ export async function createRealCoreBusFixture() {
       store,
       blobStore: blobs,
       admission: createCoreRequestDeliveryAdmission(blobs),
+      ...(sessionOf ? { sessionOf } : {}),
     });
     const raw = createRedisStreamsBus({ redis, keyPrefix });
     setupCleanups.push(() => raw.close());

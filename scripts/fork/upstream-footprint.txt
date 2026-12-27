@@ -205,6 +205,7 @@ packages/native-store/src/store-surface.ts  # remaps checkpoint provenance on re
 packages/native-store/src/store.ts  # committed display notifications, durable Discord child routing, ordered and revoked-steer admission, assistant attribution, and surface edit provenance
 packages/native-store/tests/store.test.ts  # covers queue withdrawal racing preparation and checks its scope and receipt
 packages/plugin-runtime/types.ts  # originSessionId / requestInitiator in RequestContext
+packages/request-delivery/tests/helpers/real-core-bus.ts  # lets Native recovery tests exercise Core’s per-session publication order
 packages/surface-contracts/package.json  # exports Telegram guards, IDs, protocol and tool targets
 packages/surface-contracts/src/adapter.ts  # adds the optional attachment-resolver capability and resolve-attachment operation
 packages/surface-contracts/src/builtin-surface-protocols.ts  # registers telegramSurfaceProtocol in the closed catalog
@@ -221,7 +222,7 @@ packages/surface-github/tests/github-webhook-dispatch.test.ts  # F19: Final publ
 packages/surface-github/tests/github-webhook-durable-delivery.test.ts  # regression for unfinished interrupt-stage redelivery
 packages/surface-native/src/adapter.ts  # identifies text replacement edits for checkpoint provenance
 packages/surface-native/src/conversation-attachments.ts  # reads HEIF uploads that the browser labels as generic binary files
-packages/surface-native/src/execution.ts  # restores unpublished Send Now steers in order without replaying receipted deliveries
+packages/surface-native/src/execution.ts  # restores unpublished Send Now steers in order and reports deferred admission separately from run settlement
 packages/surface-native/src/output-projection.ts  # projects Native reply usage and preserves surviving parts, reaction state, and edits after checkpoint rollback
 packages/surface-native/src/output.ts  # publish optional Native reply usage in terminal output
 packages/surface-native/src/resources-live.ts  # PR119: binds preview containment and bounded byte reads to one symlink-safe open handle

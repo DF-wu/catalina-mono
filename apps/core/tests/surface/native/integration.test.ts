@@ -1,3 +1,4 @@
+import { BlobReadSourceFailure } from "@stanley2058/lilac-blob-storage";
 import { RequestDeliverySqliteFailure } from "@stanley2058/lilac-request-delivery";
 import { withBusDeadline } from "../../../../../packages/request-delivery/tests/helpers/real-core-bus";
 import { Result } from "better-result";
@@ -988,12 +989,12 @@ test("two sockets deliver only the selected follow-up to the active run", async 
   }
 });
 
-async function createPausedNativeRun() {
+async function createPausedNativeRun(realBus: true | "session" = true) {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const prompts: string[] = [];
   const fixture = await createNativeIntegrationFixture({
-    realBus: true,
+    realBus,
     model: new MockLanguageModelV4({
       doStream: async ({ prompt }) => {
         prompts.push(JSON.stringify(prompt.at(-1)));
@@ -1006,10 +1007,64 @@ async function createPausedNativeRun() {
   return { fixture, started, release, prompts };
 }
 
-test.each(["missing", "retry follow-up", "receipt", "retry", "direct steer", "shutdown"] as const)(
+async function failStoredBlobRead(
+  fixture: Awaited<ReturnType<typeof createNativeIntegrationFixture>>,
+  runId: string,
+) {
+  const bus = fixture.realBus!;
+  const open = bus.blobs.open.bind(bus.blobs);
+  const upload = (
+    await bus.blobs.startUpload({
+      source: new TextEncoder().encode("retained history"),
+      retention: { kind: "durable" },
+    })
+  ).unwrap();
+  const ref = (await upload.completion).unwrap();
+  const save = fixture.transcript.saveRequestTranscript.bind(fixture.transcript);
+  fixture.transcript.saveRequestTranscript = (input) =>
+    input.requestId !== runId
+      ? save(input)
+      : save({
+          ...input,
+          messages: [
+            ...input.messages,
+            {
+              role: "assistant",
+              content: [{ type: "blob", blob: ref, mediaType: "text/plain" }],
+            },
+          ],
+        });
+  bus.blobs.open = async (blob) =>
+    blob.objectId !== ref.objectId
+      ? open(blob)
+      : Result.ok({
+          ref,
+          stream: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.close();
+            },
+          }),
+          completion: Promise.resolve(
+            Result.err(new BlobReadSourceFailure({ message: "blob read" })),
+          ),
+        });
+}
+
+const preparationCases = [
+  "missing",
+  "retry follow-up",
+  "receipt busy",
+  "blob read",
+  "receipt",
+  "retry",
+  "direct steer",
+  "shutdown",
+] as const;
+
+test.each(preparationCases)(
   "Native retries a steer after SQLite preparation fails (%s)",
   async (state) => {
-    const { fixture, started, release, prompts } = await createPausedNativeRun();
+    const { fixture, started, release, prompts } = await createPausedNativeRun("session");
     const observed = Promise.withResolvers<void>();
     try {
       const bus = fixture.realBus!;
@@ -1019,7 +1074,8 @@ test.each(["missing", "retry follow-up", "receipt", "retry", "direct steer", "sh
       await started.promise;
       const prepare = bus.store.prepare.bind(bus.store);
       const retryFollowUp = state === "retry follow-up";
-      const targetEnds = state === "missing" || retryFollowUp;
+      const readFault = state === "receipt busy" || state === "blob read";
+      const targetEnds = state === "missing" || retryFollowUp || readFault;
       bus.store.prepare = (input) => {
         if (!retryFollowUp && input.envelope.data.queue !== "steer") return prepare(input);
         observed.resolve();
@@ -1048,6 +1104,19 @@ test.each(["missing", "retry follow-up", "receipt", "retry", "direct steer", "sh
       expect((await fixture.runtime.execution.kick(thread.id)).isErr()).toBeTrue();
       expect(bus.store.state(deliveryId).isErr()).toBeTrue();
       expect(bus.store.hasReceipt(deliveryId).unwrap()).toBeFalse();
+      const hasReceipt = bus.store.hasReceipt.bind(bus.store);
+      const open = bus.blobs.open.bind(bus.blobs);
+      if (state === "receipt busy") {
+        bus.store.hasReceipt = (id) =>
+          id === deliveryId
+            ? Result.err(new RequestDeliverySqliteFailure({ code: "SQLITE_BUSY", message: state }))
+            : hasReceipt(id);
+      }
+      if (state === "blob read")
+        await failStoredBlobRead(
+          fixture,
+          fixture.store.getInput(initial.inputId).unwrap().requestId,
+        );
       if (!targetEnds) bus.store.prepare = prepare;
       if (state === "receipt") {
         const terminalize = bus.coordinator.terminalize.bind(bus.coordinator);
@@ -1105,11 +1174,26 @@ test.each(["missing", "retry follow-up", "receipt", "retry", "direct steer", "sh
       }
       release.resolve();
       await completed(fixture.store, initial.inputId);
-      if (retryFollowUp) {
+      if (retryFollowUp || readFault) {
         await fixture.runner.waitForIdle();
+        if (readFault) {
+          expect(fixture.warnings).toContainEqual(
+            expect.objectContaining({
+              message: "Native input admission deferred",
+              error: expect.objectContaining({ message: state }),
+            }),
+          );
+          expect(prompts).toEqual([expect.stringContaining("Begin")]);
+          expect(fixture.store.getInput(selected.inputId).unwrap().state).toBe("admitted");
+          const retry = await fixture.runtime.execution.kick(thread.id);
+          expect(retry.match({ ok: () => null, err: (error) => error.message })).toBe(state);
+          bus.store.hasReceipt = hasReceipt;
+          bus.blobs.open = open;
+        }
         expect(fixture.runner.getActiveLevel1Work()).toHaveLength(0);
         expect(fixture.store.getInput(later.inputId).unwrap().state).toBe("queued");
         bus.store.prepare = prepare;
+        (await fixture.runtime.maintain()).unwrap();
         (await fixture.runtime.maintain()).unwrap();
       }
       await withBusDeadline(completed(fixture.store, later.inputId), "queue progression");

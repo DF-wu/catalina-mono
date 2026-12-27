@@ -150,6 +150,8 @@ describe("rendered tool descriptions and schemas", () => {
           expect((await schemaProps(tools.context)).in?.description).toContain(
             "discord:<channelId>",
           );
+          expect(toolDesc(tools.context)).toContain("discord:<channelId>#<messageId>");
+          expect(toolDesc(tools.context)).not.toContain("discord:<channelId>:<messageId>");
           expect(toolDesc(tools.orchestrate)).toContain("while a child is live");
           expect(toolDesc(tools.orchestrate)).toContain("interrupt workflow runs");
           expect(toolDesc(tools.orchestrate)).toContain("does not grant cross-surface control");

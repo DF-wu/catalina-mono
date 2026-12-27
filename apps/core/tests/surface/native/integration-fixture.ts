@@ -147,7 +147,7 @@ function fixtureQuestions(
 
 export async function createNativeIntegrationFixture(
   options: {
-    realBus?: boolean;
+    realBus?: boolean | "session";
     projectAuthenticatedRequest?: Parameters<
       typeof startBusAgentRunner
     >[0]["projectAuthenticatedRequest"];
@@ -299,7 +299,13 @@ export async function createNativeIntegrationFixture(
     };
   }
 
-  const realBus = options.realBus ? await createRealCoreBusFixture() : undefined;
+  const realBus = options.realBus
+    ? await createRealCoreBusFixture(
+        options.realBus === "session"
+          ? (envelope) => envelope.headers.session_id ?? envelope.data.requestDeliveryId
+          : undefined,
+      )
+    : undefined;
   const blobs = realBus?.blobs ?? (await createMemoryBlobStore()).unwrap();
   const transcript = new SqliteTranscriptStore(
     migratedTranscriptDb(path.join(dataDir, "transcripts.db")),

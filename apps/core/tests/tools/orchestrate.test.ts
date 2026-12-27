@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { asSchema } from "ai";
+import { z } from "zod";
 import { Result } from "better-result";
 
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
@@ -119,6 +120,20 @@ describe("orchestrate tool", () => {
         data: published[0]!.data,
       }).success,
     ).toBe(true);
+  });
+
+  it("assigns a fresh receipt identity to each automatic steer and leaves forced steers unmarked", async () => {
+    const child = seedRun({ id: "repeat", subagent: { parentSessionId: PARENT_SESSION } });
+    const tool = build();
+    for (const mode of ["auto", "auto", "steer"]) {
+      expect(
+        await call(tool, { action: "send", ref: child.runId, message: "Repeat", mode }),
+      ).toMatchObject({ disposition: "steered" });
+    }
+    const ids = published.map(({ data }) => data.requestDeliveryId);
+    expect(new Set(ids).size).toBe(3);
+    expect(z.tuple([z.uuidv7(), z.uuidv7(), z.uuidv4()]).safeParse(ids).success).toBe(true);
+    expect(published[2]!.data.raw).not.toHaveProperty("autoFollowUp");
   });
 
   it("reports a steer as sent when Core publishes it later", async () => {

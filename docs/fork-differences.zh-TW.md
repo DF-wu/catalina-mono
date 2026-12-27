@@ -43,6 +43,16 @@ Core 啟動時必須載入上游的 [Rust 工作流程解析器](../DEVELOPMENT.
   保留 Send Now、復原草稿、回覆用量、回滾資訊和 Discord 錄製。
 - 內容完全相同的 schema 共用檔案。展開後與 Catalina 前版逐位元組相同。[升級注意事項](../MIGRATIONS.md#upstream-sync-176)
 
+## Subagent 自動引導訊息
+
+新的自動引導訊息若錯過工作流程的子代理執行，Core 會用已受理的投遞識別碼建立或找回同一次
+後續執行。重新啟動時，Core 會先確認目標請求的終止紀錄，避免同一工作階段的其他執行收到
+這則訊息。已取消的目標維持取消狀態。即使內容相同，每次傳送仍有獨立的識別碼。
+
+只有新版的自動引導訊息使用 UUIDv7。舊版投遞（v4 或 v8）可能已啟動後續執行卻沒有收據，
+因此沿用原本的復原方式。強制引導與一般委派的行為不變。既有的工作流程呼叫收據與執行紀錄
+一同保留，執行結束後仍有效。[重新啟動測試](../apps/core/tests/workflow/workflow-subagent-replay.test.ts)
+
 ## 路線圖摘要
 
 - **上游 PR** · 本 fork 在快照基準內有 8 個已合併（快照後另增 [#42](https://github.com/stanley2058/lilac-mono/pull/42)）、4 個未合併即關閉、0 個仍開啟。[已查證的 PR 紀錄](#上游貢獻)
@@ -84,7 +94,7 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 | 媒體輸入 | Native 摘要從二進位附件的檔名辨識 HEIF，Discord 摘要會轉換 HEIF。 | [HEIF 指南](./native-surface.md#heif-attachments) |
 | Agent 與相容 provider | 遇到 `other` 等非標準停止原因仍執行已解析的本機工具呼叫，並記錄 provider 回報的用量。 | [Adapter](../packages/agent/adapters/ai-sdk/adapter.ts) |
 | 來源 session 權限與 Orchestrate 路由 | 有範圍限制的工具採用請求發起者的 session。使用 `context` 讀取、列出及搜尋對話。傳送與中斷 thread 使用該 run 自己的 surface。Native run 有已連結的 Discord 帳號時，可讀取、列出及搜尋 Discord 內容。Discord 讀取只回傳頻道內已發送的訊息，並拒絕以單則訊息為目標的 transcript 讀取。Catalina 省略 Lilac 讓 Discord agent 經 relay 讀取 Native 的路徑。 | 整合上游時，逐項確認操作的呼叫端與允許的 surface。[工具權限](../apps/core/src/tool-server/request-control-authority.ts) · [Discord 讀取](../packages/surface-discord/src/discord-thread-control.ts) · [Orchestrate](../apps/core/src/tools/orchestrate.ts) |
-| 投遞與重試 | Native Send Now 共用投遞流程。目標執行結束後，未送出的訊息會回到原本的排隊位置。後續回合須等候執行器處理完前面的引導訊息。重試 subagent 時找回已受理的子 run 識別碼。 | [Send Now](./native-surface.md#send-now) · [投遞](../packages/request-delivery/src/coordinator.ts) |
+| 投遞與重試 | Native Send Now 共用投遞流程。目標執行結束後，未送出的訊息會回到原本的排隊位置。後續回合須等候執行器處理完前面的引導訊息。目前的 subagent 行為請參閱[自動引導訊息](#subagent-自動引導訊息)。 | [Send Now](./native-surface.md#send-now) · [投遞](../packages/request-delivery/src/coordinator.ts) |
 | GitHub 發布與替換 | Issue 與 review 提示詞說明系統會自動發布最終回覆，並要求自行發布或成功執行 `gh pr review` 後回傳 `NO_REPLY`。替換提示詞持久化後，尚未完成的中斷仍可在重送時重試。 | 發布指引取決於模型是否遵循。保留未完成中斷的重送測試。[Webhook](../packages/surface-github/src/webhook/github-webhook-server.ts) · [持久投遞測試](../packages/surface-github/tests/github-webhook-durable-delivery.test.ts) |
 | Native HTML 預覽 | 共用的單檔預覽在 Catalina 有本機擷取檢查，並使用產生該檔案的 session 暫存路徑。Visualize helper 解碼本機路徑的跳脫字元，並拒絕 `<base href>`。 | 同步預覽功能時比對檔案存取與資產內嵌。[預覽擷取](../packages/surface-native/src/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
 | SSH 與檔案系統 | Catalina 保留位元組讀取上限修正。SSH 執行與工作目錄沿用上游。 | [SSH 執行](../packages/execution/src/ssh/ssh-exec.ts) · [本機位元組讀取](../packages/fs/src/node-host.ts) |

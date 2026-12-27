@@ -355,6 +355,7 @@ import {
   type Enqueued,
   type QueueLifecycleAttempt,
   type SessionQueue,
+  automaticSteerDelivery,
   collectBufferedPromptEntriesForActiveRequest,
   groupQueueCancellationEntries,
   isCancelControlEntry,
@@ -2890,7 +2891,7 @@ export async function startBusAgentRunner(params: {
     });
     if (!registration) return "failed";
     const started = await Result.tryPromise({
-      try: () => dispatcher.delegate(registration),
+      try: () => dispatcher.delegate(registration, automaticSteerDelivery(entry)),
       catch: captureError,
     });
     return started.match({
@@ -8416,6 +8417,27 @@ export async function startBusAgentRunner(params: {
     return { identityOwner: owner.value, projection: cachedProjection };
   }
 
+  // Only a terminal receipt proves that the intended child can no longer consume the steer.
+  async function recoverMissedSteer(entry: Enqueued): Promise<ResultType<void, Error> | undefined> {
+    if (!params.durableWorkflowStore || !params.requestDelivery || !entry.requestDeliveryId) return;
+    const receipt = params.durableWorkflowStore.getWorkflowRequestTerminalReceipt(entry.requestId);
+    if (receipt.isErr()) return Result.err(receipt.error);
+    if (!receipt.value) return;
+    const outcome =
+      receipt.value.state === "cancelled"
+        ? { kind: "cancelled" as const }
+        : followUpOutcome(await followUpMissedSteer(entry), {
+            kind: "abandoned",
+            code: "control-target-absent",
+          });
+    return (
+      await params.requestDelivery.terminalize({
+        requestDeliveryId: entry.requestDeliveryId,
+        outcome,
+      })
+    ).map(() => undefined);
+  }
+
   async function resumeAcceptedDelivery(
     record: AcceptedRequestDelivery<CoreAcceptedRequestWork>,
     recoveryHead?: AgentRunRecoveryHead,
@@ -8516,6 +8538,13 @@ export async function startBusAgentRunner(params: {
         : {}),
       ...(recoveryHead ? { journalHandle: recoveryHead.handle } : {}),
     };
+    if (automaticSteerDelivery(entry)) {
+      const reconciled = await recoverMissedSteer(entry);
+      if (reconciled) {
+        releaseControlOwners([entry]);
+        return reconciled;
+      }
+    }
     // The workflow engine starts before this runner is activated. It repeats a request without an owner.
     const workflowHint = parseWorkflowRequestHintFromRaw(raw);
     if (workflowHint) {

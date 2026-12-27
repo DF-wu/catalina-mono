@@ -11,6 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — Automatic subagent steers.** After a restart, a new steer that missed its child
+  resumes the same follow-up without also sending the instruction to another run in that session.
+  [Recovery behavior](docs/fork-differences.md#automatic-subagent-steers) ·
+  [Issue #182](https://github.com/DF-wu/catalina-mono/issues/182).
+
 - **Fixed — Native Send Now.** If a run ends before delivery preparation succeeds, the message
   returns to its queue position. Later turns wait for the runner to finish with an earlier steer.
   A temporary error reading a receipt or stored attachment, or publishing the next message,

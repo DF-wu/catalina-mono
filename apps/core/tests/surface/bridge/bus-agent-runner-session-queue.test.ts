@@ -17,6 +17,7 @@ import { RequestDeliverySqliteFailure } from "@stanley2058/lilac-request-deliver
 import { nativeFailure } from "@stanley2058/lilac-native-store/errors";
 import type { AgentRunnerRaw } from "../../../src/surface/bridge/bus-agent-runner/raw";
 import {
+  mergeQueuedControlsForRecovery,
   takeRecoveredCancel,
   type Enqueued,
 } from "../../../src/surface/bridge/bus-agent-runner/session-queue";
@@ -1701,6 +1702,35 @@ describe("takeRecoveredCancel", () => {
     const taken = takeRecoveredCancel(prompt("older", "dispatch-epoch-old"), queue, new Set());
     expect(taken).toEqual({ cancel, cancelledInput: [steer] });
     expect(queue).toEqual([newer, newerCancel]);
+  });
+
+  it("keeps new automatic steers with their request during recovery and cancellation", () => {
+    const first = prompt("active", "dispatch-epoch-old");
+    const steer = (id: string, requestId: string): Enqueued => ({
+      ...entry(id, {
+        requiresActive: true,
+        autoFollowUp: { parentRequestId: "parent", parentToolCallId: "call" },
+      }),
+      queue: "steer",
+      requestId,
+    });
+    const same = steer(Bun.randomUUIDv7(), first.requestId);
+    const other = steer(Bun.randomUUIDv7(), "wfr:other");
+    const legacy = steer(crypto.randomUUID(), "wfr:other");
+    const keyed = steer("00000000-0000-8000-8000-000000000001", "wfr:other");
+    const queue = [other, same, legacy, keyed];
+    expect(mergeQueuedControlsForRecovery(first, queue, new Set()).reapplied).toEqual([
+      same,
+      legacy,
+      keyed,
+    ]);
+    expect(queue).toEqual([other]);
+    queue.push(same, cancel);
+    expect(takeRecoveredCancel(first, queue, new Set())).toEqual({
+      cancel,
+      cancelledInput: [same],
+    });
+    expect(queue).toEqual([other]);
   });
 
   it("leaves a newer dispatch running", () => {

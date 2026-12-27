@@ -354,6 +354,64 @@ describe("workflow subagent convergence", () => {
       store.close();
     }
   });
+  it.each(["succeeded", "failed", "cancelled"] as const)(
+    "keeps the %s follow-up and its handle across replay",
+    async (state) => {
+      const { projectRoot, store, dataDir } = await setup();
+      const created: string[] = [];
+      const dispatcher = WorkflowSubagentDispatcher.create({
+        store,
+        dataDir,
+        blobStore,
+        getMaxActiveRuns: () => 1,
+        onRunCreated: async (run) => {
+          created.push(run.runId);
+        },
+      });
+      const input = registration(projectRoot);
+      const delivery = { requestDeliveryId: Bun.randomUUIDv7(), requestId: "wfr:original" };
+      const original = await dispatcher.delegate(input, delivery);
+      const replay = () =>
+        dispatcher.delegate(
+          { ...input, childRequestId: crypto.randomUUID(), idleTimeoutMs: 4000 },
+          delivery,
+        );
+      const active = await replay();
+      expect(active.runId).toBe(original.runId);
+      if (state === "cancelled") {
+        await active.cancel("stopped");
+      } else {
+        store.tryClaimRun({ runId: original.runId, claimerId: "engine", now: Date.now() });
+        expect(
+          store.terminalizeRun({
+            runId: original.runId,
+            from: "running",
+            to: state,
+            ownerId: "engine",
+            now: Date.now(),
+            detail: state,
+            result: state === "succeeded" ? "done" : null,
+            resultArtifact: null,
+          }),
+        ).toBe(true);
+      }
+      const terminal = await replay();
+      expect(terminal.runId).toBe(original.runId);
+      expect((await terminal.completion).status).toBe(state === "succeeded" ? "resolved" : state);
+      expect(created).toEqual([original.runId]);
+      await expect(dispatcher.delegate({ ...input, task: "different" }, delivery)).rejects.toThrow(
+        "different invocation input",
+      );
+      const another = await dispatcher.delegate(input, {
+        ...delivery,
+        requestDeliveryId: Bun.randomUUIDv7(),
+      });
+      expect(another.runId).not.toBe(original.runId);
+      expect(created).toEqual([original.runId, another.runId]);
+      store.close();
+    },
+  );
+
   it("rejects delegation at global capacity without creating partial durable state", async () => {
     const { projectRoot, dbPath, store, dispatcher } = await setup(1);
     const first = await dispatcher.delegate(registration(projectRoot, "parent:first"));

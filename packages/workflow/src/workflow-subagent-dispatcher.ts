@@ -38,6 +38,8 @@ class WorkflowSubagentDispatchFailed extends TaggedError("WorkflowSubagentDispat
   readonly message: string;
 }> {}
 
+type MissedSteer = { readonly requestDeliveryId: string; readonly requestId: string };
+
 type WorkflowSubagentDispatchResult<T> = ResultType<T, WorkflowSubagentDispatchFailed>;
 
 function subagentDispatchFailure(message: string): WorkflowSubagentDispatchFailed {
@@ -259,12 +261,14 @@ export class WorkflowSubagentDispatcher {
 
   async delegate(
     registration: TrustedSubagentDelegationRegistration,
+    missedSteer?: MissedSteer,
   ): Promise<SubagentDelegationHandle> {
-    return adaptWorkflowSubagentResultToHost(await this.delegateResult(registration));
+    return adaptWorkflowSubagentResultToHost(await this.delegateResult(registration, missedSteer));
   }
 
   private async delegateResult(
     registration: TrustedSubagentDelegationRegistration,
+    missedSteer?: MissedSteer,
   ): Promise<WorkflowSubagentDispatchResult<SubagentDelegationHandle>> {
     return Result.gen(async function* (this: WorkflowSubagentDispatcher) {
       const definitions = yield* Result.await(this.definitions(registration.projectRoot));
@@ -319,7 +323,7 @@ export class WorkflowSubagentDispatcher {
         args: { task: registration.task, profile: registration.profile },
         maxInputBytes: revision.limits.maxInputBytes,
       }).mapError((error) => subagentDispatchFailure(error.message));
-      const runId = `${SUBAGENT_RUN_ID_PREFIX}${crypto.randomUUID()}`;
+      const candidateRunId = `${SUBAGENT_RUN_ID_PREFIX}${crypto.randomUUID()}`;
       const completionTarget: WorkflowCompletionTarget = {
         kind: "live_parent",
         parentRequestId: registration.parentRequestId,
@@ -339,7 +343,7 @@ export class WorkflowSubagentDispatcher {
         deferredDelivery: registration.mode === "deferred",
       };
       const requestedRun: WorkflowRun = {
-        runId,
+        runId: candidateRunId,
         revisionId,
         state: "queued",
         inputSchemaSnapshot: revision.inputSchema,
@@ -374,6 +378,19 @@ export class WorkflowSubagentDispatcher {
           revision,
           run: requestedRun,
           maxActiveRuns,
+          // The generated child request and effective model settings can change on restart.
+          idempotency: missedSteer && {
+            key: `subagent:auto-steer:${missedSteer.requestDeliveryId}`,
+            fingerprintSha256: canonicalJsonSha256({
+              requestId: missedSteer.requestId,
+              childSessionId: registration.childSessionId,
+              parentSessionId: registration.parentSessionId,
+              parentRequestId: registration.parentRequestId,
+              parentToolCallId: registration.parentToolCallId,
+              task: registration.task,
+              profile: registration.profile,
+            }),
+          },
         })
         .mapError((error) => subagentDispatchFailure(error.message));
       if (invocation.status === "rejected_capacity") {
@@ -384,7 +401,10 @@ export class WorkflowSubagentDispatcher {
         );
       }
       const { run } = invocation;
-      yield* Result.await(captureSubagentExternal(async () => this.input.onRunCreated?.(run)));
+      const { runId } = run;
+      if (runId === candidateRunId) {
+        yield* Result.await(captureSubagentExternal(async () => this.input.onRunCreated?.(run)));
+      }
       const waitForCompletion = async () =>
         adaptWorkflowSubagentResultToHost(
           await this.waitForCompletion(runId, registration.mode === "sync"),

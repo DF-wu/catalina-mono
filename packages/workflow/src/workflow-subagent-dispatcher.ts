@@ -16,7 +16,11 @@ import {
   adaptToolResultToHost,
   preserveToolPanic,
 } from "@stanley2058/lilac-utils/tool-result-adapters";
-import { DEFAULT_MAX_ACTIVE_WORKFLOW_RUNS, DurableWorkflowStore } from "./durable-workflow-store";
+import {
+  DEFAULT_MAX_ACTIVE_WORKFLOW_RUNS,
+  DurableWorkflowSqliteDriverFailure,
+  DurableWorkflowStore,
+} from "./durable-workflow-store";
 import {
   canonicalJsonSha256,
   sha256,
@@ -34,16 +38,24 @@ import {
 import { readWorkflowValueArtifact } from "./workflow-artifact-store";
 import { resolveWorkflowSubagentToolResult } from "./workflow-subagent-output";
 
-class WorkflowSubagentDispatchFailed extends TaggedError("WorkflowSubagentDispatchFailed")<{
+export class WorkflowSubagentDispatchFailed extends TaggedError("WorkflowSubagentDispatchFailed")<{
   readonly message: string;
+  readonly retryable: boolean;
 }> {}
 
 type MissedSteer = { readonly requestDeliveryId: string; readonly requestId: string };
 
+export function missedSteerInvocationKey(requestDeliveryId: string): string {
+  return `subagent:auto-steer:${requestDeliveryId}`;
+}
+
 type WorkflowSubagentDispatchResult<T> = ResultType<T, WorkflowSubagentDispatchFailed>;
 
-function subagentDispatchFailure(message: string): WorkflowSubagentDispatchFailed {
-  return new WorkflowSubagentDispatchFailed({ message });
+function subagentDispatchFailure(
+  message: string,
+  retryable = false,
+): WorkflowSubagentDispatchFailed {
+  return new WorkflowSubagentDispatchFailed({ message, retryable });
 }
 
 function workflowSubagentFinalText(result: WorkflowRun["result"]): string {
@@ -61,7 +73,7 @@ async function captureSubagentExternal<T>(
         ? settled.reason
         : new Error("Opaque workflow subagent dispatch failure");
     return Result.err(
-      subagentDispatchFailure(opaqueErrorMessage(cause, "Workflow subagent dispatch failed")),
+      subagentDispatchFailure(opaqueErrorMessage(cause, "Workflow subagent dispatch failed"), true),
     );
   }
   return Result.ok(settled.value);
@@ -250,7 +262,7 @@ export class WorkflowSubagentDispatcher {
         }).then((created) =>
           created.mapError((error) => {
             this.definitionsStores.delete(canonicalRoot);
-            return subagentDispatchFailure(error.message);
+            return subagentDispatchFailure(error.message, true);
           }),
         );
         this.definitionsStores.set(canonicalRoot, definitions);
@@ -289,7 +301,9 @@ export class WorkflowSubagentDispatcher {
       const snapshot = yield* Result.await(
         definitions
           .createSnapshotResult(source, validation.sourceSha256)
-          .then((created) => created.mapError((error) => subagentDispatchFailure(error.message))),
+          .then((created) =>
+            created.mapError((error) => subagentDispatchFailure(error.message, true)),
+          ),
       );
       const revisionId = `wfrev:subagent:${sha256(
         [
@@ -380,7 +394,7 @@ export class WorkflowSubagentDispatcher {
           maxActiveRuns,
           // The generated child request and effective model settings can change on restart.
           idempotency: missedSteer && {
-            key: `subagent:auto-steer:${missedSteer.requestDeliveryId}`,
+            key: missedSteerInvocationKey(missedSteer.requestDeliveryId),
             fingerprintSha256: canonicalJsonSha256({
               requestId: missedSteer.requestId,
               childSessionId: registration.childSessionId,
@@ -392,11 +406,14 @@ export class WorkflowSubagentDispatcher {
             }),
           },
         })
-        .mapError((error) => subagentDispatchFailure(error.message));
+        .mapError((error) =>
+          subagentDispatchFailure(error.message, DurableWorkflowSqliteDriverFailure.is(error)),
+        );
       if (invocation.status === "rejected_capacity") {
         return Result.err(
           subagentDispatchFailure(
             `Subagent delegation was not created because global workflow capacity is full (${invocation.activeRuns}/${invocation.limit} active runs); wait for a workflow to finish or cancel one, then retry`,
+            true,
           ),
         );
       }

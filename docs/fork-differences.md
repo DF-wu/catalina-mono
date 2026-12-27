@@ -64,15 +64,16 @@ image identities and [review snapshot rules](./upstream-sync.md#open-review-snap
 ## Automatic subagent steers
 
 When a new automatic steer misses a workflow child, Core uses the accepted delivery ID to
-create or recover one follow-up. Recovery checks for the target request's terminal receipt
-before another run can consume the instruction. A cancelled target stays cancelled. Separate
-sends get separate IDs even when their text matches.
+create or recover one follow-up. Recovery checks the invocation receipt first, even while the
+target is finishing its answer. Without a committed follow-up, an active child keeps its steer
+and an interrupted child stays cancelled. A transient dispatch failure leaves the steer accepted
+for the next startup. Separate sends get separate IDs even when their text matches.
 
 Only automatic steers from the new producer use UUIDv7. Earlier deliveries (v4 or v8) may
 already have started a follow-up without a receipt, so they keep their earlier recovery
 behavior. Forced steers and ordinary delegations are unchanged. The existing workflow
 invocation receipt lasts as long as its run, including after the run ends.
-[Restart tests](../apps/core/tests/workflow/workflow-subagent-replay.test.ts)
+[Rollback](../MIGRATIONS.md#automatic-subagent-steer-recovery) · [Restart tests](../apps/core/tests/workflow/workflow-subagent-replay.test.ts)
 
 ## Roadmap summary
 

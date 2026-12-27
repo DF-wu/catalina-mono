@@ -31,6 +31,36 @@ See the [verified offline procedure, support boundary and rollback instructions]
 Restore matching pre-upgrade databases and blob storage together when rolling back or recovering
 from a partially applied migration. Starting an older binary alone does not undo the cutover.
 
+## Automatic subagent steer recovery
+
+This change needs no schema migration. For an automatic workflow child steer, UUIDv7 in the
+existing delivery ID marks a producer that records a missed steer under
+`subagent:auto-steer:<delivery UUID>` in `workflow_invocation_receipts`. The receipt commits
+with the follow-up and stays with its run, including after completion, failure or cancellation.
+A follow-up can commit before the original child finishes publishing its answer. Recovery checks
+that receipt first, even if the child has no terminal receipt yet. A notification failure cannot
+undo the commit. External tool effects remain outside this guarantee.
+
+Older binaries can accept the UUID without honoring this convention. Mixing versions can repeat
+or misroute the instruction. Legacy v4 and v8 automatic steers keep their old behavior because
+they may already have an unkeyed follow-up. Do not infer delivery identity from matching text.
+
+**Before rollback**, stop new sends and let the current Core drain pending steers and finish
+their child runs. Resolve any unavailable storage or capacity first. A transient failure before
+commit leaves the delivery accepted for the next startup of the current version. Stop Core and
+use a read-only connection to a consistent copy of `request-delivery.db` in the data directory.
+This conservative check counts all outstanding v7 deliveries.
+
+```sql
+SELECT count(*) FROM request_delivery_records
+WHERE state IN ('prepared', 'accepted')
+  AND substr(request_delivery_id, 15, 1) = '7';
+```
+
+If the count is nonzero, keep the older binary stopped. Resume the current version to finish
+recovery and repeat the check. Preserve the workflow database, delivery database and blob storage
+together. Do not clear receipts or edit delivery IDs to drain the queue.
+
 ## Upstream sync 176
 
 - Review heartbeat prompts. Heartbeats can use `ssh.hosts` and `ssh.probe` on configured hosts.

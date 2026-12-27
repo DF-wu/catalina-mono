@@ -11,9 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
-- **Fixed — Automatic subagent steers.** After a restart, a new steer that missed its child
-  resumes the same follow-up without also sending the instruction to another run in that session.
+- **Fixed — Automatic subagent steers.** After a restart, Core recognizes a committed follow-up
+  even if its target was still finishing. A transient dispatch failure leaves the instruction
+  available for recovery on the next startup.
   [Recovery behavior](docs/fork-differences.md#automatic-subagent-steers) ·
+  [Rollback](MIGRATIONS.md#automatic-subagent-steer-recovery) ·
   [Issue #182](https://github.com/DF-wu/catalina-mono/issues/182) · [#184](https://github.com/DF-wu/catalina-mono/pull/184).
 
 - **Fixed — Native Send Now.** If a run ends before delivery preparation succeeds, the message

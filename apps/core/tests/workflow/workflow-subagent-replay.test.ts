@@ -9,6 +9,12 @@ import {
 for (const [cut, name] of [
   ["before", "creates the missed follow-up after a crash before its commit"],
   ["after", "reuses the committed follow-up across two restarts"],
+  ["finalizing", "keeps a committed follow-up out of its still-finalizing target on restart"],
+  ["active", "reapplies the steer to its active target when there is no follow-up receipt"],
+  ["cancel", "respects an interrupted workflow without a request terminal receipt"],
+  ["retry", "leaves a missed steer accepted through transient read and capacity failures"],
+  ["unconsumed", "recovers an unconsumed steer after follow-up dispatch failed during cleanup"],
+  ["notify", "records a committed follow-up even if its creation notification fails"],
   ["repeat", "delivers two identical intentional sends to separate follow-ups"],
 ] as const) {
   it(
@@ -44,6 +50,10 @@ for (const [cut, name] of [
         if (cut === "repeat") return await run("start", 0);
         await run("start", 77);
         if (cut === "after") await run("interrupt", 78);
+        if (cut === "retry") {
+          await run("lookup", 79);
+          await run("capacity", 79);
+        }
         await run("recover", 0);
       } finally {
         await f.close();

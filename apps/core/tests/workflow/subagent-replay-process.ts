@@ -7,7 +7,11 @@ import {
 } from "../surface/bridge/bus-agent-runner-test-support";
 import { strict as assert } from "node:assert";
 import Redis from "ioredis";
-import { createLilacBus, createRedisStreamsBus } from "@stanley2058/lilac-event-bus";
+import {
+  createLilacBus,
+  createRedisStreamsBus,
+  lilacEventTypes,
+} from "@stanley2058/lilac-event-bus";
 import { parseCoreConfigV3ToUniversal, toDurableResolvedModelPlan } from "@stanley2058/lilac-utils";
 import { createLocalBlobStore } from "@stanley2058/lilac-blob-storage";
 import {
@@ -29,12 +33,16 @@ import {
 } from "../../src/runtime/agent-run-recovery";
 
 import { createOrchestrateTool } from "../../src/tools/orchestrate";
-import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import {
+  DurableWorkflowStore,
+  DurableWorkflowSqliteDriverFailure,
+} from "@stanley2058/lilac-workflow/durable-workflow-store";
 import { Result } from "better-result";
 import { WorkflowEngine } from "@stanley2058/lilac-workflow/workflow-engine";
 import { WorkflowLiveParentBridge } from "@stanley2058/lilac-workflow/workflow-live-parent-bridge";
 import { WorkflowSubagentDispatcher } from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
 const [phase, cut, keyPrefix] = process.argv.slice(2);
+assert(cut);
 const dataDir = process.env.DATA_DIR!;
 const projectRoot = dataDir + "/project";
 mkdirSync(projectRoot, { recursive: true });
@@ -43,6 +51,12 @@ const first = Promise.withResolvers<void>();
 const releaseFirst = Promise.withResolvers<void>();
 const admitSteer = Promise.withResolvers<void>();
 const other = Promise.withResolvers<void>();
+const deferredSteer = Promise.withResolvers<void>();
+const busy = () =>
+  new DurableWorkflowSqliteDriverFailure({
+    code: "SQLITE_BUSY",
+    message: "workflow database busy",
+  });
 const store = new DurableWorkflowStore(dataDir + "/workflow.sqlite");
 store.releaseClaimsOfEndedProcess();
 const dbPath = dataDir + "/delivery.sqlite";
@@ -58,6 +72,17 @@ const transportBus = createLilacBus(raw, {
 });
 const publisher = createLilacBusRequestDeliveryPublisher(transportBus);
 const bus = createDurableCoreRequestBus({ transportBus, coordinator, publisher });
+// Block the final output drain after the model finishes, before the workflow terminal receipt.
+if (start && cut === "finalizing") {
+  const publish = bus.publish.bind(bus);
+  bus.publish = async (...args) => {
+    if (args[0] === lilacEventTypes.EvtAgentOutputDeltaText) {
+      admitSteer.resolve();
+      await new Promise<never>(() => {});
+    }
+    return publish(...args);
+  };
+}
 const config = fictionalModelConfig("openai/subagent-steer");
 const pluginManager = createCoreToolPluginManager({ runtime: { config }, dataDir });
 (await pluginManager.init()).unwrap();
@@ -78,6 +103,7 @@ const dispatcher = WorkflowSubagentDispatcher.create({
   store,
   blobStore,
   dataDir,
+  getMaxActiveRuns: () => (phase === "capacity" ? 1 : 64),
   onRunCreated: async (run) => {
     if (
       run.completionTarget.kind !== "live_parent" ||
@@ -86,6 +112,16 @@ const dispatcher = WorkflowSubagentDispatcher.create({
       return;
     notifications++;
     assert(steer());
+    if (cut === "notify") throw new Error("notification transport unavailable");
+    if (start && cut === "finalizing") {
+      const target = steer()!.record.unwrap().requestId;
+      assert.equal(store.getWorkflowRequestTerminalReceipt(target).unwrap(), null);
+      assert(
+        heads().some((h) => h.handle.requestId === target && h.state === "active" && h.checkpoint),
+      );
+      assert.equal(runs().length, 2);
+      process.exit(77);
+    }
     if (start && cut === "after") {
       process.exit(77);
     }
@@ -98,7 +134,8 @@ coordinator.handleDelivery = async (id) => {
   await admitSteer.promise;
   const result = await handle(id);
   assert.equal(steer()?.requestDeliveryId, id);
-  if (cut === "before") process.exit(77);
+  if (["before", "active", "cancel", "notify"].includes(cut)) process.exit(77);
+  if (cut === "retry" || cut === "unconsumed") store.createInvocation = () => Result.err(busy());
   return result;
 };
 // Interrupt recovery after dispatch too, while the accepted delivery still owns the work.
@@ -131,6 +168,9 @@ const runner = await startBusAgentRunner({
   requestDelivery: coordinator,
   agentRunJournal: journal,
   startPaused: true,
+  onRequestSettled: (id) => {
+    if (start && id === steer()?.requestDeliveryId) deferredSteer.resolve();
+  },
   reportFatalPanic: (p) => {
     throw p;
   },
@@ -144,6 +184,7 @@ const runner = await startBusAgentRunner({
     if (start && tags.includes("first audit")) {
       first.resolve();
       await releaseFirst.promise;
+      if (cut === "unconsumed") throw new Error("provider rejected the request");
     }
     if (start && tags.includes("second audit")) {
       other.resolve();
@@ -152,6 +193,7 @@ const runner = await startBusAgentRunner({
     return level1TextStep("done");
   }),
 });
+if (phase === "lookup") store.getOperationByRequestId = () => Result.err(busy());
 const recovered = (
   await coordinator.recoverAccepted(
     (record) => {
@@ -174,6 +216,13 @@ const recovered = (
     },
   )
 ).unwrap();
+if (phase === "lookup" || phase === "capacity") {
+  assert(pendingSteer);
+  assert.equal(deliveryStore.load(pendingSteer.requestDeliveryId).unwrap().state, "accepted");
+  assert.equal(recovered.failures.length, 1);
+  assert.equal(notifications, 0);
+  process.exit(79);
+}
 assert.deepEqual(recovered.failures, []);
 removeFullyReconciledAgentRunTerminalHeads({
   heads: join.heads,
@@ -266,6 +315,37 @@ if (start) {
     assert.deepEqual(calls, [["first audit"], ["late instruction"], ["late instruction"]]);
     process.exit(0);
   }
+  if (cut === "unconsumed") {
+    assert.equal((await send("late instruction", "auto", "tool:late")).disposition, "steered");
+    admitSteer.resolve();
+    await waitFor(() => steer()?.record.unwrap().transportCommittedAt !== undefined);
+    releaseFirst.resolve();
+    await deferredSteer.promise;
+    await waitFor(
+      () => accepted().length === 1 && store.getRun(handle.runId).unwrap()?.state === "failed",
+    );
+    assert(steer());
+    process.exit(77);
+  }
+  if (cut === "finalizing" || cut === "active" || cut === "cancel") {
+    assert.equal((await send("late instruction", "auto", "tool:late")).disposition, "steered");
+    if (cut === "finalizing") {
+      releaseFirst.resolve();
+      await waitFor(() => !steer() && runs().length === 2);
+      assert.fail("expected process exit after the follow-up commit");
+    }
+    await waitFor(() => heads().some((h) => h.checkpoint));
+    if (cut === "cancel") {
+      const stopped = (await tool.execute!(
+        { action: "interrupt", ref: handle.runId } as never,
+        { toolCallId: "tool:interrupt", messages: [] } as never,
+      )) as { status: string };
+      assert.equal(stopped.status, "cancelled");
+    }
+    admitSteer.resolve();
+    await waitFor(() => !!steer());
+    assert.fail("expected process exit after the steer was accepted");
+  }
   // Queue B behind A, then hold the steer in transport until B owns the child session.
   const next = await send("second audit", "queue", "tool:next");
   assert.equal(next.disposition, "started");
@@ -284,14 +364,61 @@ if (start) {
       heads().some((h) => h.handle.requestId === nextRequest && h.checkpoint),
   );
   admitSteer.resolve();
+  if (cut === "retry") {
+    await deferredSteer.promise;
+    assert(steer());
+    assert.equal(runs().length, 2);
+    process.exit(77);
+  }
   await waitFor(() => runs().length === 3 && !steer());
   assert.fail("expected to stop at the follow-up boundary");
 }
-await waitFor(() => runs().every((r) => r.state === "succeeded") && !steer());
-assert.deepEqual(calls, [["second audit"], ["late instruction"]]);
-assert.equal(runs().length, 3);
 assert(pendingSteer);
-assert.equal(notifications, cut === "before" ? 1 : 0);
+if (cut === "active") {
+  await waitFor(() => !steer() && runs().every((r) => r.state === "succeeded"));
+  assert.equal(runs().length, 1);
+  assert.deepEqual(calls, [["first audit", "late instruction"]]);
+  assert.equal(notifications, 0);
+  process.exit(0);
+}
+if (cut === "cancel") {
+  assert.equal(
+    store.getWorkflowRequestTerminalReceipt(pendingSteer.record.unwrap().requestId).unwrap(),
+    null,
+  );
+  await waitFor(() => !steer());
+  assert.deepEqual(
+    runs().map((r) => r.state),
+    ["cancelled"],
+  );
+  assert.deepEqual(calls, []);
+  const cancelled = deliveryStore.load(pendingSteer.requestDeliveryId).unwrap();
+  assert(cancelled.state === "terminal");
+  assert.equal(cancelled.outcome.kind, "cancelled");
+  process.exit(0);
+}
+await waitFor(
+  () =>
+    !steer() &&
+    runs().every((r) => r.state === "succeeded" || (cut === "unconsumed" && r.state === "failed")),
+);
+switch (cut) {
+  case "unconsumed":
+    assert.deepEqual(calls, [["late instruction"]]);
+    assert.equal(runs().length, 2);
+    break;
+  case "finalizing":
+    assert.deepEqual(
+      calls.filter((tags) => tags.includes("late instruction")),
+      [["late instruction"]],
+    );
+    assert.equal(runs().length, 2);
+    break;
+  default:
+    assert.deepEqual(calls, [["second audit"], ["late instruction"]]);
+    assert.equal(runs().length, 3);
+}
+assert.equal(notifications, cut === "after" || cut === "finalizing" ? 0 : 1);
 const terminal = deliveryStore.load(pendingSteer.requestDeliveryId).unwrap();
 assert(terminal.state === "terminal");
 assert.deepEqual(terminal.outcome, { kind: "completed", code: "continued-as-follow-up" });

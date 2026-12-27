@@ -13,6 +13,7 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Fixed — Native Send Now.** If a run ends before delivery preparation succeeds, the message
   returns to its queue position. Later turns wait for the runner to finish with an earlier steer.
+  A delayed publication no longer leaves the previous run blocking the queue.
   [Send Now](docs/native-surface.md#send-now) · [#176](https://github.com/DF-wu/catalina-mono/pull/176).
 
 - **Changed — Upstream sync.** Heartbeats can list configured SSH hosts and run a fixed probe

@@ -406,6 +406,11 @@ returns the eligible message to its original queue position. It gets a fresh del
 follow-up. A prepared or accepted delivery keeps its place until it settles, even if the run
 fails. Later turns in that thread wait. Other threads can continue.
 
+If publishing the next message fails while Core finishes a run, the runner still releases the
+finished run. Core reports the deferred admission and retries through the existing publication
+and maintenance cycles. An earlier queued message keeps its place even when you use Send Now
+on the second message and both publications have to wait.
+
 A completed, failed or canceled delivery releases the queue without replay. If only a publication
 receipt remains, Core cannot tell whether the runner consumed the steer. Once its target ends,
 Core marks it `target-ended` and continues. A steer that loses eligibility, for example after a

@@ -37,6 +37,9 @@ curl -fsSL https://raw.githubusercontent.com/DF-wu/catalina-mono/main/install.sh
   LILAC_RELEASE_BASE_URL='https://github.com/DF-wu/catalina-mono/releases/download/<release-tag>' bash
 ```
 
+Catalina Mono's standalone installer includes the complete [license notices](../LICENSE).
+Run the downloaded binary with `--license` to read them offline without starting setup.
+
 Use the arrow keys to navigate menus and Enter to select. Press Escape or Ctrl+C to cancel.
 Text fields show editable defaults. Credentials are masked; when updating an existing credential,
 press Enter without typing to keep it.

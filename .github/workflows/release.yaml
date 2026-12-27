@@ -271,6 +271,7 @@ jobs:
           cd "$smoke_dir"
           "$binary" --version | grep -F "$VERSION"
           "$binary" --help
+          "$binary" --license | cmp - "$GITHUB_WORKSPACE/LICENSE"
 
       - name: Stage standalone release assets
         env:

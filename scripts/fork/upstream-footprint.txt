@@ -115,6 +115,7 @@ apps/core/tests/workflow/workflow-engine-recovery.test.ts  # checks Telegram rep
 apps/core/tests/workflow/workflow-progress-projector.test.ts  # target authorization
 apps/core/tests/workflow/workflow-trigger-scheduler.test.ts  # target rechecks
 apps/core/tests/workflow/workflow-wait-resolver.test.ts  # Telegram reply waits
+apps/installer/src/main.ts  # embeds the root LICENSE for standalone installers and prints it with --license
 apps/installer/src/wizard.ts  # reports private data preparation for the selected runtime image
 apps/tool-bridge/client.test.ts  # origin session header
 apps/tool-bridge/client.ts  # forwards the origin session header

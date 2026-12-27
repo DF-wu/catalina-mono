@@ -3,6 +3,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { Result } from "better-result";
 import { cancel, intro, log, outro } from "@clack/prompts";
+import license from "../../../LICENSE" with { type: "text" };
 import { checkMachine } from "./system";
 import { installerVersion, installerCommit, clearStaging } from "./deployment";
 import { runInstallerHost, withInstallerCleanup } from "./failure";
@@ -45,8 +46,12 @@ async function main(): Promise<number> {
   }
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     process.stdout.write(
-      "Lilac setup\n\nRun lilac in a terminal to install or update Lilac.\n\nOptions:\n  --help       Show this help\n  --version    Show installer version\n\nImage overrides:\n  LILAC_IMAGE\n  LILAC_COMPUTER_GATEWAY_IMAGE\n  LILAC_COMPUTER_RUNNER_IMAGE\n\nSetup defaults to the current directory and preserves existing installation data.\n",
+      "Lilac setup\n\nRun lilac in a terminal to install or update Lilac.\n\nOptions:\n  --help       Show this help\n  --version    Show installer version\n  --license    Show license notices\n\nImage overrides:\n  LILAC_IMAGE\n  LILAC_COMPUTER_GATEWAY_IMAGE\n  LILAC_COMPUTER_RUNNER_IMAGE\n\nSetup defaults to the current directory and preserves existing installation data.\n",
     );
+    return 0;
+  }
+  if (process.argv.includes("--license")) {
+    process.stdout.write(license);
     return 0;
   }
   if (process.argv.slice(2).length) {

@@ -8465,6 +8465,14 @@ export async function startBusAgentRunner(params: {
     const operation = store.getOperationByRequestId(entry.requestId);
     if (operation.isErr()) return Result.err(operation.error);
     if (operation.value?.state === "cancelled") return settle({ kind: "cancelled" });
+
+    // Interrupting during publication leaves an already terminal operation unchanged.
+    const runId = operation.value?.runId ?? receipt.value?.runId;
+    if (runId) {
+      const run = store.getRun(runId);
+      if (run.isErr()) return Result.err(run.error);
+      if (run.value?.state === "cancelled") return settle({ kind: "cancelled" });
+    }
     if (!receipt.value) return;
 
     const followUp = await followUpMissedSteer(entry);

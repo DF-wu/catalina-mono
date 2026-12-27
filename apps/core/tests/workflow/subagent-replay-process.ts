@@ -49,7 +49,13 @@ mkdirSync(projectRoot, { recursive: true });
 const start = phase === "start";
 const interrupt = cut === "cancel" || cut.startsWith("cancel-");
 const interruptAfterReceipt = interrupt && cut !== "cancel";
-const expectedReceipt = cut === "cancel-failed" ? "failed" : "resolved";
+const expectedReceipt = cut.endsWith("-failed") ? "failed" : "resolved";
+const terminalOperation = cut.startsWith("cancel-operation-")
+  ? expectedReceipt === "failed"
+    ? "failed"
+    : "succeeded"
+  : undefined;
+const publishingOperation = Promise.withResolvers<void>();
 const committedBeforeInterrupt = cut === "cancel-committed";
 const followUpCommitted = Promise.withResolvers<void>();
 const first = Promise.withResolvers<void>();
@@ -77,11 +83,20 @@ const transportBus = createLilacBus(raw, {
 });
 const publisher = createLilacBusRequestDeliveryPublisher(transportBus);
 const bus = createDurableCoreRequestBus({ transportBus, coordinator, publisher });
-// Block the final output drain after the model finishes, before the workflow terminal receipt.
-if (start && cut === "finalizing") {
+// Hold publication after the model finishes or after the engine commits the operation.
+if (start && (cut === "finalizing" || terminalOperation)) {
   const publish = bus.publish.bind(bus);
   bus.publish = async (...args) => {
-    if (args[0] === lilacEventTypes.EvtAgentOutputDeltaText) {
+    if (
+      terminalOperation &&
+      args[0] === lilacEventTypes.EvtWorkflowOperationChanged &&
+      "state" in args[1] &&
+      args[1].state === terminalOperation
+    ) {
+      publishingOperation.resolve();
+      await new Promise<never>(() => {});
+    }
+    if (cut === "finalizing" && args[0] === lilacEventTypes.EvtAgentOutputDeltaText) {
       admitSteer.resolve();
       await new Promise<never>(() => {});
     }
@@ -194,7 +209,7 @@ const runner = await startBusAgentRunner({
     if (start && tags.includes("first audit")) {
       first.resolve();
       await releaseFirst.promise;
-      if (cut === "unconsumed" || cut === "cancel-failed")
+      if (cut === "unconsumed" || expectedReceipt === "failed")
         throw new Error("provider rejected the request");
     }
     if (start && tags.includes("second audit")) {
@@ -205,6 +220,7 @@ const runner = await startBusAgentRunner({
   }),
 });
 if (phase === "lookup") store.getOperationByRequestId = () => Result.err(busy());
+if (phase === "run-lookup") store.getRun = () => Result.err(busy());
 const recovered = (
   await coordinator.recoverAccepted(
     (record) => {
@@ -227,7 +243,7 @@ const recovered = (
     },
   )
 ).unwrap();
-if (phase === "lookup" || phase === "capacity") {
+if (phase === "lookup" || phase === "run-lookup" || phase === "capacity") {
   assert(pendingSteer);
   assert.equal(deliveryStore.load(pendingSteer.requestDeliveryId).unwrap().state, "accepted");
   assert.equal(recovered.failures.length, 1);
@@ -238,7 +254,10 @@ assert.deepEqual(recovered.failures, []);
 if (!start && interrupt) {
   assert(pendingSteer);
   const requestId = pendingSteer.record.unwrap().requestId;
-  assert.equal(store.getOperationByRequestId(requestId).unwrap()?.state, "cancelled");
+  const operation = store.getOperationByRequestId(requestId).unwrap();
+  assert(operation);
+  assert.equal(operation.state, terminalOperation ?? "cancelled");
+  assert.equal(store.getRun(operation.runId).unwrap()?.state, "cancelled");
   const receipt = store.getWorkflowRequestTerminalReceipt(requestId).unwrap();
   if (interruptAfterReceipt) assert.equal(receipt?.state, expectedReceipt);
   else assert.equal(receipt, null);
@@ -369,17 +388,19 @@ if (start) {
       assert.fail("expected process exit after the follow-up commit");
     }
     await waitFor(() => heads().some((h) => h.checkpoint));
-    // Stop only the engine so the runner can persist its result before the engine adopts it.
     if (interruptAfterReceipt) {
-      await engine.stop();
+      // Interrupt either before the engine adopts the receipt or while it publishes the result.
+      if (!terminalOperation) await engine.stop();
       releaseFirst.resolve();
+      if (terminalOperation) await publishingOperation.promise;
       await waitFor(() => accepted().length === 0);
       const operation = store
         .listOperations(handle.runId)
         .unwrap()
         .find((op) => op.kind === "agent");
       assert(operation?.requestId);
-      assert.equal(operation.state, "running");
+      assert.equal(operation.state, terminalOperation ?? "running");
+      assert.equal(store.getRun(handle.runId).unwrap()?.state, "running");
       assert.equal(
         store.getWorkflowRequestTerminalReceipt(operation.requestId).unwrap()?.state,
         expectedReceipt,

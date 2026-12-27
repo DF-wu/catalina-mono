@@ -14,6 +14,8 @@ for (const [cut, name] of [
   ["cancel", "respects an interrupted workflow without a request terminal receipt"],
   ["cancel-resolved", "respects interruption after a resolved receipt before engine adoption"],
   ["cancel-failed", "respects interruption after a failed receipt before engine adoption"],
+  ["cancel-operation-succeeded", "respects run cancellation after the agent operation succeeds"],
+  ["cancel-operation-failed", "respects run cancellation after the agent operation fails"],
   ["cancel-committed", "preserves a follow-up committed before interruption of its target"],
   ["retry", "leaves a missed steer accepted through transient read and capacity failures"],
   ["unconsumed", "recovers an unconsumed steer after follow-up dispatch failed during cleanup"],
@@ -53,6 +55,7 @@ for (const [cut, name] of [
         if (cut === "repeat") return await run("start", 0);
         await run("start", 77);
         if (cut === "after") await run("interrupt", 78);
+        if (cut === "cancel-operation-succeeded") await run("run-lookup", 79);
         if (cut === "retry") {
           await run("lookup", 79);
           await run("capacity", 79);

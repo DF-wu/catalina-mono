@@ -47,6 +47,11 @@ const dataDir = process.env.DATA_DIR!;
 const projectRoot = dataDir + "/project";
 mkdirSync(projectRoot, { recursive: true });
 const start = phase === "start";
+const interrupt = cut === "cancel" || cut.startsWith("cancel-");
+const interruptAfterReceipt = interrupt && cut !== "cancel";
+const expectedReceipt = cut === "cancel-failed" ? "failed" : "resolved";
+const committedBeforeInterrupt = cut === "cancel-committed";
+const followUpCommitted = Promise.withResolvers<void>();
 const first = Promise.withResolvers<void>();
 const releaseFirst = Promise.withResolvers<void>();
 const admitSteer = Promise.withResolvers<void>();
@@ -112,6 +117,10 @@ const dispatcher = WorkflowSubagentDispatcher.create({
       return;
     notifications++;
     assert(steer());
+    if (start && committedBeforeInterrupt) {
+      followUpCommitted.resolve();
+      await new Promise<never>(() => {});
+    }
     if (cut === "notify") throw new Error("notification transport unavailable");
     if (start && cut === "finalizing") {
       const target = steer()!.record.unwrap().requestId;
@@ -134,7 +143,8 @@ coordinator.handleDelivery = async (id) => {
   await admitSteer.promise;
   const result = await handle(id);
   assert.equal(steer()?.requestDeliveryId, id);
-  if (["before", "active", "cancel", "notify"].includes(cut)) process.exit(77);
+  if (["before", "active", "notify"].includes(cut) || (interrupt && !committedBeforeInterrupt))
+    process.exit(77);
   if (cut === "retry" || cut === "unconsumed") store.createInvocation = () => Result.err(busy());
   return result;
 };
@@ -184,7 +194,8 @@ const runner = await startBusAgentRunner({
     if (start && tags.includes("first audit")) {
       first.resolve();
       await releaseFirst.promise;
-      if (cut === "unconsumed") throw new Error("provider rejected the request");
+      if (cut === "unconsumed" || cut === "cancel-failed")
+        throw new Error("provider rejected the request");
     }
     if (start && tags.includes("second audit")) {
       other.resolve();
@@ -224,6 +235,29 @@ if (phase === "lookup" || phase === "capacity") {
   process.exit(79);
 }
 assert.deepEqual(recovered.failures, []);
+if (!start && interrupt) {
+  assert(pendingSteer);
+  const requestId = pendingSteer.record.unwrap().requestId;
+  assert.equal(store.getOperationByRequestId(requestId).unwrap()?.state, "cancelled");
+  const receipt = store.getWorkflowRequestTerminalReceipt(requestId).unwrap();
+  if (interruptAfterReceipt) assert.equal(receipt?.state, expectedReceipt);
+  else assert.equal(receipt, null);
+  assert.deepEqual(
+    runs()
+      .map((run) => run.state)
+      .sort(),
+    committedBeforeInterrupt ? ["cancelled", "queued"] : ["cancelled"],
+  );
+  assert.equal(notifications, 0);
+  const result = deliveryStore.load(pendingSteer.requestDeliveryId).unwrap();
+  assert(result.state === "terminal");
+  assert.deepEqual(
+    result.outcome,
+    committedBeforeInterrupt
+      ? { kind: "completed", code: "continued-as-follow-up" }
+      : { kind: "cancelled" },
+  );
+}
 removeFullyReconciledAgentRunTerminalHeads({
   heads: join.heads,
   requestDeliveryStore: deliveryStore,
@@ -327,7 +361,7 @@ if (start) {
     assert(steer());
     process.exit(77);
   }
-  if (cut === "finalizing" || cut === "active" || cut === "cancel") {
+  if (cut === "finalizing" || cut === "active" || interrupt) {
     assert.equal((await send("late instruction", "auto", "tool:late")).disposition, "steered");
     if (cut === "finalizing") {
       releaseFirst.resolve();
@@ -335,12 +369,36 @@ if (start) {
       assert.fail("expected process exit after the follow-up commit");
     }
     await waitFor(() => heads().some((h) => h.checkpoint));
-    if (cut === "cancel") {
+    // Stop only the engine so the runner can persist its result before the engine adopts it.
+    if (interruptAfterReceipt) {
+      await engine.stop();
+      releaseFirst.resolve();
+      await waitFor(() => accepted().length === 0);
+      const operation = store
+        .listOperations(handle.runId)
+        .unwrap()
+        .find((op) => op.kind === "agent");
+      assert(operation?.requestId);
+      assert.equal(operation.state, "running");
+      assert.equal(
+        store.getWorkflowRequestTerminalReceipt(operation.requestId).unwrap()?.state,
+        expectedReceipt,
+      );
+      if (committedBeforeInterrupt) {
+        admitSteer.resolve();
+        await followUpCommitted.promise;
+      }
+    }
+    if (interrupt) {
       const stopped = (await tool.execute!(
         { action: "interrupt", ref: handle.runId } as never,
         { toolCallId: "tool:interrupt", messages: [] } as never,
       )) as { status: string };
       assert.equal(stopped.status, "cancelled");
+      if (committedBeforeInterrupt) {
+        assert(steer());
+        process.exit(77);
+      }
     }
     admitSteer.resolve();
     await waitFor(() => !!steer());
@@ -381,20 +439,14 @@ if (cut === "active") {
   assert.equal(notifications, 0);
   process.exit(0);
 }
-if (cut === "cancel") {
-  assert.equal(
-    store.getWorkflowRequestTerminalReceipt(pendingSteer.record.unwrap().requestId).unwrap(),
-    null,
-  );
-  await waitFor(() => !steer());
-  assert.deepEqual(
-    runs().map((r) => r.state),
-    ["cancelled"],
-  );
+if (committedBeforeInterrupt) {
+  await waitFor(() => runs().some((r) => r.state === "succeeded"));
+  assert.deepEqual(calls, [["late instruction"]]);
+  assert.equal(runs().length, 2);
+  process.exit(0);
+}
+if (interrupt) {
   assert.deepEqual(calls, []);
-  const cancelled = deliveryStore.load(pendingSteer.requestDeliveryId).unwrap();
-  assert(cancelled.state === "terminal");
-  assert.equal(cancelled.outcome.kind, "cancelled");
   process.exit(0);
 }
 await waitFor(

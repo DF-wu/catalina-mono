@@ -8459,14 +8459,14 @@ export async function startBusAgentRunner(params: {
 
     const receipt = store.getWorkflowRequestTerminalReceipt(entry.requestId);
     if (receipt.isErr()) return Result.err(receipt.error);
-    if (!receipt.value) {
-      // Interrupting the workflow cancels its operation and revokes the runner's claim.
-      const operation = store.getOperationByRequestId(entry.requestId);
-      if (operation.isErr()) return Result.err(operation.error);
-      if (operation.value?.state !== "cancelled") return;
-      return settle({ kind: "cancelled" });
-    }
-    if (receipt.value.state === "cancelled") return settle({ kind: "cancelled" });
+    if (receipt.value?.state === "cancelled") return settle({ kind: "cancelled" });
+
+    // An interrupt can cancel the operation after the runner records a result but before the engine adopts it.
+    const operation = store.getOperationByRequestId(entry.requestId);
+    if (operation.isErr()) return Result.err(operation.error);
+    if (operation.value?.state === "cancelled") return settle({ kind: "cancelled" });
+    if (!receipt.value) return;
+
     const followUp = await followUpMissedSteer(entry);
     if (followUp === "retry")
       return Result.err(new Error("Automatic subagent follow-up deferred until the next start"));

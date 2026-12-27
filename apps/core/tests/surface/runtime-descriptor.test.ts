@@ -1,3 +1,7 @@
+import type {
+  SessionRef,
+  RegisteredSurfacePlatform,
+} from "@stanley2058/lilac-surface-contracts/types";
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
 import { describe, expect, expectTypeOf, it, spyOn } from "bun:test";
 import { Panic, Result } from "better-result";
@@ -124,6 +128,24 @@ function githubDescriptor(
 
 describe("surface runtime descriptor factories", () => {
   type IsAssignable<From, To> = From extends To ? true : false;
+
+  it("keys the closed registry platform set from the existing session refs", () => {
+    expectTypeOf<RegisteredSurfacePlatform>().toEqualTypeOf<SessionRef["platform"]>();
+    expectTypeOf<RegisteredSurfacePlatform>().toEqualTypeOf<
+      "discord" | "github" | "telegram" | "native"
+    >();
+  });
+
+  it("keeps catalog keys exactly equal to session and message ref platforms", () => {
+    expectTypeOf<keyof typeof BUILTIN_SURFACE_PROTOCOLS>().toEqualTypeOf<SessionRef["platform"]>();
+    expectTypeOf<keyof typeof BUILTIN_SURFACE_PROTOCOLS>().toEqualTypeOf<MsgRef["platform"]>();
+    expect(Object.keys(BUILTIN_SURFACE_PROTOCOLS)).toEqual([
+      "discord",
+      "github",
+      "telegram",
+      "native",
+    ]);
+  });
 
   it("keeps message-ref construction correlated to the selected protocol session ref", () => {
     type DiscordMessageSession = Parameters<

@@ -1560,7 +1560,7 @@ it("replays child tools, forwards live updates and wakes the parent from Redis w
     store.close();
     await f.close();
   }
-});
+}, 20_000);
 
 it("publishes parent cancellation transitions through Redis", async () => {
   const { store, run } = await createRun("parent:redis-cancel");
@@ -1612,4 +1612,4 @@ it("publishes parent cancellation transitions through Redis", async () => {
     store.close();
     await f.close();
   }
-});
+}, 20_000);

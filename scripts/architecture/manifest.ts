@@ -751,6 +751,7 @@ const CORE_EVENT_DELIVERY_CONSUMERS = (
         ],
         "apps/core/src/surface/bridge/bus-agent-runner.ts": ["startBusAgentRunner"],
         "packages/surface-discord/src/discord-request-router.ts": ["startDiscordRequestRouter"],
+        "apps/core/src/surface/telegram/telegram-request-router.ts": ["startTelegramRequestRouter"],
         "packages/workflow/src/workflow-action-resolver.ts": [
           "startWorkflowActionResolver.startWorkflowActionSubscriptionResult",
         ],
@@ -1008,7 +1009,7 @@ const ARCHITECTURE_WORKSPACES = ACTIVE_WORKSPACES.map(([root, packageName]) => {
 
 /** Reviewed together with the registrations. A changed exception adapter needs the new digest here. */
 export const APPROVED_EXCEPTION_ADAPTERS_SHA256 =
-  "ab9b75763c2dbf7cabbd6e2f9f3a50540e85f4b5afb0f08cda5d93cc2de8969a";
+  "322f1553c23f712e5cbdb7c57915ebeb9e0455794798839fb2e500c5b81d8269";
 
 function exceptionAdaptersSha256(workspaces: readonly WorkspaceArchitecture[]): string {
   const hash = createHash("sha256");

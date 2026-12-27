@@ -10,6 +10,7 @@
     "./resource/contracts": "./src/resource/contracts.ts",
     "./resource/errors": "./src/resource/errors.ts",
     "./resource/heic": "./src/resource/heic.ts",
+    "./resource/heif-model-image": "./src/resource/heif-model-image.ts",
     "./resource/inline-attachment": "./src/resource/inline-attachment.ts",
     "./resource/media-probe": "./src/resource/media-probe.ts",
     "./resource/origin": "./src/resource/origin.ts",

@@ -8,6 +8,7 @@ import {
   withinRedisDeadline,
 } from "../../../../packages/event-bus/tests/helpers/isolated-redis";
 import { NativeSession, ScriptedModel, prepareCore, startCore } from "../e2e/harness";
+import { FakeBotApiServer } from "../surface/telegram/fake-bot-api-server";
 
 const CHILD_ENTRY = path.resolve(import.meta.dir, "../helpers/fixtures/core-runtime-child.ts");
 const REPLY = "Full runtime reply.";
@@ -22,7 +23,22 @@ test("full runtime readiness, ingress, graceful drain recovery and Redis outage 
   cleanup.defer(() => model.stop());
   const tag = model.script("resilience", () => ({ text: REPLY }));
   const streamRequests = () => model.requests.filter((entry) => entry.request.stream).length;
-  const layout = await prepareCore(directory, { modelUrl: model.url });
+  const telegram = new FakeBotApiServer();
+  cleanup.defer(() => telegram.close());
+  const telegramDbPath = path.join(directory, "telegram", "history.db");
+  const layout = await prepareCore(directory, {
+    modelUrl: model.url,
+    config: {
+      surface: {
+        telegram: {
+          enabled: true,
+          token: "123:fixture",
+          dbPath: telegramDbPath,
+          apiRoot: telegram.url,
+        },
+      },
+    },
+  });
   const readiness = async () => (await fetch(`${layout.toolUrl}/readyz`)).status;
   const boot = async () => {
     const core = await startCore(layout, redis.url, undefined, CHILD_ENTRY);
@@ -42,6 +58,9 @@ test("full runtime readiness, ingress, graceful drain recovery and Redis outage 
   };
 
   const first = await boot();
+  const telegramHistory = new Database(telegramDbPath, { readonly: true });
+  cleanup.defer(() => telegramHistory.close());
+  expect(telegramHistory.query("SELECT * FROM telegram_sessions").all()).toEqual([]);
   expect(await readiness()).toBe(200);
   const firstSession = await connect();
   const threadId = await firstSession.createThread("Runtime readiness");

@@ -28,6 +28,7 @@ import type {
   ResourceStore,
   ResourceUnretainedFinalization,
 } from "../../src/resource/store";
+import { hasHeicDecoder, heicBytes } from "../../../../apps/core/tests/test-support/heic";
 
 function failure<T, E>(result: ResultType<T, E>): E {
   return result.match({
@@ -1236,6 +1237,53 @@ function createNoiseBitmap(width: number, height: number): Uint8Array {
 }
 
 describe("model image previews", () => {
+  test.skipIf(!hasHeicDecoder)(
+    "materializes both small and large HEIC previews and preserves the originals",
+    async () => {
+      const { materializeStoredMessagesV1 } =
+        await import("../../src/stored-message-materialization");
+      const large = new Uint8Array(1024 * 1024 + heicBytes.length);
+      large.set(heicBytes);
+      new DataView(large.buffer).setUint32(heicBytes.length, 1024 * 1024);
+      large.set(new TextEncoder().encode("free"), heicBytes.length + 4);
+      for (const bytes of [heicBytes, large]) {
+        const f = await fixture({ bytes, filename: "photo.heic", declaredMediaType: "image/heic" });
+        const messages = [
+          {
+            role: "user" as const,
+            content: [
+              {
+                type: "resource" as const,
+                uri: f.descriptor.uri,
+                filename: "photo.heic",
+                mediaType: "image/heic",
+              },
+            ],
+          },
+        ];
+        const [message] = (
+          await materializeStoredMessagesV1({
+            messages,
+            blobStore: f.blobStore,
+            resourceAccess: f.service,
+            resourceTarget: { family: "ai-sdk", supportsImage: true, supportsPdf: true },
+          })
+        ).unwrap();
+        expect(message?.content).toContainEqual(
+          expect.objectContaining({
+            type: "file",
+            mediaType: "image/png",
+          }),
+        );
+        const original = (
+          await f.service.open(f.descriptor.uri, { maxBytes: bytes.length })
+        ).unwrap();
+        expect((await consumeVerifiedResourceRead(original)).unwrap()).toEqual(bytes);
+        await closeFixture(f.service, f.blobStore);
+      }
+    },
+  );
+
   test.each(["hevc", "msf1"])("uses the HEIF decoder for the %s sequence brand", async (brand) => {
     const bytes = heic.slice();
     bytes.set(new TextEncoder().encode(brand), 8);

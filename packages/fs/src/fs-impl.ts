@@ -553,9 +553,24 @@ export class FileSystem {
         }
       }
 
-      const read = await this.host.readBytes(canonicalPath);
+      const read =
+        maxBytes === undefined
+          ? await this.host.readBytes(canonicalPath)
+          : (await this.host.readBytePrefix(canonicalPath, maxBytes + 1)).map(
+              (value) => value.bytes,
+            );
       if (read.isErr()) return Result.err(read.error);
       const bytes = read.value;
+      if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
+        return Result.ok<ReadFileBytesResult>({
+          success: false,
+          resolvedPath,
+          error: {
+            code: "MEDIA_TOO_LARGE",
+            message: `File is too large to inline (${bytes.byteLength} bytes; maximum ${maxBytes} bytes): ${resolvedPath}`,
+          },
+        });
+      }
       const fileHash = this.hash(bytes);
 
       this.fileAccessRecord.set(resolvedPath, fileHash);

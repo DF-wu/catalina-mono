@@ -46,6 +46,34 @@ import {
 import { waitFor } from "./helpers/workflow-wait";
 
 describe("WorkflowEngine", () => {
+  it("creates a reply wait in the initiating Telegram topic", async () => {
+    await using harness = openWorkflowHarness();
+    const { store } = harness;
+    createApprovedRun(store, "run-telegram-reply", {
+      origin: { client: "telegram", sessionId: "-100123:7" },
+    });
+    const engine = harness.engine({
+      subscriptionId: "test-telegram-reply",
+      loadSnapshot: async () =>
+        workflowSource(
+          "waitForReply",
+          'return await waitForReply({ messageId: "anchor-1", timeoutMs: 1000 });',
+        ),
+    });
+    await engine.start();
+    await waitFor(
+      () => store.listOperations("run-telegram-reply").unwrap()?.[0]?.state === "blocked",
+    );
+    const operation = store.listOperations("run-telegram-reply").unwrap()?.[0];
+    if (!operation) throw new Error("Missing Telegram wait operation");
+    expect(store.getWait("run-telegram-reply", operation.operationId).unwrap()?.match).toEqual({
+      kind: "reply",
+      platform: "telegram",
+      channelId: "-100123:7",
+      messageId: "anchor-1",
+      fromUserId: "user-1",
+    });
+  });
   it("lets a replacement engine adopt a tombstoned receipt before redispatch", async () => {
     await using harness = openWorkflowHarness();
     const { store } = harness;
@@ -1579,7 +1607,7 @@ describe("WorkflowEngine", () => {
     await engine.start();
     await waitFor(() => store.getRun("run-unauthenticated-reply").unwrap()?.state === "failed");
     expect(store.getRun("run-unauthenticated-reply").unwrap()?.terminalDetail).toContain(
-      "authenticated originating Discord session and user",
+      "authenticated originating Discord or Telegram session and user",
     );
   });
 });

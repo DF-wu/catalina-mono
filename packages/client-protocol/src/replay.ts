@@ -232,6 +232,23 @@ export const displayMessageSchema = z.strictObject({
   parts: z.array(displayPartSchema).max(128),
 }) satisfies z.ZodType<Pick<UIMessage, "id" | "role" | "parts" | "metadata">>;
 
+export const nativeTurnUsageSchema = z.strictObject({
+  inputTokens: revisionSchema.optional(),
+  outputTokens: revisionSchema.optional(),
+  totalTokens: revisionSchema.optional(),
+  cacheReadTokens: revisionSchema.optional(),
+  cacheWriteTokens: revisionSchema.optional(),
+  noCacheTokens: revisionSchema.optional(),
+  reasoningTokens: revisionSchema.optional(),
+  textTokens: revisionSchema.optional(),
+  firstTextMs: revisionSchema.optional(),
+  durationMs: revisionSchema.optional(),
+  tokensPerSecond: z.number().nonnegative().optional(),
+  cacheHitRate: z.number().min(0).max(1).optional(),
+  partial: z.boolean().optional(),
+});
+export type NativeTurnUsage = z.infer<typeof nativeTurnUsageSchema>;
+
 export const readyTurnSlotSchema = z.strictObject({
   kind: z.literal("ready"),
   slotId: identitySchema,
@@ -242,6 +259,7 @@ export const readyTurnSlotSchema = z.strictObject({
   runId: runIdentitySchema.optional(),
   startedAt: revisionSchema.optional(),
   settledAt: revisionSchema.optional(),
+  usage: nativeTurnUsageSchema.optional(),
   partsCursor: identitySchema.optional(),
 });
 
@@ -362,6 +380,7 @@ export const liveUpdateSchema = z
             runId: runIdentitySchema.optional(),
             startedAt: revisionSchema.optional(),
             settledAt: revisionSchema.optional(),
+            usage: nativeTurnUsageSchema.optional(),
           }),
           z.strictObject({
             kind: z.literal("remove"),

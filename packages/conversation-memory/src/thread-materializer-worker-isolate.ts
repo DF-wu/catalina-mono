@@ -4,6 +4,7 @@ import { formatTaggedErrorForLog } from "@stanley2058/lilac-utils/tagged-error-l
 import { Panic, Result, TaggedError } from "better-result";
 
 import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
+import { installIsolateMemoryResponder } from "@stanley2058/lilac-utils/isolate-memory";
 import {
   decodeThreadMaterializerWorkerRequest,
   type ThreadMaterializerWorkerRequest,
@@ -108,6 +109,7 @@ async function runRequest(request: ThreadMaterializerWorkerRequest): Promise<voi
   respond({ id: request.id, ok: false, error: logged.errorMessage });
 }
 
+installIsolateMemoryResponder("thread-materializer");
 startWorkerMemoryWatchdog({
   workerName: "thread-materializer-worker",
   maxIsolateBytes: DEFAULT_MATERIALIZER_WORKER_MAX_ISOLATE_BYTES,

@@ -299,13 +299,22 @@ function resetAttempt(
 function settleTurn(
   slot: ReadyTurnSlot,
   event: NativeOutputEvent,
-  state: "complete" | "failed" | "canceled",
+  payload: Extract<NativeOutputPayload, { type: "terminal" }>,
 ): ProjectedTurn {
   const settledAt = Math.floor(event.occurredAt);
+  const { state, usage } = payload;
+  const usageField = usage === undefined ? {} : { usage };
   return {
-    slot: { ...slot, state, settledAt },
+    slot: { ...slot, state, settledAt, ...usageField },
     changes: [
-      { kind: "turn-state", turnId: slot.turnId, position: slot.position, state, settledAt },
+      {
+        kind: "turn-state",
+        turnId: slot.turnId,
+        position: slot.position,
+        state,
+        settledAt,
+        ...usageField,
+      },
     ],
   };
 }
@@ -314,7 +323,7 @@ function projectEvent(slot: ReadyTurnSlot, event: NativeOutputEvent): ProjectedT
   const payload = event.payload;
   if (payload.type === "model") return { slot, changes: [] };
   if (payload.type === "reset") return resetAttempt(slot, event, payload);
-  if (payload.type === "terminal") return settleTurn(slot, event, payload.state);
+  if (payload.type === "terminal") return settleTurn(slot, event, payload);
   const startedAt = slot.startedAt ?? Math.floor(event.occurredAt);
   let projection: ProjectedTurn =
     slot.startedAt === undefined
@@ -534,26 +543,79 @@ function sliceRetainedText(
   return dropped ? kept : undefined;
 }
 
-function rollbackRetainedPart(
-  output: ProjectedTurn,
-  message: DisplayMessage,
-  provenance: NativeOutputProjectionState["messages"][number],
+function rollbackPartValue(
+  current: DisplayPart,
+  previous: NativePartProvenance,
   part: NativePartProvenance,
   ordinal: number,
-): ProjectedTurn {
-  const previous = provenance.parts.find((entry) => entry.partIndex === part.partIndex);
+): DisplayPart {
   if (part.kind === "text") {
-    if (previous?.kind !== "text" || !previous.segments) return output;
-    const current = message.parts[part.partIndex];
-    if (current?.type !== "text") return output;
+    if (previous.kind !== "text" || !previous.segments || current.type !== "text") return current;
     const retainedText = sliceRetainedText(current.text, previous.segments, ordinal);
-    if (retainedText === undefined || retainedText === current.text) return output;
-    return updatePart(output, message.id, part.partIndex, { type: "text", text: retainedText });
+    if (retainedText === undefined || retainedText === current.text) return current;
+    return { type: "text", text: retainedText };
   }
-  const last = part.versions.at(-1);
-  if (!last) return output;
-  if (previous?.kind === "data" && previous.versions.length === part.versions.length) return output;
-  return updatePart(output, message.id, part.partIndex, last.part);
+  if (previous.kind === "data" && previous.versions.length === part.versions.length) return current;
+  return part.versions.at(-1)?.part ?? current;
+}
+
+function rollbackMessageParts(
+  message: DisplayMessage,
+  provenance: NativeOutputProjectionState["messages"][number],
+  ordinal: number,
+): { parts: DisplayPart[]; retained: NativePartProvenance[] } {
+  const tracked = new Map(provenance.parts.map((part) => [part.partIndex, part]));
+  const parts: DisplayPart[] = [];
+  const retained: NativePartProvenance[] = [];
+  for (const [index, current] of message.parts.entries()) {
+    const previous = tracked.get(index);
+    if (!previous) {
+      parts.push(current);
+      continue;
+    }
+    const part = retainedPart(previous, ordinal);
+    if (!part) continue;
+    retained.push({ ...part, partIndex: parts.length });
+    parts.push(rollbackPartValue(current, previous, part, ordinal));
+  }
+  const last = retained.at(-1);
+  if (!last) return { parts: [], retained };
+  const end = last.partIndex + 1;
+  return {
+    parts: [
+      ...parts.slice(0, end),
+      ...parts.slice(end).filter((part) => part.type === "data-reactions"),
+    ],
+    retained,
+  };
+}
+
+function applyRolledBackParts(
+  output: ProjectedTurn,
+  index: number,
+  message: DisplayMessage,
+  parts: DisplayPart[],
+): ProjectedTurn {
+  const changes: LiveUpdate["changes"] = [];
+  const target = {
+    turnId: output.slot.turnId,
+    position: output.slot.position,
+    messageId: message.id,
+  };
+  if (parts.length < message.parts.length)
+    changes.push({ kind: "truncate-parts", ...target, length: parts.length });
+  for (const [partIndex, part] of parts.entries()) {
+    if (part === message.parts[partIndex]) continue;
+    changes.push({ kind: "set-part", ...target, partIndex, part });
+  }
+  if (changes.length === 0) return output;
+  return {
+    slot: {
+      ...output.slot,
+      messages: output.slot.messages.with(index, { ...message, parts }),
+    },
+    changes: [...output.changes, ...changes],
+  };
 }
 
 function rollbackToFrontier(
@@ -583,43 +645,16 @@ function rollbackToFrontier(
       };
       continue;
     }
-    const parts = provenance.parts.flatMap((part) => {
-      const kept = retainedPart(part, ordinal);
-      return kept ? [kept] : [];
-    });
-    const length = parts.reduce((max, part) => Math.max(max, part.partIndex + 1), 0);
-    if (message.parts.length > length) {
-      output = {
-        slot: {
-          ...output.slot,
-          messages: output.slot.messages.with(index, {
-            ...message,
-            parts: message.parts.slice(0, length),
-          }),
-        },
-        changes: [
-          ...output.changes,
-          {
-            kind: "truncate-parts",
-            turnId: slot.turnId,
-            position: slot.position,
-            messageId: message.id,
-            length,
-          },
-        ],
-      };
-    }
-    for (const part of parts) {
-      output = rollbackRetainedPart(output, message, provenance, part, ordinal);
-    }
+    const { parts, retained } = rollbackMessageParts(message, provenance, ordinal);
+    output = applyRolledBackParts(output, index, message, parts);
     output = updateMetadata(output, message.id, {
       ...(provenance.initialPhase ? { phase: provenance.initialPhase } : {}),
-      incomplete: parts.some((part) => part.kind === "text" && part.incomplete === true),
+      incomplete: retained.some((part) => part.kind === "text" && part.incomplete === true),
     });
-    messages.push({ ...provenance, parts });
+    messages.push({ ...provenance, parts: retained });
   }
   if (requestCanceled) return { ...output, projection: { version: 1, messages } };
-  const { settledAt: _settledAt, ...runningSlot } = output.slot;
+  const { settledAt: _settledAt, usage: _usage, ...runningSlot } = output.slot;
   return {
     slot: { ...runningSlot, state: "running" },
     changes: [

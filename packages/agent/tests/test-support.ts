@@ -19,7 +19,7 @@ export function usage(inputTokens = 0, cacheRead = 0) {
 
 export function finish(
   reason: "stop" | "length" | "tool-calls",
-  stepUsage: ReturnType<typeof usage> = usage(),
+  stepUsage: Extract<StreamPart, { type: "finish" }>["usage"] = usage(),
 ): StreamPart {
   return { type: "finish", finishReason: { unified: reason, raw: reason }, usage: stepUsage };
 }
@@ -40,8 +40,12 @@ export function streamOf(...chunks: StreamPart[]) {
   return { stream: simulateReadableStream({ chunks }) };
 }
 
-export function textStream(id: string, text: string) {
-  return streamOf(...textParts(id, text), finish("stop"));
+export function textStream(
+  id: string,
+  text: string,
+  stepUsage?: Extract<StreamPart, { type: "finish" }>["usage"],
+) {
+  return streamOf(...textParts(id, text), finish("stop", stepUsage));
 }
 
 export function toolCallStream(toolCallId: string, toolName: string) {

@@ -1,5 +1,17 @@
 /** Callables that must return a Result with an owned error, by the module that holds them. */
 export const OPERATIONAL_RESULT_APIS: Readonly<Record<string, readonly string[]>> = {
+  "packages/conversation-memory/src/telegram-conversation-source.ts": [
+    "decodeTelegramThreadProjection",
+    "decodeTelegramMessageProjection",
+    "decodeTelegramAttachmentProjection",
+    "readTelegramConversationThreads",
+    "readTelegramConversationMessages",
+    "readTelegramConversationAttachments",
+  ],
+  "packages/utils/isolate-memory.ts": ["decodeIsolateMemoryMessage"],
+  "packages/web-tools/src/web-search/openai-web-search-provider.ts": [
+    "decodeOpenAIWebSearchResponse",
+  ],
   "apps/core/scripts/bench-fs-search.ts": [
     "parsePositiveInt",
     "parseBenchmarkArgs",
@@ -260,6 +272,9 @@ export const OPERATIONAL_RESULT_APIS: Readonly<Record<string, readonly string[]>
     "NativeSurfaceStore.personalizePart",
   ],
   "packages/native-store/src/store.ts": [
+    "NativeStore.readDiscordMirrorThread",
+    "NativeStore.reserveDiscordMirrorThread",
+    "NativeStore.settleDiscordMirrorThread",
     "nullableAuthority",
     "NativeStore.initialize",
     "NativeStore.initializeDeployment",

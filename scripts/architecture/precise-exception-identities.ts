@@ -1,6 +1,42 @@
 export type PreciseExceptionIdentity = readonly [module: string, exportName: string];
 
 export const CORE_PRECISE_EXCEPTION_IDENTITIES = [
+  ["packages/surface-discord/src/discord-thread-control.ts", "captureDiscordThreadReadOperation"],
+  [
+    "apps/core/src/surface/telegram/output/telegram-output-stream.ts",
+    "TelegramOutputStream.finishOutput",
+  ],
+  [
+    "apps/core/src/surface/telegram/output/telegram-output-stream.ts",
+    "TelegramOutputStream.withFallbacks",
+  ],
+  [
+    "apps/core/src/surface/telegram/telegram-adapter.ts",
+    "TelegramAdapter.connect.catch.<callback@1>",
+  ],
+  ["apps/core/src/surface/telegram/telegram-adapter.ts", "TelegramAdapter.whenReady"],
+  ["apps/core/src/surface/telegram/telegram-adapter.ts", "TelegramAdapter.getSelf"],
+  [
+    "apps/core/src/surface/telegram/telegram-adapter.ts",
+    "TelegramAdapter.editMsg.ok.<callback>.captureTelegramOperation.<callback@2>",
+  ],
+  ["apps/core/src/surface/telegram/telegram-adapter.ts", "TelegramAdapter.mustBot"],
+  ["apps/core/src/surface/telegram/telegram-adapter.ts", "TelegramAdapter.mustStore"],
+  ["packages/surface-contracts/src/telegram/telegram-ids.ts", "parseTelegramSessionId"],
+  ["packages/surface-contracts/src/telegram/telegram-ids.ts", "parseTelegramMessageId"],
+  ["apps/core/src/surface/telegram/telegram-operation-result.ts", "captureTelegramOperation"],
+  ["apps/core/src/surface/telegram/telegram-request-router-composition.ts", "readMessage.err"],
+  ["apps/core/src/surface/telegram/telegram-request-router.ts", "configFromOverride.err"],
+  ["apps/core/src/surface/telegram/telegram-request-router.ts", "describeRouting"],
+  ["apps/core/src/surface/telegram/telegram-request-router.ts", "rethrowPanic"],
+  ["apps/core/src/surface/telegram/telegram-request-router.ts", "adaptSubscriptionStartToHost"],
+  ["apps/core/src/surface/telegram/telegram-request-router.ts", "adaptSubscriptionStopToHost"],
+  [
+    "packages/web-tools/src/web-search/openai-web-search-provider.ts",
+    "adaptOpenAIWebSearchResultToHost.err.<callback>",
+  ],
+  ["packages/workflow/src/workflow-trigger-scheduler.ts", "WorkflowTriggerScheduler.fire"],
+  ["packages/utils/core-config/telegram-runtime.ts", "adaptTelegramTokenResultToHost"],
   ["apps/core/src/agent/claude-composition.ts", "canonicalClaudeExecutionCwd"],
   ["apps/core/src/surface/bridge/subscribe-from-bus.ts", "bridgeBusToAdapter.startRelay"],
   [

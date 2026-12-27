@@ -207,6 +207,10 @@ export function createNativeRouter(
     runs: {
       cancel: secured.runs.cancel.handler(serve(() => services.runs.cancel)),
       queue: secured.runs.queue.handler(serve(() => services.runs.queue)),
+      sendQueuedNow: secured.runs.sendQueuedNow.handler(serve(() => services.runs.sendQueuedNow)),
+      withdrawQueued: secured.runs.withdrawQueued.handler(
+        serve(() => services.runs.withdrawQueued),
+      ),
       removeQueued: secured.runs.removeQueued.handler(serve(() => services.runs.removeQueued)),
     },
     catalogs: {

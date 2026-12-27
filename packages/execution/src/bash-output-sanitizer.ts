@@ -889,6 +889,7 @@ export async function readSanitizedStreamTextCappedResult(
       if (deferredPanic) return "stop";
       await consumeSanitizedText(sanitized.value);
       if (capped && !overflowSink) await flushBufferedRaw();
+      if (deferredPanic) return "stop";
       return undefined;
     };
     const handoffSignal = options?.handoff?.signal;

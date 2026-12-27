@@ -3,6 +3,16 @@ import type { ExceptionAdapter } from "./manifest.ts";
 export const CORE_REVIEWED_EXCEPTION_ADAPTERS: readonly ExceptionAdapter[] = [
   {
     identity: {
+      module: "apps/core/src/surface/telegram/telegram-error-projection.ts",
+      exportName: "projectTelegramError",
+    },
+    category: "defect-supervisor",
+    externalApi: { package: "better-result", exportName: "Panic.is" },
+    direction: "observe-panic",
+    reason: "Preserves exact Panic identity while projecting ordinary Telegram failures.",
+  },
+  {
+    identity: {
       module: "packages/surface-native/src/gateway.ts",
       exportName: "rethrowNativeGatewayFailure",
     },

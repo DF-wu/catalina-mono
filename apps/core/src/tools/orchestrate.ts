@@ -400,6 +400,8 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
   ): Promise<ResultType<ThreadAccess, TargetError>> {
     if (options.runProfile !== "primary")
       return denied("Only a primary run can message or stop another thread");
+    if (ref.kind !== requestContext.requestClient)
+      return denied("Cannot message or stop a thread on another surface");
     return await targets.requireThreadAccess(ref.kind);
   }
 
@@ -523,9 +525,7 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
       .andThen((target) => {
         if (target.kind !== "discord" || target.itemId === undefined) return Result.ok(target);
         if (parseDiscordMessageTarget(target.id)) return Result.ok(target);
-        return invalid(
-          `${ref} is a place in a channel. Use discord:<channelId> for the channel, or discord:<channelId>:<messageId> to continue the thread through that message`,
-        );
+        return invalid(`${ref} is a place in a channel. Use context to read posted messages`);
       });
   }
 

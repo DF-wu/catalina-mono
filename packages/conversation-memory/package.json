@@ -5,6 +5,7 @@
   "license": "MIT",
   "exports": {
     "./discovery-service": "./src/discovery-service.ts",
+    "./telegram-conversation-source": "./src/telegram-conversation-source.ts",
     "./thread-auto-inject-decision": "./src/thread-auto-inject-decision.ts",
     "./thread-auto-inject-images": "./src/thread-auto-inject-images.ts",
     "./thread-auto-inject-ranking": "./src/thread-auto-inject-ranking.ts",

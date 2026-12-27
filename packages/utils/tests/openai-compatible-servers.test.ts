@@ -233,3 +233,24 @@ describe("openai-compatible server routing", () => {
     }
   });
 });
+
+it("caches wrapped clients per upstream config object and replaces them with the snapshot", () => {
+  const server = { baseUrl: "http://127.0.0.1:1/v1" };
+  const first = routeOpenAICompatibleModel("named/model", { named: server }).unwrap().provider;
+  expect(routeOpenAICompatibleModel("named/other", { named: server }).unwrap().provider).toBe(
+    first,
+  );
+  const replacement = routeOpenAICompatibleModel("named/model", { named: { ...server } }).unwrap()
+    .provider;
+  expect(replacement).not.toBe(first);
+  for (const method of [
+    "languageModel",
+    "chatModel",
+    "completionModel",
+    "embeddingModel",
+    "textEmbeddingModel",
+    "imageModel",
+  ] as const) {
+    expect(typeof first[method]).toBe("function");
+  }
+});

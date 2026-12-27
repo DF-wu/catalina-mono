@@ -19,6 +19,7 @@ import { NativeDisplayImages } from "../src/display-image";
 import { Semaphore } from "@stanley2058/lilac-workflow/workflow-semaphore";
 import { ResourceOriginAdapterRegistry } from "@stanley2058/lilac-transcript/resource/origin";
 import { TemporaryTranscriptStore } from "../../transcript/tests/helpers/migrated-transcript-db";
+import { hasHeicDecoder, heicBytes } from "../../../apps/core/tests/test-support/heic";
 
 const opened: TemporaryTranscriptStore[] = [];
 afterEach(() => {
@@ -1238,3 +1239,57 @@ test("conversation summary hydration reads verified native upload bytes", async 
   expect(content).toContain("native_attachment");
   expect(content).toContain("content unavailable");
 });
+
+test.skipIf(!hasHeicDecoder)(
+  "summarizes a Native HEIC upload with a generic browser MIME type",
+  async () => {
+    const f = await fixture();
+    const reservation = f.service
+      .reserve("alice", {
+        threadId: f.thread.id,
+        filename: "photo.heic",
+        mediaType: "application/octet-stream",
+        size: heicBytes.byteLength,
+      })
+      .unwrap();
+    const upload = (
+      await f.service.upload("alice", reservation.id, new Blob([heicBytes]).stream())
+    ).unwrap();
+    f.publish(upload.id);
+    const surface = new NativeSurfaceStore(f.db, f.native);
+    surface.initialize().unwrap();
+    const message = surface.listMessages("alice", f.thread.id, { limit: 10 }).unwrap()[0]!;
+    const hydrated = (
+      await hydrateNativeConversationAttachments(
+        { store: f.native, surface, resources: f.service },
+        { surface: "native", channelId: f.thread.id, messageId: message.message.id },
+        1024,
+      )
+    ).unwrap();
+    const [summary] = await buildThreadSummaryModelMessages({
+      previous: "",
+      promptContextSection: null,
+      omittedMessages: 0,
+      messages: [
+        {
+          surface: "native",
+          channelId: f.thread.id,
+          messageId: message.message.id,
+          ordinal: 0,
+          userId: "alice",
+          text: "See photo",
+          ts: Date.now(),
+          attachments: hydrated.attachments,
+        },
+      ],
+    });
+    expect(hydrated.attachments[0]?.mimeType).toBe("image/png");
+    expect(summary?.content).toContainEqual(
+      expect.objectContaining({
+        type: "file",
+        mediaType: "image/png",
+        filename: "photo.heic",
+      }),
+    );
+  },
+);

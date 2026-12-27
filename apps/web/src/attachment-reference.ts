@@ -8,6 +8,7 @@ export const uploadReferenceSchema = z.strictObject({
   name: z.string().max(512),
   type: z.string().max(256),
   size: revisionSchema,
+  separate: z.literal(true).optional(),
   staging: z
     .strictObject({
       threadId: identitySchema,

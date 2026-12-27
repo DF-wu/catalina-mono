@@ -48,6 +48,7 @@ export interface WorkflowProgressCardService {
   resolveTarget(platform: string): RegisteredSurfacePlatform | null;
   ensureInitialCard(runId: string): Promise<MsgRef>;
   requestProjection(runId: string): void;
+  isTargetAuthorized?(target: WorkflowProgressTarget): Promise<boolean>;
 }
 
 type CachedActions = {
@@ -283,9 +284,25 @@ export class WorkflowProgressProjector implements WorkflowProgressCardService {
       retryIntervalMs?: number;
       reconciliationBatchSize?: number;
       scheduleTimeout?: (callback: () => void, delayMs: number) => WorkflowProgressScheduledTimeout;
+      isTargetAuthorized?: (target: WorkflowProgressTarget) => boolean | Promise<boolean>;
       reportFatalError: (error: Error) => void;
     },
   ) {}
+
+  async isTargetAuthorized(target: WorkflowProgressTarget): Promise<boolean> {
+    return (await this.input.isTargetAuthorized?.(target)) ?? true;
+  }
+
+  private async targetAuthorizationResult(
+    target: WorkflowProgressTarget,
+  ): Promise<WorkflowProgressProjectionResult<void>> {
+    if (await this.isTargetAuthorized(target)) return Result.ok(undefined);
+    return Result.err(
+      workflowProgressProjectionFailure(
+        `Workflow progress target is no longer authorized: ${target.platform}:${target.channelId}`,
+      ),
+    );
+  }
 
   private superviseDetached(effect: () => Promise<void>, event: string): void {
     const operation = Promise.resolve().then(effect);
@@ -825,6 +842,12 @@ export class WorkflowProgressProjector implements WorkflowProgressCardService {
         ),
       );
     }
+    const initiallyAuthorized = await this.targetAuthorizationResult(target);
+    const initialAuthorizationError = initiallyAuthorized.match({
+      ok: () => null,
+      err: (error) => error,
+    });
+    if (initialAuthorizationError) return Result.err(initialAuthorizationError);
     const registration = findWorkflowProgressPort(this.input.ports, target.platform);
     const existingResult = this.input.store.getSurfaceBinding(runId);
     if (existingResult.isErr())
@@ -992,6 +1015,8 @@ export class WorkflowProgressProjector implements WorkflowProgressCardService {
       return Result.ok(messageRef);
     }
 
+    const authorized = await this.targetAuthorizationResult(target);
+    if (authorized.isErr()) return Result.err(authorized.error);
     const projected = await writeProgressMessage(port, messageRef, target, content);
     if (projected.isErr()) {
       const { error } = projected;

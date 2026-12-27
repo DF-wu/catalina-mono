@@ -36,6 +36,7 @@ import {
   captureAgentPromise,
   rethrowAgentPanic,
 } from "../../failure-adapters";
+import { reportedModelUsage } from "../../reported-model-usage";
 
 export interface AiSdkModelCallInput {
   model: LanguageModel;
@@ -68,6 +69,7 @@ export interface AiSdkModelCallResult {
   toolCalls: ReturnType<typeof extractToolCallsFromMessages>;
   usage: LanguageModelUsage;
   totalUsage: LanguageModelUsage;
+  reportedUsage: LanguageModelUsage | undefined;
   modelInputMessages: ModelMessage[];
 }
 
@@ -402,13 +404,17 @@ export async function executeAiSdkModelCall(
     input.host.abortModel(reason);
   }
 
-  const responseAttempt = await captureAgentPromise(async () => ({
-    response: (await result.finalStep).response,
-    finishReason: await result.finishReason,
-    usage: await result.usage,
-    totalUsage: await result.usage,
-    warnings: await result.warnings,
-  }));
+  const responseAttempt = await captureAgentPromise(async () => {
+    const step = await result.finalStep;
+    return {
+      response: step.response,
+      finishReason: await result.finishReason,
+      usage: await result.usage,
+      totalUsage: await result.usage,
+      reportedUsage: reportedModelUsage(step.usage, step.model.provider),
+      warnings: await result.warnings,
+    };
+  });
   if (responseAttempt.isErr()) {
     const e = responseAttempt.error;
     rethrowAgentPanic(e);
@@ -427,7 +433,8 @@ export async function executeAiSdkModelCall(
     }
     input.host.failModel(e, "AI SDK model response failed");
   }
-  const { response, finishReason, usage, totalUsage, warnings } = responseAttempt.value;
+  const { response, finishReason, usage, totalUsage, reportedUsage, warnings } =
+    responseAttempt.value;
   input.host.onErrorPhase("post-model");
 
   if (warnings && warnings.length > 0) {
@@ -480,6 +487,7 @@ export async function executeAiSdkModelCall(
     toolCalls,
     usage,
     totalUsage,
+    reportedUsage,
     modelInputMessages: input.messages.map(cloneMessage),
   };
 }

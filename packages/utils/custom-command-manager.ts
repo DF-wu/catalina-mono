@@ -4,7 +4,6 @@ import { pathToFileURL } from "node:url";
 import { Result, TaggedError, type Result as ResultType } from "better-result";
 import {
   buildCustomCommandTextName,
-  CUSTOM_COMMAND_TEXT_PREFIX,
   decodeCustomCommandResult,
   discoverCustomCommands,
   type CustomCommandArgDef,
@@ -15,6 +14,13 @@ import {
   type DiscoveredCustomCommand,
 } from "./custom-commands";
 import { isPanic, isRecord, opaqueErrorCause, opaqueErrorMessage } from "./runtime-utils";
+
+import {
+  parseCustomCommandToken,
+  type CustomCommandToken,
+  type ParseCustomCommandTokenOpts,
+} from "./custom-commands-menu";
+import { assignMenuAliases, collapseWhitespace, type CustomCommandMenuEntry } from "./menu-aliases";
 
 type CustomCommandModule = {
   readonly execute: (args: readonly unknown[], context: CustomCommandContext) => unknown;
@@ -190,6 +196,7 @@ function cutPrompt(text: string, from: number): string {
 
 export type LoadedCustomCommand = DiscoveredCustomCommand & {
   textName: string;
+  menuAlias: string | null;
 };
 
 export type ParsedCustomCommandInvocation = {
@@ -207,6 +214,7 @@ type ParsedArgsAndPrompt = {
 
 export class CustomCommandManager {
   private readonly reserved = new Set(["lilac", "model", "divider"]);
+  private readonly byMenuAlias = new Map<string, LoadedCustomCommand>();
   private readonly byName = new Map<string, LoadedCustomCommand>();
   private readonly warnings: string[] = [];
 
@@ -217,6 +225,7 @@ export class CustomCommandManager {
 
   async init(): Promise<ResultType<void, CustomCommandDiscoveryError>> {
     this.byName.clear();
+    this.byMenuAlias.clear();
     this.warnings.length = 0;
 
     const discovered = await discoverCustomCommands({
@@ -243,13 +252,45 @@ export class CustomCommandManager {
         this.byName.set(cmd.def.name, {
           ...cmd,
           textName: buildCustomCommandTextName(cmd.def.name),
+          menuAlias: null,
         });
       }
+      this.assignMenuAliases();
     });
   }
 
   list(): LoadedCustomCommand[] {
     return [...this.byName.values()].sort((a, b) => a.def.name.localeCompare(b.def.name));
+  }
+
+  listMenuEntries(): CustomCommandMenuEntry[] {
+    return this.list().flatMap((cmd) =>
+      cmd.menuAlias === null
+        ? []
+        : [
+            {
+              command: cmd.menuAlias,
+              // Straight from the registry: a placeholder here would describe
+              // the menu rather than the command it invokes.
+              description: collapseWhitespace(cmd.def.description),
+            },
+          ],
+    );
+  }
+
+  private assignMenuAliases(): void {
+    const assignment = assignMenuAliases(
+      this.list().map((cmd) => ({ name: cmd.def.name, dir: cmd.dir, textName: cmd.textName })),
+    );
+    this.warnings.push(...assignment.warnings);
+
+    for (const [name, alias] of assignment.aliases) {
+      const cmd = this.byName.get(name);
+      if (!cmd) continue;
+      const withAlias: LoadedCustomCommand = { ...cmd, menuAlias: alias };
+      this.byName.set(name, withAlias);
+      this.byMenuAlias.set(alias, withAlias);
+    }
   }
 
   listWarnings(): string[] {
@@ -260,23 +301,33 @@ export class CustomCommandManager {
     return this.byName.get(name) ?? null;
   }
 
-  peekTextName(text: string): string | null {
+  private resolveToken(token: CustomCommandToken): LoadedCustomCommand | null {
+    if (token.form === "text") return this.get(token.name);
+    return (token.alias === undefined ? null : this.byMenuAlias.get(token.alias)) ?? null;
+  }
+
+  /**
+   * `opts.botUsername` is required for a command carrying an `@target` to be
+   * recognized at all; without it such a command is treated as not ours.
+   */
+  peekTextName(text: string, opts: ParseCustomCommandTokenOpts = {}): string | null {
     const trimmed = text.trim();
-    if (!trimmed.startsWith(`/${CUSTOM_COMMAND_TEXT_PREFIX}`)) return null;
-    const token = trimmed.slice(1).split(/\s/u, 1)[0]?.trim();
-    if (!token?.startsWith(CUSTOM_COMMAND_TEXT_PREFIX)) return null;
-    const name = token.slice(CUSTOM_COMMAND_TEXT_PREFIX.length).trim();
-    return name.length > 0 ? name : null;
+    if (!trimmed.startsWith("/")) return null;
+    const head = trimmed.slice(1).split(/\s/u, 1)[0];
+    const token = head === undefined ? null : parseCustomCommandToken(head, opts);
+    return token?.name ?? null;
   }
 
   parseText(
     text: string,
+    opts: ParseCustomCommandTokenOpts = {},
   ): ResultType<ParsedCustomCommandInvocation | null, CustomCommandInvocationFailed> {
     const trimmed = text.trim();
-    if (!trimmed.startsWith(`/${CUSTOM_COMMAND_TEXT_PREFIX}`)) return Result.ok(null);
-
+    if (!trimmed.startsWith("/")) return Result.ok(null);
     const head = trimmed.split(/\s/u, 1)[0]!;
-    const command = this.get(head.slice(1 + CUSTOM_COMMAND_TEXT_PREFIX.length));
+    const token = parseCustomCommandToken(head.slice(1), opts);
+    if (!token) return Result.ok(null);
+    const command = this.resolveToken(token);
     if (!command) return Result.ok(null);
     const parsed = this.parseArgsAndPrompt(command, trimmed.slice(head.length));
     if (parsed.isErr()) return Result.err(parsed.error);

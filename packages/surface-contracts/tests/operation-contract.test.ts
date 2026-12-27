@@ -5,7 +5,9 @@ import type { RequestContext as CoreRequestContext } from "../src/server-tool";
 import type { RegisteredSurfacePlatform } from "../src/types";
 
 it("keeps the registered platforms closed and the plugin request platform open", () => {
-  expectTypeOf<RegisteredSurfacePlatform>().toEqualTypeOf<"discord" | "github" | "native">();
+  expectTypeOf<RegisteredSurfacePlatform>().toEqualTypeOf<
+    "discord" | "github" | "telegram" | "native"
+  >();
   expectTypeOf<
     NonNullable<PluginRequestContext["requestInitiator"]>["platform"]
   >().toEqualTypeOf<string>();

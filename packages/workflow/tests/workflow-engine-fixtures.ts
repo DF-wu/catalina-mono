@@ -249,6 +249,7 @@ export function createApprovedRun(
     canonicalWorkspaceRoot?: string;
     operationIdleTimeoutMs?: number;
     originUserId?: string | null;
+    origin?: { client: "discord" | "telegram"; sessionId: string };
   } = {},
 ) {
   const {
@@ -258,6 +259,7 @@ export function createApprovedRun(
     canonicalWorkspaceRoot = process.cwd(),
     operationIdleTimeoutMs = 2000,
     originUserId = "user-1",
+    origin = { client: "discord", sessionId: "channel-1" },
   } = options;
   const inputSchema = {
     type: "object",
@@ -294,8 +296,8 @@ export function createApprovedRun(
       argsSha256: canonicalJsonSha256(args),
       origin: {
         requestId: "origin-1",
-        sessionId: "channel-1",
-        client: "discord",
+        sessionId: origin.sessionId,
+        client: origin.client,
         userId: originUserId,
         projectCwd: canonicalWorkspaceRoot,
       },

@@ -148,6 +148,9 @@ function fixtureQuestions(
 export async function createNativeIntegrationFixture(
   options: {
     realBus?: boolean;
+    projectAuthenticatedRequest?: Parameters<
+      typeof startBusAgentRunner
+    >[0]["projectAuthenticatedRequest"];
     mcpRegistry?: NativeRuntimeOptions["mcpRegistry"];
     mcpOAuth?: NativeRuntimeOptions["mcpOAuth"];
     mcpOAuthCallback?: NativeRuntimeOptions["mcpOAuthCallback"];
@@ -425,6 +428,7 @@ export async function createNativeIntegrationFixture(
   const pluginManager = fixturePluginManager(runtime.requestSecret, questions);
   runner = await startBusAgentRunner({
     questions,
+    projectAuthenticatedRequest: options.projectAuthenticatedRequest,
     ...(options.jobs ? { jobs: options.jobs } : {}),
     bus,
     blobStore: blobs,
@@ -566,6 +570,7 @@ export async function createNativeIntegrationFixture(
     bus,
     transcript,
     journal,
+    realBus,
     connect,
     loginAs,
     close,

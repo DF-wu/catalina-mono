@@ -363,8 +363,6 @@ export function createContextTool(options: ContextToolOptions) {
     threadId: string,
   ): Promise<ResultType<ThreadReader | null, TargetError>> {
     const { native } = directory;
-    const relayed = targets.relayedThreadAccess(threadId);
-    if (relayed) return Result.ok({ ...relayed, activity: true });
     return (await targets.threadAccess("native")).map((own) => {
       if (own && (!native || native.canRead(own.caller.userId, threadId)))
         return { ...own, activity: true };
@@ -841,11 +839,7 @@ export function createContextTool(options: ContextToolOptions) {
             "- list: this conversation's subagents by default (controllable marks orchestrate-able ones), or user threads/runs with scope='user'.",
             "Refs: native:<threadId>, discord:<channelId|alias>, discord:<channelId>:<messageId> (reply thread), wfrun:… (#result for output); append #<itemId> to anchor.",
           ]),
-      ...(requestContext.requestClient === "discord" && !restricted
-        ? [
-            "Relayed native messages list relay.source.thread_id in LILAC_META (read as native:<id>).",
-          ]
-        : []),
+      "Refs: native:<threadId> or discord:<channelId or alias>. Discord reads return only posted messages. wfrun:… is a subagent or workflow run; wfrun:…#result is its result. Append #<item id> to name a place in a thread or run.",
     ].join("\n"),
     inputSchema,
     execute: async (input, { toolCallId }) => {

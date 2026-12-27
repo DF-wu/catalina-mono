@@ -40,6 +40,91 @@ class CapturingRawBus implements RawBus {
   async close() {}
 }
 describe("workflow trigger scheduler", () => {
+  it("does not fire a scheduled workflow after its Telegram target is revoked", async () => {
+    const raw = new CapturingRawBus();
+    await using harness = openWorkflowHarness({ raw });
+    const { bus, store } = harness;
+    const progressCards: WorkflowProgressCardService = {
+      resolveTarget: (platform) => (platform === "telegram" ? "telegram" : null),
+      ensureInitialCard: async () => {
+        throw new Error("must not create a card for a revoked target");
+      },
+      requestProjection: () => {},
+      isTargetAuthorized: async () => false,
+    };
+    createRevision(store);
+    store.createTrigger({
+      ...trigger(),
+      origin: { ...trigger().origin, client: "telegram", sessionId: "-100123" },
+      progressTarget: {
+        platform: "telegram",
+        channelId: "-100123",
+        replyToMessageId: "7",
+      },
+    });
+    const scheduler = new WorkflowTriggerScheduler({
+      bus,
+      store,
+      progressCards,
+      now: () => 100,
+    });
+
+    await scheduler.tick();
+
+    expect(store.getTrigger("trigger-1").unwrap()).toMatchObject({
+      state: "active",
+      nextFireAt: 100,
+      lastFireAt: null,
+      lastRunId: null,
+      claimedBy: null,
+    });
+    expect(store.listRuns().unwrap()).toHaveLength(0);
+    expect(raw.messages).toHaveLength(0);
+  });
+
+  it("rechecks Telegram target authorization after claiming and before firing", async () => {
+    const raw = new CapturingRawBus();
+    await using harness = openWorkflowHarness({ raw });
+    const { bus, store } = harness;
+    let authorizationChecks = 0;
+    const progressCards: WorkflowProgressCardService = {
+      resolveTarget: (platform) => (platform === "telegram" ? "telegram" : null),
+      ensureInitialCard: async () => {
+        throw new Error("must not create a card for a revoked target");
+      },
+      requestProjection: () => {},
+      isTargetAuthorized: async () => ++authorizationChecks === 1,
+    };
+    createRevision(store);
+    store.createTrigger({
+      ...trigger(),
+      origin: { ...trigger().origin, client: "telegram", sessionId: "-100123" },
+      progressTarget: {
+        platform: "telegram",
+        channelId: "-100123",
+        replyToMessageId: "7",
+      },
+    });
+    const scheduler = new WorkflowTriggerScheduler({
+      bus,
+      store,
+      progressCards,
+      now: () => 100,
+    });
+
+    await scheduler.tick();
+
+    expect(authorizationChecks).toBe(2);
+    expect(store.getTrigger("trigger-1").unwrap()).toMatchObject({
+      state: "active",
+      nextFireAt: 100,
+      lastRunId: null,
+      claimedBy: null,
+      claimedAt: null,
+    });
+    expect(store.listRuns().unwrap()).toHaveLength(0);
+    expect(raw.messages).toHaveLength(0);
+  });
   it("redacts TaggedError catch-all logging without exposing cause", () => {
     const projected = formatWorkflowErrorForLog(
       new SchedulerLogFailure({

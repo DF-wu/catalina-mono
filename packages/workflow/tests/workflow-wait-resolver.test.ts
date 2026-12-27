@@ -201,6 +201,57 @@ class CompletingRawBus extends IdleRawBus {
   }
 }
 describe("WorkflowWaitResolver", () => {
+  it("resolves and suppresses a Telegram reply without routing it as a prompt", async () => {
+    await using harness = openWorkflowHarness({ raw: new IdleRawBus() });
+    const { store } = harness;
+    const resolver = harness.resolver({ now: () => 20 });
+    createRunAndWait(store, {
+      runId: "telegram-reply-wait",
+      operationId: "wait-1",
+      wait: {
+        state: "pending",
+        match: {
+          kind: "reply",
+          platform: "telegram",
+          channelId: "-100123:7",
+          messageId: "anchor-1",
+          fromUserId: "user-1",
+        },
+        matchKey: "telegram:-100123:7",
+        dueAt: null,
+        deadlineAt: 1_000,
+        resolverCursor: null,
+        result: null,
+        resolvedBy: null,
+        claimedBy: null,
+        claimedAt: null,
+        createdAt: 3,
+        updatedAt: 3,
+        resolvedAt: null,
+      },
+    });
+    const event = {
+      platform: "telegram" as const,
+      channelId: "-100123:7",
+      messageId: "reply-1",
+      userId: "user-1",
+      text: "continue",
+      ts: 20,
+      raw: { telegram: { replyToMessageId: "anchor-1" } },
+    };
+
+    await resolver.start();
+    await resolver.resolveAdapterEvent(event, "telegram-cursor");
+    expect(store.getWait("telegram-reply-wait", "wait-1").unwrap()).toMatchObject({
+      state: "resolved",
+      resolverCursor: "telegram-cursor",
+      result: { platform: "telegram", messageId: "reply-1", text: "continue" },
+    });
+    expect(shouldSuppressRouterForWorkflowReply({ store, event, now: 21 })).toMatchObject({
+      suppress: true,
+      reason: "workflow:telegram-reply-wait:wait-1:consumed",
+    });
+  });
   it("paces lease heartbeats independently of timer polls and adapter events", async () => {
     await using harness = openWorkflowHarness({
       Store: HeartbeatTrackingWaitStore,

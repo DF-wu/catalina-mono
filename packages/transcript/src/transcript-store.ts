@@ -54,7 +54,7 @@ import type {
   ResourceUnretainedFinalization,
 } from "./resource/store";
 import { mergeProjectedSurfaceMessages } from "./surface-projection-messages";
-import type { MsgRef } from "@stanley2058/lilac-surface-contracts/types";
+import { SURFACE_REF_PLATFORMS, type MsgRef } from "@stanley2058/lilac-surface-contracts/types";
 import { projectBuiltinSurfaceMessageRef } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
 import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
 import {
@@ -111,6 +111,10 @@ import {
 
 const logger = createLogger({ module: "transcript-store" });
 export const TRANSCRIPT_SCHEMA_VERSION = TRANSCRIPT_PERSISTENCE_SCHEMA_VERSION;
+function surfaceRefPlatformPlaceholders(firstParamIndex: number): string {
+  return SURFACE_REF_PLATFORMS.map((_, index) => `?${firstParamIndex + index}`).join(", ");
+}
+
 /** Every reference and message is intact, and only the stored message grouping differs. */
 export const REGROUPED_SURFACE_LINEAGE = "regrouped-surface-lineage";
 const MAX_DEFERRED_TRANSCRIPT_EVENTS = 128;
@@ -4152,15 +4156,17 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
 
   listSurfaceMessagesForRequest(input: { requestId: string }): MsgRef[] {
     const rows = this.db
-      .query<PersistedSurfaceMessageLinkRow, [string]>(
+      .query<PersistedSurfaceMessageLinkRow, [string, string, string, string, string]>(
         `
         SELECT request_id, platform, channel_id, message_id
         FROM surface_message_to_request
-        WHERE request_id = ? AND deleted_ts IS NULL
+        WHERE request_id = ?1
+          AND platform IN (${surfaceRefPlatformPlaceholders(2)})
+          AND deleted_ts IS NULL
         ORDER BY created_ts ASC, rowid ASC
         `,
       )
-      .all(input.requestId);
+      .all(input.requestId, ...SURFACE_REF_PLATFORMS);
 
     const refs: MsgRef[] = [];
     for (const row of rows) {
@@ -4191,7 +4197,10 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     const client = input?.client ?? null;
 
     const rows = this.db
-      .query<PersistedRecentAgentWriteRow, [AdapterPlatform | null, number, number]>(
+      .query<
+        PersistedRecentAgentWriteRow,
+        [AdapterPlatform | null, number, number, string, string, string, string]
+      >(
         `
         SELECT
           rt.request_id,
@@ -4214,11 +4223,12 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
           LIMIT 1
         )
           AND (?1 IS NULL OR sm.platform = ?1)
+          AND sm.platform IN (${surfaceRefPlatformPlaceholders(4)})
         ORDER BY rt.updated_ts DESC, rt.created_ts DESC, sm.created_ts DESC, sm.rowid DESC
         LIMIT ?2 OFFSET ?3
         `,
       )
-      .all(client, limit, offset);
+      .all(client, limit, offset, ...SURFACE_REF_PLATFORMS);
 
     const out: RecentAgentWriteSnapshot[] = [];
     for (const row of rows) {
@@ -4323,12 +4333,14 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
           sm.created_ts AS surface_created_ts
         FROM request_transcripts rt
         LEFT JOIN surface_message_to_request sm
-          ON sm.request_id = rt.request_id AND sm.deleted_ts IS NULL
+          ON sm.request_id = rt.request_id
+          AND sm.platform IN (${surfaceRefPlatformPlaceholders(1)})
+          AND sm.deleted_ts IS NULL
         ${query.where}
         ORDER BY rt.updated_ts DESC, rt.created_ts DESC, sm.created_ts ASC, sm.rowid ASC
         `,
         )
-        .all(...query.params);
+        .all(...SURFACE_REF_PLATFORMS, ...query.params);
       for (const row of selected) rows.push(row);
     }
 

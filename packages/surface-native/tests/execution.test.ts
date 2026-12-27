@@ -768,6 +768,42 @@ describe("native execution admission", () => {
     return f.execution.runnerLifecycle.settled(request, "completed");
   }
 
+  test("a promoted follow-up that misses its run before publication keeps its queue position", async () => {
+    const f = fixture();
+    try {
+      f.submit("first");
+      (await f.execution.kick(f.thread.id)).unwrap();
+      const first = f.request();
+      const earlier = f.submit("earlier", "followup");
+      const selected = f.submit("selected", "followup");
+      const later = f.submit("later", "followup");
+      f.store
+        .sendQueuedNow("owner", {
+          threadId: f.thread.id,
+          historyGeneration: 0,
+          runId: first.requestId,
+          inputId: selected.inputId,
+        })
+        .unwrap();
+      (await finishFirstRun(f, first)).unwrap();
+      expect(f.store.getInput(selected.inputId).unwrap()).toMatchObject({
+        mode: "followup",
+        state: "queued",
+      });
+      expect(
+        f.store
+          .listPendingInputs(f.thread.id)
+          .unwrap()
+          .map((item) => item.id),
+      ).toEqual([earlier.inputId, selected.inputId, later.inputId]);
+      expect(
+        f.published.map((item) => parseNativeRequestMetadata(item.data.raw)?.inputId),
+      ).not.toContain(selected.inputId);
+    } finally {
+      f.close();
+    }
+  });
+
   function expectFollowUpTurn(f: ReturnType<typeof fixture>, inputId: string, text: string) {
     const input = f.store.getInput(inputId).unwrap();
     expect(input.mode).toBe("followup");
@@ -798,6 +834,87 @@ describe("native execution admission", () => {
       const steer = agentSteer(f, "Include the totals");
       (await finishFirstRun(f, first)).unwrap();
       expectFollowUpTurn(f, steer.inputId, "Include the totals");
+    } finally {
+      f.close();
+    }
+  });
+
+  test("a busy surface send preserves assistant attribution and steering metadata", async () => {
+    const f = fixture();
+    try {
+      f.submit("first");
+      (await f.execution.kick(f.thread.id)).unwrap();
+      const receipt = f.store
+        .acceptSurfaceInput(
+          "owner",
+          {
+            threadId: f.thread.id,
+            commandId: `${NATIVE_AUTO_STEER_COMMAND_PREFIX}role`,
+            historyGeneration: 0,
+            text: "Include the totals",
+            mode: "steer",
+            attachmentIds: [],
+            skillIds: [],
+          },
+          "lilac",
+          {
+            id: "service-message",
+            role: "assistant",
+            parts: [{ type: "text", text: "Include the totals" }],
+          },
+          pinnedModel,
+        )
+        .unwrap();
+      expect(
+        f.store.readDisplayMessage("owner", f.thread.id, receipt.messageId).unwrap(),
+      ).toMatchObject({
+        role: "assistant",
+        metadata: { authorId: "lilac", inputId: receipt.inputId, inputMode: "steer" },
+      });
+    } finally {
+      f.close();
+    }
+  });
+
+  test("an abandoned automatic steer loses admission when its sender loses edit access", async () => {
+    const abandoned = new Set<string>();
+    const f = fixture(undefined, false, (id) =>
+      Result.ok(abandoned.has(id) ? "abandoned" : "owned"),
+    );
+    try {
+      f.store
+        .shareThread("owner", { threadId: f.thread.id, userId: "guest", grant: "edit" })
+        .unwrap();
+      f.submit("first");
+      (await f.execution.kick(f.thread.id)).unwrap();
+      const first = f.request();
+      const receipt = f.store
+        .acceptSurfaceInput(
+          "guest",
+          {
+            threadId: f.thread.id,
+            commandId: `${NATIVE_AUTO_STEER_COMMAND_PREFIX}revoked`,
+            historyGeneration: 0,
+            text: "Include the totals",
+            mode: "steer",
+            attachmentIds: [],
+            skillIds: [],
+          },
+          "lilac",
+          undefined,
+          pinnedModel,
+        )
+        .unwrap();
+      (await f.execution.kick(f.thread.id)).unwrap();
+      abandoned.add(f.store.getInput(receipt.inputId).unwrap().deliveryId);
+      f.store
+        .shareThread("owner", { threadId: f.thread.id, userId: "guest", grant: null })
+        .unwrap();
+      (await finishFirstRun(f, first)).unwrap();
+      expect(f.store.getInput(receipt.inputId).unwrap().state).toBe("target-ended");
+      const next = f.submit("authorized next");
+      (await f.execution.kick(f.thread.id)).unwrap();
+      expect(parseNativeRequestMetadata(f.published.at(-1)!.data.raw)?.inputId).toBe(next.inputId);
     } finally {
       f.close();
     }

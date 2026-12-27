@@ -19,7 +19,12 @@ import {
   ConversationThreadService,
   type ConversationThreadAttachmentHydrator,
 } from "./thread-service";
-import { ConversationThreadStore, describeThreadStoreFailure } from "./thread-store";
+import { installIsolateMemoryResponder } from "@stanley2058/lilac-utils/isolate-memory";
+import {
+  ConversationThreadStore,
+  type ConversationSurface,
+  describeThreadStoreFailure,
+} from "./thread-store";
 import {
   DEFAULT_SUMMARIZATION_WORKER_MAX_ISOLATE_BYTES,
   startWorkerMemoryWatchdog,
@@ -84,7 +89,7 @@ const hydrateAttachments: ConversationThreadAttachmentHydrator = async ({ refs }
     );
   }
   const hydrated: Array<{
-    ref: { surface?: "discord" | "native"; channelId: string; messageId: string };
+    ref: { surface?: ConversationSurface; channelId: string; messageId: string };
     attachments: Array<{
       id?: string;
       data?: Uint8Array;
@@ -133,7 +138,9 @@ async function runJob(request: ThreadSummarizationWorkerRequest): Promise<void> 
     store = new ConversationThreadStore(request.searchDbPath, {
       surfaceDbPath: request.surfaceDbPath,
       nativeDbPath: request.nativeDbPath,
-      mainAgentUserNames: [cfg.surface.discord.botName],
+      telegramDbPath: request.telegramDbPath,
+      telegramBotName: request.telegramBotName,
+      mainAgentUserNames: [cfg.surface.discord.botName, cfg.surface.telegram.botName],
     });
     const entityMapper = request.surfaceDbPath
       ? (() => {
@@ -175,6 +182,7 @@ startWorkerMemoryWatchdog({
 
 const jobQueue = createSerialJobQueue<ThreadSummarizationWorkerRequest>({ run: runJob });
 
+installIsolateMemoryResponder("thread-summarization");
 self.addEventListener("message", (event: MessageEvent<unknown>) => {
   const decoded = decodeThreadSummarizationParentMessage(event.data);
   decoded.match({

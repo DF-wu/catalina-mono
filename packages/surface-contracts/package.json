@@ -28,6 +28,10 @@
     "./session-policy": "./src/session-policy.ts",
     "./subagent-tool-status": "./src/subagent-tool-status.ts",
     "./surface-metadata": "./src/surface-metadata.ts",
+    "./telegram/telegram-guards": "./src/telegram/telegram-guards.ts",
+    "./telegram/telegram-ids": "./src/telegram/telegram-ids.ts",
+    "./telegram/telegram-surface-protocol": "./src/telegram/telegram-surface-protocol.ts",
+    "./telegram/telegram-tool-targets": "./src/telegram/telegram-tool-targets.ts",
     "./thread-control": "./src/thread-control.ts",
     "./thread-ref": "./src/thread-ref.ts",
     "./types": "./src/types.ts"

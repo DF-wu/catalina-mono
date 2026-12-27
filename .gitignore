@@ -26,6 +26,8 @@ secrets.env
 
 # caches
 .cache
+.sisyphus/
+.omo/
 *.tsbuildinfo
 
 # IntelliJ based IDEs

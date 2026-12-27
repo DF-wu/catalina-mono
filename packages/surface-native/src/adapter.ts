@@ -686,7 +686,13 @@ export class NativeSurfaceAdapter implements SurfaceAdapter {
           invalid("edit-message", "content", "Message exceeds native display limits"),
         );
       return this.dependencies.store
-        .updateSurfaceMessage(request.principalId, ref.channelId, ref.messageId, edited)
+        .updateSurfaceMessage(
+          request.principalId,
+          ref.channelId,
+          ref.messageId,
+          edited,
+          content.text === undefined ? undefined : "replace-text",
+        )
         .mapError((error) => nativeSurfaceError("edit-message", error));
     }, this);
   }

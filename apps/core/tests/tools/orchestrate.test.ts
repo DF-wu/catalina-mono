@@ -655,19 +655,23 @@ describe("orchestrate tool", () => {
     });
   });
 
-  it("sends to and interrupts a Discord thread from native as the linked account", async () => {
-    const sends: unknown[] = [];
-    const interrupts: unknown[] = [];
+  it.each([
+    { action: "send", mode: "auto" },
+    { action: "send", mode: "steer" },
+    { action: "send", mode: "queue" },
+    { action: "interrupt" },
+  ] as const)("withholds linked cross-surface control: %j", async (input) => {
+    const destinationCalls: string[] = [];
     const discordPort: SurfaceThreadControlPort = {
       read: async (_caller, threadId) =>
         Result.ok({ threadId, title: "#dev", activeRunId: null, items: [], hasMore: false }),
-      send: async (caller, threadId, input) => {
-        sends.push({ caller, threadId, input });
-        return Result.ok({ disposition: "steered", messageId: "m1", runId: "discord:111:9" });
+      send: async () => {
+        destinationCalls.push("send");
+        return Result.ok({ disposition: "started", messageId: "m1" });
       },
-      interrupt: async (caller, threadId) => {
-        interrupts.push({ caller, threadId });
-        return Result.ok({ status: "cancelled", runId: "discord:111:9" });
+      interrupt: async () => {
+        destinationCalls.push("interrupt");
+        return Result.ok({ status: "idle" });
       },
     };
     const linked = build({
@@ -675,43 +679,13 @@ describe("orchestrate tool", () => {
       native: { linkedDiscordIds: async () => Result.ok(["d-owner"]) },
     });
 
-    expect(
-      await call(linked, {
-        action: "send",
-        ref: "discord:111",
-        message: "use the retry path",
-        mode: "steer",
-      }),
-    ).toEqual({ kind: "thread", disposition: "steered", messageId: "m1", runId: "discord:111:9" });
-    expect(sends).toEqual([
-      {
-        caller: {
-          userId: "d-owner",
-          sourceThreadId: PARENT_SESSION,
-          source: { platform: "native", userId: "owner" },
-        },
-        threadId: "111",
-        input: { text: "use the retry path", mode: "steer" },
-      },
-    ]);
-    expect(await call(linked, { action: "interrupt", ref: "discord:111" })).toEqual({
-      kind: "thread",
-      status: "cancelled",
-      runId: "discord:111:9",
-    });
-    expect(interrupts).toEqual([
-      {
-        caller: {
-          userId: "d-owner",
-          sourceThreadId: PARENT_SESSION,
-          source: { platform: "native", userId: "owner" },
-        },
-        threadId: "111",
-      },
-    ]);
+    await expect(
+      call(linked, { ...input, ref: "discord:111", message: "Synthetic control" }),
+    ).rejects.toThrow(/another surface/u);
+    expect(destinationCalls).toEqual([]);
   });
 
-  it("says when the account provider is down instead of calling the user unlinked", async () => {
+  it("denies a cross-surface send even when the account provider is down", async () => {
     const lookupUser = async () =>
       Result.err(authFailure("unavailable", "Provider user is unavailable"));
     const built = build({
@@ -720,7 +694,7 @@ describe("orchestrate tool", () => {
     });
     await expect(
       call(built, { action: "send", ref: "discord:111", message: "Hi" }),
-    ).rejects.toThrow(/account provider is unavailable/u);
+    ).rejects.toThrow(/another surface/u);
   });
 
   it("takes the thread or run in a ref, and refuses a place in a channel", async () => {
@@ -749,12 +723,12 @@ describe("orchestrate tool", () => {
 
     expect(await send(`${child.runId}#m3`)).toMatchObject({ runId: child.runId });
     await send("native:t1#m4");
-    await send("discord:111:222");
-    expect(sent).toEqual(["t1", "discord:111:222"]);
+    await expect(send("discord:111:222")).rejects.toThrow(/another surface/u);
+    expect(sent).toEqual(["t1"]);
 
     await expect(send("discord:111#222")).rejects.toThrow(/place in a channel/u);
     await expect(send("t1")).rejects.toThrow(/not a ref/u);
-    expect(sent).toHaveLength(2);
+    expect(sent).toHaveLength(1);
   });
 
   it("offers create only to native primary runs, and no reading actions", () => {

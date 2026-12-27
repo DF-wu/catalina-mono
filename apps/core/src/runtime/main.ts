@@ -1,14 +1,10 @@
-import { createLogger, modelCatalogCache } from "@stanley2058/lilac-utils";
+import { createLogger, formatTaggedErrorForLog, modelCatalogCache } from "@stanley2058/lilac-utils";
 import { Panic, Result } from "better-result";
 
-import { createCoreRuntime, type CoreRuntime } from "./create-core-runtime";
-import {
-  captureRuntimeError,
-  formatRuntimeErrorForLog,
-  projectCapturedRuntimeError,
-  projectRuntimeError,
-} from "@stanley2058/lilac-utils/runtime-error-format";
+import type { CoreRuntime } from "./create-core-runtime";
+import { projectRuntimeError } from "@stanley2058/lilac-utils/runtime-error-format";
 import { createProcessHandlers } from "./process-handlers";
+import { startCoreRuntime } from "./start-core-runtime";
 
 const logger = createLogger({
   module: "core-main",
@@ -38,46 +34,30 @@ function handleUnhandledRejection(reason: unknown, promise: Promise<unknown>): v
   );
 }
 
-function logStartFailure(error: Error): void {
-  const failure = formatRuntimeErrorForLog(error, "Opaque core startup failure");
-  logger.error("Failed to start core runtime", { ...failure });
-}
-
 process.on("unhandledRejection", handleUnhandledRejection);
 
 process.on("uncaughtException", (error) => {
   handlers.handleUncaughtException(projectProcessFailure(error, "Opaque uncaught exception"));
 });
 
-const started = await Result.tryPromise({
-  try: async (): Promise<Error | null> => {
-    const created = await createCoreRuntime({
-      reportFatalError: (error) => handlers.reportFatalError(error),
-      onUnhealthy: async (snapshot) => {
-        logger.error("Core runtime unhealthy; exiting", {
-          checks: snapshot.checks.filter((check) => !check.ok),
-        });
-        handlers.handleUncaughtException(new Error("runtime watchdog detected unhealthy state"));
-      },
+const started = await startCoreRuntime({
+  reportFatalError: (error) => handlers.reportFatalError(error),
+  onUnhealthy: async (snapshot) => {
+    logger.error("Core runtime unhealthy; exiting", {
+      checks: snapshot.checks.filter((check) => !check.ok),
     });
-    if (created.kind === "panic") return created.panic;
-    const createdRuntime = created.result;
-    if (createdRuntime.isErr()) return createdRuntime.error;
-    runtime = createdRuntime.value;
-    const startup = await runtime.start();
-    if (startup.kind !== "result") return startup.panic;
-    return startup.result.match<Error | null>({ ok: () => null, err: (error) => error });
+    handlers.handleUncaughtException(new Error("runtime watchdog detected unhealthy state"));
   },
-  catch: captureRuntimeError,
 });
-const startFailure = started.match<Error | null>({
-  ok: (failure) => failure,
-  err: (captured) => projectCapturedRuntimeError(captured, "Opaque core startup failure"),
+started.match({
+  ok: (startedRuntime) => {
+    runtime = startedRuntime;
+  },
+  err: (error) => {
+    logger.error("Failed to start core runtime", formatTaggedErrorForLog(error));
+    process.exit(1);
+  },
 });
-if (startFailure) {
-  logStartFailure(startFailure);
-  process.exit(1);
-}
 
 async function handleProcessSignal(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   const handled = await Result.tryPromise({

@@ -1112,7 +1112,12 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
         });
       },
       queue(principal, input) {
-        return store.listQueuedInputs(principal.userId, input.threadId).map((items) => ({ items }));
+        return store
+          .listQueuedInputs(principal.userId, input.threadId, input.includeSendNow)
+          .map((items) => ({ items }));
+      },
+      sendQueuedNow(principal, input) {
+        return store.sendQueuedNow(principal.userId, input).map(success);
       },
       async removeQueued(principal, input) {
         return Result.gen(async function* () {
@@ -1123,6 +1128,9 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
           yield* store.removeInput(principal.userId, input.inputId);
           return Result.ok(success());
         });
+      },
+      withdrawQueued(principal, input) {
+        return store.withdrawQueuedInput(principal.userId, input);
       },
     },
     catalogs: {

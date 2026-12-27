@@ -9,6 +9,7 @@ import {
   describeThreadStoreFailure,
   type ConversationThreadSearchHit,
 } from "./thread-store";
+import { installIsolateMemoryResponder } from "@stanley2058/lilac-utils/isolate-memory";
 import {
   decodeThreadSearchRequest,
   type ThreadSearchRequest,
@@ -36,7 +37,12 @@ function openStore(
       new ConversationThreadStore(request.searchDbPath, {
         surfaceDbPath: request.surfaceDbPath,
         nativeDbPath: request.nativeDbPath,
-        mainAgentUserNames: request.botName ? [request.botName] : undefined,
+        telegramDbPath: request.telegramDbPath,
+        telegramBotName: request.telegramBotName,
+        mainAgentUserNames: [
+          ...(request.botName ? [request.botName] : []),
+          ...(request.telegramBotName ? [request.telegramBotName] : []),
+        ],
       }),
     catch: (cause) => {
       if (cause instanceof Error) {
@@ -126,6 +132,7 @@ async function run(request: ThreadSearchRequest): Promise<void> {
     Result.err(new Panic({ message: "Thread search worker defect", cause: result.reason })),
   );
 }
+installIsolateMemoryResponder("thread-search");
 startWorkerMemoryWatchdog({
   workerName: "thread-search-worker",
   maxIsolateBytes: DEFAULT_SEARCH_WORKER_MAX_ISOLATE_BYTES,

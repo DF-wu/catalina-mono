@@ -17,11 +17,12 @@ import {
   routerSchema,
   statsForNerdsSchema,
   telemetryConfigSchema,
-  webExtractConfigValueSchema,
   webFetchModeSchema,
 } from "./v1";
 import { collectUnknownConfigKeyPaths } from "./unknown-keys";
 import { defaultNativeSurfaceConfig, discordOutputPreviewDelayMs } from "./types";
+import { openaiWebSearchSchema, webExtractConfigValueSchemaV2 } from "./openai-web-search";
+import { telegramSurfaceSchema } from "./telegram-surface";
 import { configUi } from "./ui-meta";
 
 import type {
@@ -668,10 +669,10 @@ const webConfigSchemaV2 = z
   .preprocess(
     migrateWebConfigValue,
     z.object({
-      extract: webExtractConfigValueSchema
-        .prefault({})
+      extract: webExtractConfigValueSchemaV2
+        .default({ providers: ["tavily"] })
         .describe(
-          "Provider-backed web extraction settings. Configure the ordered provider list under providers.",
+          "Ordered web search and extraction providers. The openai provider supports search only.",
         ),
       fetch: z
         .object({
@@ -700,6 +701,11 @@ const webConfigSchemaV2 = z
         .optional()
         .describe(
           "Optional independent process-local concurrency and queue limits for Firecrawl fetch and search calls. Omit to leave these optional limits unconfigured.",
+        ),
+      openai: openaiWebSearchSchema
+        .optional()
+        .describe(
+          "OpenAI Responses hosted web search settings; used only when openai is listed in extract.providers.",
         ),
     }),
   )
@@ -1496,7 +1502,7 @@ export const coreConfigInputSchemaV2 = z.object({
       workingIndicators: z
         .array(z.string().trim().min(1))
         .min(1)
-        .default(cloneDefaultWorkingIndicators())
+        .default(() => cloneDefaultWorkingIndicators())
         .describe(
           'Non-empty status phrases rotated while a request runs. Native web uses these instead of "Working" and their past tense instead of "Worked". Omit to use Lilac\'s built-in phrases.',
         ),
@@ -1508,6 +1514,9 @@ export const coreConfigInputSchemaV2 = z.object({
       ),
       discord: discordSurfaceSchema.describe(
         "Discord credentials, ingress allowlists, and output rendering.",
+      ),
+      telegram: telegramSurfaceSchema.describe(
+        "Telegram bot, chat/user allowlists, local history, and streamed output. Disabled by default.",
       ),
       heartbeat: heartbeatSchema.describe(
         "Autonomous heartbeat lane. Disabled by default; configure its model through `surface.router.sessionModes.__heartbeat__.model`.",

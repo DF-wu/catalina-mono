@@ -1,4 +1,4 @@
-import { RotateCw, X } from "lucide-react";
+import { Pencil, RotateCw, Send, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "cn";
 import { IconButton } from "./ui";
@@ -24,6 +24,11 @@ export function QueuedMessage(props: {
   onRetry?: () => void;
   removeLabel?: string;
   onRemove?: () => void;
+  onReturnToDraft?: () => void;
+  returningToDraft?: boolean;
+  onSendNow?: () => void;
+  sendingNow?: boolean;
+  queueActionsDisabled?: boolean;
 }) {
   let status: ReactNode = props.label;
   if (props.state === "sending") status = props.label ? `${props.label} · Sending` : "Sending";
@@ -40,7 +45,7 @@ export function QueuedMessage(props: {
           {props.text}
         </BubbleContent>
       </Bubble>
-      <div className="message-controls flex min-h-[var(--ui-control-compact)] items-center justify-end gap-1 text-xs text-muted-foreground">
+      <div className="message-controls flex min-h-[var(--ui-control-compact)] flex-wrap items-center justify-end gap-1 text-xs text-muted-foreground">
         {status ? <span className="px-1">{status}</span> : null}
         {props.onRetry ? (
           <Button type="button" variant="ghost" size="xs" onClick={props.onRetry}>
@@ -48,8 +53,36 @@ export function QueuedMessage(props: {
             {props.retryLabel ?? "Retry"}
           </Button>
         ) : null}
+        {props.onReturnToDraft ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            disabled={props.queueActionsDisabled}
+            onClick={props.onReturnToDraft}
+          >
+            <Pencil />
+            {props.returningToDraft ? "Returning to draft…" : "Return to draft"}
+          </Button>
+        ) : null}
+        {props.onSendNow ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            disabled={props.queueActionsDisabled}
+            onClick={props.onSendNow}
+          >
+            <Send />
+            {props.sendingNow ? "Sending…" : "Send Now"}
+          </Button>
+        ) : null}
         {props.onRemove ? (
-          <IconButton label={props.removeLabel ?? "Remove message"} onClick={props.onRemove}>
+          <IconButton
+            label={props.removeLabel ?? "Remove message"}
+            disabled={props.queueActionsDisabled}
+            onClick={props.onRemove}
+          >
             <X />
           </IconButton>
         ) : null}

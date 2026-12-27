@@ -1,4 +1,5 @@
-import { mkdir, readdir, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { compatSchemas } from "../tests/helpers/client-compat-schemas";
@@ -21,32 +22,33 @@ if (import.meta.main) {
     const validators = await loadCompatValidators();
     console.log(`Validated ${validators.size} previous-release schemas`);
   } else {
-    await mkdir(baselineDirectory, { recursive: true });
-    for (const name of await readdir(baselineDirectory)) {
-      if (name.endsWith(".schema.json")) await rm(path.join(baselineDirectory, name));
-    }
+    const staged = await mkdtemp(path.join(tmpdir(), "lilac-compat-export-"));
+    await using cleanup = new AsyncDisposableStack();
+    cleanup.defer(() => rm(staged, { recursive: true, force: true }));
+    let exported = true;
     if (process.argv.includes("--from-head")) {
       for (const [name, schema] of Object.entries(compatSchemas()))
         await Bun.write(
-          path.join(baselineDirectory, `${name}.schema.json`),
+          path.join(staged, `${name}.schema.json`),
           JSON.stringify(z.toJSONSchema(schema, EXPORT_OPTIONS)),
         );
-    } else if (!(await exportPreviousRelease())) {
-      process.exitCode = 1;
+    } else exported = await exportPreviousRelease(staged);
+    if (!exported || !(await formatBaseline(staged))) process.exitCode = 1;
+    if (!process.exitCode) {
+      await mergeIdenticalSnapshots(staged);
+      await replaceBaseline(staged);
     }
-    if (!process.exitCode) await mergeIdenticalSnapshots();
-    if (!process.exitCode && !(await formatBaseline())) process.exitCode = 1;
   }
 }
 
 /** An RPC output and the named schema it uses export the same content, so keep it once. */
-async function mergeIdenticalSnapshots(): Promise<void> {
+async function mergeIdenticalSnapshots(directory: string): Promise<void> {
   const stored = new Map<string, string>();
   const aliases: Record<string, string> = {};
-  for (const file of (await readdir(baselineDirectory)).sort()) {
+  for (const file of (await readdir(directory)).sort()) {
     if (!file.endsWith(".schema.json")) continue;
     const name = file.slice(0, -".schema.json".length);
-    const snapshotPath = path.join(baselineDirectory, file);
+    const snapshotPath = path.join(directory, file);
     const source = await Bun.file(snapshotPath).text();
     const identical = stored.get(source);
     if (!identical) {
@@ -56,14 +58,24 @@ async function mergeIdenticalSnapshots(): Promise<void> {
     aliases[name] = identical;
     await rm(snapshotPath);
   }
-  await Bun.write(aliasesPath, `${JSON.stringify(aliases, null, 2)}\n`);
+  await Bun.write(path.join(directory, "aliases.json"), `${JSON.stringify(aliases, null, 2)}\n`);
 }
 
-/** So fmt:check accepts the generated files. */
-async function formatBaseline(): Promise<boolean> {
+async function replaceBaseline(directory: string): Promise<void> {
+  await mkdir(baselineDirectory, { recursive: true });
   for (const name of await readdir(baselineDirectory)) {
     if (!name.endsWith(".schema.json")) continue;
-    const outputPath = path.join(baselineDirectory, name);
+    await rm(path.join(baselineDirectory, name));
+  }
+  for (const name of await readdir(directory))
+    await copyFile(path.join(directory, name), path.join(baselineDirectory, name));
+}
+
+/** Formats every generated file like the repository so fmt:check accepts them. */
+async function formatBaseline(directory: string): Promise<boolean> {
+  for (const name of await readdir(directory)) {
+    if (!name.endsWith(".schema.json")) continue;
+    const outputPath = path.join(directory, name);
     const formatted = Bun.spawnSync(["bunx", "oxfmt", "--stdin-filepath", outputPath], {
       stdin: Bun.file(outputPath),
     });
@@ -80,7 +92,7 @@ async function formatBaseline(): Promise<boolean> {
  * The baseline is what deployed clients actually parse. The registry module only uses relative
  * imports that releases share.
  */
-async function exportPreviousRelease(): Promise<boolean> {
+async function exportPreviousRelease(directory: string): Promise<boolean> {
   const { previousRelease } = await import("../tests/e2e/harness/previous-release");
   const { root, tag } = await previousRelease();
   await Bun.write(
@@ -100,7 +112,7 @@ for (const [name, schema] of Object.entries(compatSchemas()))
   );
 `,
   );
-  const child = Bun.spawn([process.execPath, exporter, baselineDirectory], {
+  const child = Bun.spawn([process.execPath, exporter, directory], {
     cwd: path.dirname(exporter),
     stdout: "ignore",
     stderr: "pipe",

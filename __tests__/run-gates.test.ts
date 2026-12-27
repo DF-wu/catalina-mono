@@ -32,9 +32,33 @@ describe("check gates", () => {
     const missed = tracked
       .trim()
       .split("\n")
-      .filter((file) => !/^(?:apps|packages)\//u.test(file))
+      .filter(
+        (file) => !/^(?:apps|packages|examples\/plugins\/(?:speech|custom-media))\//u.test(file),
+      )
+      // This archived cutover fixture only runs inside the historical migration checkout.
+      .filter(
+        (file) => file !== "docs/fork-integration-20261111/fixtures/fork-cutover-evidence.test.ts",
+      )
       .filter((file) => !commands.includes(`./${path.dirname(file)}`));
     expect(missed).toEqual([]);
+  });
+
+  test("external plugins and fork typechecking run locally and in their CI groups", () => {
+    for (const mode of ["check", "ci"] as const) {
+      const gates = buildGates(workspaces, { mode });
+      expect(gates.find((gate) => gate.id === "test custom-media")).toMatchObject({
+        group: "tests",
+        command: ["bun", "run", "test:custom-media"],
+      });
+      expect(gates.find((gate) => gate.id === "test speech")).toMatchObject({
+        group: "tests",
+        command: ["bun", "run", "test:speech"],
+      });
+      expect(gates.find((gate) => gate.id === "typecheck fork")).toMatchObject({
+        group: "static",
+        command: ["bun", "run", "typecheck:fork"],
+      });
+    }
   });
 
   test("a CI shard applies only to the Core tests", () => {

@@ -2,6 +2,16 @@ import { expect, test } from "bun:test";
 import { createDraftStore } from "../src/draft-store";
 import { newDraftThread, prepareDraftSend } from "../src/draft-thread";
 
+test("Send Now completions clear only their own conversation", () => {
+  const store = createDraftStore();
+  const { setSendingQueued } = store.getState();
+  setSendingQueued("first", "input-a");
+  expect(store.getState().sendingQueued.has("second")).toBe(false);
+  setSendingQueued("second", "input-b");
+  setSendingQueued("first");
+  expect([...store.getState().sendingQueued]).toEqual([["second", "input-b"]]);
+});
+
 test("draft edits retain sidebar snapshots when the visible summary is unchanged", () => {
   const store = createDraftStore();
   const first = newDraftThread();

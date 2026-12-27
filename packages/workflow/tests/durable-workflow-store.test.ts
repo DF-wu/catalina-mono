@@ -59,6 +59,111 @@ function schemaVersion(file: string): number | undefined {
     .get()?.version;
 }
 describe("durable workflow store minimal dispatch schema", () => {
+  it("upgrades and reopens Telegram targets and atomic reply waits with durable cancellation", () => {
+    const file = dbPath("telegram-schema28");
+    let store = new DurableWorkflowStore(file);
+    const db = new Database(file);
+    const sessionId = "-100123:7";
+    const target = { platform: "telegram" as const, channelId: sessionId, replyToMessageId: "42" };
+    const match = {
+      kind: "reply" as const,
+      platform: "telegram" as const,
+      channelId: sessionId,
+      messageId: "42",
+      fromUserId: "user-1",
+    };
+    try {
+      store
+        .createInvocation({
+          revision: revision(),
+          run: {
+            ...run(),
+            origin: { ...run().origin, client: "telegram", sessionId },
+            progressTarget: target,
+          },
+        })
+        .unwrap();
+      expect(store.tryClaimRun({ runId: "run-1", claimerId: "worker", now: 20 })).not.toBeNull();
+      expect(
+        store.createOperationAndWait(
+          { ...operation("run-1", "reply"), kind: "wait", state: "blocked" },
+          {
+            runId: "run-1",
+            operationId: "reply",
+            state: "pending",
+            match,
+            matchKey: `telegram:${sessionId}`,
+            dueAt: null,
+            deadlineAt: 1000,
+            resolverCursor: null,
+            result: null,
+            resolvedBy: null,
+            claimedBy: null,
+            claimedAt: null,
+            createdAt: 20,
+            updatedAt: 20,
+            resolvedAt: null,
+          },
+          "worker",
+        ),
+      ).toBe(true);
+      store.close();
+      db.run("DROP TRIGGER workflow_operation_cancellation_intent");
+      db.run("DROP TABLE workflow_cancellation_outbox");
+      db.run("DROP INDEX idx_workflow_runs_claim");
+      db.run("DROP INDEX idx_workflow_waits_deadline");
+      db.run("DROP INDEX idx_workflow_runs_origin_user");
+      db.run("DELETE FROM workflow_schema_migrations WHERE version >= 28");
+      expect(
+        db
+          .query<{ version: number }, []>(
+            "SELECT MAX(version) AS version FROM workflow_schema_migrations",
+          )
+          .get()?.version,
+      ).toBe(27);
+      store = new DurableWorkflowStore(file);
+      expect(
+        db
+          .query<{ version: number }, []>(
+            "SELECT version FROM workflow_schema_migrations ORDER BY version",
+          )
+          .all()
+          .map((row) => row.version),
+      ).toEqual([...WORKFLOW_MIGRATION_VERSIONS]);
+      expect(store.getRun("run-1").unwrap()?.progressTarget).toEqual(target);
+      expect(store.getWait("run-1", "reply").unwrap()?.match).toEqual(match);
+      expect(store.createOperation(operation("run-1", "agent"), "worker")).toBe(true);
+      db.run(
+        `INSERT INTO workflow_request_dispatches (request_id, run_id, operation_id, session_id, platform, policy_json, active, created_at, updated_at, dispatch_epoch)
+         VALUES ('telegram-request', 'run-1', 'agent', ?, 'telegram', '{}', 1, 20, 20, 'epoch')`,
+        [sessionId],
+      );
+      expect(
+        store.cancelRunAndChildren({ runId: "run-1", now: 30, detail: "cancelled" })?.state,
+      ).toBe("cancelled");
+      store.close();
+      store = new DurableWorkflowStore(file);
+      expect(store.getWait("run-1", "reply").unwrap()).toMatchObject({
+        state: "cancelled",
+        match,
+      });
+      expect(store.pendingCancellations()).toEqual([
+        {
+          requestId: "telegram-request",
+          sessionId,
+          deliveryId: "workflow-cancel:telegram-request:epoch",
+          dispatchEpoch: "epoch",
+        },
+      ]);
+      store.completeCancellation("workflow-cancel:telegram-request:epoch");
+      expect(store.pendingCancellations()).toEqual([]);
+    } finally {
+      db.close();
+      store.close();
+      rmSync(file, { force: true });
+    }
+  });
+
   it("keeps the reported schema version aligned with the latest migration", () => {
     const latestMigrationVersion = Math.max(...WORKFLOW_MIGRATION_VERSIONS);
     expect(WORKFLOW_SCHEMA_VERSION).toBe(latestMigrationVersion);

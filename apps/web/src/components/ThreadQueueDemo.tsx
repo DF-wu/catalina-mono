@@ -1,11 +1,9 @@
 import { useState } from "react";
-import { X } from "lucide-react";
 import type { NativeThread } from "@stanley2058/lilac-client-protocol";
 import { moveInQueues, type ThreadQueues } from "../sidebar-order";
 import { ThreadQueue } from "./ThreadQueue";
-import { ThreadSettleButton } from "./ThreadSettleButton";
+import { threadActions, useTouchActions } from "./ThreadActions";
 import { ThreadCard, threadDisplayState } from "./ThreadSelect";
-import { IconButton } from "./ui";
 const draftTitles: Record<string, string> = {
   "draft:weekend": "Plan a weekend by the river",
   "draft:notes": "Turn these notes into a proposal",
@@ -40,6 +38,7 @@ function initialQueues(): ThreadQueues {
   };
 }
 export function ThreadQueueDemo() {
+  const touch = useTouchActions();
   const [queues, setQueues] = useState(initialQueues);
   const [open, setOpen] = useState(true);
   const [selected, setSelected] = useState("");
@@ -82,32 +81,28 @@ export function ThreadQueueDemo() {
             settled={section === "settled"}
             onSelect={() => setSelected(entry.id)}
             actions={
-              <>
-                {selected !== entry.id && (!entry.source || entry.id === replyDraftId) ? (
-                  <IconButton
-                    label={`Discard draft for ${entry.source?.title ?? draftTitles[entry.id]}`}
-                    tooltip="Discard draft"
-                    onClick={() => discard(entry.id)}
-                  >
-                    <X />
-                  </IconButton>
-                ) : null}
-                {entry.source ? (
-                  <ThreadSettleButton
-                    settled={section === "settled"}
-                    title={entry.source.title}
-                    onClick={() =>
-                      setQueues((current) =>
-                        moveInQueues(current, {
-                          threadId: entry.id,
-                          section: section === "settled" ? "active" : "settled",
-                          atStart: true,
-                        }),
-                      )
-                    }
-                  />
-                ) : null}
-              </>
+              threadActions(
+                {
+                  title: entry.source?.title ?? draftTitles[entry.id]!,
+                  state: entry.source ? threadDisplayState(entry.source) : "idle",
+                  settled: section === "settled",
+                  onDiscard:
+                    selected !== entry.id && (!entry.source || entry.id === replyDraftId)
+                      ? () => discard(entry.id)
+                      : undefined,
+                  onSettle: entry.source
+                    ? () =>
+                        setQueues((current) =>
+                          moveInQueues(current, {
+                            threadId: entry.id,
+                            section: section === "settled" ? "active" : "settled",
+                            atStart: true,
+                          }),
+                        )
+                    : undefined,
+                },
+                touch,
+              ).actions
             }
           />
         )}

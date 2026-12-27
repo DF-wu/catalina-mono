@@ -65,6 +65,7 @@ import {
   isSensitivePreviewKey,
   redactSecrets,
 } from "@stanley2058/lilac-tool-results/secret-redaction";
+import { getBuiltinSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
 import type { AuthenticatedRequestOrigin } from "./request-message-cache";
 
 type ToolPluginManagerLike = {
@@ -164,6 +165,7 @@ type ToolRequestHeaders = {
   readonly requestId?: string;
   readonly requestDeliveryId?: string;
   readonly sessionId?: string;
+  readonly originSessionId?: string;
   readonly requestClient?: string;
   readonly cwd?: string;
   readonly toolCallId?: string;
@@ -194,6 +196,7 @@ const toolRequestHeadersSchema = z.object({
   "x-lilac-request-id": z.string().optional(),
   "x-lilac-request-delivery-id": z.string().optional(),
   "x-lilac-session-id": z.string().optional(),
+  "x-lilac-origin-session-id": z.string().optional(),
   "x-lilac-request-client": z.string().optional(),
   "x-lilac-cwd": z.string().optional(),
   "x-lilac-tool-call-id": z.string().optional(),
@@ -219,6 +222,7 @@ class ToolPayloadInvalid extends TaggedError("ToolPayloadInvalid")<{
 
 class ToolRequestAuthenticationError extends TaggedError("ToolRequestAuthenticationError")<{
   readonly cause?: unknown;
+  readonly unavailable?: true;
   readonly message: string;
 }> {}
 
@@ -290,6 +294,7 @@ function decodeToolRequestHeaders(
     requestId: headerStr(decoded.data["x-lilac-request-id"]),
     requestDeliveryId: headerStr(decoded.data["x-lilac-request-delivery-id"]),
     sessionId: headerStr(decoded.data["x-lilac-session-id"]),
+    originSessionId: headerStr(decoded.data["x-lilac-origin-session-id"]),
     requestClient: headerStr(decoded.data["x-lilac-request-client"]),
     cwd: headerStr(decoded.data["x-lilac-cwd"]),
     toolCallId: headerStr(decoded.data["x-lilac-tool-call-id"]),
@@ -313,6 +318,7 @@ function parseRequestContext(headers: ToolRequestHeaders): RequestContext {
     requestId: headers.requestId,
     requestDeliveryId: headers.requestDeliveryId,
     sessionId: headers.sessionId,
+    originSessionId: headers.originSessionId,
     requestClient: headers.requestClient,
     cwd: headers.cwd,
     toolCallId: headers.toolCallId,
@@ -393,11 +399,20 @@ function isCurrentSessionScopedSurfaceCall(params: {
   if (!params.sessionId) return false;
   if (!params.input || typeof params.input !== "object" || Array.isArray(params.input)) return true;
 
+  const inputClient = Reflect.get(params.input, "client");
+  if (inputClient !== undefined && inputClient !== params.requestClient) return false;
   const inputSessionId = Reflect.get(params.input, "sessionId");
   if (inputSessionId === undefined || inputSessionId === null || inputSessionId === "") return true;
   if (typeof inputSessionId !== "string") return false;
-  if (params.requestClient === "native" && params.sessionId.startsWith("native:")) {
-    return inputSessionId === params.sessionId || inputSessionId === params.sessionId.slice(7);
+  if (
+    params.requestClient === "native" &&
+    (inputClient === undefined || inputClient === "native")
+  ) {
+    const refs = getBuiltinSurfaceProtocol("native").refs;
+    return (
+      refs.createSessionRef(inputSessionId).channelId ===
+      refs.createSessionRef(params.sessionId).channelId
+    );
   }
   return inputSessionId === params.sessionId;
 }
@@ -411,8 +426,10 @@ function isRestrictedCallableAllowed(params: {
   return isCurrentSessionScopedSurfaceCall({
     callableId: params.callableId,
     input: params.input,
-    sessionId: params.ctx.sessionId,
-    requestClient: params.ctx.requestClient,
+    sessionId: params.ctx.requestInitiator
+      ? params.ctx.requestInitiatorSessionId
+      : params.ctx.sessionId,
+    requestClient: params.ctx.requestInitiator?.platform ?? params.ctx.requestClient,
   });
 }
 
@@ -446,6 +463,7 @@ export type ToolServerOptions = {
     now: number;
   }) => {
     kind: "primary" | "heartbeat";
+    originSessionId?: string;
     principal: SurfacePrincipal | null;
     authenticatedOrigin: AuthenticatedSurfaceOrigin | null;
     allowedCallables: readonly string[] | null;
@@ -492,7 +510,7 @@ function adaptToolAuthenticationResultToElysia(
   result: ResultType<AuthenticatedToolRequest, ToolRequestAuthenticationError>,
 ): AuthenticatedToolRequest {
   return adaptResultToHost(result, (error) =>
-    Object.assign(new Error(error.message), { status: 403 }),
+    Object.assign(new Error(error.message), { status: error.unavailable ? 503 : 403 }),
   );
 }
 
@@ -787,8 +805,10 @@ export function createToolServer(options: ToolServerOptions) {
         reloadWaitTimer = setTimeout(stopBlockingReload, MAX_RELOAD_WAIT_MS);
         reloadWaitTimer.unref?.();
       },
-      // A timed-out call may never settle. It keeps its plugin generation but must not hold reloads.
-      abandon: stopBlockingReload,
+      // Only a retained plugin generation can survive reload while its call is unfinished.
+      abandon() {
+        if (generation) stopBlockingReload();
+      },
       release,
       async [Symbol.asyncDispose]() {
         if (!transferred) await release();
@@ -861,6 +881,7 @@ export function createToolServer(options: ToolServerOptions) {
         if (isPanic(cause)) return adaptPanicToToolServerHost(cause);
         return Result.err(
           new ToolRequestAuthenticationError({
+            unavailable: true,
             cause: safePluginExceptionCause(cause),
             message: opaquePluginExceptionMessage(cause),
           }),
@@ -1003,6 +1024,7 @@ export function createToolServer(options: ToolServerOptions) {
           }),
         );
       }
+      context.originSessionId = authorized.originSessionId;
       const cachedOrigin = options.requestMessageCache?.getOrigin?.(requestId);
       if (authorized.kind === "heartbeat") {
         if (authorized.authenticatedOrigin !== null || authorized.principal !== null) {

@@ -52,6 +52,5 @@
   "threads.watch": "streams.watch",
   "turnPageSchema": "streams.turnPage",
   "users.add": "connection.reauthenticate",
-  "users.setToolMode": "connection.reauthenticate",
-  "workflows.get": "workflowRunSummarySchema"
+  "users.setToolMode": "connection.reauthenticate"
 }

@@ -150,7 +150,7 @@ export type WorkflowProgressOperationFailed =
   | WorkflowProgressRateLimitedOperationFailed
   | WorkflowProgressRetryableOperationFailed;
 
-function workflowProgressOperationFailure(
+export function workflowProgressOperationFailure(
   operation: WorkflowProgressOperationFailed["operation"],
   error: SurfaceOperationError,
 ): WorkflowProgressOperationFailed {

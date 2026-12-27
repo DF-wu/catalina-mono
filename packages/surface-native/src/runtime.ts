@@ -42,6 +42,7 @@ import {
 import { discoverSkills, type DiscoveredSkill } from "@stanley2058/lilac-utils/skills";
 import {
   modelCatalogCache,
+  resolveDiscordTokenResult,
   toDurableResolvedModelPlan,
   type CoreConfig,
 } from "@stanley2058/lilac-utils";
@@ -93,6 +94,7 @@ import {
 import { hydrateNativeConversationAttachments } from "./conversation-attachments";
 import { NativeSearchStore } from "@stanley2058/lilac-native-store/store-search";
 import { NativeSurfaceStore } from "@stanley2058/lilac-native-store/store-surface";
+import { createNativeDiscordMirror } from "./discord-mirror";
 
 export function nativeRuntimeFailureToHost(error: Error): never {
   throw error;
@@ -487,6 +489,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   let workflowOutput: NativeOutputSubscription | undefined;
   let sendOutput: NativeOutputSubscription | undefined;
   let outputStopping = false;
+  let discordMirror: ReturnType<typeof createNativeDiscordMirror> | undefined;
   let unsubscribe: (() => void) | undefined;
   let stopModelCatalog: (() => void) | undefined;
   const nativeAdapterForContext: NativeAdapterForContext = (context) => {
@@ -908,15 +911,28 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
         publisher.reset(nextAttemptId, stepId, textOnly);
         reply.reset(nextAttemptId, stepId);
       },
-      terminal: async (state: Parameters<NativeOutputPublisher["terminal"]>[0]) => {
+      terminal: async (...args: Parameters<NativeOutputPublisher["terminal"]>) => {
         if (activeOutputs.get(input.requestId) === active) activeOutputs.delete(input.requestId);
-        await snapshotPreviews(state);
-        return publisher.terminal(state);
+        await snapshotPreviews(args[0]);
+        return publisher.terminal(...args);
       },
     };
   }
 
   function startIngress() {
+    discordMirror ??= createNativeDiscordMirror({
+      store,
+      resources,
+      webhookUrl: process.env.LILAC_NATIVE_DISCORD_WEBHOOK_URL,
+      routing: process.env.LILAC_NATIVE_DISCORD_ROUTING,
+      botToken: () =>
+        resolveDiscordTokenResult(options.getConfig()).match({
+          ok: (token) => token,
+          err: () => undefined,
+        }),
+      warn: (message) =>
+        options.warn(message, new Error("Native Discord mirror delivery is best-effort")),
+    });
     return Result.gen(function* () {
       const publicAddress = nativeConfig.enabled ? yield* gateway.start() : undefined;
       const operatorAddress = operatorGateway ? yield* operatorGateway.start() : undefined;
@@ -930,6 +946,8 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   }
 
   async function stopIngress() {
+    await discordMirror?.stop();
+    discordMirror = undefined;
     await titles.stop();
     stopAgentIdentity();
     stopModelCatalog?.();

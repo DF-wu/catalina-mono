@@ -2422,6 +2422,7 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
       }
       case "usage":
         this.runTotalUsage = sumLanguageModelUsage(this.runTotalUsage, event.usage);
+        this.emit({ type: "model_usage", usage: event.reportedUsage });
         return;
       case "message":
         this.emit({

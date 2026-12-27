@@ -111,6 +111,18 @@ export const BOUNDARY_DECODERS: Readonly<
     ],
   },
   wire: {
+    "packages/web-tools/src/web-search/openai-web-search-provider.ts": [
+      "decodeOpenAIWebSearchResponse",
+      "decodeOutputItems",
+      "decodeOutputTexts",
+      "decodeUrlCitations",
+      "decodeWebSearchSources",
+    ],
+    "packages/surface-native/src/discord-mirror-webhook.ts": ["decodeDiscordMirrorReply"],
+    "packages/utils/isolate-memory.ts": [
+      "decodeIsolateMemoryMessage",
+      "openIsolateMemoryChannel.onMessage.<callback>",
+    ],
     "apps/computer-use-gateway/src/contracts.ts": ["decodeRunnerReply"],
     "apps/computer-use-gateway/src/docker.ts": ["decodeContainers"],
     "apps/core/src/tool-server/tools/onboarding.ts": [
@@ -246,6 +258,10 @@ export const BOUNDARY_DECODERS: Readonly<
     ],
   },
   persistence: {
+    "apps/core/src/surface/telegram/telegram-ingress.ts": [
+      "parseStoredAdapterEvent",
+      "parseStoredTelegramRaw",
+    ],
     "apps/computer-use-gateway/src/contracts.ts": ["decodeRecords"],
     "apps/core/scripts/blob-benchmark-target.ts": ["decodeCoreConfig"],
     "apps/core/src/agent/anthropic-fallback-cache-codec.ts": ["decodeAnthropicFallbackCacheRecord"],
@@ -258,6 +274,7 @@ export const BOUNDARY_DECODERS: Readonly<
       "decodeBootstrap",
       "decodeDraft",
       "decodeDraftRow",
+      "decodeWithdrawal",
       "decodeSendRow",
       "localDraftId",
       "decodeStoredBytes",
@@ -364,6 +381,18 @@ export const BOUNDARY_DECODERS: Readonly<
     ],
   },
   projection: {
+    "packages/conversation-memory/src/telegram-conversation-source.ts": [
+      "decodeTelegramThreadProjection",
+      "decodeTelegramMessageProjection",
+      "decodeTelegramAttachmentProjection",
+    ],
+    "apps/core/src/surface/telegram/telegram-raw.ts": ["normalizeTelegramReplyReference"],
+    "apps/core/src/surface/telegram/telegram-error-projection.ts": [
+      "projectTelegramError",
+      "projectTelegramBotFailure",
+    ],
+    "apps/core/src/surface/telegram/telegram-request-router-composition.ts": ["telegramFlags"],
+    "apps/core/src/surface/telegram/telegram-inbound-media.ts": ["telegramInboundMediaFromRaw"],
     "apps/core/src/agent/anthropic-fallback-media.ts": [
       "readProviderOrder",
       "withStableAnthropicUpstreamOrder",

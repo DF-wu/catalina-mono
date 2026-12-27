@@ -1,26 +1,24 @@
-import { CopySessionIdContextMenuItem } from "./CopySessionIdMenuItem";
-import { CopyReferenceItem } from "./ConversationReference";
-import { memo, useCallback, useState } from "react";
+import { copySessionId } from "./CopySessionIdMenuItem";
+import { copyReferenceLink } from "./ConversationReference";
+import { Fragment, memo, useCallback, useState } from "react";
 import { useLocation } from "@tanstack/react-router";
 import { useStore } from "zustand";
 import { useQuery } from "@tanstack/react-query";
 import { composerDraftOptions, draftedThreadsOptions } from "../queries";
 import type { Draft } from "./Chat";
 import {
-  X,
   Archive,
   ArchiveRestore,
   Pencil,
   Trash2,
-  Check,
-  Undo2,
+  Copy,
+  Link2,
   Pin,
   PinOff,
   RefreshCw,
 } from "lucide-react";
 import type { NativeThread, NativeUser, SidebarSection } from "@stanley2058/lilac-client-protocol";
 import { useWorkspace } from "../workspace-context";
-import { IconButton } from "./ui";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -28,8 +26,8 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "./ui/context-menu";
-import { ThreadSettleButton } from "./ThreadSettleButton";
-import { ThreadCard, ThreadSelect } from "./ThreadSelect";
+import { threadActions, useTouchActions, type ThreadAction } from "./ThreadActions";
+import { ThreadCard, ThreadSelect, threadDisplayState } from "./ThreadSelect";
 
 function hasUnsentDraft(draft: Draft) {
   return !!(
@@ -99,36 +97,77 @@ export const SidebarThread = memo(function SidebarThread({
   );
   const title = thread?.title ?? draft?.title ?? "";
   const editable = thread?.capabilities.edit ?? draft?.editable ?? false;
-  const settleAction =
-    thread && !thread.archived && onSettle ? (
-      <ThreadSettleButton
-        settled={section === "settled"}
-        title={title}
-        onClick={settle}
-        disabled={settleDisabled}
-      />
-    ) : null;
+  const touch = useTouchActions();
   const showDiscard = !selected && (thread ? hasReplyDraft : !!draft);
-  const actions =
-    showDiscard || settleAction ? (
-      <>
-        {showDiscard ? (
-          <IconButton
-            label={`Discard draft for ${title || "conversation"}`}
-            tooltip="Discard draft"
-            disabled={!thread && !draft?.editable}
-            onClick={() => onDiscardDraft(id)}
-          >
-            <X />
-          </IconButton>
-        ) : null}
-        {settleAction}
-      </>
-    ) : undefined;
+  const other: ThreadAction[] = [];
+  if (editable) other.push({ label: "Rename", icon: Pencil, onClick: () => onRename(id, title) });
+  if (thread && editable)
+    other.push({
+      label: "Regenerate title",
+      icon: RefreshCw,
+      onClick: () => onRegenerateTitle(id),
+    });
+  if (thread)
+    other.push(
+      {
+        label: "Copy link",
+        icon: Link2,
+        separator: true,
+        onClick: () => copyReferenceLink({ surface: "native", sessionId: id }),
+      },
+      { label: "Copy session ID", icon: Copy, onClick: () => copySessionId(id) },
+    );
+  if (thread && editable)
+    other.push({
+      label: thread.archived ? "Unarchive" : "Archive",
+      icon: thread.archived ? ArchiveRestore : Archive,
+      separator: true,
+      onClick: () => onArchive(id, !thread.archived),
+    });
+  if (editable)
+    other.push({
+      label: "Delete",
+      icon: Trash2,
+      destructive: true,
+      separator: !thread,
+      onClick: () => onDelete(id),
+    });
+  const { actions, menu } = threadActions(
+    {
+      title,
+      state: thread ? threadDisplayState(thread) : "idle",
+      settled: section === "settled",
+      onSettle: thread && !thread.archived && onSettle ? settle : undefined,
+      settleDisabled,
+      onDiscard: showDiscard ? () => onDiscardDraft(id) : undefined,
+      discardDisabled: !thread && !draft?.editable,
+      pin:
+        thread && !thread.archived && onPin
+          ? {
+              label: section === "pinned" ? "Unpin" : "Pin",
+              icon: section === "pinned" ? PinOff : Pin,
+              onClick: pin,
+              disabled: settleDisabled,
+            }
+          : undefined,
+      other,
+    },
+    touch,
+  );
   const [now] = useState(Date.now);
   return (
     <ContextMenu>
-      <ContextMenuTrigger className="thread-row-card block py-0.5">
+      <ContextMenuTrigger
+        className="thread-row-card block py-0.5"
+        onTouchStart={(event) => event.preventBaseUIHandler()}
+        onContextMenu={(event) => {
+          if (
+            event.nativeEvent instanceof PointerEvent &&
+            event.nativeEvent.pointerType === "touch"
+          )
+            event.preventBaseUIHandler();
+        }}
+      >
         {thread ? (
           <ThreadSelect
             thread={thread}
@@ -160,56 +199,21 @@ export const SidebarThread = memo(function SidebarThread({
           />
         )}
       </ContextMenuTrigger>
-      {thread || editable || settleAction ? (
+      {menu.length ? (
         <ContextMenuContent>
-          {thread && !thread.archived && onPin ? (
-            <ContextMenuItem disabled={settleDisabled} onClick={pin}>
-              {section === "pinned" ? <PinOff /> : <Pin />}
-              {section === "pinned" ? "Unpin" : "Pin"}
-            </ContextMenuItem>
-          ) : null}
-          {settleAction ? (
-            <ContextMenuItem disabled={settleDisabled} onClick={settle}>
-              {section === "settled" ? <Undo2 /> : <Check />}
-              {section === "settled" ? "Unsettle" : "Settle"}
-            </ContextMenuItem>
-          ) : null}
-          {editable ? (
-            <>
-              <ContextMenuItem onClick={() => onRename(id, title)}>
-                <Pencil />
-                Rename
+          {menu.map(({ label, icon: Icon, disabled, onClick, destructive, separator }) => (
+            <Fragment key={label}>
+              {separator ? <ContextMenuSeparator /> : null}
+              <ContextMenuItem
+                disabled={disabled}
+                onClick={onClick}
+                variant={destructive ? "destructive" : "default"}
+              >
+                <Icon />
+                {label}
               </ContextMenuItem>
-              {thread ? (
-                <ContextMenuItem onClick={() => onRegenerateTitle(id)}>
-                  <RefreshCw />
-                  Regenerate title
-                </ContextMenuItem>
-              ) : null}
-            </>
-          ) : null}
-          {thread ? (
-            <>
-              <ContextMenuSeparator />
-              <CopyReferenceItem label="Copy link" target={{ surface: "native", sessionId: id }} />
-              <CopySessionIdContextMenuItem threadId={id} />
-            </>
-          ) : null}
-          {editable ? (
-            <>
-              <ContextMenuSeparator />
-              {thread ? (
-                <ContextMenuItem onClick={() => onArchive(id, !thread.archived)}>
-                  {thread.archived ? <ArchiveRestore /> : <Archive />}
-                  {thread.archived ? "Unarchive" : "Archive"}
-                </ContextMenuItem>
-              ) : null}
-              <ContextMenuItem variant="destructive" onClick={() => onDelete(id)}>
-                <Trash2 />
-                Delete
-              </ContextMenuItem>
-            </>
-          ) : null}
+            </Fragment>
+          ))}
         </ContextMenuContent>
       ) : null}
     </ContextMenu>

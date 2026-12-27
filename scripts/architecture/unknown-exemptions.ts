@@ -114,6 +114,7 @@ export const CAPABILITY_PREDICATES: ReasonedSymbols = {
       "packages/surface-contracts/src/adapter.ts": [
         "hasCacheBurstProvider",
         "hasRequestReadScopeProvider",
+        "hasSurfaceAttachmentResolver",
       ],
     },
   "Checks the exact Node filesystem EEXIST code before retrying a unique filename.": {

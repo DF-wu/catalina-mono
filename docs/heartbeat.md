@@ -15,8 +15,9 @@ In a trusted conversation, say:
 > Use the heartbeat skill to set up proactive follow-ups. Migrate any old heartbeat notes, preserve my
 > existing instructions, and verify the setup.
 
-If no default exists, the agent asks where heartbeat output should go. Choose any supported destination
-it can access, such as a Discord channel, a thread, or your native DM. The agent resolves the concrete
+If no default exists, the agent asks where heartbeat output should go. The default supports Discord,
+GitHub, and native destinations, including your native DM; Telegram is not supported by this setting.
+Choose a destination the agent can access. The agent resolves the concrete
 ID, validates and reloads the existing configuration, and reconciles the active workflow. It should
 report configuration, actual execution, and delivery verification separately. Setup is incomplete when
 an expected stage has not been observed.
@@ -79,6 +80,9 @@ feed of all user activity. Autonomous watch selection and notification quality d
 workflow, accessible evidence, and available execution time. No model behavior is proven merely by
 passing runtime tests. Logs and transcripts distinguish a scheduled run from a configuration edit, and
 message reads or user confirmation establish actual delivery.
+
+The heartbeat SSH allowlist contains only `ssh.hosts` and `ssh.probe`. A heartbeat can list
+configured aliases and check a configured host. It cannot use `ssh.exec` or `ssh.upload`.
 
 Heartbeat can delegate with the configured subagent permission profiles. Children retain heartbeat's Level 2
 callable allowlist and principal-less authority, with the selected profile's restrictions applied as

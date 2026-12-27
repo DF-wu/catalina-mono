@@ -2138,6 +2138,9 @@ describe.concurrent("real declaration integration", () => {
       ["architecture/no-repeated-result-match", 49],
       ["architecture/no-nested-result-continuation", 63],
       ["architecture/no-nested-result-continuation", 74],
+      ["architecture/no-nested-result-continuation", 88],
+      ["architecture/no-nested-result-continuation", 100],
+      ["architecture/no-repeated-result-match", 127],
     ]);
   });
 

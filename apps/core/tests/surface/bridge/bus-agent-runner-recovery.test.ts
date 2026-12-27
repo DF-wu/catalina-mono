@@ -53,6 +53,7 @@ import { HEARTBEAT_SESSION_ID } from "@stanley2058/lilac-surface-contracts/heart
 import { testDeliveriesRemainOpenOnPolicyStop } from "../../../../../packages/event-bus/tests/helpers/result-raw-bus";
 import {
   type RunnerParams,
+  scriptedAgent,
   startScriptedRunner,
   temporaryTranscriptStore,
   scriptedModelConfig,
@@ -1972,7 +1973,16 @@ describe("native output runner durability", () => {
         const expected =
           answer === "NO_REPLY" ? [] : mode === "paragraph" ? ["First\n\n", "Last"] : [answer];
         expect(chunks).toEqual(expected);
-        expect(events.at(-1)?.payload).toEqual({ type: "terminal", state: "complete" });
+        expect(events.at(-1)?.payload).toEqual({
+          type: "terminal",
+          state: "complete",
+          usage: expect.objectContaining({
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            cacheReadTokens: 0,
+          }),
+        });
         const canonical = nativeTranscripts
           .getRequestTranscript({ requestId: "native:output:test" })
           .unwrap();
@@ -2233,11 +2243,13 @@ describe("restart after a finished answer", () => {
   /** Runs one request, stops the runner and returns the last checkpoint that it stored. */
   async function lastCheckpointOf(input: {
     requestId: string;
-    doStream: Parameters<typeof startScriptedRunner>[0]["doStream"];
+    doStream: NonNullable<Parameters<typeof startScriptedRunner>[0]["doStream"]>;
+    system?: string;
     modelStarted: Promise<void>;
     messages?: StoredMessageV1[];
     config?: RunnerParams["config"];
   }) {
+    const createAgent = scriptedAgent("scripted-model", input.doStream);
     const checkpoints: AgentRunCheckpointV1[] = [];
     await using harness = await startScriptedRunner({
       startPaused: true,
@@ -2249,7 +2261,7 @@ describe("restart after a finished answer", () => {
           return advanceJournal(handle);
         },
       }),
-      doStream: input.doStream,
+      createAgent: (options) => createAgent({ ...options, system: input.system ?? options.system }),
     });
     const accepted = acceptedRunnerDelivery({
       requestDeliveryId: crypto.randomUUID(),
@@ -2498,6 +2510,8 @@ describe("restart after a finished answer", () => {
     const checkpoint = await lastCheckpointOf({
       requestId,
       config,
+      // Keep the small context budget independent of installed skills.
+      system: "Answer the question after checking.",
       messages: [
         ...Array.from({ length: 40 }, (_, index): StoredMessageV1 => ({
           role: index % 2 === 0 ? "user" : "assistant",

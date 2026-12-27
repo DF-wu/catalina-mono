@@ -54,7 +54,13 @@ import {
   type ConversationThreadSummaryWriteResult,
   type ConversationThreadSummarizationEligibility,
   type ConversationThreadSummarizationEligibilityReason,
+  conversationSurfaceOfThreadId,
+  conversationSurfaceOfThreadKind,
+  type ConversationSurface,
+  type ConversationThreadKind,
 } from "./thread-store";
+import { isTelegramChatAllowed } from "@stanley2058/lilac-surface-contracts/telegram/telegram-guards";
+import { tryParseTelegramSessionId } from "@stanley2058/lilac-surface-contracts/telegram/telegram-ids";
 import type {
   ConversationThreadEmbeddingAdapterResolver,
   ConversationThreadEmbeddingUsageEvent,
@@ -73,6 +79,11 @@ import { isDiscordChannelAllowed } from "@stanley2058/lilac-surface-contracts/di
 import { isSqliteBusyError } from "@stanley2058/lilac-utils/sqlite";
 import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
 import { stripLeadingContinueDirective } from "@stanley2058/lilac-discord-store/directives";
+import {
+  convertHeifForModel,
+  isHeifMediaType,
+} from "@stanley2058/lilac-transcript/resource/heif-model-image";
+import { classifyResourcePrefix } from "@stanley2058/lilac-transcript/resource/resource-mime";
 
 const SUMMARY_HEAD_MESSAGES = 40;
 const SUMMARY_TAIL_MESSAGES = 160;
@@ -264,7 +275,7 @@ export type ConversationThreadSearchResult = {
     queryAboutnessError?: string;
   };
   results: Array<{
-    surface: "discord" | "native";
+    surface: ConversationSurface;
     threadId: string;
     /** The first entry's id is the thread id. */
     entryId?: string;
@@ -294,7 +305,7 @@ export type ConversationThreadSearchResult = {
     queryAttribution?: ConversationThreadQueryAttribution[];
     aboutnessCoverage?: ConversationThreadAboutnessCoverage;
     session?: {
-      platform: "discord" | "native";
+      platform: ConversationSurface;
       channelId: string;
       guildId?: string;
       parentChannelId?: string;
@@ -346,7 +357,7 @@ type ConversationThreadSearchHitWithAttribution = ConversationThreadSearchHit & 
 
 export type ConversationThreadReadOutput = {
   thread: {
-    surface: "discord" | "native";
+    surface: ConversationSurface;
     threadId: string;
     title?: string;
     brief?: string;
@@ -364,7 +375,7 @@ export type ConversationThreadReadOutput = {
     /** The fields above describe the first subject. */
     entries?: Array<{ title: string; brief: string; offset?: number }>;
     session: {
-      platform: "discord" | "native";
+      platform: ConversationSurface;
       channelId: string;
       guildId?: string;
       parentChannelId?: string;
@@ -470,11 +481,11 @@ export type ConversationThreadSummaryMessage = Omit<ConversationThreadMessage, "
 };
 
 export type ConversationThreadAttachmentHydrator = (input: {
-  refs: readonly { surface?: "discord" | "native"; channelId: string; messageId: string }[];
+  refs: readonly { surface?: ConversationSurface; channelId: string; messageId: string }[];
 }) => Promise<
   ResultType<
     Array<{
-      ref: { surface?: "discord" | "native"; channelId: string; messageId: string };
+      ref: { surface?: ConversationSurface; channelId: string; messageId: string };
       attachments: ConversationThreadSummaryAttachment[];
     }>,
     ConversationThreadOperationFailed
@@ -984,15 +995,22 @@ export async function buildThreadSummaryModelMessages(input: {
     }
     const message = input.messages[index]!;
     content.push({ type: "text", text: formatMessageForSummary(message) });
-    for (const attachment of message.attachments) {
-      if (message.surface === "native" && !attachment.data) {
+    const discord = message.surface === undefined || message.surface === "discord";
+    for (const original of message.attachments) {
+      const detected =
+        discord && original.data && (await classifyResourcePrefix({ prefix: original.data }));
+      const attachment =
+        detected && isHeifMediaType(detected.mediaType)
+          ? { ...original, mimeType: detected.mediaType }
+          : original;
+      if (message.surface !== undefined && message.surface !== "discord" && !attachment.data) {
         content.push({
           type: "text",
           text: attachmentMetadataText({
             filename: attachment.filename,
             mediaType: attachment.mimeType,
             size: attachment.size,
-            surface: "native",
+            surface: message.surface,
             reason: "content unavailable or exceeds attachment limits",
           }),
         });
@@ -1022,7 +1040,26 @@ export async function buildThreadSummaryModelMessages(input: {
         });
         continue;
       }
+      const position = content.length;
       await appendDiscordAttachmentsToUserContent(content, [attachment], attachmentState);
+      const part = content[position];
+      if (!discord || part?.type !== "file" || !(part.data instanceof Uint8Array)) continue;
+      const downloaded = !attachment.data && (await classifyResourcePrefix({ prefix: part.data }));
+      const heifMime =
+        downloaded && isHeifMediaType(downloaded.mediaType) ? downloaded.mediaType : part.mediaType;
+      if (!isHeifMediaType(heifMime)) continue;
+      const jpeg = await convertHeifForModel(part.data, part.filename);
+      content[position] = jpeg
+        ? { type: "file", ...jpeg }
+        : {
+            type: "text",
+            text: attachmentMetadataText({
+              ...attachment,
+              mediaType: heifMime,
+              surface: message.surface,
+              reason: "HEIF attachment could not be converted for the summary model",
+            }),
+          };
     }
   }
   const messages: ModelMessage[] = [
@@ -1033,7 +1070,7 @@ export async function buildThreadSummaryModelMessages(input: {
 }
 
 function attachmentMetadataText(input: {
-  surface?: "discord" | "native";
+  surface?: ConversationSurface;
   reason?: string;
   filename?: string;
   mediaType?: string;
@@ -1580,9 +1617,43 @@ function resolveSearchPlannerModel(cfg: CoreConfig, content?: UserContent) {
   return resolveModelRefResult(cfg, { model }, selected.source);
 }
 
+/**
+ * Telegram threads are gated by the live chat allowlist; the session id's
+ * chat part is the key, so every topic of a chat follows the chat's access.
+ */
+function shouldAllowTelegramThread(cfg: CoreConfig, channelId: string): boolean {
+  const parsed = tryParseTelegramSessionId(channelId);
+  return parsed !== null && isTelegramChatAllowed({ cfg, chatId: parsed.chatId });
+}
+
+function shouldAllowThread(
+  cfg: CoreConfig,
+  thread: {
+    kind: ConversationThreadKind;
+    channelId: string;
+    parentChannelId?: string | null;
+    guildId?: string | null;
+  },
+): boolean {
+  switch (conversationSurfaceOfThreadKind(thread.kind)) {
+    case "native":
+      return true;
+    case "telegram":
+      return shouldAllowTelegramThread(cfg, thread.channelId);
+    case "discord":
+      return isDiscordChannelAllowed(cfg, thread);
+  }
+}
+
+function inferSessionSurface(sessionId: string | undefined): ConversationSurface | undefined {
+  if (!sessionId) return undefined;
+  const surface = conversationSurfaceOfThreadId(sessionId);
+  return surface === "discord" ? undefined : surface;
+}
+
 function buildSearchFilters(input: {
-  surface?: "discord" | "native";
-  participantSurface?: "discord" | "native";
+  surface?: ConversationSurface;
+  participantSurface?: ConversationSurface;
   sessionId?: string;
   participantId?: string;
   participantIdsAny?: readonly string[];
@@ -1590,7 +1661,7 @@ function buildSearchFilters(input: {
   afterTs?: number;
 }): ConversationThreadSearchFilters {
   return {
-    surface: input.surface ?? (input.sessionId?.startsWith("native:") ? "native" : undefined),
+    surface: input.surface ?? inferSessionSurface(input.sessionId),
     participantSurface: input.participantSurface,
     sessionId: input.sessionId?.trim() || undefined,
     participantId: input.participantId?.trim() || undefined,
@@ -1604,6 +1675,7 @@ function buildSearchAllowlist(cfg: CoreConfig): ConversationThreadSearchAllowlis
   return {
     channelIds: cfg.surface.discord.allowedChannelIds,
     guildIds: cfg.surface.discord.allowedGuildIds,
+    telegramChatIds: cfg.surface.telegram.allowedChatIds,
   };
 }
 
@@ -2074,8 +2146,8 @@ export class ConversationThreadService {
   }
 
   async search(input: {
-    surface?: "discord" | "native";
-    participantSurface?: "discord" | "native";
+    surface?: ConversationSurface;
+    participantSurface?: ConversationSurface;
     query: string | readonly string[];
     /** A sentence on the conversation sought. */
     about?: string;
@@ -2144,7 +2216,12 @@ export class ConversationThreadService {
           mode,
           candidateCount: recalled.length,
         });
-    const current = await this.searchStore({ type: "current", hits: recalled, filters, allowlist });
+    const current = await this.searchStore({
+      type: "current",
+      hits: recalled,
+      filters,
+      allowlist: buildSearchAllowlist(await this.params.getConfig()),
+    });
     if (current.isErr()) return Result.err(current.error);
     const currentRevisions = new Set(current.value.map(searchHitRevision));
     const currentHits = recalled.filter((hit) => currentRevisions.has(searchHitRevision(hit)));
@@ -2231,7 +2308,7 @@ export class ConversationThreadService {
     const cfg = await this.params.getConfig();
     const offset = Math.max(0, Math.floor(input.offset ?? 0));
     const limit = Math.min(200, Math.max(1, Math.floor(input.limit ?? DEFAULT_READ_LIMIT)));
-    this.params.store.refreshNativeThreads();
+    this.params.store.refreshSourceThreads();
     const result = this.params.store.readThread(input.threadId, offset, limit);
     return result.andThen((value) => {
       if (!value) {
@@ -2242,8 +2319,8 @@ export class ConversationThreadService {
         );
       }
       if (
-        value.thread.kind !== "native_thread" &&
-        !isDiscordChannelAllowed(cfg, {
+        !shouldAllowThread(cfg, {
+          kind: value.thread.kind,
           channelId: value.thread.channel_id,
           parentChannelId: value.thread.parent_channel_id,
           guildId: value.thread.guild_id,
@@ -2279,7 +2356,7 @@ export class ConversationThreadService {
           userName: message.userName,
           time: formatTime(message.ts),
           content:
-            value.thread.kind === "native_thread"
+            conversationSurfaceOfThreadKind(value.thread.kind) !== "discord"
               ? message.text
               : stripUserThreadContinueDirective({
                   message,
@@ -2295,7 +2372,7 @@ export class ConversationThreadService {
     threadIds: readonly string[];
   }): Promise<ResultType<ConversationThreadMetadataOutput, ConversationThreadMetadataError>> {
     const cfg = await this.params.getConfig();
-    this.params.store.refreshNativeThreads();
+    this.params.store.refreshSourceThreads();
     const threadIds = normalizeMetadataThreadIds(input);
     if (threadIds.length === 0) {
       return Result.err(
@@ -2315,8 +2392,8 @@ export class ConversationThreadService {
       }
 
       if (
-        thread.kind !== "native_thread" &&
-        !isDiscordChannelAllowed(cfg, {
+        !shouldAllowThread(cfg, {
+          kind: thread.kind,
           channelId: thread.channel_id,
           parentChannelId: thread.parent_channel_id,
           guildId: thread.guild_id,
@@ -2346,7 +2423,7 @@ export class ConversationThreadService {
   async runSummarization(
     input: ConversationThreadRunSummarizationInput = {},
   ): Promise<ConversationThreadRunSummarizationResult> {
-    this.params.store.refreshNativeThreads();
+    this.params.store.refreshSourceThreads();
     const jobId = input.jobId;
     const cfg = await this.params.getConfig();
     const refreshed = { channels: 0, threads: 0, messages: 0 };
@@ -2802,7 +2879,9 @@ export class ConversationThreadService {
     const refs = messages
       .filter((message) => message.attachments.length > 0)
       .map((message) => ({
-        ...(message.surface === "native" ? { surface: "native" as const } : {}),
+        ...(message.surface !== undefined && message.surface !== "discord"
+          ? { surface: message.surface }
+          : {}),
         channelId: message.channelId,
         messageId: message.messageId,
       }));
@@ -3048,8 +3127,8 @@ export class ConversationThreadService {
     const candidates = new Map<string, ConversationThreadSearchHit>();
     const add = (hit: ConversationThreadSearchHit) => {
       if (
-        hit.kind !== "native_thread" &&
-        !isDiscordChannelAllowed(input.cfg, {
+        !shouldAllowThread(input.cfg, {
+          kind: hit.kind,
           channelId: hit.channelId,
           parentChannelId: hit.parentChannelId,
           guildId: hit.guildId,
@@ -3264,7 +3343,7 @@ export class ConversationThreadService {
   private formatSearchHit(hit: ConversationThreadSearchHitWithAttribution, verbose: boolean) {
     return {
       threadId: hit.threadId,
-      surface: hit.kind === "native_thread" ? ("native" as const) : ("discord" as const),
+      surface: conversationSurfaceOfThreadKind(hit.kind),
       ...(hit.anchorOrdinal ? { offset: hit.anchorOrdinal } : {}),
       title: hit.title,
       brief: hit.brief,
@@ -3287,7 +3366,7 @@ export class ConversationThreadService {
             ...(hit.queryAttribution ? { queryAttribution: hit.queryAttribution } : {}),
             ...(hit.aboutnessCoverage ? { aboutnessCoverage: hit.aboutnessCoverage } : {}),
             session: {
-              platform: hit.kind === "native_thread" ? ("native" as const) : ("discord" as const),
+              platform: conversationSurfaceOfThreadKind(hit.kind),
               channelId: hit.channelId,
               guildId: hit.guildId,
               parentChannelId: hit.parentChannelId,
@@ -3314,7 +3393,7 @@ export class ConversationThreadService {
     const summary = input.entries[0];
     return {
       threadId: input.thread.thread_id,
-      surface: input.thread.kind === "native_thread" ? "native" : "discord",
+      surface: conversationSurfaceOfThreadKind(input.thread.kind),
       ...(summary
         ? {
             title: summary.title,
@@ -3336,7 +3415,7 @@ export class ConversationThreadService {
           }
         : {}),
       session: {
-        platform: input.thread.kind === "native_thread" ? "native" : "discord",
+        platform: conversationSurfaceOfThreadKind(input.thread.kind),
         channelId: input.thread.channel_id,
         guildId: input.thread.guild_id ?? undefined,
         parentChannelId: input.thread.parent_channel_id ?? undefined,

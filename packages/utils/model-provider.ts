@@ -18,6 +18,7 @@ import { createLogger } from "./logging";
 import {
   configureOpenAICompatibleServers,
   getActiveOpenAICompatibleServers,
+  selectOpenAICompatibleServer,
   type OpenAICompatibleServers,
 } from "./openai-compatible-servers";
 import { withOpenAIImageEditFilenamesFetch } from "./openai-image-edit-fetch";
@@ -503,10 +504,10 @@ export function routeOpenAICompatibleModel(
   modelId: string,
   servers: OpenAICompatibleServers = getActiveOpenAICompatibleServers(),
 ): ResultType<OpenAICompatibleRoute, OpenAICompatibleModelUnrouted> {
-  const slash = modelId.indexOf("/");
-  const name = slash > 0 ? modelId.slice(0, slash) : "";
-  const server = Object.hasOwn(servers, name) ? servers[name] : undefined;
-  const serverModelId = modelId.slice(slash + 1);
+  const selected = selectOpenAICompatibleServer(modelId, servers);
+  const server = selected?.server;
+  const name = selected?.name ?? "";
+  const serverModelId = selected?.modelId ?? modelId;
   if (server && !serverModelId) {
     return Result.err(
       new OpenAICompatibleModelUnrouted({

@@ -50,7 +50,7 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 | OpenAI 網頁搜尋 | Core config v2/v3 的 `tools.web.extract.providers` 可選 `openai`。`web.search` 使用 Responses `web_search`，先回傳引用，再列出未引用的檢索來源。`tools.web.openai` 可指定模型及搜尋範圍，也支援具名相容端點。 | 每次 OpenAI 嘗試限時 30 秒。日期條件由提示詞傳給模型。`web.extract` 略過這個僅供搜尋的 provider。[設定與 fallback](./web-search-openai.md) |
 | Native 錄製至 Discord | 選用的 webhook 記錄已提交的使用者訊息、可見的助理文字及已就緒附件。Threaded 模式為每個 Native 對話分配 Discord 子討論串。 | 啟用後採盡力投遞。檢查路由、編輯與回滾同步時，應一併驗證。[錄製設定與保證](./native-discord-mirror.md) |
 | 品牌與映像交付 | Catalina Web/PWA 品牌與 repository 連結。Variant workflow 驗證並發布 Catalina、Claudia 的 GHCR variant 和 SHA tags，Core 的 `latest` 指向 Catalina。映像包含 `rsync`，安裝程式為選定的執行帳號準備資料。 | 兩個映像都用 UID/GID 3000，帳號與家目錄各自獨立。發布時驗證候選 SHA，推送 tags 前確認 main 未前進。CI 驗證三種帳號映像，依 tag 發行時也會執行可重用的 CI。[改名相容性](./catalina-mono.md) · [安裝與映像](./installation.md#release-and-image-overrides) · [建置 workflow](../.github/workflows/build-image.yml) |
-| 上游整合 | 每六小時檢查。候選合併通過 CI 且 main 仍在原版本時，才推進 main 並觸發映像發布。Git 衝突會開審查 PR，附 Claude 唯讀分析並請 `Catalina-df` 審查。 | 檢查失敗會暫停發布，衝突由人員處理。CI 強制執行嚴格的 footprint 檢查與 fork 外掛測試。Repository 也設定了 CodeRabbit 自動增量審查。[同步指南](./upstream-sync.md) · [CI](../.github/workflows/ci.yml) · [審查設定](../.coderabbit.yaml) |
+| 上游整合 | 每六小時檢查。候選合併通過 CI 且 main 仍在原版本時，才推進 main 並觸發映像發布。Git 衝突會開審查 PR，附 Claude 唯讀分析並請 `Catalina-df` 審查。 | 檢查失敗會暫停發布，衝突由人員處理。CI 強制執行嚴格的 footprint 檢查與 fork 外掛測試。[同步指南](./upstream-sync.md) · [CI](../.github/workflows/ci.yml) · [Code review](../DEVELOPMENT.md#code-review) · [審查設定](../.coderabbit.yaml) |
 
 ## 保留的修正與整合行為
 
@@ -163,7 +163,7 @@ Core 的 Bash 與檔案系統檢查、程式化 workflow 政策及工具伺服�
 [合併前](../DEVELOPMENT.md#before-merging) · [合併後](../DEVELOPMENT.md#after-merging) ·
 [退役工作與歷史](../DEVELOPMENT.md#retired-work-and-history)
 
-自動同步保留上游歷史，在 `chore/sync-upstream-<run-id>-<attempt>` 建立合併 commit。完整 CI 驗證固定的候選版本。通過後，若 `main` 仍在原版本，就快轉更新、刪除候選分支並發布該 SHA。CI 失敗或 `main` 已變動時，保留候選分支供檢查。Git 衝突使用 `automation/sync-upstream` 並開 PR 交由人員審查。既有衝突分支只有在審查關閉且分支 tip 已納入基線時才能重用。
+自動同步保留上游歷史，在 `chore/sync-upstream-<run-id>-<attempt>` 建立合併 commit。完整 CI 驗證固定的候選版本。通過後，若 `main` 仍在原版本，就快轉更新、刪除候選分支並發布該 SHA。CI 失敗或 `main` 已變動時，保留候選分支供檢查。Git 衝突使用 `automation/sync-upstream` 並開 PR 交由人員審查。審查期間，排程只回報上游進度。手動分析以固定的上游版本和當前 fork `main` 試合併，保留審查者的提交。分析失敗時保留先前的報告。審查結束且分支 tip 已納入基線後，才會刪除分支供下次使用。
 [同步流程與分支生命週期](./upstream-sync.md#workflow) ·
 [唯讀審查權限](./upstream-sync.md#prompt-and-authority)
 

@@ -54,7 +54,7 @@ The Send Now entry includes [Catalina #165](https://github.com/DF-wu/catalina-mo
 | OpenAI web search | Core config v2/v3 accept `openai` in `tools.web.extract.providers`. `web.search` uses Responses `web_search` and returns citations followed by uncited retrieved sources. `tools.web.openai` selects the model and context size, including named compatible endpoints. | Each OpenAI attempt has a 30-second deadline. Date filters guide the model. `web.extract` skips this search-only provider. [Setup and fallback](./web-search-openai.md) |
 | Native Discord recording | An opt-in webhook records committed human messages and visible assistant text or ready attachments. Threaded mode routes Native conversations to separate Discord child threads. | Best effort from activation forward. Check routing, edits, and rollback reconciliation together. [Recording setup and guarantees](./native-discord-mirror.md) |
 | Identity and image delivery | Catalina Web/PWA branding and repository links. The variant workflow verifies and publishes Catalina and Claudia GHCR images with variant and SHA tags, and owns Core `latest` as Catalina. Images include `rsync`. The installer prepares the selected runtime account's data. | Both variants use UID/GID 3000 and separate account/home names. Publication verifies the candidate SHA and checks main freshness before pushing tags. CI smokes all three account variants. Tag releases invoke reusable CI. [Rename compatibility](./catalina-mono.md) · [Installer and images](./installation.md#release-and-image-overrides) · [Build workflow](../.github/workflows/build-image.yml) |
-| Upstream integration | Scheduled every six hours. Clean candidates run CI before advancing unchanged main and triggering image publication. Git conflicts open a review PR with read-only Claude analysis and request `Catalina-df` review. | Failed gates hold publication. Humans resolve conflicts. CI enforces the strict footprint and runs the fork plugin suites. The repository also configures automated incremental CodeRabbit review. [Sync guide](./upstream-sync.md) · [CI](../.github/workflows/ci.yml) · [Review config](../.coderabbit.yaml) |
+| Upstream integration | Scheduled every six hours. Clean candidates run CI before advancing unchanged main and triggering image publication. Git conflicts open a review PR with read-only Claude analysis and request `Catalina-df` review. | Failed gates hold publication. Humans resolve conflicts. CI enforces the strict footprint and runs the fork plugin suites. [Sync guide](./upstream-sync.md) · [CI](../.github/workflows/ci.yml) · [Code review](../DEVELOPMENT.md#code-review) · [Review config](../.coderabbit.yaml) |
 
 ## Retained fixes and integration behavior
 
@@ -198,8 +198,10 @@ The automated path preserves upstream history with a merge commit on
 `chore/sync-upstream-<run-id>-<attempt>`. Full CI verifies the pinned candidate. A clean pass
 fast-forwards unchanged `main`, deletes the candidate branch, and publishes that SHA. Failed CI or
 moved `main` leaves the candidate for inspection. Git conflicts use `automation/sync-upstream`
-and a human review PR. The workflow reuses a retained conflict branch only when its review is closed
-and its tip is already included in the baseline.
+and a human review PR. Scheduled runs wait while it is open. Manual analysis compares the
+recorded upstream target with current fork `main` and preserves reviewer commits. A failed
+analysis leaves earlier briefs available. After review, only a fully integrated branch can be
+deleted for reuse.
 [Sync workflow and branch lifecycle](./upstream-sync.md#workflow) ·
 [Read-only review authority](./upstream-sync.md#prompt-and-authority)
 

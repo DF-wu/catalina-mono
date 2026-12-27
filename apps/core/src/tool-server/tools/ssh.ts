@@ -133,7 +133,7 @@ export class SSH extends DefinedServerTool {
         "ssh.hosts": callable({
           name: "SSH Hosts",
           description:
-            "List configured SSH host aliases discovered from LILAC_SSH_CONFIG_PATH (default ~/.ssh/config). Use remote bash or filesystem tools with '<host>:<path>' to run commands or edit files on them.",
+            "List configured SSH host aliases discovered from LILAC_SSH_CONFIG_PATH (default ~/.ssh/config). Remote bash and filesystem tools require separate access.",
           inputSchema: emptyInputSchema,
           validation: "zod",
           catalog,
@@ -150,7 +150,7 @@ export class SSH extends DefinedServerTool {
         "ssh.probe": callable({
           name: "SSH Probe",
           description:
-            "Probe a configured SSH host alias for OS/user info, git context, and installed developer tools.",
+            "Run a fixed diagnostic script on a configured SSH host for OS/user info, git context, and installed developer tools. The probe may upload and start the lilac-remote runner on supported hosts.",
           inputSchema: probeInputSchema,
           validation: "zod",
           primaryPositional: "host",

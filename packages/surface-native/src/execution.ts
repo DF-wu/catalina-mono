@@ -78,7 +78,11 @@ export function createNativeExecution(options: {
   now?: () => number;
   deliveryState?: (
     deliveryId: string,
-  ) => ResultType<"missing" | "owned" | "completed" | "failed" | "cancelled" | "abandoned", Error>;
+    mode: NativeInputRecord["mode"],
+  ) => ResultType<
+    "pruned" | "missing" | "owned" | "completed" | "failed" | "cancelled" | "abandoned",
+    Error
+  >;
   jobs?: Pick<JobService, "stopSession" | "stopSessionJobsSince">;
   warn?: (message: string, error: Error) => void;
 }) {
@@ -764,14 +768,18 @@ export function createNativeExecution(options: {
         if (thread.mutationPending || thread.deleted) break;
         let candidate = listed;
         if (listed.state === "admitted" && options.deliveryState) {
-          const state = yield* options.deliveryState(listed.deliveryId);
+          const state = yield* options.deliveryState(listed.deliveryId, listed.mode);
           if (state === "owned") continue;
-          // A steer the runner abandoned missed its run and is admitted below as a follow-up.
-          const requeued =
-            state === "abandoned" ? yield* store.requeueMissedSteer(listed.id, "any") : null;
+          const staleSteer = listed.mode === "steer" && listed.runId !== thread.activeRunId;
+          // A receipt outlives a pruned delivery. Its steer may already have reached the model.
+          if (state === "pruned") {
+            if (staleSteer) yield* store.settleInput(listed.id, "target-ended");
+            continue;
+          }
+          const missed = state === "abandoned" || (state === "missing" && staleSteer);
+          const requeued = missed ? yield* store.requeueMissedSteer(listed.id, "any") : null;
           if (requeued) candidate = requeued;
-          // A steer that can no longer be requeued, such as after a rewind, ends as target-ended.
-          if (!requeued && state === "abandoned" && listed.mode === "steer") {
+          if (!requeued && missed && listed.mode === "steer") {
             yield* store.settleInput(listed.id, "target-ended");
             continue;
           }

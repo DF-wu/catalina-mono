@@ -400,14 +400,7 @@ export async function createNativeIntegrationFixture(
       conversationThreads: () => undefined,
       runner: () => runner,
       workflows: subagentWorkflows,
-      deliveryState: (id) =>
-        deliveryStore.state(id).map((record) => {
-          if (record.state !== "terminal") return "owned" as const;
-          if (record.outcome.kind === "completed") return "completed" as const;
-          if (record.outcome.kind === "cancelled") return "cancelled" as const;
-          if (record.outcome.kind === "abandoned") return "abandoned" as const;
-          return "failed" as const;
-        }),
+      deliveryStore,
       operatorTokenSha256: options.operatorTokenSha256,
       ...(options.mcpOAuth ? { mcpOAuth: options.mcpOAuth } : {}),
       ...(options.mcpOAuthCallback ? { mcpOAuthCallback: options.mcpOAuthCallback } : {}),

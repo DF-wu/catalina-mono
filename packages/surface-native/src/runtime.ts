@@ -1,4 +1,5 @@
 import { NATIVE_JOB_WAKE_COMMAND_PREFIX } from "@stanley2058/lilac-native-store/store";
+import type { SqliteRequestDeliveryStore } from "@stanley2058/lilac-request-delivery";
 import type { JobService, JobWakeDelivery } from "@stanley2058/lilac-execution/jobs/job-service";
 import type { ModelReasoningEffort } from "@stanley2058/lilac-utils";
 import { NativeQuestions } from "./questions";
@@ -151,9 +152,10 @@ export type NativeRuntimeOptions = {
   workflows: DurableWorkflowStore;
   externalOutputs?: ExternalOutputs;
   externalHistory?: ExternalHistory;
-  deliveryState: (
-    id: string,
-  ) => ResultType<"missing" | "owned" | "completed" | "failed" | "cancelled" | "abandoned", Error>;
+  deliveryStore: Pick<
+    SqliteRequestDeliveryStore<unknown, unknown, unknown>,
+    "state" | "hasReceipt"
+  >;
   reportFatalError: (error: Error) => void;
   warn: (message: string, error: Error) => void;
   publishableKey?: string;
@@ -221,6 +223,22 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     remoteDenyPaths: options.denyPaths,
   });
   const htmlPreviews = new NativeHtmlPreviews({ store, files: liveFiles, resources });
+  function deliveryState(id: string) {
+    return options.deliveryStore
+      .state(id)
+      .map((record) => {
+        if (record.state !== "terminal") return "owned" as const;
+        const kind = record.outcome.kind;
+        if (kind === "completed" || kind === "cancelled" || kind === "abandoned") return kind;
+        return "failed" as const;
+      })
+      .tryRecover((error) =>
+        error._tag === "RequestDeliveryNotFound"
+          ? Result.ok("missing" as const)
+          : Result.err(error),
+      );
+  }
+
   const execution = createNativeExecution({
     ...(options.jobs ? { jobs: options.jobs } : {}),
     expandReferences: (userId, text) =>
@@ -233,7 +251,13 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     runner: options.runner,
     customCommands: options.customCommands,
     validateSkill: (id) => skills.some((skill) => skill.name === id),
-    deliveryState: options.deliveryState,
+    deliveryState: (id, mode) =>
+      deliveryState(id).andThen((state) => {
+        if (state !== "missing" || mode !== "steer") return Result.ok(state);
+        return options.deliveryStore
+          .hasReceipt(id)
+          .map((sent) => (sent ? ("pruned" as const) : ("missing" as const)));
+      }),
     getDmContextGapMs: () => deployment().dmContextGapMs,
     getOldMessageSelectionMaxAgeMs: () => deployment().oldMessageSelectionMaxAgeMs ?? undefined,
     warn: options.warn,
@@ -591,7 +615,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
 
   function flushSurfaceSends(threadId?: string) {
     return Result.gen(function* () {
-      yield* reconcileNativeDeferredSends(store, options.deliveryState);
+      yield* reconcileNativeDeferredSends(store, deliveryState);
       const delivered = yield* store.deliverSurfaceSends(threadId);
       for (const requestId of delivered.requestIds)
         yield* skipUnlinkable(requestId, linkProjectedMessages(requestId));
@@ -998,6 +1022,8 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
             }),
           );
       }
+      // A late delivery can settle after the last store notification, before Core prunes it.
+      yield* Result.await(execution.kick());
       yield* flushSurfaceSends();
       yield* resources.reconcileReferences();
       yield* surface.pruneDeleted();

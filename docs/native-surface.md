@@ -400,11 +400,17 @@ controls. The button is available in Native Web.
 If another tab claims or withdraws the entry first, Core reports a conflict and Web refreshes the
 queue. If the run has already changed, the entry follows its normal queue.
 
-Core checks the delivery record before publishing an admitted input again. The runner keeps
-ownership while it is processing the input. If the runner abandons a steer, Core can admit it
-as a follow-up when the queue entry is still eligible. A steer that can no longer return to the
-queue, for example after a rewind, ends as `target-ended`. A temporary publication failure holds
-later inputs in that thread for retry. Other threads can continue.
+Core checks delivery state on admission, at startup and during periodic maintenance. If the run
+ends before Core prepares a durable delivery, or the runner abandons an unread steer, Core
+returns the eligible message to its original queue position. It gets a fresh delivery ID as a
+follow-up. A prepared or accepted delivery keeps its place until it settles, even if the run
+fails. Later turns in that thread wait. Other threads can continue.
+
+A completed, failed or canceled delivery releases the queue without replay. If only a publication
+receipt remains, Core cannot tell whether the runner consumed the steer. Once its target ends,
+Core marks it `target-ended` and continues. A steer that loses eligibility, for example after a
+rewind, also cannot be replayed. Receipts expire after seven days. Once both the delivery record
+and receipt are gone, Core cannot distinguish prior publication from failed preparation.
 
 If an attachment is deleted before a queued follow-up runs, Send Now becomes unavailable for
 that entry. Core marks the affected follow-up failed at admission and continues processing the
@@ -632,9 +638,12 @@ they still control native UI access and conversation modification. Deleted, rewo
 and ephemeral native content is excluded. Explicit `participantId` filters remain available; automatic
 participant filtering applies only within Discord when the request originates there.
 
-Agents search and read the same content through the `context` tool, which also covers exact message
-text. In restricted safety mode, `context` and automatic recall stay within the run's own
-conversation.
+With conversation memory enabled, trusted runs can search and read this content through
+`context`, including exact message text. With memory off, a Native user’s linked Discord account
+can still provide access to posted Discord messages. A link or Discord relay record grants no
+Native thread or activity access. In restricted safety mode, `context` and automatic recall stay
+within the run's own conversation. For thread sends and interrupts, `orchestrate` requires the
+target to be on the run's own surface, even with linked accounts.
 
 Search supports lexical, semantic, and hybrid retrieval with shared ranking and `minScore` behavior.
 Use `surface: native` or `surface: discord` to restrict a search. Compact results, metadata, reads, and

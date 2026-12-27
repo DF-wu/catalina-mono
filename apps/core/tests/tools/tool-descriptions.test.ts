@@ -152,9 +152,9 @@ describe("rendered tool descriptions and schemas", () => {
           );
           expect(toolDesc(tools.orchestrate)).toContain("while a child is live");
           expect(toolDesc(tools.orchestrate)).toContain("interrupt workflow runs");
-          expect(toolDesc(tools.orchestrate)).toContain("Discord (needs linked account)");
-          expect(toolDesc(tools.orchestrate)).toContain("normal Discord admission");
-          expect((await schemaProps(tools.orchestrate)).mode?.description).toContain(
+          expect(toolDesc(tools.orchestrate)).toContain("does not grant cross-surface control");
+          expect(toolDesc(tools.orchestrate)).not.toContain("normal Discord admission");
+          expect((await schemaProps(tools.orchestrate)).mode?.description).not.toContain(
             "normal admission on Discord",
           );
           expect(toolDesc(tools.question)).not.toContain("skip_reply");
@@ -235,6 +235,9 @@ describe("rendered tool descriptions and schemas", () => {
         { client: "discord", safetyMode: "trusted" },
         async (tools) => {
           expect(toolDesc(tools.orchestrate)).not.toContain("Discord (");
+          expect(toolDesc(tools.orchestrate)).toContain(
+            "Thread sends and interrupts stay on this run's surface",
+          );
           expect(toolDesc(tools.question)).toContain("skip_reply");
         },
       );
@@ -283,6 +286,9 @@ describe("rendered tool descriptions and schemas", () => {
     }
 
     const help = (id: string) => entries.get(id)?.input?.join("\n") ?? "";
+    expect(entries.get("ssh.probe")?.description).toContain(
+      "may upload and start the lilac-remote runner",
+    );
     expect(help("ssh.probe")).toContain("arbitrary user@host destinations are rejected");
     expect(help("config.patch")).toContain("config.describe or config.patch");
     expect(help("config.patch")).toContain("Example:");

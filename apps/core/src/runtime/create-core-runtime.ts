@@ -1730,21 +1730,7 @@ export async function createCoreRuntime(
                   requestDeliveryStore!
                     .listOutputsForRequest(requestId)
                     .mapError(() => nativeFailure("sqlite", "Attachment history is unavailable")),
-                deliveryState: (id) =>
-                  requestDeliveryStore!
-                    .state(id)
-                    .map((record) => {
-                      if (record.state !== "terminal") return "owned" as const;
-                      const kind = record.outcome.kind;
-                      if (kind === "completed" || kind === "cancelled" || kind === "abandoned")
-                        return kind;
-                      return "failed" as const;
-                    })
-                    .tryRecover((error) =>
-                      error._tag === "RequestDeliveryNotFound"
-                        ? Result.ok("missing" as const)
-                        : Result.err(error),
-                    ),
+                deliveryStore: requestDeliveryStore!,
                 reportFatalError,
                 warn: (message, error) => logger.warn(message, { error: error.message }),
                 publishableKey: env.native.clerkPublishableKey,

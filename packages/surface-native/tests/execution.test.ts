@@ -768,6 +768,123 @@ describe("native execution admission", () => {
     return f.execution.runnerLifecycle.settled(request, "completed");
   }
 
+  test.each(["completed", "failed"] as const)(
+    "Send Now keeps an owned steer ahead of later turns after the target %s",
+    async (outcome) => {
+      let abandoned: string | undefined;
+      const f = fixture(undefined, false, (id) =>
+        Result.ok(id === abandoned ? "abandoned" : "owned"),
+      );
+      try {
+        const first = f.submit("first");
+        (await f.execution.kick(f.thread.id)).unwrap();
+        const run = f.request();
+        const selected = promote(f);
+        const later = f.submit("later", "followup");
+        (await f.execution.kick(f.thread.id)).unwrap();
+        const steer = f.request();
+        (await f.execution.runnerLifecycle.settled(run, outcome)).unwrap();
+        (await f.execution.kick()).unwrap();
+        expect(f.store.getInput(later.inputId).unwrap().state).toBe("queued");
+        expect(publishedInputs(f)).toEqual([first.inputId, selected.inputId]);
+
+        abandoned = steer.requestDeliveryId;
+        (await f.execution.kick()).unwrap();
+        const recovered = f.request();
+        expect(recovered.requestDeliveryId).not.toBe(steer.requestDeliveryId);
+        expect(f.published.at(-1)?.data.queue).toBe("prompt");
+        expect(f.execution.runnerLifecycle.validate(steer).isErr()).toBeTrue();
+        (await f.execution.runnerLifecycle.settled(recovered, "completed")).unwrap();
+        (await f.execution.kick()).unwrap();
+        expect(publishedInputs(f)).toEqual([
+          first.inputId,
+          selected.inputId,
+          selected.inputId,
+          later.inputId,
+        ]);
+      } finally {
+        f.close();
+      }
+    },
+  );
+
+  function promote(f: ReturnType<typeof fixture>) {
+    const selected = f.submit("selected", "followup");
+    f.store
+      .sendQueuedNow("owner", {
+        threadId: f.thread.id,
+        historyGeneration: 0,
+        runId: f.request(0).requestId,
+        inputId: selected.inputId,
+      })
+      .unwrap();
+    return selected;
+  }
+
+  test("Send Now retries an admitted steer with no durable preparation after the target ends", async () => {
+    let missing: string | undefined;
+    const f = fixture(undefined, false, (id) => Result.ok(id === missing ? "missing" : "owned"));
+    try {
+      f.submit("first");
+      (await f.execution.kick(f.thread.id)).unwrap();
+      const run = f.request();
+      const selected = promote(f);
+      const later = f.submit("later", "followup");
+      missing = f.store.getInput(selected.inputId).unwrap().deliveryId;
+      f.failPublication(
+        new EventPublishTransportFailed({
+          cause: new Error("preparation failed"),
+          eventType: lilacEventTypes.CmdRequestMessage,
+          message: "no delivery record",
+        }),
+      );
+      expect((await f.execution.kick(f.thread.id)).isErr()).toBeTrue();
+      expect(f.store.getInput(selected.inputId).unwrap().state).toBe("admitted");
+      f.failPublication();
+      (await finishFirstRun(f, run)).unwrap();
+      const recovered = f.store.getInput(selected.inputId).unwrap();
+      expect(recovered.mode).toBe("followup");
+      expect(recovered.deliveryId).not.toBe(missing);
+      expect(f.request().requestDeliveryId).toBe(recovered.deliveryId);
+      expect(f.published.at(-1)?.data.queue).toBe("prompt");
+      expect(f.store.getInput(later.inputId).unwrap().state).toBe("queued");
+      await f.finish();
+      (await f.execution.kick()).unwrap();
+      expect(publishedInputs(f).slice(2)).toEqual([selected.inputId, later.inputId]);
+    } finally {
+      f.close();
+    }
+  });
+
+  test.each(["completed", "failed", "cancelled"] as const)(
+    "Send Now releases later turns exactly once when the steer is %s",
+    async (outcome) => {
+      let ended: string | undefined;
+      const f = fixture(undefined, false, (id) => Result.ok(id === ended ? outcome : "owned"));
+      try {
+        const first = f.submit("first");
+        (await f.execution.kick(f.thread.id)).unwrap();
+        const run = f.request();
+        const selected = promote(f);
+        const later = f.submit("later", "followup");
+        (await f.execution.kick(f.thread.id)).unwrap();
+        ended = f.request().requestDeliveryId;
+        (await f.execution.runnerLifecycle.settled(run, "completed")).unwrap();
+        (await f.execution.kick()).unwrap();
+        expect(publishedInputs(f)).toEqual([first.inputId, selected.inputId, later.inputId]);
+        expect(
+          f.store
+            .listPendingInputs()
+            .unwrap()
+            .map((input) => input.id),
+        ).toEqual([later.inputId]);
+        expect(f.store.getInput(selected.inputId).unwrap().mode).toBe("steer");
+      } finally {
+        f.close();
+      }
+    },
+  );
+
   test("a promoted follow-up that misses its run before publication keeps its queue position", async () => {
     const f = fixture();
     try {

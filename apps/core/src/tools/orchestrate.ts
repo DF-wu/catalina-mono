@@ -65,25 +65,16 @@ export const orchestrateActions = ["send", "interrupt", "create"] as const;
 export type OrchestrateAction = (typeof orchestrateActions)[number];
 const CONTROL_ACTIONS = ["send", "interrupt"] as const satisfies readonly OrchestrateAction[];
 
-function orchestrateModeDescription(options: {
-  readonly isPrimary: boolean;
-  readonly canRelayDiscord: boolean;
-}): string {
-  if (!options.isPrimary) {
+function orchestrateModeDescription(isPrimary: boolean): string {
+  if (!isPrimary) {
     return "send: 'auto' (default: steer live subagent or start idle follow-up), 'queue' (wait for active run), or 'steer' (steer live subagent; idle subagent gets follow-up).";
-  }
-  if (options.canRelayDiscord) {
-    return "send: 'auto' (default: steer live or start idle on subagents/native; normal admission on Discord, which may queue), 'queue' (wait for active run; unavailable on Discord), or 'steer' (steer live; idle subagent gets follow-up; idle native thread may start a run per deployment policy).";
   }
   return "send: 'auto' (default: steer live or start idle), 'queue' (wait for active run), or 'steer' (steer live; idle subagent gets follow-up; idle native thread may start a run per deployment policy).";
 }
 
 function createOrchestrateInputSchema(
   actions: readonly [OrchestrateAction, ...OrchestrateAction[]],
-  options: { readonly isPrimary: boolean; readonly canRelayDiscord: boolean } = {
-    isPrimary: true,
-    canRelayDiscord: true,
-  },
+  isPrimary = true,
 ) {
   return z.strictObject({
     action: z.enum(actions),
@@ -110,7 +101,7 @@ function createOrchestrateInputSchema(
     mode: z
       .enum(["auto", "queue", "steer"])
       .optional()
-      .describe(orchestrateModeDescription(options)),
+      .describe(orchestrateModeDescription(isPrimary)),
     model: z
       .string()
       .min(1)
@@ -191,12 +182,11 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
   const targets = createAgentTargets({ ...options, canControl: true });
   const { authorizeSubagentControl, latestAgentOperation, loadRun, requireWorkflows } = targets;
   const isPrimary = options.runProfile === "primary";
-  const canRelayDiscord = isPrimary && requestContext.requestClient === "native";
   // Only a native primary run acts for a native user who can own a new thread.
-  const canCreate = canRelayDiscord;
+  const canCreate = isPrimary && requestContext.requestClient === "native";
   const inputSchema = createOrchestrateInputSchema(
     canCreate ? orchestrateActions : CONTROL_ACTIONS,
-    { isPrimary, canRelayDiscord },
+    isPrimary,
   );
   const now = options.now ?? Date.now;
 
@@ -585,9 +575,9 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
         : "- send: returns on acceptance. Steers a live subagent or starts an idle follow-up (reports as subagent_result). Changing model/reasoning/options while a child is live requires mode='auto' or 'queue' and waits for that run (mode='steer' is rejected while live).",
       `- interrupt: stop active run.${isPrimary ? " Workflows accept interrupt only." : ""}`,
       ...(canCreate ? ["- create: start a native thread with message and return its ref."] : []),
-      ...(canRelayDiscord
+      ...(isPrimary
         ? [
-            "Discord (needs linked account): send posts a mention (discord:<channelId> starts/joins; discord:<channelId>:<messageId> continues reply thread; mode='auto' uses normal Discord admission and may queue, mode='steer' steers active channel run, mode='queue' unavailable); interrupt cancels active run.",
+            "Thread sends and interrupts stay on this run's surface. Linking Native and Discord accounts does not grant cross-surface control.",
           ]
         : []),
     ].join("\n"),

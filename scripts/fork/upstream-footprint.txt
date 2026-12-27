@@ -24,7 +24,7 @@ apps/core/scripts/generate-design-tool-activities.ts  # includes the existing fo
 apps/core/src/generated/config-schemas/config-fields.ts  # derives typed editor paths for retained Telegram and OpenAI search configuration
 apps/core/src/generated/config-schemas/core-config.schema.json  # generated from fork input schemas including Telegram and OpenAI search
 apps/core/src/runtime/compose-builtin-surface-runtimes.ts  # includes the Telegram runtime descriptor entry
-apps/core/src/runtime/create-core-runtime.ts  # constructs and registers the Telegram surface module; collects worker isolate memory and starts the memory sampler
+apps/core/src/runtime/create-core-runtime.ts  # constructs and registers the Telegram surface module; collects worker isolate memory and starts the memory sampler; supplies Native delivery receipts
 apps/core/src/runtime/main.ts  # settles Core creation/start Results through the fork-owned startCoreRuntime helper
 apps/core/src/surface/bridge/bus-agent-runner.ts  # integrates Telegram recall, origin identity and Native usage reporting
 apps/core/src/surface/bridge/bus-agent-runner/auto-inject-thread-search.ts  # F01–F08/F14/F15: Surface registration/origin/resource seams on current upstream shared owners
@@ -33,6 +33,7 @@ apps/core/src/tool-server/create-tool-server.ts  # x-lilac-origin-session-id hea
 apps/core/src/tool-server/request-control-authority.ts  # origin session authority
 apps/core/src/tool-server/tools/conversation-thread.ts  # telegram in the surface filter enum
 apps/core/src/tool-server/tools/image-script.ts  # adds the openaiCompatible provider to the script providers
+apps/core/src/tool-server/tools/ssh.ts  # discloses possible runner upload and startup for heartbeat probes
 apps/core/src/tool-server/tools/surface.ts  # Telegram allowlist filtering for list-sessions and initiator session defaults
 apps/core/src/tools/agent-targets.ts  # relay records cannot authorize access to Native threads
 apps/core/src/tools/context-directory.ts  # exclude Telegram memory hits from the Native and Discord ref directory
@@ -64,9 +65,9 @@ apps/core/tests/surface/bridge/bus-agent-runner.test.ts  # covers expiry at the 
 apps/core/tests/surface/bridge/subagent-profile-parity.test.ts  # PR119: verifies conversation identifiers reach Claude Code and OpenAI provider prompts
 apps/core/tests/surface/bridge/subscribe-from-bus.test.ts  # platform-generic relay refs
 apps/core/tests/surface/discord/discord-thread-control.test.ts  # PR119: covers configuration failure and exact Panic identity on Discord reads
-apps/core/tests/surface/native/integration-fixture.ts  # exposes the test delivery bus and authenticated request projection for Native queue tests
+apps/core/tests/surface/native/integration-fixture.ts  # shares production delivery state and receipts, the test bus and authenticated request projection for Native queue tests
 apps/core/tests/surface/native/integration-history.test.ts  # covers competing queued withdrawal from two sockets
-apps/core/tests/surface/native/integration.test.ts  # covers Native reply usage, Send Now admission, attachments and queue order
+apps/core/tests/surface/native/integration.test.ts  # covers Native reply usage, Send Now admission, attachments, queue order and recovery
 apps/core/tests/surface/native/operator-integration.test.ts  # Inherited verification: Real operator gateway fixture uses an ephemeral listener, preserving production port
 apps/core/tests/surface/native/search.test.ts  # verifies single-thread context isolation, message ordinals and pagination
 apps/core/tests/surface/native/store-client.test.ts  # cover persisted and replayed Native reply usage
@@ -79,6 +80,7 @@ apps/core/tests/tool-server-surface.test.ts  # Telegram session listing
 apps/core/tests/tool-server/ssh.test.ts  # PR119: gives the SSH child fixture its real stdin pipe contract when testing stream and exit failures
 apps/core/tests/tools/context.test.ts  # cover Telegram filtering and denied relay-derived access
 apps/core/tests/tools/orchestrate.test.ts  # real durable publication regression for keyed live-to-ended concurrency
+apps/core/tests/tools/tool-descriptions.test.ts  # verifies same-surface control limits and SSH probe side effects
 apps/core/tests/workflow/workflow-progress-projector.test.ts  # target authorization
 apps/core/tests/workflow/workflow-subagent-convergence.test.ts  # concurrent, reopened-store and hard-exit receipt regressions; real bus deadlines
 apps/installer/src/data-files.ts  # preserves the existing image runtime identity when preparing private bind-mounted data
@@ -200,7 +202,7 @@ packages/fs/src/node-host.ts  # PR119: reads a bounded prefix from the opened ha
 packages/fs/tests/glob-match.test.ts  # cross-runtime negated-class, range and brace regressions
 packages/fs/tests/read-byte-prefix.test.ts  # PR119: rejects growth between whole-file size preflight and bounded read
 packages/native-store/src/store-surface.ts  # remaps checkpoint provenance on reaction refresh
-packages/native-store/src/store.ts  # committed display notifications, durable Discord child routing, revoked-steer admission, assistant attribution, and surface edit provenance
+packages/native-store/src/store.ts  # committed display notifications, durable Discord child routing, ordered and revoked-steer admission, assistant attribution, and surface edit provenance
 packages/native-store/tests/store.test.ts  # covers queue withdrawal racing preparation and checks its scope and receipt
 packages/plugin-runtime/types.ts  # originSessionId / requestInitiator in RequestContext
 packages/surface-contracts/package.json  # exports Telegram guards, IDs, protocol and tool targets
@@ -219,13 +221,14 @@ packages/surface-github/tests/github-webhook-dispatch.test.ts  # F19: Final publ
 packages/surface-github/tests/github-webhook-durable-delivery.test.ts  # regression for unfinished interrupt-stage redelivery
 packages/surface-native/src/adapter.ts  # identifies text replacement edits for checkpoint provenance
 packages/surface-native/src/conversation-attachments.ts  # reads HEIF uploads that the browser labels as generic binary files
+packages/surface-native/src/execution.ts  # restores unpublished Send Now steers in order without replaying receipted deliveries
 packages/surface-native/src/output-projection.ts  # projects Native reply usage and preserves surviving parts, reaction state, and edits after checkpoint rollback
 packages/surface-native/src/output.ts  # publish optional Native reply usage in terminal output
 packages/surface-native/src/resources-live.ts  # PR119: binds preview containment and bounded byte reads to one symlink-safe open handle
 packages/surface-native/src/rpc-services.ts  # exposes Native queue withdrawal through the authenticated service
 packages/surface-native/src/rpc.ts  # binds the authenticated queue-withdrawal RPC
-packages/surface-native/src/runtime.ts  # starts and stops the opt-in Discord mirror and forwards terminal usage
-packages/surface-native/tests/execution.test.ts  # covers Send Now ordering, revoked access and assistant attribution
+packages/surface-native/src/runtime.ts  # starts and stops the opt-in Discord mirror, forwards terminal usage and reconciles pending Native deliveries
+packages/surface-native/tests/execution.test.ts  # covers Send Now ordering and retries, revoked access and assistant attribution
 packages/surface-native/tests/output-projection.test.ts  # verifies compaction preserves interleaved non-text display parts
 packages/surface-native/tests/resources-live.test.ts  # verifies exclusive concurrent saves without assuming asynchronous authorization order
 packages/surface-native/tests/resources.test.ts  # covers generic binary HEIC uploads through summary hydration

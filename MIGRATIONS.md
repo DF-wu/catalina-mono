@@ -34,7 +34,8 @@ from a partially applied migration. Starting an older binary alone does not undo
 ## Upstream sync 176
 
 - Review heartbeat prompts. Heartbeats can use `ssh.hosts` and `ssh.probe` on configured hosts.
-  This grants no remote command execution or upload access.
+  The probe runs a fixed diagnostic script and may upload and start `lilac-remote` on a supported
+  host. Heartbeats have no general-purpose SSH command or upload callable.
 - Let SSH jobs finish before switching versions. Cancellation during setup can still dispatch
   a command. Verify the remote result before retrying a write, including after an error writing to stdin.
   Use an existing, absolute, physical directory as the remote cwd. With a symlink, `..` can

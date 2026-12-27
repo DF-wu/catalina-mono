@@ -33,7 +33,8 @@ Core 啟動時必須載入上游的 [Rust 工作流程解析器](../DEVELOPMENT.
 保留 Catalina 的前版相容性基準、[#177](https://github.com/DF-wu/catalina-mono/pull/177) 的授權聲明、
 映像識別與 [#179](https://github.com/DF-wu/catalina-mono/pull/179) 的審查快照規則。
 
-- Heartbeat 可列出與探測已設定的 SSH 主機，無法執行遠端指令或上傳。移除 `glob` 與 `fuzzy_search` 後改用 Bash 尋找檔案。
+- Heartbeat 可列出已設定的 SSH 主機並執行固定的診斷腳本。探測時可能上傳並啟動 `lilac-remote`。
+  允許清單不含 `ssh.exec` 與 `ssh.upload`。移除 `glob` 與 `fuzzy_search` 後改用 Bash 尋找檔案。
 - SSH 執行、遠端工作目錄及 Redis 關閉流程沿用上游。取消或逾時仍可能送出指令，非同步 stdin 失敗與程序群組清理不再有原先的保障。
   未帶本次識別碼的結束碼 127 仍為 127，不會重試。遠端補丁可能依邏輯路徑解析上層目錄，亦可能接受一般檔案作為工作目錄。
   同時停止訂閱及關閉匯流排時可能重複掃描，群組仍只銷毀一次。
@@ -82,8 +83,8 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 | Surface relay 切換回覆目標 | 在 commentary 階段切換輸出串流時，Catalina 會記住後續最終回答可能以階段分隔符開頭。Reducer 會追蹤此分隔符，並在新串流的最終回答中去除。 | 同步 relay 變更時，一併驗證 commentary、切換回覆目標與最終輸出。[Bus relay](../apps/core/src/surface/bridge/subscribe-from-bus.ts) · [Relay reducer](../apps/core/src/surface/bridge/relay-output-reducer.ts) |
 | 媒體輸入 | Native 摘要從二進位附件的檔名辨識 HEIF，Discord 摘要會轉換 HEIF。 | [HEIF 指南](./native-surface.md#heif-attachments) |
 | Agent 與相容 provider | 遇到 `other` 等非標準停止原因仍執行已解析的本機工具呼叫，並記錄 provider 回報的用量。 | [Adapter](../packages/agent/adapters/ai-sdk/adapter.ts) |
-| 來源 session 權限與 Orchestrate 路由 | 有範圍限制的工具採用請求發起者的 session。Orchestrate 的 `client` 可用於讀取 thread、列出該使用者的項目及搜尋。傳送與中斷 thread 使用該 run 自己的 surface。Native run 有已連結的 Discord 帳號時，可讀取、列出及搜尋 Discord 內容。Discord 讀取只回傳頻道內已發送的訊息，並拒絕以單則訊息為目標的 transcript 讀取。Catalina 省略 Lilac 讓 Discord agent 經 relay 讀取 Native 的路徑。 | 整合上游時，逐項確認操作的呼叫端與允許的 surface。[工具權限](../apps/core/src/tool-server/request-control-authority.ts) · [Discord 讀取](../packages/surface-discord/src/discord-thread-control.ts) · [Orchestrate](../apps/core/src/tools/orchestrate.ts) |
-| 投遞與重試 | Native Send Now 共用投遞流程。重試 subagent 時找回已受理的子 run 識別碼。 | [Send Now](./native-surface.md#send-now) · [投遞](../packages/request-delivery/src/coordinator.ts) |
+| 來源 session 權限與 Orchestrate 路由 | 有範圍限制的工具採用請求發起者的 session。使用 `context` 讀取、列出及搜尋對話。傳送與中斷 thread 使用該 run 自己的 surface。Native run 有已連結的 Discord 帳號時，可讀取、列出及搜尋 Discord 內容。Discord 讀取只回傳頻道內已發送的訊息，並拒絕以單則訊息為目標的 transcript 讀取。Catalina 省略 Lilac 讓 Discord agent 經 relay 讀取 Native 的路徑。 | 整合上游時，逐項確認操作的呼叫端與允許的 surface。[工具權限](../apps/core/src/tool-server/request-control-authority.ts) · [Discord 讀取](../packages/surface-discord/src/discord-thread-control.ts) · [Orchestrate](../apps/core/src/tools/orchestrate.ts) |
+| 投遞與重試 | Native Send Now 共用投遞流程。目標執行結束後，未送出的訊息會回到原本的排隊位置。後續回合須等候執行器處理完前面的引導訊息。重試 subagent 時找回已受理的子 run 識別碼。 | [Send Now](./native-surface.md#send-now) · [投遞](../packages/request-delivery/src/coordinator.ts) |
 | GitHub 發布與替換 | Issue 與 review 提示詞說明系統會自動發布最終回覆，並要求自行發布或成功執行 `gh pr review` 後回傳 `NO_REPLY`。替換提示詞持久化後，尚未完成的中斷仍可在重送時重試。 | 發布指引取決於模型是否遵循。保留未完成中斷的重送測試。[Webhook](../packages/surface-github/src/webhook/github-webhook-server.ts) · [持久投遞測試](../packages/surface-github/tests/github-webhook-durable-delivery.test.ts) |
 | Native HTML 預覽 | 共用的單檔預覽在 Catalina 有本機擷取檢查，並使用產生該檔案的 session 暫存路徑。Visualize helper 解碼本機路徑的跳脫字元，並拒絕 `<base href>`。 | 同步預覽功能時比對檔案存取與資產內嵌。[預覽擷取](../packages/surface-native/src/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
 | SSH 與檔案系統 | Catalina 保留位元組讀取上限修正。SSH 執行與工作目錄沿用上游。 | [SSH 執行](../packages/execution/src/ssh/ssh-exec.ts) · [本機位元組讀取](../packages/fs/src/node-host.ts) |

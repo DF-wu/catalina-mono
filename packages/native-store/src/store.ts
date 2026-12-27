@@ -2583,13 +2583,12 @@ export class NativeStore {
         }
         if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri))
           return Result.ok(null);
-        const pending = this.pendingInputOrder(thread.id);
+        // An admitted steer can still return to its original position after the runner lets go.
         if (
           input.mode !== "steer" &&
-          pending.some((item) => item.opensTurn && item.position < input.position)
+          this.pendingInputOrder(thread.id).some((item) => item.position < input.position)
         )
           return Result.ok(null);
-        if (input.mode !== "steer" && thread.activeRunId) return Result.ok(null);
         for (const upload of uploads) {
           const origin = yield* nullableAuthority(
             this.authorizeThread(starter.id, upload.threadId),

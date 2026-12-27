@@ -82,7 +82,9 @@ passing runtime tests. Logs and transcripts distinguish a scheduled run from a c
 message reads or user confirmation establish actual delivery.
 
 The heartbeat SSH allowlist contains only `ssh.hosts` and `ssh.probe`. A heartbeat can list
-configured aliases and check a configured host. It cannot use `ssh.exec` or `ssh.upload`.
+configured aliases. Probing an alias runs a fixed diagnostic script on that host and may first
+upload and start the `lilac-remote` runner on supported systems. A heartbeat cannot supply its
+own script or file through the probe, or call `ssh.exec` or `ssh.upload`.
 
 Heartbeat can delegate with the configured subagent permission profiles. Children retain heartbeat's Level 2
 callable allowlist and principal-less authority, with the selected profile's restrictions applied as

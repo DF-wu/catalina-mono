@@ -8,8 +8,9 @@
 .gitignore  # ignores local agent state directories
 .oxfmtrc.json  # ignores local agent state directories
 AGENTS.md  # fork development lifecycle and PR closeout requirements
-Dockerfile  # container identity variants (CONTAINER_USER/UID build args)
+Dockerfile  # container identity variants (CONTAINER_USER/UID build args) and the LICENSE copy in the runtime image
 DEVELOPMENT.md  # Catalina Mono project identity and PR119 bounded SSH cleanup guidance
+LICENSE  # adds MITNC-1.1 for fork contributions above the unchanged upstream MIT text
 MIGRATIONS.md  # F16/F23: offline historical blob cutover, current compatibility and rollback boundaries
 PROJECT.md  # Catalina Mono project identity, fork surfaces/providers, and imported Result and tool-call containment guidance
 README.md  # Catalina Mono entry point, upstream attribution, fork features and maintenance
@@ -114,6 +115,7 @@ apps/core/tests/workflow/workflow-engine-recovery.test.ts  # checks Telegram rep
 apps/core/tests/workflow/workflow-progress-projector.test.ts  # target authorization
 apps/core/tests/workflow/workflow-trigger-scheduler.test.ts  # target rechecks
 apps/core/tests/workflow/workflow-wait-resolver.test.ts  # Telegram reply waits
+apps/installer/src/main.ts  # embeds the root LICENSE for standalone installers and prints it with --license
 apps/installer/src/wizard.ts  # reports private data preparation for the selected runtime image
 apps/tool-bridge/client.test.ts  # origin session header
 apps/tool-bridge/client.ts  # forwards the origin session header

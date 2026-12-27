@@ -11,6 +11,15 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — License of fork contributions.** DF-wu's contributions to this fork move from MIT to
+  MITNC-1.1 (MIT + No Capture). Code from Lilac Mono stays under MIT with its notice unchanged, and
+  versions already published under MIT keep that license. Workspace package manifests inherited from
+  upstream keep `MIT` to avoid sync conflicts; the root `LICENSE` defines the scope.
+  The [standalone installer](docs/installation.md#run-setup) includes both notices and prints them
+  with `--license`.
+  [LICENSE](LICENSE) · [README](README.md#license-and-acknowledgements) ·
+  [#177](https://github.com/DF-wu/catalina-mono/pull/177).
+
 - **Fixed — Upstream conflict reviews.** Scheduled sync waits for open reviews. Manual analysis
   uses the recorded upstream snapshot and current fork baseline. One review comment keeps the
   last brief visible on failure and shows the new brief after a successful retry.

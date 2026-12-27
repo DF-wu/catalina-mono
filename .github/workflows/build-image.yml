@@ -96,6 +96,7 @@ jobs:
             type=raw,value=${{ matrix.variant.tag }}-${{ steps.source.outputs.short_sha }}
           labels: |
             org.opencontainers.image.revision=${{ env.PUBLISH_SHA }}
+            org.opencontainers.image.licenses=MIT AND LicenseRef-MITNC-1.1
 
       - name: Build image
         uses: docker/build-push-action@v7

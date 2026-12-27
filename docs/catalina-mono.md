@@ -1,6 +1,6 @@
 # Catalina Mono 改名紀錄
 
-Catalina Mono 是 DF-wu 獨立維護的 downstream fork。上游專案使用 **Lilac Mono**，repository 為 `stanley2058/lilac-mono`。討論、文件與發行標題用 **Catalina Mono** 指本 fork，用 **Lilac Mono** 指上游。原始著作權、MIT 授權、Git 歷史和 `upstream` remote 繼續沿用。[上游 repository](https://github.com/stanley2058/lilac-mono) · [MIT LICENSE](../LICENSE)
+Catalina Mono 是 DF-wu 獨立維護的 downstream fork。上游專案使用 **Lilac Mono**，repository 為 `stanley2058/lilac-mono`。討論、文件與發行標題用 **Catalina Mono** 指本 fork，用 **Lilac Mono** 指上游。上游程式碼的原始著作權與 MIT 授權、Git 歷史和 `upstream` remote 繼續沿用。[上游 repository](https://github.com/stanley2058/lilac-mono) · [LICENSE](../LICENSE)（上游程式碼為 MIT，DF-wu 的 fork 貢獻為 MITNC-1.1）
 
 ## 改名盤點
 

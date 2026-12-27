@@ -2,7 +2,7 @@
   "name": "catalina-mono",
   "private": true,
   "type": "module",
-  "license": "MIT",
+  "license": "MIT AND LicenseRef-MITNC-1.1",
   "packageManager": "bun@1.5.0",
   "catalog": {
     "better-result": "3.0.1"

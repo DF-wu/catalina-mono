@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, jest, mock, spyOn } from "bun:test";
 import { Panic, Result } from "better-result";
 
 import * as deployment from "../../../../packages/execution/src/ssh/remote-runner-deploy";
@@ -109,6 +109,84 @@ describe("SSH job lifecycle", () => {
       expect(Bun.spawn).toHaveBeenCalledTimes(1);
     });
   }
+
+  for (const exitCode of [127, 255]) {
+    for (const reason of ["abort", "timeout"] as const) {
+      it(`keeps ${reason} after a broken pipe and exit ${exitCode} without redeploying`, async () => {
+        configureRunner();
+        const token = "11111111-1111-4111-8111-111111111111";
+        spyOn(crypto, "randomUUID").mockReturnValue(token);
+        const invalidated = spyOn(deployment, "invalidateRemoteRunner").mockImplementation(
+          () => {},
+        );
+        const stderr =
+          exitCode === 127
+            ? `${deployment.REMOTE_RUNNER_MISSING_MARKER}:${token}\n`
+            : "Permission denied";
+        const exit = Promise.withResolvers<number>();
+        const closed = Promise.withResolvers<void>();
+        const { child, stdin } = fakeChild(stderr, exit.promise);
+        const spawn = spyOn(Bun, "spawn").mockImplementation(() => child);
+        stdin.write.mockImplementation(() => Promise.reject(new Error("EPIPE")));
+        stdin.end.mockImplementation(() => {
+          closed.resolve();
+          return 0;
+        });
+        const controller = new AbortController();
+        jest.useFakeTimers();
+        try {
+          const execution = sshExecBash({
+            host: "host",
+            cmd: "true",
+            maxOutputChars: 100,
+            timeoutMs: 1000,
+            signal: controller.signal,
+          });
+          await closed.promise;
+          if (reason === "abort") controller.abort();
+          else jest.advanceTimersByTime(1000);
+          exit.resolve(exitCode);
+          const result = await execution;
+          expect(invalidated).not.toHaveBeenCalled();
+          expect(deployment.resolveRemoteRunner).toHaveBeenCalledTimes(1);
+          expect(spawn).toHaveBeenCalledTimes(1);
+          expect(stdin.end).toHaveBeenCalledTimes(1);
+          expect(result).toMatchObject({
+            aborted: reason === "abort",
+            timedOut: reason === "timeout",
+            exitCode,
+            stderr,
+          });
+          expect(result.errors?.exitRead).toBeUndefined();
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+    }
+  }
+
+  it("checks an elapsed deadline before invalidating a missing runner even if the timer has not fired", async () => {
+    configureRunner();
+    const token = "11111111-1111-4111-8111-111111111111";
+    spyOn(crypto, "randomUUID").mockReturnValue(token);
+    const invalidated = spyOn(deployment, "invalidateRemoteRunner").mockImplementation(() => {});
+    const clock = spyOn(Date, "now").mockReturnValue(1000);
+    const { child, stdin } = fakeChild(`${deployment.REMOTE_RUNNER_MISSING_MARKER}:${token}`);
+    spyOn(Bun, "spawn").mockImplementation(() => child);
+    stdin.write.mockImplementation(() => {
+      clock.mockReturnValue(2000);
+      return Promise.reject(new Error("EPIPE"));
+    });
+    const result = await sshExecBash({
+      host: "host",
+      cmd: "true",
+      timeoutMs: 1000,
+      maxOutputChars: 100,
+    });
+    expect(invalidated).not.toHaveBeenCalled();
+    expect(deployment.resolveRemoteRunner).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ timedOut: true, aborted: false, exitCode: 127 });
+  });
 
   it("does not wait for an unfinished write after client exit or report it as sent", async () => {
     configureRunner();

@@ -44,8 +44,9 @@ image identities and [review snapshot rules](./upstream-sync.md#open-review-snap
   and start `lilac-remote`. The heartbeat allowlist excludes `ssh.exec` and `ssh.upload`.
   Agents use Bash for file discovery after removal of `glob` and `fuzzy_search`.
 - Catalina checks cancellation and the job deadline before starting the SSH client and sending
-  its request. A failed or unfinished send overrides exit zero. An unmarked exit 127 keeps its
-  status even if stdin rejects. Only the per-call missing-runner marker allows one retry.
+  its request. A failed or unfinished send overrides only exit zero. Nonzero exits keep their
+  diagnostics. A cancellation or timeout during cleanup prevents retry, even when exit 127
+  carries the per-call missing-runner marker.
   [Lifecycle tests](../apps/core/tests/ssh/ssh-job-lifecycle.test.ts) cover these cases. The old
   seven-second timer and escalation after client exit remain retired.
 - The old cwd cases required physical parent resolution, early failure for a missing cwd and

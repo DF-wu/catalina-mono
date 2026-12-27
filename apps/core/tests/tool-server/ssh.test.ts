@@ -140,6 +140,40 @@ Host alpha # trailing comment
     });
   });
 
+  it("keeps the retryable SSH probe error and stderr when stdin rejects before exit 255", async () => {
+    await withConfiguredSshHost(async () => {
+      const exit = Promise.withResolvers<number>();
+      const child = mockSshProcess({
+        stderr: textStream("Permission denied"),
+        exited: exit.promise,
+      });
+      const spawn = spyOn(Bun, "spawn").mockImplementation(
+        spawnCommandAs(child) as typeof Bun.spawn,
+      );
+      const write = spyOn(child.stdin, "write").mockImplementation(() =>
+        Promise.reject(new Error("EPIPE")),
+      );
+      spyOn(child.stdin, "end").mockImplementation(() => {
+        exit.resolve(255);
+        return 0;
+      });
+      try {
+        expect(await new SSH().call("ssh.probe", { host: "fakehost" })).toMatchObject({
+          status: "error",
+          error: {
+            kind: "unavailable",
+            code: "ssh_unavailable",
+            retryable: true,
+            message: "Permission denied",
+          },
+        });
+        expect(write).toHaveBeenCalledTimes(1);
+      } finally {
+        spawn.mockRestore();
+      }
+    });
+  });
+
   it("returns an explicit probe failure when ssh exits nonzero", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "lilac-level2-ssh-"));
     const binDir = path.join(root, "bin");

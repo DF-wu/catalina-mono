@@ -294,6 +294,11 @@ async function runWithRunner(
         : invocation;
     const result = await runRemoteJob(params, launch, startedAt, jobDeadline);
     if (attempt === 0 && deployment.kind === "runner" && runnerWentMissing(result, token)) {
+      const aborted = params.signal?.aborted === true;
+      const timedOut = !aborted && Date.now() >= deadline;
+      if (aborted || timedOut) {
+        return { kind: "completed", result: { ...result, aborted, timedOut } };
+      }
       // The cached binary was removed after deployment, so the command never ran; redeploy once.
       invalidateRemoteRunner(params.host);
       continue;
@@ -376,7 +381,7 @@ async function runRemoteJob(
   startedAt: number,
   deadline: number | undefined,
 ): Promise<SshExecBashResult> {
-  let termination: "timeout" | "aborted" | "failed" | undefined;
+  let termination: "timeout" | "aborted" | undefined;
   const sshArgs = await buildSshArgs(params.host, invocation.remoteArgs);
   if (params.signal?.aborted) return emptyExecResult(startedAt, { aborted: true });
   if (deadline !== undefined && Date.now() >= deadline) {
@@ -403,11 +408,12 @@ async function runRemoteJob(
     timer.unref?.();
     timers.push(timer);
   };
+  let cleanupStarted = false;
   let childExited = false;
   let outputDrainScheduled = false;
   const outputStop = new AbortController();
   const scheduleOutputStop = () => {
-    if (!termination || !childExited || outputDrainScheduled) return;
+    if (!cleanupStarted || !childExited || outputDrainScheduled) return;
     outputDrainScheduled = true;
     schedule(OUTPUT_DRAIN_AFTER_TERMINATION_MS, () => {
       logger.debug("SSH output stayed open after the terminated client exited; stopping capture", {
@@ -423,15 +429,20 @@ async function runRemoteJob(
     }
   };
 
-  const terminate = (reason: "timeout" | "aborted" | "failed") => {
-    if (termination) return;
-    termination = reason;
+  const startCleanup = () => {
+    if (cleanupStarted) return;
+    cleanupStarted = true;
     closeJobStdin(child);
     schedule(LOCAL_TERM_DELAY_MS, () => {
       signalLocalClient("SIGTERM");
       schedule(HARD_KILL_DELAY_MS, () => signalLocalClient("SIGKILL"));
     });
     scheduleOutputStop();
+  };
+
+  const terminate = (reason: "timeout" | "aborted") => {
+    termination ??= reason;
+    startCleanup();
   };
 
   let abortListener: (() => void) | null = null;
@@ -477,7 +488,7 @@ async function runRemoteJob(
     // A client can exit without consuming the request. Never wait on its pipe after capture ends.
     const written = await Promise.race([request, completion.then(() => undefined)]);
     const failure = written?.match({ ok: () => undefined, err: (error) => error.message });
-    if (failure) terminate("failed");
+    if (failure) startCleanup();
     const sendFailure =
       request && !written && !termination
         ? "SSH client exited before the request was sent"
@@ -495,7 +506,8 @@ async function runRemoteJob(
         return { code: -1, readFailure: "exit status read failed" };
       },
     });
-    const exitCode = sendFailure && exit.code === 0 ? -1 : exit.code;
+    const deliveryError = exit.code === 0 ? sendFailure : undefined;
+    const exitCode = deliveryError ? -1 : exit.code;
 
     const transportError = exitCode === 255 ? inferTransportError(stderr) : undefined;
 
@@ -518,12 +530,12 @@ async function runRemoteJob(
       errors: {
         stdoutRead: stdoutCapture.match({ ok: () => undefined, err: describeReadFailure }),
         stderrRead: stderrCapture.match({ ok: () => undefined, err: describeReadFailure }),
-        exitRead: exit.readFailure ?? sendFailure,
+        exitRead: exit.readFailure ?? deliveryError,
       },
     };
   })().finally(() => {
     abortListener?.();
     for (const timer of timers) clearTimeout(timer);
-    if (!termination) closeJobStdin(child);
+    if (!cleanupStarted) closeJobStdin(child);
   });
 }

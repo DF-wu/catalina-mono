@@ -23,9 +23,9 @@ authoritative only when the user explicitly approves it for that task.
 These are confirmed non-active residuals only. They are not approved implementation plans or
 promises to implement:
 
-- [Sync #176](../MIGRATIONS.md#upstream-sync-176) uses upstream SSH and Redis behavior.
-  A command can be sent after cancellation during setup. Asynchronous stdin failures can go
-  unobserved, and local exit does not confirm remote cleanup. Remote patches can resolve
+- After [sync #176](../MIGRATIONS.md#upstream-sync-176), a local SSH helper that ignores TERM
+  can survive the client leader. Local exit does not confirm remote cleanup or roll back a
+  dispatched write. Remote patches can resolve
   against a logical parent or accept a file as cwd. Concurrent stop and close can repeat a
   Redis cleanup scan.
 - Conversation-thread search has no top-N reranker beyond its current scoring pipeline.

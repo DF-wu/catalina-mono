@@ -35,7 +35,8 @@ Core 啟動時必須載入上游的 [Rust 工作流程解析器](../DEVELOPMENT.
 
 - Heartbeat 可列出已設定的 SSH 主機並執行固定的診斷腳本。探測時可能上傳並啟動 `lilac-remote`。
   允許清單不含 `ssh.exec` 與 `ssh.upload`。移除 `glob` 與 `fuzzy_search` 後改用 Bash 尋找檔案。
-- SSH 執行、遠端工作目錄及 Redis 關閉流程沿用上游。取消或逾時仍可能送出指令，非同步 stdin 失敗與程序群組清理不再有原先的保障。
+- Catalina 在啟動 SSH 用戶端及送出請求前都會檢查是否已取消或逾時。若請求傳送失敗或尚未送完，結束碼 0 也會視為失敗。
+  [生命週期測試](../apps/core/tests/ssh/ssh-job-lifecycle.test.ts)涵蓋這些情境。原有的七秒計時器及用戶端結束後的強制清理機制仍已移除。
   未帶本次識別碼的結束碼 127 仍為 127，不會重試。遠端補丁可能依邏輯路徑解析上層目錄，亦可能接受一般檔案作為工作目錄。
   同時停止訂閱及關閉匯流排時可能重複掃描，群組仍只銷毀一次。
 - 媒體重試、歷史壓縮與 HTTP 413 復原沿用上游。重試時可能略過附件，原始附件保留在對話中。
@@ -87,7 +88,7 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 | 投遞與重試 | Native Send Now 共用投遞流程。目標執行結束後，未送出的訊息會回到原本的排隊位置。後續回合須等候執行器處理完前面的引導訊息。重試 subagent 時找回已受理的子 run 識別碼。 | [Send Now](./native-surface.md#send-now) · [投遞](../packages/request-delivery/src/coordinator.ts) |
 | GitHub 發布與替換 | Issue 與 review 提示詞說明系統會自動發布最終回覆，並要求自行發布或成功執行 `gh pr review` 後回傳 `NO_REPLY`。替換提示詞持久化後，尚未完成的中斷仍可在重送時重試。 | 發布指引取決於模型是否遵循。保留未完成中斷的重送測試。[Webhook](../packages/surface-github/src/webhook/github-webhook-server.ts) · [持久投遞測試](../packages/surface-github/tests/github-webhook-durable-delivery.test.ts) |
 | Native HTML 預覽 | 共用的單檔預覽在 Catalina 有本機擷取檢查，並使用產生該檔案的 session 暫存路徑。Visualize helper 解碼本機路徑的跳脫字元，並拒絕 `<base href>`。 | 同步預覽功能時比對檔案存取與資產內嵌。[預覽擷取](../packages/surface-native/src/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
-| SSH 與檔案系統 | Catalina 保留位元組讀取上限修正。SSH 執行與工作目錄沿用上游。 | [SSH 執行](../packages/execution/src/ssh/ssh-exec.ts) · [本機位元組讀取](../packages/fs/src/node-host.ts) |
+| SSH 與檔案系統 | Catalina 檢查 SSH 請求是否送達，並限制檔案讀取量。遠端工作目錄沿用上游。 | [SSH 執行](../packages/execution/src/ssh/ssh-exec.ts) · [本機位元組讀取](../packages/fs/src/node-host.ts) |
 | 建置與相容性工具 | 遠端 runner 的 macOS 交叉建置在 Cargo 快取中重用穩定的 Zig linker 路徑。前一版協定的 schema 匯出會先暫存檔案，再取代基準。 | 更新發行工具時確認快取重用與匯出失敗的行為。[Runner 建置](../scripts/build-remote-runner.ts) · [Schema 匯出程式](../apps/core/scripts/generate-client-protocol-compat.ts) |
 | Core 診斷與錯誤處理 | Worker 探針在記憶體事件加入各 isolate heap 計數，定期取樣包含 RSS 與峰值。Catalina 有自己的啟動 Result 邊界，並在 Bash 輸出清理期間保留延後拋出的 Panic。 | 沿用上游 watchdog 重啟策略，更新 runtime 時確認 worker 回應及錯誤保留。[記憶體診斷](./docker-deployment.md#core-memory-diagnostics) · [啟動](../apps/core/src/runtime/start-core-runtime.ts) · [輸出清理](../packages/execution/src/bash-output-sanitizer.ts) |
 

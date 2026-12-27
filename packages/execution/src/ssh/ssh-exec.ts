@@ -24,7 +24,8 @@ import {
   waitForCommandExit,
 } from "./ssh-command";
 import { requireConfiguredSshHost, requireConfiguredSshHostResult } from "./ssh-config";
-import { captureToolOperation } from "@stanley2058/lilac-utils/tool-result-adapters";
+import { captureRuntimeError } from "@stanley2058/lilac-utils/runtime-error-format";
+import { preserveToolPanic } from "@stanley2058/lilac-utils/tool-result-adapters";
 
 const logger = createLogger({ module: "ssh-exec" });
 
@@ -285,14 +286,13 @@ async function runWithRunner(
         reason: deployment.kind === "unsupported" ? deployment.reason : "unsupported host",
       };
     }
-    const remainingMs =
-      params.timeoutMs === undefined ? undefined : Math.max(1, deadline - Date.now());
+    const jobDeadline = params.timeoutMs === undefined ? undefined : deadline;
     const token = crypto.randomUUID();
     const launch =
       deployment.kind === "runner"
         ? { ...invocation, remoteArgs: [...invocation.remoteArgs, token] }
         : invocation;
-    const result = await runRemoteJob(params, launch, startedAt, remainingMs);
+    const result = await runRemoteJob(params, launch, startedAt, jobDeadline);
     if (attempt === 0 && deployment.kind === "runner" && runnerWentMissing(result, token)) {
       // The cached binary was removed after deployment, so the command never ran; redeploy once.
       invalidateRemoteRunner(params.host);
@@ -321,30 +321,30 @@ function remoteJobInvocation(
   };
 }
 
-function closeJobStdin(child: ReturnType<typeof Bun.spawn> | null): void {
-  const stdin = child?.stdin;
-  if (!stdin || typeof stdin === "number") return;
-  const closed = captureToolOperation({
-    run: () => {
-      void stdin.end();
-    },
-    fallback: "Opaque SSH stdin close failure",
-    mapError: (cause) =>
-      new SshStdinError({
-        cause,
-        message: "Failed to close SSH stdin",
-      }),
-  });
-  closed.match({
-    ok: () => undefined,
-    err: (error) => logger.debug("SSH stdin close failed", formatTaggedErrorForLog(error)),
-  });
+function logCloseFailure(cause: unknown): void {
+  const error = new SshStdinError({ cause, message: "Failed to close SSH stdin" });
+  logger.debug("SSH stdin close failed", formatTaggedErrorForLog(error));
 }
 
-function writeJobRequest(
+function closeJobStdin(child: ReturnType<typeof Bun.spawn>): void {
+  const stdin = child.stdin;
+  if (!stdin || typeof stdin === "number") return;
+  const closed = Result.try({ try: () => ({ pending: stdin.end() }), catch: captureRuntimeError });
+  if (closed.isErr()) {
+    if (closed.error.kind === "panic") return preserveToolPanic(closed.error.panic);
+    return logCloseFailure(closed.error);
+  }
+  const { pending } = closed.value;
+  if (typeof pending === "number") return;
+  void Result.tryPromise({ try: () => pending, catch: captureRuntimeError }).then((result) =>
+    result.match({ ok: () => undefined, err: logCloseFailure }),
+  );
+}
+
+async function writeJobRequest(
   child: ReturnType<typeof Bun.spawn>,
   text: string,
-): ResultType<void, SshStdinError> {
+): Promise<ResultType<void, SshStdinError>> {
   const stdin = child.stdin;
   if (!stdin || typeof stdin === "number") {
     return Result.err(
@@ -354,28 +354,41 @@ function writeJobRequest(
       }),
     );
   }
-  return captureToolOperation({
-    run: () => {
-      void stdin.write(text);
-      void stdin.flush();
+  const sent = await Result.tryPromise({
+    try: async () => {
+      await stdin.write(text);
+      await stdin.flush();
     },
-    fallback: "Opaque SSH stdin write failure",
-    mapError: (cause) =>
-      new SshStdinError({
-        cause,
-        message: "Failed to send the remote command",
-      }),
+    catch: captureRuntimeError,
   });
+  if (sent.isErr()) {
+    if (sent.error.kind === "panic") return preserveToolPanic(sent.error.panic);
+    return Result.err(
+      new SshStdinError({ cause: sent.error, message: "Failed to send the remote command" }),
+    );
+  }
+  return Result.ok();
 }
 
 async function runRemoteJob(
   params: SshExecBashParams,
   invocation: { readonly remoteArgs: readonly string[]; readonly stdin: string },
   startedAt: number,
-  timeoutMs: number | undefined,
+  deadline: number | undefined,
 ): Promise<SshExecBashResult> {
-  let termination: "timeout" | "aborted" | undefined;
-  let child: ReturnType<typeof Bun.spawn> | null = null;
+  let termination: "timeout" | "aborted" | "failed" | undefined;
+  const sshArgs = await buildSshArgs(params.host, invocation.remoteArgs);
+  if (params.signal?.aborted) return emptyExecResult(startedAt, { aborted: true });
+  if (deadline !== undefined && Date.now() >= deadline) {
+    return emptyExecResult(startedAt, { timedOut: true });
+  }
+  const child = Bun.spawn(["ssh", ...sshArgs], {
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "pipe",
+    detached: true,
+    env: buildSshChildEnv(),
+  });
 
   // Closing stdin asks the remote side to stop the job; the runner waits two seconds before SIGKILL.
   // The local client is signalled only if the remote side has not finished by then.
@@ -404,13 +417,13 @@ async function runRemoteJob(
     });
   };
   const signalLocalClient = (signal: "SIGTERM" | "SIGKILL") => {
-    const pid = child?.pid;
+    const pid = child.pid;
     if (typeof pid === "number" && pid > 0 && !childExited) {
       observeBestEffortProcessCleanup(killProcessGroupBestEffort(pid, signal));
     }
   };
 
-  const terminate = (reason: "timeout" | "aborted") => {
+  const terminate = (reason: "timeout" | "aborted" | "failed") => {
     if (termination) return;
     termination = reason;
     closeJobStdin(child);
@@ -431,32 +444,16 @@ async function runRemoteJob(
       abortListener = () => params.signal?.removeEventListener("abort", onAbort);
     }
   }
-  if (timeoutMs !== undefined) schedule(timeoutMs, () => terminate("timeout"));
-  const stopWatchingExecution = () => {
-    abortListener?.();
-    abortListener = null;
-    if (termination) return;
-    for (const timer of timers) clearTimeout(timer);
-  };
+  if (deadline !== undefined) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) terminate("timeout");
+    else schedule(remainingMs, () => terminate("timeout"));
+  }
 
   return (async () => {
-    const sshArgs = await buildSshArgs(params.host, invocation.remoteArgs);
+    const request = termination ? undefined : writeJobRequest(child, invocation.stdin);
 
-    child = Bun.spawn(["ssh", ...sshArgs], {
-      stdout: "pipe",
-      stderr: "pipe",
-      stdin: "pipe",
-      detached: true,
-      env: buildSshChildEnv(),
-    });
-    const written = writeJobRequest(child, invocation.stdin);
-    written.match({
-      ok: () => undefined,
-      err: (error) => logger.debug("SSH request write failed", formatTaggedErrorForLog(error)),
-    });
-    if (termination) closeJobStdin(child);
-
-    const [stdoutCapture, stderrCapture, exitResult] = await Promise.all([
+    const completion = Promise.all([
       readStreamTextCapped(child.stdout, params.maxOutputChars, {
         overflowFilePath: params.overflowOutputPath
           ? `${params.overflowOutputPath}.stdout.part`
@@ -477,8 +474,15 @@ async function runRemoteJob(
         return exit;
       }),
     ]);
-    stopWatchingExecution();
-    closeJobStdin(child);
+    // A client can exit without consuming the request. Never wait on its pipe after capture ends.
+    const written = await Promise.race([request, completion.then(() => undefined)]);
+    const failure = written?.match({ ok: () => undefined, err: (error) => error.message });
+    if (failure) terminate("failed");
+    const sendFailure =
+      request && !written && !termination
+        ? "SSH client exited before the request was sent"
+        : failure;
+    const [stdoutCapture, stderrCapture, exitResult] = await completion;
 
     const stdoutResult = projectStreamCapture("stdout", stdoutCapture);
     const stderrResult = projectStreamCapture("stderr", stderrCapture);
@@ -491,7 +495,7 @@ async function runRemoteJob(
         return { code: -1, readFailure: "exit status read failed" };
       },
     });
-    const exitCode = exit.code;
+    const exitCode = sendFailure && exit.code === 0 ? -1 : exit.code;
 
     const transportError = exitCode === 255 ? inferTransportError(stderr) : undefined;
 
@@ -514,11 +518,12 @@ async function runRemoteJob(
       errors: {
         stdoutRead: stdoutCapture.match({ ok: () => undefined, err: describeReadFailure }),
         stderrRead: stderrCapture.match({ ok: () => undefined, err: describeReadFailure }),
-        exitRead: exit.readFailure,
+        exitRead: exit.readFailure ?? sendFailure,
       },
     };
   })().finally(() => {
-    stopWatchingExecution();
+    abortListener?.();
     for (const timer of timers) clearTimeout(timer);
+    if (!termination) closeJobStdin(child);
   });
 }

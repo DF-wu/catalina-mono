@@ -465,7 +465,12 @@ does not link.
   link with `rust-lld`. macOS targets need `zig` on `PATH` when built off a Mac.
 - `bun --cwd=apps/remote-runner run test` runs `cargo fmt --check` and the crate's tests.
 
-On cancellation, Core closes stdin and schedules SIGTERM after five seconds and SIGKILL two
+Core checks cancellation and the job deadline after SSH argument setup and again before sending
+the request. A failed write or flush, or a send still pending when the client exits and output
+drains, turns exit zero into a delivery error. Nonzero statuses survive. Only exit 127 with the
+per-call missing-runner marker permits one retry. Closing stdin after exit is best-effort cleanup.
+
+On cancellation or a failed send, Core closes stdin and schedules SIGTERM after five seconds and SIGKILL two
 seconds later for a still-running SSH client. Once the client exits, output held open by another
 process gets two seconds to drain. These timers do not bound asynchronous stdin operations or
 confirm remote termination. See the [upgrade notes](MIGRATIONS.md#upstream-sync-176).

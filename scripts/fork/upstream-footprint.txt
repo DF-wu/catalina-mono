@@ -193,6 +193,7 @@ packages/event-bus/tests/native-output.test.ts  # cover Native usage codec compa
 packages/event-bus/tests/redis-load.test.ts  # observes actual post-commit burst completion before trim assertions
 packages/execution/src/bash-impl.ts  # forwards LILAC_ORIGIN_SESSION_ID to tool processes
 packages/execution/src/bash-output-sanitizer.ts  # PR119: stops output reads after an overflow flush defers a Panic
+packages/execution/src/ssh/ssh-exec.ts  # checks cancellation and deadline before dispatch and observes SSH request delivery failures
 packages/execution/tests/bash-output-sanitizer.test.ts  # PR119: verifies a spill Panic stops before another stream read
 packages/execution/tests/bash.test.ts  # probes stdin with readSync to distinguish EBADF from EOF across cat implementations
 packages/execution/tests/ssh/remote-runner-shell-fallback.test.ts  # retains PID-before-readiness and bounded cleanup assertions after upstream relocation

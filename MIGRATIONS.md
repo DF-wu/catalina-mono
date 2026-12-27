@@ -36,8 +36,9 @@ from a partially applied migration. Starting an older binary alone does not undo
 - Review heartbeat prompts. Heartbeats can use `ssh.hosts` and `ssh.probe` on configured hosts.
   The probe runs a fixed diagnostic script and may upload and start `lilac-remote` on a supported
   host. Heartbeats have no general-purpose SSH command or upload callable.
-- Let SSH jobs finish before switching versions. Cancellation during setup can still dispatch
-  a command. Verify the remote result before retrying a write, including after an error writing to stdin.
+- Let SSH jobs finish before switching versions. Core checks cancellation and the job deadline
+  before sending the request. Once sending starts, a cancellation or pipe failure can leave
+  the outcome uncertain. Verify the remote result before retrying a write.
   Use an existing, absolute, physical directory as the remote cwd. With a symlink, `..` can
   resolve against the logical parent. A patch through a regular-file cwd can write to its parent.
 - Concurrent Redis subscription stop and bus close can scan ephemeral delivery state more than

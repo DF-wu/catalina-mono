@@ -11,6 +11,10 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — SSH request delivery.** Core skips cancelled or expired requests before sending
+  them. A failed or unfinished send can no longer look like a successful command.
+  [SSH execution](DEVELOPMENT.md#remote-runner) · [Sync source](https://github.com/DF-wu/catalina-mono/commit/ac87934bd1802fc77a84860eb9760fecb0cc5fa3).
+
 - **Fixed — Native Send Now.** If a run ends before delivery preparation succeeds, the message
   returns to its queue position. Later turns wait for the runner to finish with an earlier steer.
   A temporary error reading a receipt or stored attachment, or publishing the next message,
@@ -22,7 +26,7 @@ When a PR is available, replace the temporary source-commit reference with its P
   and interrupts stay on the originating surface. Context help shows how to anchor a Discord
   read at a posted message. Model retries
   can omit attachments, and Native uses the updated delivery, transcript recovery and Web cache
-  behavior. Redis shutdown, SSH cancellation and remote working directory handling follow Lilac.
+  behavior. Redis shutdown and remote working directory handling follow Lilac.
   Use Bash for file discovery after removal of `glob` and `fuzzy_search`.
   [Upgrade notes](MIGRATIONS.md#upstream-sync-176) · [Fork differences](docs/fork-differences.md#upstream-sync-176) ·
   [#176](https://github.com/DF-wu/catalina-mono/pull/176).

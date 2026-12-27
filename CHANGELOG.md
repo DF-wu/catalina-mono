@@ -13,7 +13,7 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Fixed — SSH request delivery.** Core skips cancelled or expired requests before sending
   them. A failed or unfinished send can no longer look like a successful command.
-  [SSH execution](DEVELOPMENT.md#remote-runner) · [Sync source](https://github.com/DF-wu/catalina-mono/commit/ac87934bd1802fc77a84860eb9760fecb0cc5fa3).
+  [SSH execution](DEVELOPMENT.md#remote-runner) · [#183](https://github.com/DF-wu/catalina-mono/pull/183).
 
 - **Fixed — Native Send Now.** If a run ends before delivery preparation succeeds, the message
   returns to its queue position. Later turns wait for the runner to finish with an earlier steer.

@@ -1,6 +1,6 @@
 import { List } from "lucide-react";
 import { useMemo, useState } from "react";
-import { promptPage } from "../prompt-page";
+import { beforeLoadedPrompts, promptPage, type PromptCursor } from "../prompt-page";
 import { useRailOutline, useRailPreviews, type TimelineRailProps } from "./TimelineRail";
 import { Button } from "./ui/button";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "./ui/dialog";
@@ -50,12 +50,18 @@ function PromptList({
   position,
 }: PromptJumpProps & { outline: ReturnType<typeof useRailOutline>; position?: number }) {
   const { items, generation, hasEarlier, loadEarlier, loadingEarlier } = outline;
-  const [anchor, setAnchor] = useState(position);
-  const { page, earlier, newer } = useMemo(() => promptPage(items, anchor), [items, anchor]);
+  const [cursor, setCursor] = useState<PromptCursor>();
+  const { page, earlier, newer } = useMemo(
+    () => promptPage(items, cursor ?? position),
+    [items, cursor, position],
+  );
   const preview = useRailPreviews(source, threadId, store, generation, page, 0);
   const showEarlier = async () => {
-    if (earlier === undefined && (await loadEarlier()).isError) return;
-    setAnchor(earlier ?? page.at(-1)!.position - 1);
+    if (earlier) return setCursor(earlier);
+    const result = await loadEarlier();
+    const previous = result.data?.pages.at(-1)?.positions.at(-1);
+    if (result.isError || previous === undefined) return;
+    setCursor(beforeLoadedPrompts(previous, page, cursor));
   };
   return (
     <>
@@ -94,7 +100,7 @@ function PromptList({
             variant="secondary"
             className="min-h-(--ui-control-touch) flex-1"
             disabled={loadingEarlier || newer === undefined}
-            onClick={() => setAnchor(newer)}
+            onClick={() => setCursor(newer)}
           >
             Newer
           </Button>

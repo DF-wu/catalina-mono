@@ -74,6 +74,7 @@ export function useRailOutline(
   source: OutlineSource | undefined,
   threadId: string,
   store: NativeThreadStore,
+  grouping: "windows" | "turns" = "windows",
 ) {
   const revision = useOutlineRevision(store);
   const generation = revision === undefined ? undefined : Number(revision.split(":")[0]);
@@ -102,8 +103,9 @@ export function useRailOutline(
   }, [source, threadId, generation, revision, queries]);
   const items = useMemo(() => {
     const pages = data?.pages.filter((page) => page.historyGeneration === generation) ?? [];
-    return railItems(mergeOutlinePages(pages));
-  }, [data, generation]);
+    const outline = mergeOutlinePages(pages);
+    return railItems(grouping === "turns" ? { positions: outline.positions } : outline);
+  }, [data, generation, grouping]);
   return {
     items,
     generation,
@@ -159,7 +161,7 @@ function previewOptions(
   });
 }
 
-function useRailPreviews(
+export function useRailPreviews(
   source: OutlineSource | undefined,
   threadId: string,
   store: NativeThreadStore,

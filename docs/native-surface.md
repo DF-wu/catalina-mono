@@ -288,6 +288,12 @@ to be reattached or removed before sending. Sidebar rows show the starter and ac
 A completed indicator remains until the latest settled turn is visible in the foreground tab.
 Working and failed runs have separate states.
 
+On touchscreens, tap the list icon (**Jump to prompt**) in the conversation header, then tap a
+prompt to bring it to the top of the reading area. The sheet lists recent prompts first and
+offers **Earlier** and **Newer** for longer histories. Tap outside to keep your place or use
+**Scroll to end** after a jump to return to the latest reply. The list appears once the
+conversation has a turn. On desktop, hover over the left rail to preview a turn and click to jump.
+
 On a screen without hover, tap **…** beside a conversation to see its title and actions, including
 **Settle**, **Unsettle** and **Discard draft** when available. Tap **Cancel** to leave it unchanged.
 Hold the row to reorder it. On desktop, hover or focus the row for quick actions, or open its context

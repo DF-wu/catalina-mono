@@ -11,6 +11,10 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Added — Touch navigation in long replies.** Open **Jump to prompt** in the conversation
+  header to return to a prompt without scrolling through the reply.
+  [Conversation controls](docs/native-surface.md#conversation-behavior).
+
 - **Changed — License of fork contributions.** DF-wu's contributions to this fork move from MIT to
   MITNC-1.1 (MIT + No Capture). Code from Lilac Mono stays under MIT with its notice unchanged, and
   versions already published under MIT keep that license. Workspace package manifests inherited from

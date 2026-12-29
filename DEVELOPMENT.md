@@ -362,6 +362,11 @@ Agents reach Level 2 tools through a `tools` command that runs the current tool-
 bun run test:e2e
 ```
 
+The upgrade scenario starts Core from an extracted predecessor release. The cache marker covers
+dependency installation. Before booting that Core, the scenario runs the release's own
+`build:workflow-parser` script when present, including on cache hits. Releases that predate the
+parser still run the same upgrade tests.
+
 A scenario script decides each model step from the conversation Core sent, so a test can assert what
 the agent saw (offered tools, tool results, history) and what clients rendered. Route a thread to a
 script by putting the tag that `model.script(name, …)` returns in the user's message; the newest tag

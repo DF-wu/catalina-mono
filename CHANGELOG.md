@@ -11,6 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — Upgrade tests.** Build the previous release's workflow parser before starting its
+  Core, including when its dependencies are already cached.
+  [End-to-end scenarios](DEVELOPMENT.md#end-to-end-agent-scenarios) ·
+  [#185](https://github.com/DF-wu/catalina-mono/pull/185).
+
 - **Added — Touch navigation in long replies.** Open **Jump to prompt** in the conversation
   header to return to a prompt without scrolling through the reply.
   [Conversation controls](docs/native-surface.md#conversation-behavior) ·

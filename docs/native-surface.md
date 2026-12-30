@@ -288,6 +288,16 @@ to be reattached or removed before sending. Sidebar rows show the starter and ac
 A completed indicator remains until the latest settled turn is visible in the foreground tab.
 Working and failed runs have separate states.
 
+On touchscreens, the conversation header shows **Jump to prompt** when the outline has at
+least one entry. The outline skips empty turns and standalone posts from Lilac. Tap the list
+icon, then tap a prompt to bring it to the top of the reading area.
+
+Up to 16 entries appear together, newest first. In longer histories, the first page starts at
+the last visible turn or the nearest listed turn before it. Tap **Earlier** or **Newer** to
+browse one page at a time. Tap outside to keep your place or use **Scroll to end** after a jump
+to return to the latest reply. On desktop, hover over the left rail to preview a turn and click
+to jump.
+
 On a screen without hover, tap **…** beside a conversation to see its title and actions, including
 **Settle**, **Unsettle** and **Discard draft** when available. Tap **Cancel** to leave it unchanged.
 Hold the row to reorder it. On desktop, hover or focus the row for quick actions, or open its context

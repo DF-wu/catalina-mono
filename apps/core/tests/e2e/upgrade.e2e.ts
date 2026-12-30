@@ -120,6 +120,8 @@ async function writeOldState(session: NativeSession) {
 
 beforeAll(async () => {
   previous = await previousRelease();
+  // The release cache covers installed dependencies. Older releases predate the native parser.
+  await Bun.$`${process.execPath} run --if-present build:workflow-parser`.cwd(previous.root);
   e2e = await startE2E({ root: previous.root });
   const session = await e2e.session({ style: "web", olderServer: true });
   await writeOldState(session);

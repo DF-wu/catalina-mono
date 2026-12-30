@@ -185,6 +185,7 @@ apps/core/tests/e2e/discord.e2e.ts  # quotes FIFO paths and exercises a temporar
 apps/core/tests/e2e/harness/core-process.ts  # observes crashes, fatal errors, output drains and diagnostic-directory setup
 apps/core/tests/e2e/harness/index.ts  # preserves cleanup failures after forced termination
 apps/core/tests/e2e/harness/native-session.ts  # disposes clients on setup failure
+apps/core/tests/e2e/upgrade.e2e.ts  # builds the selected release's own workflow parser before starting its Core
 apps/core/tests/e2e/harness/previous-release.ts  # verifies predecessor ancestry and falls back to remote release tags
 apps/core/tests/e2e/harness/responses-protocol.ts  # isolates stored continuation messages from normalization mutation
 apps/core/tests/e2e/harness/scripted-model.ts  # treats synthetic tool-returned image messages as tool data
@@ -253,7 +254,7 @@ packages/fs/src/node-host.ts  # PR119: reads a bounded prefix from the opened ha
 apps/remote-runner/src/fsops.rs  # PR119: bounded prefix reads observe growth after opened-handle metadata
 
 # --- Native queued drafts and web settings
-apps/web/src/components/Chat.tsx  # integrates queued-draft restoration and scopes voice and read-aloud controls to the foreground conversation
+apps/web/src/components/Chat.tsx  # passes the prompt list to the header, integrates queued-draft restoration and scopes voice and read-aloud controls to the foreground conversation
 apps/web/src/components/QueuedMessage.tsx  # offers Return to draft on eligible Native follow-ups
 apps/web/src/components/chat-draft.tsx  # restores withdrawn input and its uploaded file chips to the composer
 apps/web/src/draft-store.ts  # tracks a withdrawal request across conversation switches
@@ -300,7 +301,7 @@ apps/web/tests/sidebar-order.test.ts  # checks Undo restores active and pinned o
 apps/web/index.html  # Catalina Mono browser title
 apps/web/public/apple-touch-icon.png  # Catalina Mono Apple home-screen icon
 apps/web/public/manifest.webmanifest  # Catalina Mono app name and install icons
-apps/web/src/App.tsx  # uses the Catalina Mono sidebar wordmark
+apps/web/src/App.tsx  # uses the Catalina Mono sidebar wordmark and places the touch prompt list in the conversation header
 apps/web/src/DesignSystem.tsx  # presents the Catalina Mono design system and logo
 apps/web/src/assets/logo.svg  # shared Catalina Mono brand mark
 apps/web/src/components/LilacMark.tsx  # replaced by the Catalina Mono wordmark
@@ -334,3 +335,8 @@ packages/client/src/thread-store.ts  # apply Native reply usage and clear it whe
 packages/client/tests/thread-store.test.ts  # cover replay and reset of Native reply usage
 packages/event-bus/native-output.ts  # carry optional Native reply usage on the terminal event
 packages/event-bus/tests/native-output.test.ts  # cover Native usage codec compatibility and bounds
+
+# --- Native touch navigation
+apps/web/src/components/Timeline.tsx  # shares turn selection between the desktop rail and the touch header
+apps/web/src/components/TimelineRail.tsx  # shares outline and preview queries with the touch prompt list
+apps/web/src/components/timeline-context.tsx  # lets the conversation header place the timeline's touch control

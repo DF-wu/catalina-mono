@@ -1,0 +1,5 @@
+{
+  "extends": "../../../tsconfig.json",
+  "compilerOptions": { "paths": { "zod": ["../../../apps/core/node_modules/zod"] } },
+  "include": ["index.ts"]
+}

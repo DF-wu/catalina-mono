@@ -11,6 +11,12 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Added — T3 Code completion.** An optional plugin watches an existing T3 run and its delegates
+  after a primary request ends, then wakes the originating native or Discord session for
+  completion, pending input or a replacement run that needs verification.
+  [Setup and handoff](examples/plugins/t3-completion/README.md) ·
+  [#186](https://github.com/DF-wu/catalina-mono/pull/186).
+
 - **Fixed — Upgrade tests.** Build the previous release's workflow parser before starting its
   Core, including when its dependencies are already cached.
   [End-to-end scenarios](DEVELOPMENT.md#end-to-end-agent-scenarios) ·

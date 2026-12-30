@@ -34,8 +34,9 @@ and manifest code matched upstream at that point.
 ## Upstream sync 176
 
 [Catalina #176](https://github.com/DF-wu/catalina-mono/pull/176) uses the fixed Lilac tip
-[`5cd03cfb`](https://github.com/stanley2058/lilac-mono/commit/5cd03cfb7043f3bf5c2fd8fcd67368acbe2df295).
-The opening snapshot was `112bfdff`. The integration keeps the Catalina release baseline,
+[`0f1f084e`](https://github.com/stanley2058/lilac-mono/commit/0f1f084efb0476f4aa864b575e783a41a03fc797).
+The opening snapshot was `112bfdff`. The forward sync adds 44 commits after `5cd03cfb`.
+The integration keeps the Catalina release baseline,
 [installer notices](../LICENSE) from [#177](https://github.com/DF-wu/catalina-mono/pull/177),
 image identities and [review snapshot rules](./upstream-sync.md#open-review-snapshots) from
 [#179](https://github.com/DF-wu/catalina-mono/pull/179).
@@ -43,21 +44,23 @@ image identities and [review snapshot rules](./upstream-sync.md#open-review-snap
 - Heartbeats can list configured SSH hosts and run a fixed diagnostic script. The probe may upload
   and start `lilac-remote`. The heartbeat allowlist excludes `ssh.exec` and `ssh.upload`.
   Agents use Bash for file discovery after removal of `glob` and `fuzzy_search`.
-- SSH execution, remote cwd handling and Redis shutdown follow Lilac. The previous fork
-  [SSH lifecycle tests](https://github.com/DF-wu/catalina-mono/blob/e4aa6d8bcedd618b43bd9078466e6528358c6052/apps/core/tests/ssh/ssh-job-lifecycle.test.ts)
-  required deadline and abort checks before dispatch, bounded stdin handling, propagation of
-  asynchronous failures and Panics, and process group cleanup after client exit. These guarantees
-  and the extra seven-second timer are retired. Exit 127 still requires the per-call missing-runner
-  marker for a retry. An unmarked exit keeps its status even if stdin rejects.
-- The old cwd cases required physical parent resolution, early failure for a missing cwd and
-  rejection of a regular-file cwd before patching. Lilac applies patches from the supplied cwd.
-  Concurrent Redis stop and close still destroy the ephemeral group once. The fork's additional
-  single-scan assertion is retired. See [operational risks](../MIGRATIONS.md#upstream-sync-176).
+- Local and SSH commands and files use one Lilac runner session per host. The shell fallback is
+  gone. Catalina keeps bounded byte reads in the Rust runner. The image smoke test runs commands
+  as the configured account. A missing runner can trigger one retry at launch with the current
+  token. Command exit 127 does not repeat the command. [Upgrade notes](../MIGRATIONS.md#commands-and-files-through-one-runner-session)
+- Redis shutdown follows Lilac. Concurrent stop and close still destroy the ephemeral group once.
+- Context search can use a topic alone. Discord thread reads can show the posted opener when its
+  parent channel is allowed. Message-target transcript reads remain disabled. Heartbeat runs and
+  their subagents can list the configured Native owner's threads and runs without a surface identity.
+- The Rust matcher follows Lilac's leading-dot rules. `[!.]*` can match `.env`, including inside
+  a brace group. Catalina keeps regression cases in the [runner tests](../apps/remote-runner/src/files/glob_match.rs).
 - Lilac handles provider media, compaction of older history, oversized requests and HTTP 413
   recovery. A retry can omit attachments from the model input while leaving stored history intact.
-- Native uses Lilac's durable request identities and reconciles transcript links at startup and
-  on delivery. The Web client uses Lilac's cache ordering and pagination. Catalina retains Send Now,
-  Return to draft, reply usage, rollback metadata and Discord recording.
+- Native uses Lilac's [queue recovery](https://github.com/stanley2058/lilac-mono/commit/6792d7454be03b1def901a545826da8bd03a6614)
+  and reconciles transcript links at startup and on delivery. Catalina retains receipt and blob
+  failure tests, Send Now ordering, Return to draft, reply usage, rollback metadata and Discord
+  recording. Web keeps [touch prompt navigation](./native-surface.md#conversation-behavior)
+  alongside Lilac's reading position and history paging changes.
 - Identical compatibility schemas share one stored file. Expansion preserves every previous-release
   Catalina schema byte for byte. [Upgrade notes](../MIGRATIONS.md#upstream-sync-176)
 
@@ -108,8 +111,8 @@ on startup and reconciles individual requests on delivery and output changes.
 | Delivery and retry | Native Send Now uses the shared delivery lifecycle. An unpublished steer returns to its original position after its target ends. Later turns wait for earlier steers still owned by the runner. Subagent retries recover the accepted child identity. | [Send Now](./native-surface.md#send-now) · [Delivery](../packages/request-delivery/src/coordinator.ts) |
 | GitHub publication and replacement | Issue and review prompts explain automatic final publication and request `NO_REPLY` after explicit publication or successful `gh pr review`. Replacement keeps pending interrupts retryable after the new prompt is committed. | Publication guidance depends on the model. Keep redelivery coverage for unfinished interrupts. [Webhook](../packages/surface-github/src/webhook/github-webhook-server.ts) · [Durable delivery tests](../packages/surface-github/tests/github-webhook-durable-delivery.test.ts) |
 | Native HTML previews | The shared single-file preview has Catalina-specific local capture checks and producing-session temp paths. The visualize helper decodes escaped local paths and rejects `<base href>`. | Compare file access and asset inlining when syncing preview changes. [Preview capture](../packages/surface-native/src/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
-| SSH and filesystem | Catalina retains bounded file reads. Lilac owns SSH execution and remote working directories. | [SSH execution](../packages/execution/src/ssh/ssh-exec.ts) · [Local byte reads](../packages/fs/src/node-host.ts) |
-| Build and compatibility tooling | [Upgrade tests](../DEVELOPMENT.md#end-to-end-agent-scenarios) run the previous release's own workflow parser build when available, even on cache hits. Remote macOS cross-builds reuse stable Zig linker paths in Cargo's cache. The previous-release protocol schema exporter stages files before replacing its baseline. | Recheck cache reuse and failed exports when updating release tooling. [Runner build](../scripts/build-remote-runner.ts) · [Schema exporter](../apps/core/scripts/generate-client-protocol-compat.ts) |
+| SSH and filesystem | Catalina retains bounded file reads. Lilac owns SSH execution and remote working directories. | [SSH execution](../packages/execution/src/ssh/ssh-exec.ts) · [Runner byte reads](../apps/remote-runner/src/files/read.rs) |
+| Build and compatibility tooling | [Upgrade tests](../DEVELOPMENT.md#end-to-end-agent-scenarios) rebuild the selected Catalina predecessor's native dependencies even on cache hits. Remote macOS cross-builds reuse stable Zig linker paths in Cargo's cache. The previous-release protocol schema exporter stages files before replacing its baseline. | Recheck cache reuse and failed exports when updating release tooling. [Runner build](../scripts/build-remote-runner.ts) · [Schema exporter](../apps/core/scripts/generate-client-protocol-compat.ts) |
 | Core diagnostics and fault handling | Worker heap probes add per-isolate counters to memory incidents. Periodic samples include RSS and peaks. Catalina also has its own startup Result boundary and preserves deferred Bash-output Panics through cleanup. | Keep upstream watchdog restart policy, and check worker responses and failure preservation on runtime updates. [Memory diagnostics](./docker-deployment.md#core-memory-diagnostics) · [Startup](../apps/core/src/runtime/start-core-runtime.ts) · [Output sanitizer](../packages/execution/src/bash-output-sanitizer.ts) |
 
 ## Upstream Contributions

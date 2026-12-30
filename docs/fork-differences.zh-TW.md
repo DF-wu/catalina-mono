@@ -29,18 +29,27 @@ Core 啟動時必須載入上游的 [Rust 工作流程解析器](../DEVELOPMENT.
 
 ## 上游同步 176
 
-[Catalina #176](https://github.com/DF-wu/catalina-mono/pull/176) 以 Lilac `5cd03cfb` 為準，
+[Catalina #176](https://github.com/DF-wu/catalina-mono/pull/176) 以 Lilac
+[`0f1f084e`](https://github.com/stanley2058/lilac-mono/commit/0f1f084efb0476f4aa864b575e783a41a03fc797)
+為準。最初的快照為 `112bfdff`，本次納入 `5cd03cfb` 之後的 44 個提交。
 保留 Catalina 的前版相容性基準、[#177](https://github.com/DF-wu/catalina-mono/pull/177) 的授權聲明、
 映像識別與 [#179](https://github.com/DF-wu/catalina-mono/pull/179) 的審查快照規則。
 
 - Heartbeat 可列出已設定的 SSH 主機並執行固定的診斷腳本。探測時可能上傳並啟動 `lilac-remote`。
   允許清單不含 `ssh.exec` 與 `ssh.upload`。移除 `glob` 與 `fuzzy_search` 後改用 Bash 尋找檔案。
-- SSH 執行、遠端工作目錄及 Redis 關閉流程沿用上游。取消或逾時仍可能送出指令，非同步 stdin 失敗與程序群組清理不再有原先的保障。
-  未帶本次識別碼的結束碼 127 仍為 127，不會重試。遠端補丁可能依邏輯路徑解析上層目錄，亦可能接受一般檔案作為工作目錄。
-  同時停止訂閱及關閉匯流排時可能重複掃描，群組仍只銷毀一次。
+- 本機與 SSH 指令、檔案操作在每台主機共用一個 Lilac runner 工作階段，移除 shell 備援。
+  Catalina 在 Rust runner 保留位元組讀取上限，映像測試則以設定的帳號執行指令。
+  啟動時若缺少 runner，須有本次識別碼才會重試一次。指令結束碼 127 不會重複執行指令。
+  [升級注意事項](../MIGRATIONS.md#commands-and-files-through-one-runner-session)
+- Redis 沿用上游的關閉流程。同時停止訂閱及關閉匯流排時，群組只銷毀一次。
+- Context 可只用主題搜尋。Discord 討論串可顯示允許頻道中的開頭訊息，仍拒絕以單則訊息讀取內部對話紀錄。
+  Heartbeat 和其子代理即使沒有已驗證的使用者，仍可列出設定中 Native 擁有者的討論串與子代理執行紀錄。
+- Rust 沿用上游的檔名比對規則，`[!.]*` 可比對到 `.env`，包括大括號內的模式。
+  Catalina 在 [runner 測試](../apps/remote-runner/src/files/glob_match.rs) 保留回歸案例。
 - 媒體重試、歷史壓縮與 HTTP 413 復原沿用上游。重試時可能略過附件，原始附件保留在對話中。
-- Native 沿用上游的持久投遞識別、啟動與投遞時的紀錄連結修復，以及 Web 快取排序和分頁。
-  保留 Send Now、復原草稿、回覆用量、回滾資訊和 Discord 錄製。
+- Native 沿用上游的[佇列復原機制](https://github.com/stanley2058/lilac-mono/commit/6792d7454be03b1def901a545826da8bd03a6614)，
+  啟動與投遞時核對紀錄連結。保留收據及附件讀取失敗測試、Send Now 順序、復原草稿、回覆用量、
+  回滾資訊和 Discord 錄製。Web 整合上游閱讀位置與分頁修正，並保留[觸控提問導覽](./native-surface.md#conversation-behavior)。
 - 內容完全相同的 schema 共用檔案。展開後與 Catalina 前版逐位元組相同。[升級注意事項](../MIGRATIONS.md#upstream-sync-176)
 
 ## 路線圖摘要
@@ -88,8 +97,8 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 | 投遞與重試 | Native Send Now 共用投遞流程。目標執行結束後，未送出的訊息會回到原本的排隊位置。後續回合須等候執行器處理完前面的引導訊息。重試 subagent 時找回已受理的子 run 識別碼。 | [Send Now](./native-surface.md#send-now) · [投遞](../packages/request-delivery/src/coordinator.ts) |
 | GitHub 發布與替換 | Issue 與 review 提示詞說明系統會自動發布最終回覆，並要求自行發布或成功執行 `gh pr review` 後回傳 `NO_REPLY`。替換提示詞持久化後，尚未完成的中斷仍可在重送時重試。 | 發布指引取決於模型是否遵循。保留未完成中斷的重送測試。[Webhook](../packages/surface-github/src/webhook/github-webhook-server.ts) · [持久投遞測試](../packages/surface-github/tests/github-webhook-durable-delivery.test.ts) |
 | Native HTML 預覽 | 共用的單檔預覽在 Catalina 有本機擷取檢查，並使用產生該檔案的 session 暫存路徑。Visualize helper 解碼本機路徑的跳脫字元，並拒絕 `<base href>`。 | 同步預覽功能時比對檔案存取與資產內嵌。[預覽擷取](../packages/surface-native/src/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
-| SSH 與檔案系統 | Catalina 保留位元組讀取上限修正。SSH 執行與工作目錄沿用上游。 | [SSH 執行](../packages/execution/src/ssh/ssh-exec.ts) · [本機位元組讀取](../packages/fs/src/node-host.ts) |
-| 建置與相容性工具 | 若前一版提供 workflow 解析器建置指令，[升級測試](../DEVELOPMENT.md#end-to-end-agent-scenarios) 即使使用快取也會執行該版指令。遠端 runner 的 macOS 交叉建置在 Cargo 快取中重用穩定的 Zig linker 路徑。前一版協定的 schema 匯出會先暫存檔案，再取代基準。 | 更新發行工具時確認快取重用與匯出失敗的行為。[Runner 建置](../scripts/build-remote-runner.ts) · [Schema 匯出程式](../apps/core/scripts/generate-client-protocol-compat.ts) |
+| SSH 與檔案系統 | Catalina 保留位元組讀取上限修正。SSH 執行與工作目錄沿用上游。 | [SSH 執行](../packages/execution/src/ssh/ssh-exec.ts) · [Runner 位元組讀取](../apps/remote-runner/src/files/read.rs) |
+| 建置與相容性工具 | [升級測試](../DEVELOPMENT.md#end-to-end-agent-scenarios) 即使使用快取也會重新建置所選 Catalina 前版的原生相依元件。遠端 runner 的 macOS 交叉建置在 Cargo 快取中重用穩定的 Zig linker 路徑。前一版協定的 schema 匯出會先暫存檔案，再取代基準。 | 更新發行工具時確認快取重用與匯出失敗的行為。[Runner 建置](../scripts/build-remote-runner.ts) · [Schema 匯出程式](../apps/core/scripts/generate-client-protocol-compat.ts) |
 | Core 診斷與錯誤處理 | Worker 探針在記憶體事件加入各 isolate heap 計數，定期取樣包含 RSS 與峰值。Catalina 有自己的啟動 Result 邊界，並在 Bash 輸出清理期間保留延後拋出的 Panic。 | 沿用上游 watchdog 重啟策略，更新 runtime 時確認 worker 回應及錯誤保留。[記憶體診斷](./docker-deployment.md#core-memory-diagnostics) · [啟動](../apps/core/src/runtime/start-core-runtime.ts) · [輸出清理](../packages/execution/src/bash-output-sanitizer.ts) |
 
 ## 上游貢獻

@@ -8,6 +8,8 @@ import {
 } from "@stanley2058/lilac-discord-store/discord-relay";
 import type { TranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
 import { createDiscordThreadControl } from "../../../../../packages/surface-discord/src/discord-thread-control";
+import { composeDiscordThreadSegments } from "../../../../../packages/surface-discord/src/request-composition";
+import { projectThreadTimeline } from "@stanley2058/lilac-surface-contracts/thread-control";
 import { subagentMessages } from "@stanley2058/lilac-surface-native/subagents";
 import type {
   LimitOpts,
@@ -269,6 +271,134 @@ describe("Discord thread control", () => {
       hasMore: true,
       before: "1",
       after: "3",
+    });
+  });
+
+  describe("a thread opened on a message", () => {
+    const THREAD_ID = "333333333333333333";
+    const PLACEHOLDER_ID = "333333333333333334";
+    const REPLY_ID = "333333333333333335";
+    const session = {
+      platform: "discord" as const,
+      channelId: THREAD_ID,
+      guildId: "guild",
+      parentChannelId: CHANNEL_ID,
+    };
+    const opening = message(THREAD_ID, {
+      userId: "user-1",
+      userName: "stanley",
+      text: "Deploy fails",
+      ts: 10,
+    });
+
+    function threadMessage(messageId: string, text: string, raw?: unknown): SurfaceMessage {
+      return {
+        ref: { platform: "discord", channelId: THREAD_ID, messageId },
+        session,
+        userId: "user-1",
+        text,
+        ts: 20,
+        ...(raw ? { raw } : {}),
+      };
+    }
+
+    const reply = threadMessage(REPLY_ID, "Any idea?");
+    const placeholder = threadMessage(PLACEHOLDER_ID, "", {
+      reference: { messageId: THREAD_ID, channelId: CHANNEL_ID, guildId: "guild", type: 0 },
+      discord: { type: 21, typeName: "ThreadStarterMessage", isChat: false, system: true },
+    });
+
+    function threadPort(input: {
+      readonly parent: SurfaceMessage | null;
+      readonly allowedChannelId?: string;
+    }) {
+      class ThreadAdapter extends SurfaceAdapterStub {
+        override async listSessions() {
+          return Result.ok([]);
+        }
+        async fetchChannelScope() {
+          return { guildId: "guild", parentChannelId: CHANNEL_ID, name: "Deploy fails" };
+        }
+        override async readMsg(ref: MsgRef) {
+          if (ref.channelId === CHANNEL_ID) return Result.ok(input.parent);
+          return Result.ok(ref.messageId === PLACEHOLDER_ID ? placeholder : reply);
+        }
+        override async planReplyChain(ref: MsgRef) {
+          return Result.ok([ref]);
+        }
+        override async planMergeBlockEndingAt(ref: MsgRef) {
+          return Result.ok([ref]);
+        }
+        override async listMsg(_sessionRef: SessionRef, opts?: LimitOpts) {
+          if (opts?.afterMessageId === REPLY_ID) return Result.ok([]);
+          return Result.ok([reply, placeholder]);
+        }
+      }
+      const config = parseCoreConfigV1ToUniversal({
+        surface: {
+          discord: {
+            botName: "lilac",
+            allowedChannelIds: [input.allowedChannelId ?? CHANNEL_ID],
+          },
+        },
+        entity: { sessions: { discord: { deploys: THREAD_ID } } },
+      });
+      return createDiscordThreadControl({
+        adapter: new ThreadAdapter(),
+        getConfig: async () => config,
+        projectDisplayMessages: subagentMessages,
+      });
+    }
+
+    it("shows the opening message, the thread's name and its parent channel", async () => {
+      const port = threadPort({ parent: opening });
+      expect((await port.read(null, THREAD_ID, READ)).unwrap()).toMatchObject({
+        threadId: THREAD_ID,
+        parentThreadId: CHANNEL_ID,
+        title: "Deploy fails",
+        items: [
+          { id: PLACEHOLDER_ID, text: "Deploy fails", author: "stanley" },
+          { id: REPLY_ID, text: "Any idea?" },
+        ],
+      });
+      const named = { title: "Deploy fails", parentThreadId: CHANNEL_ID };
+      const newer = await port.read(null, THREAD_ID, { ...READ, after: REPLY_ID });
+      expect(newer.unwrap()).toMatchObject({ ...named, items: [] });
+      const replyThread = `discord:${THREAD_ID}:${REPLY_ID}`;
+      const messageRead = await port.read(null, replyThread, READ);
+      expect(messageRead.isErr() && messageRead.error._tag).toBe("SurfaceInvalidInput");
+      const item = await port.read(null, THREAD_ID, {
+        ...READ,
+        item: { id: PLACEHOLDER_ID, textOffset: 7 },
+      });
+      expect(item.unwrap()).toMatchObject({
+        ...named,
+        items: [{ id: PLACEHOLDER_ID, text: "fails" }],
+      });
+    });
+
+    it("names the files of an opening message that has no text", async () => {
+      const parent = {
+        ...opening,
+        text: "",
+        raw: { attachments: [{ url: "https://cdn.example/crash.png", filename: "crash.png" }] },
+      };
+      const read = await threadPort({ parent }).read(null, THREAD_ID, READ);
+      expect(read.unwrap().items[0]).toMatchObject({
+        id: PLACEHOLDER_ID,
+        text: "[attachments: crash.png]",
+        author: "stanley",
+      });
+    });
+
+    it("leaves the opening message out when it is gone or its channel is not allowed", async () => {
+      for (const port of [
+        threadPort({ parent: null }),
+        threadPort({ parent: opening, allowedChannelId: THREAD_ID }),
+      ])
+        expect((await port.read(null, THREAD_ID, READ)).unwrap().items).toMatchObject([
+          { id: REPLY_ID },
+        ]);
     });
   });
 
@@ -606,6 +736,60 @@ describe("Discord thread control", () => {
       { id: "3", role: "assistant", kind: "text", text: "reply", textOffset: 10, truncated: false },
     ]);
     expect(transcriptReads).toBe(0);
+  });
+
+  it("reads a message once that joined the request it replied to", async () => {
+    const transcriptStore = (joined: string) =>
+      ({
+        getTranscriptBySurfaceMessage: (ref: { messageId: string }) =>
+          Result.ok(
+            ref.messageId === "2"
+              ? {
+                  requestId: "discord:111:1",
+                  requestClient: "discord",
+                  sessionId: CHANNEL_ID,
+                  updatedTs: 40,
+                  messages: [
+                    { role: "assistant", content: "Working." },
+                    { role: "user", content: joined },
+                    { role: "assistant", content: "Done." },
+                  ],
+                }
+              : null,
+          ),
+      }) as unknown as TranscriptStore;
+    const readWith = async (joined: string) => {
+      const { port, adapter } = control(
+        [
+          message("1", { userId: "user-1", text: "list files", ts: 10 }),
+          message("2", { userId: "bot", text: "Done.", ts: 20 }),
+          message("3", { userId: "user-1", text: "hidden ones too", ts: 30 }),
+        ],
+        { transcriptStore: transcriptStore(joined), replyChains: { "3": ["1", "2", "3"] } },
+      );
+      const read = await port.read(CALLER, `discord:${CHANNEL_ID}:3`, {
+        ...READ,
+        limit: 10,
+        maxCharsPerItem: 4000,
+      });
+      expect(read.isErr() && read.error._tag).toBe("SurfaceInvalidInput");
+      const segments = await composeDiscordThreadSegments(adapter, {
+        target: { platform: "discord", channelId: CHANNEL_ID, messageId: "3" },
+        botUserId: "bot",
+        botName: "lilac",
+        botMentionNames: ["lilac"],
+        transcriptStore: transcriptStore(joined),
+      });
+      const messages = segments.unwrap().flatMap((segment) => subagentMessages(segment.messages));
+      return projectThreadTimeline(messages, "messages", 4000).map(({ text }) => text);
+    };
+
+    const separate = await readWith("something else");
+    const input = separate.find((text) => text.endsWith("hidden ones too"))!;
+    expect(input).toContain('"message_id":"3"');
+    const joined = await readWith(input);
+    expect(joined.filter((text) => text === input)).toHaveLength(1);
+    expect(joined.at(-1)).toBe("Done.");
   });
 
   it("rejects queue mode and callers without a native source", async () => {

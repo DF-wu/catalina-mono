@@ -94,7 +94,7 @@ async function formatBaseline(directory: string): Promise<boolean> {
  */
 async function exportPreviousRelease(directory: string): Promise<boolean> {
   const { previousRelease } = await import("../tests/e2e/harness/previous-release");
-  const { root, tag } = await previousRelease();
+  const { root, commit } = await previousRelease();
   await Bun.write(
     path.join(root, "apps/core/tests/helpers/client-compat-schemas.ts"),
     Bun.file(path.join(import.meta.dir, "../tests/helpers/client-compat-schemas.ts")),
@@ -119,9 +119,9 @@ for (const [name, schema] of Object.entries(compatSchemas()))
   });
   const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
   if (code !== 0) {
-    console.error(`Could not export ${tag} schemas: ${stderr}`);
+    console.error(`Could not export ${commit} schemas: ${stderr}`);
     return false;
   }
-  console.log(`Exported client schemas from ${tag}`);
+  console.log(`Exported client schemas from ${commit}`);
   return true;
 }

@@ -300,6 +300,7 @@ export interface SurfaceRequestReadScopeProvider {
 export type SurfaceChannelScope = {
   readonly guildId: string | null;
   readonly parentChannelId: string | null;
+  readonly name?: string;
 };
 
 export interface SurfaceChannelScopeResolver {

@@ -2,7 +2,8 @@
 
 Read this before changing deployed binaries or stored-data formats. Configuration-file conversions are
 in [Core configuration upgrades](docs/core-config-migrations.md); native setup is in
-[Native surface](docs/native-surface.md).
+[Native surface](docs/native-surface.md). After a release that changes a stored data contract,
+[run the upgrade scenario](DEVELOPMENT.md#end-to-end-agent-scenarios) from that Catalina tag.
 
 This file covers upgrades from release `build-36f8bfddc577-46383573740-1` (2026-11-30) or later. An older
 installation must run that release first; see
@@ -36,10 +37,13 @@ from a partially applied migration. Starting an older binary alone does not undo
 - Review heartbeat prompts. Heartbeats can use `ssh.hosts` and `ssh.probe` on configured hosts.
   The probe runs a fixed diagnostic script and may upload and start `lilac-remote` on a supported
   host. Heartbeats have no general-purpose SSH command or upload callable.
-- Let SSH jobs finish before switching versions. Cancellation during setup can still dispatch
-  a command. Verify the remote result before retrying a write, including after an error writing to stdin.
-  Use an existing, absolute, physical directory as the remote cwd. With a symlink, `..` can
-  resolve against the logical parent. A patch through a regular-file cwd can write to its parent.
+- Heartbeats and their subagents can list the configured Native owner's threads and runs
+  without a verified surface user. Review [heartbeat permissions](docs/heartbeat.md).
+- File matching follows the runner's leading-dot rules. A negated class such as `[!.]*` can match
+  `.env`, including inside a brace group. Use explicit deny paths for files that must stay private.
+- Let jobs finish before switching versions. Check the result on the host before retrying a write
+  after a lost connection. Review the [runner requirements and rollback steps](#commands-and-files-through-one-runner-session)
+  for local and SSH operations. The shell fallback is gone.
 - Concurrent Redis subscription stop and bus close can scan ephemeral delivery state more than
   once. The upstream regression checks that the consumer group is destroyed once.
 - A provider retry can omit rejected media or the oldest attachments when a request is too large.
@@ -81,7 +85,7 @@ reject newer checkpoints, events, and records even when the schema version match
 | Store | Current version | Older builds |
 | --- | --- | --- |
 | Workflow database | 29 | Reject it |
-| `agent-transcripts.db` | 15 | Reject it |
+| `agent-transcripts.db` | 15 | Reject it, unless they support schema 15 |
 | `native-surface.db` | 8 | Builds limited to schema 7 or earlier reject it |
 | Agent-run journal in `request-delivery.db` | 2 | Recreate the journal and restart active runs from their accepted messages |
 | Computer-use gateway SQLite | 1 | Have no gateway store |
@@ -198,6 +202,18 @@ the reply, such as a queued message or a job that has ended. Checkpoints without
 An older build rejects a checkpoint that has it and restarts the run from its accepted message. Before a
 rollback, let active runs finish.
 
+### Published text
+
+A stored run checkpoint can now have `publishedText`, the reply text of the run at that point.
+A restarted Core sets the reply back to that text before it continues. Checkpoints without the field
+resume as before. An older build rejects a checkpoint that has it and restarts the run from its accepted
+message. Before a rollback, let active runs finish.
+
+### Discord delivery IDs
+
+The delivery ID of a Discord message now comes from the message, and was random before. An event that Core
+handled but did not acknowledge before an upgrade or a rollback can start a second request for its message.
+
 ### Text that looks like a data URL
 
 Core now accepts a `cmd.request` message in which a text starts with `data:` and has a comma. It refuses
@@ -246,6 +262,14 @@ it, and keeps that record for 7 days in `workflow_adapter_event_suppressions`. T
 Empty run and operation IDs mean that the router got the message. An older Core reads each record as "a
 workflow took it", so after a rollback it ignores such a message if the bus delivers it again. To avoid that,
 restore the databases from before the upgrade.
+
+### Which run posted a message
+
+`surface_message_to_request` in `agent-transcripts.db` has a new column, `output_start`. It tells which run of a
+request posted a message, so that a reply event that arrives late cannot replace the answer of a later run. Core
+adds the column at startup. The schema version stays 15, so older builds that support schema 15 can still open the
+file. Links that an older build writes have no value there, so Core treats their messages as those of the first
+run, as before.
 
 ### Tool server, login and review hardening
 
@@ -367,6 +391,24 @@ loads them instead.
 - A customized `TOOLS.md` in the data directory is not rewritten. Update any text that names the
   retired tools.
 - Stored loaded-tool lists can contain IDs with the new source `builtin`. Older builds ignore them.
+
+### Commands and files through one runner session
+
+Core runs Bash, jobs, and file tools through the `lilac-remote` runner, also on its own host. The Docker
+image includes it. A checkout needs `bun run build:remote-runner` before Core can run commands or read files.
+
+- A background job can end with the new stored stop reason `connection_lost`. The jobs database schema is
+  unchanged, and old rows stay readable. An older build rejects rows with the new value, so restore the jobs
+  database from before the upgrade [to roll back](#roll-back).
+- A job on an SSH host stores no process ID.
+- The bash tool can return the new error code `connection_lost`.
+- Commands on an SSH host get the host's own environment, the non-secret `LILAC_*` values, and the requested
+  secret files that the command names.
+- SSH hosts other than Linux and macOS on x86_64 or aarch64 can no longer run commands. They had a shell
+  fallback before.
+- The per-call `rpc` protocol is gone. Core uploads the new runner on first use. When it first connects to
+  a host, it deletes the runner versions in `${XDG_CACHE_HOME:-~/.cache}/lilac/remote-runner` that no session
+  started from for 30 days.
 
 ### Secret requests in web
 

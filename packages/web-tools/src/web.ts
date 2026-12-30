@@ -824,13 +824,9 @@ export class Web implements ServerTool {
       }
       const { result } = outcome;
       if (!result.isError || result.aborted) return result;
-      const failure = webFailure(
-        {
-          message: result.error,
-          ...(result.status === undefined ? {} : { status: result.status }),
-        },
-        opts?.signal,
-      );
+      if (opts?.signal?.aborted) return { ...result, aborted: true };
+      const providerError = Object.assign(new Error(result.error), { status: result.status });
+      const failure = webFailure(providerError, opts?.signal);
       failures.push({
         providerId: provider.id,
         failure,
@@ -838,7 +834,7 @@ export class Web implements ServerTool {
       const canTryNextProviderForFormat =
         format === "html" && !supportsHtmlExtractFormat(provider.id);
       if (
-        (isRetriableWebProviderError(result.error) || canTryNextProviderForFormat) &&
+        (isRetriableWebProviderError(providerError) || canTryNextProviderForFormat) &&
         index < extractProviders.length - 1
       ) {
         this.logger.logInfo(

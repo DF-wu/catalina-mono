@@ -14,11 +14,11 @@ import {
   Activity,
   ActivitySourceContext,
   ActivityTimesContext,
-  ElapsedTime,
   LiveThinkingRow,
   LiveTailContext,
   RequestActiveContext,
 } from "./ActivityLog";
+import { ElapsedTime } from "./ElapsedTime";
 import { formatDuration } from "../activity-presentation";
 import {
   groupActivityMessages,
@@ -90,7 +90,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import {
   type TimelineProps,
   TimelineContext,
-  RewindRestrictionContext,
+  RewindContext,
   useMessageServicesValue,
 } from "./timeline-context";
 
@@ -122,6 +122,13 @@ export function workflowCardMessage(slot: ReadyTurnSlot) {
   return { messageId: message.id, card: card.data, actions };
 }
 
+function renderWorkflowPosts(posts: readonly ReadyTurnSlot[]) {
+  return posts.map((post) => {
+    const workflow = workflowCardMessage(post);
+    return workflow ? <WorkflowCard key={"workflow:" + post.slotId} {...workflow} /> : null;
+  });
+}
+
 export function WorkflowTurn({
   turnId,
   ...card
@@ -139,13 +146,8 @@ export function WorkflowTurn({
 
 export function AgentTurn(props: TurnProps) {
   const { onRewind, onLoadMore } = props;
-  const { canEdit, rewindDisabled } = useMessageServices();
-  const restriction = useContext(RewindRestrictionContext);
+  const { canEdit } = useMessageServices();
   const { slot } = props;
-  let reason = rewindRestrictionReason(restriction, slot.turnId);
-  if (!reason && rewindDisabled) reason = "busy";
-  if (!reason && (props.optimistic || slot.state === "pending")) reason = "unsettled";
-  const rewindTooltip = reason ? rewindTooltipText(reason) : undefined;
   const [expandedSegments, setExpandedSegments] = useState<ReadonlySet<string>>(() => new Set());
   const toggleSegment = (key: string, open: boolean) => {
     setExpandedSegments((current) => {
@@ -256,7 +258,78 @@ export function AgentTurn(props: TurnProps) {
       Load more of this turn
     </Button>
   ) : null;
+  const rewind =
+    firstUser && canEdit && firstUser.metadata?.authorId === identities.viewerId
+      ? {
+          turnId: slot.turnId,
+          unsettled: !!props.optimistic || slot.state === "pending",
+          run: () => onRewind(slot.turnId),
+        }
+      : undefined;
   const gap = slot.partsCursor ? unloadedPlace(slot.messages) : undefined;
+  // Visible replies keep their DOM when the preceding activity collapses at completion.
+  const responseRows = completedSegments
+    ? renderCompletedTurnSegments({
+        segments: completedSegments,
+        usage,
+        expandedSegments,
+        onToggleSegment: toggleSegment,
+        settledVerb,
+        agent: identities.agent,
+        animateArrivals: props.animateArrivals ?? true,
+        joinedBefore: props.joinedBefore,
+        joinedAfter: props.joinedAfter,
+        hasLeadIn,
+        incomingContinues,
+        posts: props.posts,
+      })
+    : [
+        <Fragment key="live-header">
+          {!incomingContinues &&
+          (!props.joinedBefore || hasLeadIn) &&
+          (waiting ||
+            (remaining.length > 0 &&
+              (settled ||
+                remaining.find((message) => message.role !== "system")?.role === "assistant"))) ? (
+            <AuthorAvatar author={identities.agent} role="Agent" />
+          ) : null}
+          {active ? (
+            <div
+              data-ui="work-summary"
+              className="work-summary flex items-center gap-2 border-b border-border/60 pt-1 pb-2 text-sm text-muted-foreground tabular-nums"
+            >
+              {startedAt === undefined ? (
+                "Working…"
+              ) : (
+                <span>
+                  <WorkVerb seed={slot.turnId} startedAt={startedAt} /> for{" "}
+                  <ElapsedTime key={startedAt} since={startedAt} />
+                </span>
+              )}
+              <TurnParticipants messages={slot.messages} />
+            </div>
+          ) : null}
+        </Fragment>,
+        ...renderTurnMessages({
+          messages: intermediate,
+          live: !settled,
+          showFirstAvatar: false,
+          inResponse: true,
+          hasFollowing: !!props.posts?.length || waiting || thinkingAfter || finals.length > 0,
+        }),
+        ...renderWorkflowPosts(props.posts ?? []),
+        waiting || thinkingAfter ? <LiveThinkingRow key="live-thinking" /> : null,
+        ...renderTurnMessages({
+          messages: finals,
+          live: props.animateArrivals ?? true,
+          showFirstAvatar: !settled && intermediate.at(-1)?.role === "user",
+          finalMessageId: !props.joinedAfter ? finalReply?.id : undefined,
+          usageMessageId: finalReply?.id,
+          usage,
+          finalText: finals.map(messageText).filter(Boolean).join("\n\n"),
+          inResponse: true,
+        }),
+      ];
   return (
     <article
       className={`turn px-6 max-workspace:px-4 ${props.joinedBefore ? "pt-0" : "pt-1"} ${props.joinedAfter ? "pb-0" : "pb-8 max-workspace:pb-7"}`}
@@ -272,42 +345,10 @@ export function AgentTurn(props: TurnProps) {
             message={firstUser}
             showAvatar={!props.joinedBefore}
             showControls={!(props.joinedAfter && !hasRemaining)}
-            rewind={
-              canEdit && firstUser.metadata?.authorId === identities.viewerId
-                ? {
-                    disabled: !!rewindTooltip,
-                    run: () => onRewind(slot.turnId),
-                    reason: rewindTooltip,
-                  }
-                : undefined
-            }
+            rewind={rewind}
             renderKey={props.userRenderKey}
             optimistic={props.optimistic}
-            controls={
-              <>
-                {canEdit && firstUser.metadata?.authorId === identities.viewerId ? (
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <span className="inline-flex" tabIndex={rewindTooltip ? 0 : undefined} />
-                      }
-                    >
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="icon-button rounded-sm text-muted-foreground"
-                        aria-label="Rewind to this turn"
-                        disabled={!!rewindTooltip}
-                        onClick={() => onRewind(slot.turnId)}
-                      >
-                        <RotateCcw />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>{rewindTooltip ?? "Rewind to this turn"}</TooltipContent>
-                  </Tooltip>
-                ) : null}
-              </>
-            }
+            controls={rewind ? <RewindButton {...rewind} /> : null}
           />
         </div>
       ) : null}
@@ -326,76 +367,7 @@ export function AgentTurn(props: TurnProps) {
         <ActivitySourceContext value={activitySource}>
           <LiveTailContext value={tail}>
             <ActivityTimesContext value={times}>
-              <div className="agent-response flex flex-col gap-2">
-                {completedSegments ? (
-                  <CompletedTurnSegments
-                    segments={completedSegments}
-                    expandedSegments={expandedSegments}
-                    onToggleSegment={toggleSegment}
-                    settledVerb={settledVerb}
-                    agent={identities.agent}
-                    animateArrivals={props.animateArrivals ?? true}
-                    joinedBefore={props.joinedBefore}
-                    joinedAfter={props.joinedAfter}
-                    hasLeadIn={hasLeadIn}
-                    incomingContinues={incomingContinues}
-                    posts={props.posts}
-                    usage={usage}
-                  />
-                ) : (
-                  <>
-                    {!incomingContinues &&
-                    (!props.joinedBefore || hasLeadIn) &&
-                    (waiting ||
-                      (remaining.length > 0 &&
-                        (settled ||
-                          remaining.find((message) => message.role !== "system")?.role ===
-                            "assistant"))) ? (
-                      <AuthorAvatar author={identities.agent} role="Agent" />
-                    ) : null}
-                    {active ? (
-                      <div
-                        data-ui="work-summary"
-                        className="work-summary flex items-center gap-2 border-b border-border/60 pt-1 pb-2 text-sm text-muted-foreground tabular-nums"
-                      >
-                        {startedAt === undefined ? (
-                          "Working…"
-                        ) : (
-                          <span>
-                            <WorkVerb seed={slot.turnId} startedAt={startedAt} /> for{" "}
-                            <ElapsedTime since={startedAt} />
-                          </span>
-                        )}
-                        <TurnParticipants messages={slot.messages} />
-                      </div>
-                    ) : null}
-                    <TurnMessages
-                      messages={intermediate}
-                      live={!settled}
-                      showFirstAvatar={false}
-                      inResponse
-                      hasFollowing={
-                        !!props.posts?.length || waiting || thinkingAfter || finals.length > 0
-                      }
-                    />
-                    {props.posts?.map((post) => {
-                      const workflow = workflowCardMessage(post);
-                      return workflow ? <WorkflowCard key={post.slotId} {...workflow} /> : null;
-                    })}
-                    {waiting || thinkingAfter ? <LiveThinkingRow /> : null}
-                    <TurnMessages
-                      messages={finals}
-                      live={props.animateArrivals ?? true}
-                      showFirstAvatar={!settled && intermediate.at(-1)?.role === "user"}
-                      finalMessageId={!props.joinedAfter ? finalReply?.id : undefined}
-                      usageMessageId={finalReply?.id}
-                      usage={usage}
-                      finalText={finals.map(messageText).filter(Boolean).join("\n\n")}
-                      inResponse
-                    />
-                  </>
-                )}
-              </div>
+              <div className="agent-response flex flex-col gap-2">{responseRows}</div>
             </ActivityTimesContext>
           </LiveTailContext>
         </ActivitySourceContext>
@@ -599,7 +571,7 @@ function hasReplyContent(message: DisplayMessage): boolean {
   );
 }
 
-function CompletedTurnSegments({
+function renderCompletedTurnSegments({
   segments,
   expandedSegments,
   onToggleSegment,
@@ -644,11 +616,6 @@ function CompletedTurnSegments({
     if (bucket) bucket.push(post);
     else postsBeforeMessage.set(targetId, [post]);
   }
-  const renderPosts = (items: readonly ReadyTurnSlot[]) =>
-    items.map((post) => {
-      const workflow = workflowCardMessage(post);
-      return workflow ? <WorkflowCard key={post.slotId} {...workflow} /> : null;
-    });
   let lastRole: "agent" | "user" | undefined =
     incomingContinues || (joinedBefore && !hasLeadIn) ? "agent" : undefined;
   const rows: ReactNode[] = [];
@@ -673,14 +640,13 @@ function CompletedTurnSegments({
     if (segment.role === "user") {
       lastRole = "user";
       rows.push(
-        <TurnMessages
-          key={segment.key}
-          messages={segment.messages}
-          live={animateArrivals}
-          showFirstAvatar
-          inResponse
-          hasFollowing={hasFollowing}
-        />,
+        ...renderTurnMessages({
+          messages: segment.messages,
+          live: animateArrivals,
+          showFirstAvatar: true,
+          inResponse: true,
+          hasFollowing,
+        }),
       );
       continue;
     }
@@ -695,43 +661,27 @@ function CompletedTurnSegments({
     );
     const extraParts = [...segment.trailingAttachments.values()].flat();
     rows.push(
-      <TurnMessages
-        key={segment.key}
-        messages={segment.messages}
-        live={animateArrivals}
-        showFirstAvatar={needsAvatar}
-        finalMessageId={hideControls ? undefined : lastAssistant?.id}
-        usageMessageId={usageMessageId}
-        usage={usage}
-        finalText={segment.messages.map(messageText).filter(Boolean).join("\n\n")}
-        trailingAttachments={segment.trailingAttachments}
-        extraCopyParts={extraParts.length ? extraParts : undefined}
-        postsBeforeMessage={postsBeforeMessage.size ? postsBeforeMessage : undefined}
-        inResponse
-        hasFollowing={hasFollowing}
-      />,
+      ...renderTurnMessages({
+        messages: segment.messages,
+        live: animateArrivals,
+        showFirstAvatar: needsAvatar,
+        finalMessageId: hideControls ? undefined : lastAssistant?.id,
+        usageMessageId,
+        usage,
+        finalText: segment.messages.map(messageText).filter(Boolean).join("\n\n"),
+        trailingAttachments: segment.trailingAttachments,
+        extraCopyParts: extraParts.length ? extraParts : undefined,
+        postsBeforeMessage: postsBeforeMessage.size ? postsBeforeMessage : undefined,
+        inResponse: true,
+        hasFollowing,
+      }),
     );
   }
-  if (trailingPosts.length) {
-    rows.push(<Fragment key="turn-posts:end">{renderPosts(trailingPosts)}</Fragment>);
-  }
+  if (trailingPosts.length) rows.push(...renderWorkflowPosts(trailingPosts));
   return rows;
 }
 
-export function TurnMessages({
-  messages,
-  live,
-  showFirstAvatar = true,
-  finalMessageId,
-  finalText,
-  usageMessageId,
-  usage,
-  trailingAttachments,
-  extraCopyParts,
-  postsBeforeMessage,
-  inResponse = false,
-  hasFollowing = false,
-}: {
+type TurnMessagesProps = {
   messages: readonly DisplayMessage[];
   live: boolean;
   showFirstAvatar?: boolean;
@@ -744,9 +694,29 @@ export function TurnMessages({
   postsBeforeMessage?: ReadonlyMap<string, readonly ReadyTurnSlot[]>;
   inResponse?: boolean;
   hasFollowing?: boolean;
-}) {
+};
+
+export function TurnMessages(props: TurnMessagesProps) {
+  return renderTurnMessages(props);
+}
+
+function renderTurnMessages({
+  messages,
+  live,
+  showFirstAvatar = true,
+  finalMessageId,
+  usageMessageId,
+  usage,
+  finalText,
+  trailingAttachments,
+  extraCopyParts,
+  postsBeforeMessage,
+  inResponse = false,
+  hasFollowing = false,
+}: TurnMessagesProps) {
   let nextAssistantAvatar = showFirstAvatar;
-  return messages.map((message, index) => {
+  const rows: ReactNode[] = [];
+  for (const [index, message] of messages.entries()) {
     const showAvatar =
       (message.role === "user" && !sameMessageAuthor(messages[index - 1], message)) ||
       (message.role === "assistant" &&
@@ -768,9 +738,10 @@ export function TurnMessages({
           .join(" ")
       : undefined;
     const beforePosts = postsBeforeMessage?.get(message.id);
-    const body = (
+    if (beforePosts?.length) rows.push(...renderWorkflowPosts(beforePosts));
+    rows.push(
       <MessageBody
-        key={message.id}
+        key={"message:" + message.id}
         message={message}
         live={live}
         showAvatar={showAvatar}
@@ -785,19 +756,10 @@ export function TurnMessages({
         usage={message.id === usageMessageId ? usage : undefined}
         trailingAttachments={trailing}
         className={spacingClass || undefined}
-      />
+      />,
     );
-    if (!beforePosts?.length) return body;
-    return (
-      <Fragment key={message.id}>
-        {beforePosts.map((post) => {
-          const workflow = workflowCardMessage(post);
-          return workflow ? <WorkflowCard key={post.slotId} {...workflow} /> : null;
-        })}
-        {body}
-      </Fragment>
-    );
-  });
+  }
+  return rows;
 }
 
 export function AuthorAvatar({
@@ -1121,7 +1083,7 @@ export const MessageBody = memo(function MessageBody(
     className?: string;
     renderKey?: string;
     optimistic?: boolean;
-    rewind?: { disabled: boolean; reason?: string; run: () => void };
+    rewind?: RewindAction;
   },
 ) {
   const { resourceUrl, canEdit, onAction } = useMessageServices();
@@ -1419,22 +1381,48 @@ export const MessageBody = memo(function MessageBody(
   );
 });
 
-function RewindContextMenuItem({
-  disabled,
-  reason,
-  run,
-}: {
-  disabled: boolean;
-  reason?: string;
-  run: () => void;
-}) {
+type RewindAction = { turnId: string; unsettled: boolean; run: () => void };
+
+function useRewindTooltip({ turnId, unsettled }: RewindAction) {
+  const { restriction, disabled } = useContext(RewindContext);
+  const reason = rewindRestrictionReason(restriction, turnId);
+  if (reason) return rewindTooltipText(reason);
+  if (disabled) return rewindTooltipText("busy");
+  if (unsettled) return rewindTooltipText("unsettled");
+}
+
+function RewindButton(action: RewindAction) {
+  const rewindTooltip = useRewindTooltip(action);
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={<span className="inline-flex" tabIndex={rewindTooltip ? 0 : undefined} />}
+      >
+        <Button
+          variant="ghost"
+          size="icon"
+          className="icon-button rounded-sm text-muted-foreground"
+          aria-label="Rewind to this turn"
+          disabled={!!rewindTooltip}
+          onClick={action.run}
+        >
+          <RotateCcw />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{rewindTooltip ?? "Rewind to this turn"}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+function RewindContextMenuItem(action: RewindAction) {
+  const reason = useRewindTooltip(action);
   const item = (
-    <ContextMenuItem disabled={disabled} onClick={run}>
+    <ContextMenuItem disabled={!!reason} onClick={action.run}>
       <RotateCcw />
       Rewind to this turn
     </ContextMenuItem>
   );
-  if (!disabled || !reason) return item;
+  if (!reason) return item;
   return (
     <Tooltip>
       <TooltipTrigger render={<span className="block" />}>{item}</TooltipTrigger>

@@ -254,6 +254,7 @@ export class DefaultProviderPageExtractor implements ProviderPageExtractor {
           value: {
             isError: true,
             error: `Firecrawl scrape failed (${response.status}): ${invalidKind}.`,
+            status: response.status,
           },
         } as const;
       }
@@ -263,6 +264,7 @@ export class DefaultProviderPageExtractor implements ProviderPageExtractor {
           value: {
             isError: true,
             error: `Firecrawl scrape failed (${response.status}): ${response.statusText || "request failed"}`,
+            status: response.status,
           },
         } as const;
       }

@@ -23,6 +23,12 @@ export function settleUndo(queues: ThreadQueues, move: ThreadMove): ThreadMove |
   return { threadId, section, atStart: true };
 }
 
+export function queueSource(
+  item: NativeThread | undefined,
+  live: NativeThread | undefined,
+): NativeThread | undefined {
+  return item && live ? newerThread(item, live) : item;
+}
 export function moveInQueues(queues: ThreadQueues, move: ThreadMove): ThreadQueues {
   const thread = sidebarSections
     .flatMap((section) => queues[section])
@@ -58,18 +64,30 @@ export function dropAction(
   return from === "pinned" ? "Unpin" : "Unsettle";
 }
 
+export function archivedSidebarItems(
+  pages: readonly { items: readonly NativeThread[] }[],
+  threads: ReadonlyMap<string, NativeThread>,
+) {
+  const archived = new Set<NativeThread>();
+  for (const page of pages) {
+    for (const item of page.items) {
+      const live = threads.get(item.id);
+      if ((live ? newerThread(item, live) : item).archived) archived.add(item);
+    }
+  }
+  return archived;
+}
+
 export function sidebarSnapshot(
   snapshots: { section: SidebarSection; items: NativeThread[]; updatedAt: number }[],
   fallback: NativeThread[] = [],
-  /** The newest metadata known for a conversation, which may be newer than its page. */
-  latest?: (id: string) => NativeThread | undefined,
+  archived?: ReadonlySet<NativeThread>,
 ): ThreadQueues {
   const queues: ThreadQueues = { pinned: [], active: [], settled: [] };
   const seen = new Set<string>();
   for (const snapshot of [...snapshots].sort((a, b) => b.updatedAt - a.updatedAt)) {
-    for (const item of snapshot.items) {
-      const source = newerThread(latest?.(item.id), item);
-      if (source.archived || seen.has(source.id)) continue;
+    for (const source of snapshot.items) {
+      if ((archived?.has(source) ?? source.archived) || seen.has(source.id)) continue;
       seen.add(source.id);
       queues[snapshot.section].push({ id: source.id, source });
     }

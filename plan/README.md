@@ -10,8 +10,6 @@ Before removing a completed plan, add its outcome, durable-document links, and P
 
 ## Active
 
-- [Native remote runner](remote-runner.md): replace the JS SSH runners with a Rust binary that Core
-  uploads, and make remote commands cancellable.
 - [Stress harness](stress-harness.md): send large data through a real Core and every surface, and report where
   it loses data, stops, or cannot start again. The first lane has shipped.
 
@@ -23,11 +21,9 @@ authoritative only when the user explicitly approves it for that task.
 These are confirmed non-active residuals only. They are not approved implementation plans or
 promises to implement:
 
-- [Sync #176](../MIGRATIONS.md#upstream-sync-176) uses upstream SSH and Redis behavior.
-  A command can be sent after cancellation during setup. Asynchronous stdin failures can go
-  unobserved, and local exit does not confirm remote cleanup. Remote patches can resolve
-  against a logical parent or accept a file as cwd. Concurrent stop and close can repeat a
-  Redis cleanup scan.
+- [Sync #176](../MIGRATIONS.md#upstream-sync-176) follows upstream Redis shutdown. Concurrent stop
+  and close can repeat a cleanup scan. A lost [runner session](../MIGRATIONS.md#commands-and-files-through-one-runner-session)
+  can leave the outcome of a remote write unknown.
 - Conversation-thread search has no top-N reranker beyond its current scoring pipeline.
 - Core compaction-checkpoint persistence retains a stale `responseStartIndex` edge for cancelled or
   failed runs after canonical messages were replaced by compaction.

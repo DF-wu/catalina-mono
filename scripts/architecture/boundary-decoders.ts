@@ -131,6 +131,13 @@ export const BOUNDARY_DECODERS: Readonly<
     ],
     "apps/core/src/tool-server/tools/ssh.ts": ["decodeSshProbeOutput"],
     "apps/installer/src/discord.ts": ["requestDiscord", "stringList"],
+    "apps/remote-runner/client/messages.ts": [
+      "decodeHello",
+      "decodeStarted",
+      "decodeExit",
+      "decodeReply",
+      "decodeValue",
+    ],
     "apps/tool-bridge/client.ts": [
       "decodeListPayload",
       "decodeCallableIdListPayload",
@@ -218,8 +225,6 @@ export const BOUNDARY_DECODERS: Readonly<
       "decodeRedisRangeResponse",
       "decodeSubscriptionMaintenance",
     ],
-    "packages/execution/src/ssh/remote-filesystem-host.ts": ["decodeRemoteRunnerEnvelope"],
-    "packages/fs/src/ripgrep.ts": ["decodeRipgrepMatchLine"],
     "packages/mcp/src/session-context.ts": ["decodeMcpRequestMethod"],
     "packages/request-delivery/src/core-integration.ts": [
       "createRequestDeliveryPostCommitObserver.observe",
@@ -358,9 +363,9 @@ export const BOUNDARY_DECODERS: Readonly<
       "normalizeResourceDetectedMediaType",
       "decodeResourceRecordRow",
       "normalizeStoredMessagesV1",
+      "parseNormalizedCanonicalMessages",
       "decodeStoredBlobRefV1",
     ],
-    "packages/transcript/src/transcript-store.ts": ["parseNormalizedCanonicalMessages"],
     "packages/utils/agent-prompts.ts": ["parsePromptTemplateState"],
     "packages/utils/build-info.ts": ["decodeBuildInfo"],
     "packages/workflow/src/workflow-action-resolver.ts": ["decodeWorkflowActionOutboxEvent"],
@@ -470,6 +475,7 @@ export const BOUNDARY_DECODERS: Readonly<
       "isJobWakeRequestRaw",
       "parseRequestModelOverrideFromRaw",
       "parseBufferedForActiveRequestIdFromRaw",
+      "parseDiscordInputRefFromRaw",
       "getChainMessageIdsFromRaw",
       "getParticipantUserIdsFromRaw",
       "parseSubagentMetaFromRaw",
@@ -726,7 +732,8 @@ export const BOUNDARY_DECODERS: Readonly<
     "packages/surface-discord/src/discord-message-meta.ts": ["normalizeFlagsNumber"],
     "packages/surface-discord/src/discord-request-router.ts": [
       "startDiscordRequestRouter.subscribeTopic.<callback@3>@3.captureRouterRouting.<callback@2>@2",
-      "startDiscordRequestRouter.flushDebounce",
+      "startDiscordRequestRouter.publishDebouncedBatch",
+      "startDiscordRequestRouter.publishMissedInput",
     ],
     "packages/surface-discord/src/discord-request-router/common.ts": ["getDiscordFlags"],
     "packages/surface-discord/src/discord-request-router/publish.ts": [

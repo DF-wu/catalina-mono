@@ -1,3 +1,7 @@
+import {
+  discordInputKeys,
+  discordInputMessageIds,
+} from "@stanley2058/lilac-surface-discord/discord-input";
 import { recoverAnthropicThinking } from "../../agent/anthropic-thinking-recovery";
 import { createModelMediaFilter } from "../../agent/model-media-filter";
 import { findCatalogModel } from "@stanley2058/lilac-utils";
@@ -188,6 +192,7 @@ import type {
   AcceptedRequestDelivery,
   PreparedRequestDelivery,
 } from "@stanley2058/lilac-request-delivery/types";
+import { RequestDeliveryConflict } from "@stanley2058/lilac-request-delivery/types";
 import {
   type AgentRunJournal,
   type AgentRunRecoveryHead,
@@ -200,6 +205,10 @@ import {
   decodeSkipReplyReason,
   discordResponseStart,
 } from "@stanley2058/lilac-surface-discord/skip-reply";
+import type {
+  DiscordMissedInputOutcome,
+  DiscordRequestRouter,
+} from "@stanley2058/lilac-surface-discord/discord-request-router";
 import {
   isPossibleNoReplyPrefix,
   resolveReplyDeliveryFromFinalText,
@@ -236,6 +245,7 @@ import { debugJsonStringify, sanitizeFilenameToken } from "./bus-agent-runner/fo
 import {
   controlsDispatchOf,
   parseCustomCommandFromRaw,
+  parseDiscordInputRefFromRaw,
   isJobWakeRequestRaw,
   parseRequestControlFromRaw,
   parseRequestModelOverrideFromRaw,
@@ -352,7 +362,9 @@ import {
   validateCorePrimaryLineageAtRunnerIntake,
 } from "./bus-agent-runner/lineage";
 import {
+  type AgentRunnerRetainedRequestDelivery,
   type Enqueued,
+  type MissedDiscordInput,
   type QueueLifecycleAttempt,
   type SessionQueue,
   collectBufferedPromptEntriesForActiveRequest,
@@ -360,6 +372,7 @@ import {
   isCancelControlEntry,
   mergeQueuedControlsForRecovery,
   mergeQueuedForSameRequest,
+  missedDiscordInput,
   removeQueuedEntriesByReference,
   settlesBefore,
   shouldCancelRunPolicyRequest,
@@ -475,12 +488,12 @@ export async function projectTranscriptMessagesForPersistence(input: {
   return projection.messages;
 }
 
-function buildResumePrompt(partialText: string): ModelMessage {
+function buildResumePrompt(partialText = ""): ModelMessage {
   const base =
     "System notice: the server restarted during your previous turn. Continue from the last stable boundary. If a tool was interrupted, treat it as failed with error: server restarted, and proceed safely.";
   const content =
     partialText.trim().length > 0
-      ? `${base}\n\nPartial response already shown to user:\n\n${partialText}\n\nContinue from there without duplicating already visible text.`
+      ? `${base}\n\nThe user already sees what you wrote before the restart. Continue from there without duplicating already visible text.`
       : `${base}\n\nNo visible partial response was persisted.`;
 
   return {
@@ -824,7 +837,7 @@ export type BusAgentRunnerRequestDelivery = Pick<
     CoreAcceptedRequestWork,
     CoreRequestOutputMetadata
   >,
-  "handleDelivery" | "replaceAcceptedWork" | "terminalize"
+  "handleDelivery" | "loadAccepted" | "replaceAcceptedWork" | "terminalize"
 >;
 
 const AGENT_TIMEOUT_ABORT_GRACE_MS = 5_000;
@@ -1259,6 +1272,8 @@ export async function startBusAgentRunner(params: {
   resourceAccess?: Pick<ResourceAccess, "describe" | "open">;
   requestDelivery?: BusAgentRunnerRequestDelivery;
   onRequestSettled?: (requestDeliveryId: string) => void;
+  /** Without it, an input that missed its request stays accepted until a start that has it. */
+  resubmitMissedInput?: DiscordRequestRouter["resubmitMissedInput"];
   createNativeOutput?: (input: {
     readonly getSafetyMode: () => SessionSafetyMode | undefined;
     readonly requestId: string;
@@ -1410,6 +1425,7 @@ export async function startBusAgentRunner(params: {
   const shutdownAbortRequestIds = new Set<string>();
   const requestMessageCache = params.requestMessageCache ?? createRequestMessageCache();
   let draining = false;
+  let stopped = false;
   let terminalPanic: Panic | null = null;
   let terminalPanicReported = false;
   let terminalCleanupOperations: readonly BusAgentRunnerTerminalCleanupOperation[] = [];
@@ -1470,16 +1486,18 @@ export async function startBusAgentRunner(params: {
     }
     while (attempt.pendingGroups.length > 0) {
       const group = attempt.pendingGroups[0]!;
-      await publishLifecycle({
-        bus,
-        headers: {
-          request_id: group.requestId,
-          session_id: attempt.sessionId,
-          request_client: group.requestClient,
-        },
-        state: "cancelled",
-        detail: attempt.detail,
-      });
+      if (group.isOwnRequest || !group.isMissedInput) {
+        await publishLifecycle({
+          bus,
+          headers: {
+            request_id: group.requestId,
+            session_id: attempt.sessionId,
+            request_client: group.requestClient,
+          },
+          state: "cancelled",
+          detail: attempt.detail,
+        });
+      }
       if (params.requestDelivery) {
         for (const queued of group.entries) {
           if (!queued.requestDeliveryId) continue;
@@ -1494,7 +1512,15 @@ export async function startBusAgentRunner(params: {
             },
             transportCommitRequired: true,
           });
-          if (terminalized.isErr()) return signalBusAgentRunnerHostFailure(terminalized.error);
+          // The request that takes over a missed input can end it first.
+          const failure = terminalized.match({
+            ok: () => null,
+            err: (error) =>
+              attempt.kind !== "buffered-absorption" && RequestDeliveryConflict.is(error)
+                ? null
+                : error,
+          });
+          if (failure) return signalBusAgentRunnerHostFailure(failure);
         }
       }
       removeQueuedEntriesByReference(state.queue, group.entries);
@@ -1691,7 +1717,7 @@ export async function startBusAgentRunner(params: {
     const acceptedDelivery =
       requestDelivery && !pendingRecord
         ? await captureBusAgentRunnerOperation("durable request delivery admission", () =>
-            requestDelivery.handleDelivery(msg.data.requestDeliveryId),
+            requestDelivery.handleDelivery(msg.data.requestDeliveryId, msg.id),
           )
         : null;
     type DurableAdmissionDecision =
@@ -2159,6 +2185,21 @@ export async function startBusAgentRunner(params: {
             const routeBehindOtherRequest = async (): Promise<void> => {
               // Prevent stale surface controls (e.g. Cancel button) from enqueueing behind
               // an unrelated active request.
+              if (requestControl.cancel) {
+                const cancelled = await cancelMissedInputs(
+                  {
+                    eventId: msg.id,
+                    controlRequestId: requestId,
+                    controlRequestClient: requestClient,
+                  },
+                  sessionId,
+                  state,
+                );
+                if (cancelled) {
+                  await terminalizeProjectedDelivery("completed", "queued-cancel-applied");
+                  return;
+                }
+              }
               if (requestControl.requiresActive || requestControl.cancel) {
                 logger.debug(
                   "dropping request message (requires active request id)",
@@ -2247,7 +2288,8 @@ export async function startBusAgentRunner(params: {
                   if (
                     !matchedEntries.includes(queued) &&
                     !reservedQueueEntries.has(queued) &&
-                    requestRawReferencesMessage(queued.raw, targetMessageId)
+                    (requestRawReferencesMessage(queued.raw, targetMessageId) ||
+                      parseDiscordInputRefFromRaw(queued.raw)?.messageId === targetMessageId)
                   ) {
                     matchedEntries.push(queued);
                   }
@@ -2255,6 +2297,8 @@ export async function startBusAgentRunner(params: {
               }
 
               if (matchedEntries.length > 0) {
+                const isMissedInput = (queued: Enqueued) =>
+                  missedDiscordInput(queued, state.queue) !== null;
                 for (const queued of matchedEntries) reservedQueueEntries.add(queued);
                 const attempt: QueueLifecycleAttempt = {
                   eventId: msg.id,
@@ -2263,7 +2307,7 @@ export async function startBusAgentRunner(params: {
                   sessionId,
                   kind: "queued-cancellation",
                   detail: "cancelled while queued",
-                  pendingGroups: groupQueueCancellationEntries(matchedEntries),
+                  pendingGroups: groupQueueCancellationEntries(matchedEntries, isMissedInput),
                   controlApplied: true,
                 };
                 queueLifecycleAttempts.set(msg.id, attempt);
@@ -2329,10 +2373,10 @@ export async function startBusAgentRunner(params: {
                     controlTargetFor(state.agent),
                   );
                 }
-                await cancelTransferredControls(
+                await cancelMissedInputs(
                   {
                     eventId: msg.id,
-                    controlRequestId: requestId,
+                    controlRequestId: state.activeRequestId ?? requestId,
                     controlRequestClient: requestClient,
                   },
                   sessionId,
@@ -2533,6 +2577,9 @@ export async function startBusAgentRunner(params: {
                           "queued-buffer-absorbed-into-steering",
                           runningAgent.state.messages.length,
                         ),
+                        absorbedMessageRefs: bufferedPrompts.flatMap(
+                          ({ raw }) => parseDiscordInputRefFromRaw(raw) ?? [],
+                        ),
                       } satisfies Enqueued)
                     : entry;
 
@@ -2552,7 +2599,7 @@ export async function startBusAgentRunner(params: {
                       absorbMode === "interrupt"
                         ? "cancelled: absorbed into active interrupt"
                         : "cancelled: absorbed into active steer",
-                    pendingGroups: groupQueueCancellationEntries(bufferedPrompts),
+                    pendingGroups: groupQueueCancellationEntries(bufferedPrompts, () => false),
                     controlApplied: false,
                   };
                   queueLifecycleAttempts.set(msg.id, attempt);
@@ -2612,7 +2659,7 @@ export async function startBusAgentRunner(params: {
                     return;
                   }
                   if (requestControl.cancel) {
-                    await cancelTransferredControls(
+                    await cancelMissedInputs(
                       {
                         eventId: msg.id,
                         controlRequestId: requestId,
@@ -2828,7 +2875,7 @@ export async function startBusAgentRunner(params: {
   }
 
   /**
-   * Their deliveries leave the run's retained set, so each stays accepted until its own run ends.
+   * Their deliveries leave the run's retained set, so each stays accepted until its input ends.
    */
   function requeueUnconsumedControls(state: SessionQueue, controls: readonly Enqueued[]): void {
     const run = state.activeRun;
@@ -2843,8 +2890,72 @@ export async function startBusAgentRunner(params: {
         requestDeliveryId: entry.requestDeliveryId,
       });
     }
-    run.transferredControls = [...controls];
     state.queue.unshift(...controls);
+  }
+
+  /** Only the lost checkpoint held the input of these controls, so the run has to take them again. */
+  async function requeueControlsOfLostCheckpoint(
+    owner: Enqueued,
+    state: SessionQueue,
+    retainedByCheckpoint: readonly AgentRunnerRetainedRequestDelivery[],
+  ): Promise<void> {
+    const kept = [...(owner.retainedRequestDeliveries ?? [])];
+    const keptIds = new Set(kept.map(({ requestDeliveryId }) => requestDeliveryId));
+    const requeuedIds = new Set<string>();
+    for (const retained of retainedByCheckpoint) {
+      if (keptIds.has(retained.requestDeliveryId)) continue;
+      if (retained.outcome.kind !== "completed") {
+        kept.push(retained);
+        continue;
+      }
+      const requeued = await requeueAcceptedControl(retained.requestDeliveryId);
+      requeued.match({
+        ok: () => {
+          requeuedIds.add(retained.requestDeliveryId);
+        },
+        err: (error) => {
+          logger.error(
+            "could not requeue a control of a lost checkpoint",
+            formatBridgeTaggedErrorForLog(error, {
+              requestId: owner.requestId,
+              sessionId: owner.sessionId,
+              requestDeliveryId: retained.requestDeliveryId,
+            }),
+          );
+        },
+      });
+    }
+    owner.retainedRequestDeliveries = kept;
+    const requeued = state.queue.filter(
+      ({ requestDeliveryId }) => requestDeliveryId && requeuedIds.has(requestDeliveryId),
+    );
+    removeQueuedEntriesByReference(state.queue, requeued);
+    state.queue.unshift(...requeued);
+  }
+
+  async function requeueAcceptedControl(
+    requestDeliveryId: string,
+  ): Promise<ResultType<void, Error>> {
+    const loaded = params.requestDelivery?.loadAccepted(requestDeliveryId);
+    if (!loaded) return Result.ok(undefined);
+    if (loaded.isErr()) return Result.err(loaded.error);
+    const record = loaded.value;
+    if (!record) return Result.ok(undefined);
+    const materialized = await materializeStoredMessagesV1({
+      messages: record.work.data.messages,
+      blobStore: params.blobStore,
+      identityProjection: storedMessageIdentity,
+    });
+    if (materialized.isErr()) {
+      return endFailedIntake(
+        acceptedRequestMessage(record),
+        new BusAgentRunnerIntakeFailed({
+          cause: materialized.error,
+          message: "Accepted control messages could not be loaded",
+        }),
+      );
+    }
+    return resumeAcceptedDelivery(record);
   }
 
   async function followUpMissedSteer(entry: Enqueued): Promise<"started" | "skipped" | "failed"> {
@@ -2946,36 +3057,153 @@ export async function startBusAgentRunner(params: {
     }
   }
 
-  function releaseControlOwners(controls: readonly Enqueued[]): void {
+  function releaseControlOwners(controls: Iterable<Enqueued>): void {
     for (const control of controls) {
       if (control.identityOwner) requestMessageCache.releaseOwner(control.identityOwner);
     }
   }
 
-  /**
-   * A cancel that reaches a run after it requeued its unconsumed controls cancels them as queued
-   * work, so they cannot start once the run finishes finalizing.
-   */
-  async function cancelTransferredControls(
+  /** Resolves to false when no input of the request waits for another one. */
+  async function cancelMissedInputs(
     control: Pick<QueueLifecycleAttempt, "eventId" | "controlRequestId" | "controlRequestClient">,
     sessionId: string,
     state: SessionQueue,
-  ): Promise<void> {
-    const transferred = (state.activeRun?.transferredControls ?? []).filter(
-      (entry) => state.queue.includes(entry) && !reservedQueueEntries.has(entry),
+  ): Promise<boolean> {
+    const missed = state.queue.filter(
+      (entry) =>
+        entry.requestId === control.controlRequestId &&
+        !reservedQueueEntries.has(entry) &&
+        missedDiscordInput(entry, state.queue) !== null,
     );
-    if (transferred.length === 0) return;
-    for (const entry of transferred) reservedQueueEntries.add(entry);
+    if (missed.length === 0) return false;
+    for (const entry of missed) reservedQueueEntries.add(entry);
     const attempt: QueueLifecycleAttempt = {
       ...control,
       sessionId,
-      kind: "transferred-cancellation",
+      kind: "missed-input-cancellation",
       detail: "cancelled while queued",
-      pendingGroups: groupQueueCancellationEntries(transferred),
+      pendingGroups: groupQueueCancellationEntries(missed, () => true),
       controlApplied: true,
     };
     queueLifecycleAttempts.set(control.eventId, attempt);
     await resumeQueueLifecycleAttempt(attempt, state);
+    return true;
+  }
+
+  /** The input stays queued meanwhile, so that a cancel can still end it. */
+  async function handOverMissedInput(
+    state: SessionQueue,
+    entry: Enqueued,
+    missed: MissedDiscordInput,
+  ): Promise<void> {
+    state.running = true;
+    const outcome = await settleMissedInput(state, entry, missed);
+    const waits = state.queue.includes(entry) && !reservedQueueEntries.has(entry);
+    if (waits) {
+      if (outcome === "settled") {
+        await endMissedInput(entry, { kind: "abandoned", code: "target-ended" });
+      }
+      removeQueuedEntriesByReference(state.queue, [entry]);
+      releaseControlOwners([entry]);
+    }
+    state.running = false;
+    startSessionQueueDrain(entry.sessionId, state);
+  }
+
+  /** Resolves to false when no recovered cancel applies to the input. */
+  async function cancelRecoveredMissedInput(
+    state: SessionQueue,
+    entry: Enqueued,
+  ): Promise<boolean> {
+    const recovered = takeRecoveredCancel(entry, state.queue, reservedQueueEntries);
+    if (!recovered) return false;
+    const { cancel, cancelledInput } = recovered;
+    for (const input of new Set([entry, ...cancelledInput])) {
+      await endMissedInput(input, { kind: "cancelled", code: "cancelled-while-queued" });
+    }
+    await endMissedInput(cancel, { kind: "completed", code: "queued-cancel-applied" });
+    removeQueuedEntriesByReference(state.queue, [entry]);
+    releaseControlOwners(new Set([entry, cancel, ...cancelledInput]));
+    return true;
+  }
+
+  async function settleMissedInput(
+    state: SessionQueue,
+    entry: Enqueued,
+    { endedRequestId, messageRef }: MissedDiscordInput,
+  ): Promise<DiscordMissedInputOutcome> {
+    if (await cancelRecoveredMissedInput(state, entry)) return "settled";
+    const { requestDeliveryId } = entry;
+    if (!requestDeliveryId || !messageRef) {
+      logger.error("dropping an input that no message or delivery identifies", {
+        requestId: entry.requestId,
+        sessionId: entry.sessionId,
+        requestDeliveryId,
+      });
+      return "settled";
+    }
+    const waitingRequests = state.queue.filter(
+      (queued) =>
+        queued.requestClient === "discord" &&
+        queued.queue === "prompt" &&
+        missedDiscordInput(queued, state.queue) === null,
+    );
+    const containing = waitingRequests.find(({ storedMessages }) =>
+      discordInputMessageIds(storedMessages).has(messageRef.messageId),
+    );
+    const containedIds = discordInputMessageIds(containing?.storedMessages ?? []);
+    const containsAbsorbed = (entry.absorbedMessageRefs ?? []).every(({ messageId }) =>
+      containedIds.has(messageId),
+    );
+    if (containing && containsAbsorbed) return "settled";
+    const resubmitted = await captureBusAgentRunnerOperation("missed input resubmission", () =>
+      params.resubmitMissedInput?.({
+        requestDeliveryId,
+        endedRequestId,
+        messageRef,
+        queue: entry.queue,
+        modelOverride:
+          entry.modelOverride ?? parseRequestModelOverrideFromRaw(entry.raw) ?? undefined,
+        openRequestId: (containing ?? waitingRequests[0])?.requestId,
+        absorbedMessageRefs: entry.absorbedMessageRefs,
+        isWaiting: () => state.queue.includes(entry) && !reservedQueueEntries.has(entry),
+      }),
+    );
+    if (resubmitted.isErr()) {
+      logger.error(
+        "missed input could not be sent again",
+        formatBridgeTaggedErrorForLog(resubmitted.error, {
+          requestId: entry.requestId,
+          sessionId: entry.sessionId,
+          requestDeliveryId,
+        }),
+      );
+    }
+    return resubmitted.unwrapOr(undefined) ?? "deferred";
+  }
+
+  async function endMissedInput(
+    entry: Enqueued,
+    outcome: RequestDeliveryTerminalOutcome,
+  ): Promise<void> {
+    if (!entry.requestDeliveryId) return;
+    const ended = await params.requestDelivery?.terminalize({
+      requestDeliveryId: entry.requestDeliveryId,
+      outcome,
+      transportCommitRequired: true,
+    });
+    if (ended?.isErr()) {
+      logger.error(
+        "request delivery terminalization failed",
+        formatBridgeTaggedErrorForLog(ended.error, {
+          requestId: entry.requestId,
+          sessionId: entry.sessionId,
+          requestDeliveryId: entry.requestDeliveryId,
+        }),
+      );
+      return;
+    }
+    params.onRequestSettled?.(entry.requestDeliveryId);
   }
 
   async function drainSessionQueue(sessionId: string, state: SessionQueue) {
@@ -2983,6 +3211,8 @@ export async function startBusAgentRunner(params: {
     const queueDepthBefore = state.queue.length;
     const next = nextDequeueableEntry(state);
     if (!next) return;
+    const missed = missedDiscordInput(next, state.queue);
+    if (missed) return handOverMissedInput(state, next, missed);
     state.queue.shift();
     // Claim the session before the first await so a concurrent admission cannot start a second run.
     state.running = true;
@@ -3029,6 +3259,7 @@ export async function startBusAgentRunner(params: {
     const admittedDiscordMessageIds = new Set<string>();
 
     if (next.recovery && next.storedRecoveryCheckpoint) {
+      const retainedByCheckpoint = next.retainedRequestDeliveries ?? [];
       const materialized = await materializeMcpImageCheckpoint({
         imageRegistry: mcpImages,
         mcpImages: next.recoveryMcpImages,
@@ -3054,6 +3285,7 @@ export async function startBusAgentRunner(params: {
         } else {
           fallBackRunCheckpointToAcceptedWork({ entry: next, error: materialized.error });
         }
+        await requeueControlsOfLostCheckpoint(next, state, retainedByCheckpoint);
       } else {
         next.recovery.checkpointMessages = materialized.value;
       }
@@ -3097,7 +3329,7 @@ export async function startBusAgentRunner(params: {
       );
       const checkpointOrigin = latestDiscordInput(next.recovery.checkpointMessages);
       if (checkpointOrigin) admittedDiscordMessageIds.add(checkpointOrigin);
-      for (const entry of mergedControls.reapplied) {
+      for (const entry of [...mergedControls.reapplied, ...mergedControls.repeated]) {
         const ref = entry.currentTurnMessageRef;
         if (ref?.platform === "discord" && ref.channelId === sessionId)
           admittedDiscordMessageIds.add(ref.messageId);
@@ -3266,7 +3498,7 @@ export async function startBusAgentRunner(params: {
       prompt: userInputText(next.messages),
     });
     let nativeStep = 0;
-    let nativeHasText = recoveredReply !== undefined;
+    let nativeHasText = Boolean(recoveredReply || next.recovery?.partialText);
     const nativeStepId = (): string => `${next.requestId}:step:${nativeStep}`;
     const outputPublisher = createAgentOutputPublisher({
       bus,
@@ -3328,6 +3560,8 @@ export async function startBusAgentRunner(params: {
       });
     };
     let auxiliaryOutputTail = Promise.resolve();
+    /** Set when the bus did not take the terminal lifecycle. The final text does not wait for it. */
+    let republishTerminalLifecycle: (() => Promise<void>) | null = null;
     const publishCurrentLifecycle = async (input: {
       state: RequestLifecycleState;
       detail?: string;
@@ -3362,7 +3596,23 @@ export async function startBusAgentRunner(params: {
           );
         }
       }
-      await publishLifecycle({ bus, headers, ...input });
+      const publish = () => publishLifecycle({ bus, headers, ...input });
+      if (input.state !== "resolved" && input.state !== "failed" && input.state !== "cancelled")
+        return publish();
+      const published = await captureBusAgentRunnerOperation(
+        "terminal lifecycle publication",
+        publish,
+      );
+      const publishError = published.match({ ok: () => null, err: (error) => error });
+      if (!publishError) return;
+      republishTerminalLifecycle = publish;
+      logger.error(
+        "failed to publish the end of a request before its final text",
+        formatBridgeTaggedErrorForLog(publishError, {
+          requestId: headers.request_id,
+          sessionId: headers.session_id,
+        }),
+      );
     };
     const reportAgentActivityError = (cause: unknown): void => {
       const error = projectBusAgentRunnerError(cause, "Agent activity publish failed");
@@ -3587,9 +3837,12 @@ export async function startBusAgentRunner(params: {
         next.retainedRequestDeliveries?.map(({ requestDeliveryId }) => requestDeliveryId),
       ),
       retainedRequestDeliveryByInputId: new Map(),
+      heldDiscordInput: discordInputKeys([
+        ...(next.storedRecoveryCheckpoint ?? []),
+        ...next.storedMessages,
+      ]),
       queuedControlEntries: new Map(),
       unreadRecoveredControls,
-      transferredControls: [],
       journalHandle: null,
       nativeOutput,
       mcpImages,
@@ -3721,6 +3974,7 @@ export async function startBusAgentRunner(params: {
     let terminalMarkerOperation: Promise<void> | null = null;
     let terminalSurfaceWriteAttempted = false;
     let terminalSurfaceWriteInitiated = false;
+    let finishedAnswerUnsent = false;
     let nativeTerminalPublished = nativeOutput === undefined;
     const publishNativeTerminal = async (kind: typeof requestTerminalKind): Promise<boolean> => {
       if (!nativeOutput || nativeTerminalPublished) return true;
@@ -3794,6 +4048,28 @@ export async function startBusAgentRunner(params: {
       requestTerminalKind = terminalKind;
       markActiveRunTerminal();
       await terminalMarkerOperation;
+      await publishRefusedTerminalLifecycle();
+    };
+    const publishRefusedTerminalLifecycle = async (): Promise<void> => {
+      const publishEnd = republishTerminalLifecycle;
+      if (!publishEnd) return;
+      const republished = await captureBusAgentRunnerOperation(
+        "terminal lifecycle republication",
+        publishEnd,
+      );
+      republished.match({
+        ok: () => undefined,
+        err: (error) => {
+          logger.error(
+            "failed to publish the end of a request",
+            formatBridgeTaggedErrorForLog(error, {
+              requestId: headers.request_id,
+              sessionId: headers.session_id,
+            }),
+          );
+          void ignoreDetachedFailure(repeatUnsentEnd(publishEnd));
+        },
+      });
     };
     const outcome = await (async () => {
       const runResult = await captureBusAgentRunnerOperation(
@@ -3961,6 +4237,17 @@ export async function startBusAgentRunner(params: {
             { headers },
           );
           unwrapOrSignalHostFailure(replyPublished);
+          const recoveredPhase = next.recovery?.partialText
+            ? next.recovery.checkpointMessages.flatMap(assistantTextParts).at(-1)?.phase
+            : undefined;
+          // The output still has what the ended process published after its last checkpoint, and this run
+          // writes that part again. A checkpoint of an older version does not tell how much it covers.
+          if (next.resumed && (!next.recovery || next.recovery.partialText !== undefined)) {
+            await outputPublisher.publishTextReset({
+              text: next.recovery?.partialText ?? "",
+              ...(recoveredPhase === undefined ? {} : { phase: recoveredPhase }),
+            });
+          }
 
           if (parsedCustomCommand) {
             if (runProfile === "primary" && next.requestClient === "discord") {
@@ -5518,7 +5805,7 @@ export async function startBusAgentRunner(params: {
 
           state.agent = agent;
 
-          let finalText = recoveredReply?.text ?? "";
+          let finalText = recoveredReply?.text ?? next.recovery?.partialText ?? "";
           let stableFinalText = finalText;
           let stablePartialText = state.activeRun?.partialText ?? "";
           let attemptStartPhase: ReturnType<typeof openAIMessagePhase>;
@@ -5546,7 +5833,7 @@ export async function startBusAgentRunner(params: {
             ? finalAnswerOf(next.recovery?.checkpointMessages.at(-1))
             : undefined;
           let currentTextPhase: ReturnType<typeof openAIMessagePhase>;
-          let retainedTextPhase: ReturnType<typeof openAIMessagePhase>;
+          let retainedTextPhase: ReturnType<typeof openAIMessagePhase> = recoveredPhase;
           const publishSkipPreviewReset = () => {
             if (next.requestClient !== "discord") return;
             return outputPublisher.publishTextReset({
@@ -5835,7 +6122,7 @@ export async function startBusAgentRunner(params: {
                   text:
                     state.activeRun?.requestId === next.requestId
                       ? state.activeRun.partialText
-                      : `${next.recovery?.partialText ?? ""}${finalText}`,
+                      : finalText,
                   ...(retainedTextPhase === undefined ? {} : { phase: retainedTextPhase }),
                 });
                 pendingSilentTurnStartIndex =
@@ -6352,6 +6639,8 @@ export async function startBusAgentRunner(params: {
             // Merge messages queued for the same request id before the run started, so they don't
             // become separate runs.
             const coalesced = mergeQueuedForSameRequest(next, state.queue, reservedQueueEntries);
+            for (const key of discordInputKeys(coalesced.storedMessages))
+              state.activeRun?.heldDiscordInput.add(key);
             const mergedInitial = await materializeForBinding(
               coalesced.storedMessages,
               activeBinding,
@@ -7054,21 +7343,33 @@ export async function startBusAgentRunner(params: {
               : undefined,
           });
 
-          await publishTerminalResponseText(
-            {
-              finalText,
-              delivery,
-              statsForNerdsLine,
-              usage: runStats.totalUsage
-                ? {
-                    inputTokens: runStats.totalUsage.inputTokens ?? 0,
-                    outputTokens: runStats.totalUsage.outputTokens ?? 0,
-                    totalTokens: runStats.totalUsage.totalTokens ?? 0,
-                  }
-                : undefined,
-            },
-            isCancelled ? "cancelled" : "completed",
+          const publishAnswer = () =>
+            publishTerminalResponseText(
+              {
+                finalText,
+                delivery,
+                statsForNerdsLine,
+                usage: runStats.totalUsage
+                  ? {
+                      inputTokens: runStats.totalUsage.inputTokens ?? 0,
+                      outputTokens: runStats.totalUsage.outputTokens ?? 0,
+                      totalTokens: runStats.totalUsage.totalTokens ?? 0,
+                    }
+                  : undefined,
+              },
+              isCancelled ? "cancelled" : "completed",
+            );
+          const answered = await captureBusAgentRunnerOperation(
+            "final answer publication",
+            publishAnswer,
           );
+          if (answered.isErr()) {
+            if (!answered.error.outputTransportFailed)
+              return signalBusAgentRunnerHostFailure(answered.error);
+            finishedAnswerUnsent = true;
+            await publishAnswer();
+            finishedAnswerUnsent = false;
+          }
           emitTelemetryAgentRun({
             status: isCancelled ? "cancelled" : "resolved",
             durationMs: Date.now() - runStartedAt,
@@ -7200,6 +7501,21 @@ export async function startBusAgentRunner(params: {
             sessionId: headers.session_id,
             durationMs: Date.now() - runStartedAt,
           });
+          return { status: "return", value: undefined } as const;
+        }
+
+        const storedAnswerUnsent =
+          recoveredReply !== undefined && failure.failureKind === "event-bus-unavailable";
+        if (finishedAnswerUnsent || storedAnswerUnsent) {
+          if (!terminalSurfaceWriteAttempted) shouldTerminalizeRequest = false;
+          logger.error(
+            "finished answer waits for the next start",
+            formatBridgeTaggedErrorForLog(failure, {
+              requestId: headers.request_id,
+              sessionId: headers.session_id,
+            }),
+          );
+          await publishRefusedTerminalLifecycle();
           return { status: "return", value: undefined } as const;
         }
 
@@ -7745,7 +8061,17 @@ export async function startBusAgentRunner(params: {
           requestTerminalKind,
         );
         const settlementError = settled?.match({ ok: () => null, err: (error) => error });
-        if (settlementError) signalBusAgentRunnerHostFailure(settlementError);
+        // Throwing here would leave the session running for good.
+        if (settlementError) {
+          logger.error(
+            "native request settlement failed",
+            formatBridgeTaggedErrorForLog(settlementError, {
+              requestId: next.requestId,
+              sessionId: next.sessionId,
+              requestDeliveryId: next.requestDeliveryId,
+            }),
+          );
+        }
       }
       if (next.requestDeliveryId) params.onRequestSettled?.(next.requestDeliveryId);
       for (const requestDeliveryId of state.activeRun?.retainedRequestDeliveries.keys() ?? []) {
@@ -7888,6 +8214,20 @@ export async function startBusAgentRunner(params: {
       if (!unsent || draining) return announced;
       await Bun.sleep(NOTICE_RETRY_MS);
       if (draining) return announced;
+    }
+  }
+
+  /** The router holds back replies to a request until it reads of the end. */
+  async function repeatUnsentEnd(publish: () => Promise<void>): Promise<void> {
+    while (!draining && !stopped) {
+      await Bun.sleep(NOTICE_RETRY_MS);
+      if (draining || stopped) return;
+      const published = await captureBusAgentRunnerOperation(
+        "terminal lifecycle repetition",
+        publish,
+        reportFatalPanic,
+      );
+      if (published.match({ ok: () => true, err: () => false })) return;
     }
   }
 
@@ -8304,6 +8644,20 @@ export async function startBusAgentRunner(params: {
     return Result.ok(undefined);
   }
 
+  function acceptedRequestMessage(
+    record: AcceptedRequestDelivery<CoreAcceptedRequestWork>,
+  ): CmdRequestMessage {
+    return {
+      id: record.publication?.streamId ?? `accepted:${record.requestDeliveryId}`,
+      topic: "cmd.request",
+      type: lilacEventTypes.CmdRequestMessage,
+      ts: record.acceptedAt,
+      key: record.work.requestId,
+      headers: record.work.headers,
+      data: record.work.data,
+    };
+  }
+
   function restoreAcceptedRequestIdentity(
     record: AcceptedRequestDelivery<CoreAcceptedRequestWork>,
   ):
@@ -8313,16 +8667,8 @@ export async function startBusAgentRunner(params: {
       }
     | undefined {
     const work = record.work;
-    const eventId = record.publication?.streamId ?? `accepted:${record.requestDeliveryId}`;
-    const message: CmdRequestMessage = {
-      id: eventId,
-      topic: "cmd.request",
-      type: lilacEventTypes.CmdRequestMessage,
-      ts: record.acceptedAt,
-      key: work.requestId,
-      headers: work.headers,
-      data: work.data,
-    };
+    const message = acceptedRequestMessage(record);
+    const eventId = message.id;
     const projected = (params.projectAuthenticatedRequest ?? projectAuthenticatedRequest)(message);
     const projectionError = projected.match<AuthenticatedRequestProjectionInvalid | undefined>({
       ok: () => undefined,
@@ -8465,6 +8811,7 @@ export async function startBusAgentRunner(params: {
       sessionId: work.sessionId,
       requestClient: work.requestClient,
       queue: work.data.queue,
+      resumed: true,
       runPolicy: work.data.runPolicy ?? "normal",
       messages: [],
       storedMessages: [...work.data.messages],
@@ -8495,7 +8842,7 @@ export async function startBusAgentRunner(params: {
         ? {
             recovery: {
               checkpointMessages: [],
-              partialText: "",
+              partialText: recoveryHead.checkpoint.publishedText,
               nativeOutputFrontier: recoveryHead.checkpoint.nativeOutput,
               anthropicThinkingRepaired: recoveryHead.checkpoint.anthropicThinkingRepaired,
               finishedReply: recoveryHead.checkpoint.finishedReply,
@@ -8595,6 +8942,7 @@ export async function startBusAgentRunner(params: {
     trackedSessionCount: () => bySession.size,
     getTerminalCleanupOperations: () => terminalCleanupOperations,
     stop: async (opts?: { readonly deadlineAtMs?: number }) => {
+      stopped = true;
       const deadlineAtMs = opts?.deadlineAtMs ?? Date.now() + TERMINAL_CLEANUP_SHUTDOWN_WAIT_MS;
       stopRunnerAdmission();
       // Subscription shutdown waits for in-flight bus handlers, so it must not outlive the caller's deadline.

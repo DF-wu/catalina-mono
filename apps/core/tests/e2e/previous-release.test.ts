@@ -3,7 +3,7 @@ import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-test("release selection falls back to remote ancestors and rejects unrelated overrides", async () => {
+test("upgrade tests select an ancestor and rebuild its native dependencies on cache hits", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "lilac-release-selection-"));
   const checkout = path.join(root, "checkout");
   await mkdir(checkout);
@@ -72,6 +72,18 @@ test("release selection falls back to remote ancestors and rejects unrelated ove
     const invalid = await select("build-unrelated-3-1");
     expect(invalid.code).not.toBe(0);
     expect(invalid.stderr).toContain("not a predecessor");
+
+    const { previousRelease } = await import(module);
+    const commit = await git("rev-parse", "build-old-1-1");
+    const cached = path.join(checkout, "node_modules/.cache/lilac-e2e-previous/build-old-1-1");
+    await mkdir(cached, { recursive: true });
+    await writeFile(path.join(cached, ".lilac-e2e-ready"), commit);
+    const parser = { "build:workflow-parser": "echo parser >> builds" };
+    for (const scripts of [parser, { ...parser, "build:native": "echo native >> builds" }]) {
+      await writeFile(path.join(cached, "package.json"), JSON.stringify({ scripts }));
+      expect(await previousRelease()).toEqual({ commit, root: cached });
+    }
+    expect(await Bun.file(path.join(cached, "builds")).text()).toBe("parser\nnative\n");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -20,9 +20,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 - **Changed — Upstream sync.** Heartbeats can list configured SSH hosts and run a fixed probe
   that may upload and start the remote runner. Orchestrate help now explains that thread sends
   and interrupts stay on the originating surface. Context help shows how to anchor a Discord
-  read at a posted message. Model retries
-  can omit attachments, and Native uses the updated delivery, transcript recovery and Web cache
-  behavior. Redis shutdown, SSH cancellation and remote working directory handling follow Lilac.
+  read at a posted message. Context search accepts a topic alone. Heartbeats and their
+  subagents can [list the Native owner's threads and runs](docs/heartbeat.md). Model retries can omit
+  attachments. Native adopts Lilac's queue recovery and Web keeps touch prompt navigation
+  alongside reading position fixes. Local and SSH commands and file tools now share one runner
+  session per host. SSH hosts need a supported runner binary.
   Use Bash for file discovery after removal of `glob` and `fuzzy_search`.
   [Upgrade notes](MIGRATIONS.md#upstream-sync-176) · [Fork differences](docs/fork-differences.md#upstream-sync-176) ·
   [#176](https://github.com/DF-wu/catalina-mono/pull/176).

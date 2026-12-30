@@ -79,17 +79,28 @@ async function run(command: string[], cwd: string): Promise<void> {
   if (code !== 0) throw new Error(`${command.join(" ")} failed:\n${stdout}\n${stderr}`);
 }
 
-export type PreviousRelease = { tag: string; root: string };
+async function buildNative(root: string): Promise<void> {
+  const { scripts } = await Bun.file(path.join(root, "package.json")).json();
+  // Releases without build:native need at most the workflow parser to start.
+  const script = ["build:native", "build:workflow-parser"].find((name) => name in scripts);
+  if (script) await run([process.execPath, "run", script], root);
+}
+
+export type PreviousRelease = { commit: string; root: string };
 
 export async function previousRelease(): Promise<PreviousRelease> {
   const tag = await previousTag();
+  const commit = await git(["rev-parse", "--verify", `${tag}^{commit}`]);
   const root = path.join(REPO_ROOT, "node_modules/.cache/lilac-e2e-previous", tag);
   const marker = path.join(root, ".lilac-e2e-ready");
-  if (existsSync(marker) && (await readFile(marker, "utf8")) === tag) return { tag, root };
+  if (existsSync(marker) && (await readFile(marker, "utf8")) === commit) {
+    await buildNative(root);
+    return { commit, root };
+  }
   await rm(root, { recursive: true, force: true });
   await mkdir(root, { recursive: true });
   // `git archive` needs no worktree registration and works in shallow clones.
-  const archive = Bun.spawn(["git", "archive", "--format=tar", tag], {
+  const archive = Bun.spawn(["git", "archive", "--format=tar", commit], {
     cwd: REPO_ROOT,
     stdout: "pipe",
   });
@@ -97,6 +108,7 @@ export async function previousRelease(): Promise<PreviousRelease> {
   if ((await archive.exited) !== 0 || (await extract.exited) !== 0)
     throw new Error(`Could not extract ${tag}`);
   await run([process.execPath, "install", "--frozen-lockfile"], root);
-  await writeFile(marker, tag);
-  return { tag, root };
+  await writeFile(marker, commit);
+  await buildNative(root);
+  return { commit, root };
 }

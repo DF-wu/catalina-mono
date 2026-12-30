@@ -81,6 +81,10 @@ workflow, accessible evidence, and available execution time. No model behavior i
 passing runtime tests. Logs and transcripts distinguish a scheduled run from a configuration edit, and
 message reads or user confirmation establish actual delivery.
 
+For a user-scoped `context` list, heartbeat runs and their subagents use the configured Native
+owner when they have no verified surface user. This lets them list the owner's threads and
+subagent runs. Other runs still need a verified user for this listing.
+
 The heartbeat SSH allowlist contains only `ssh.hosts` and `ssh.probe`. A heartbeat can list
 configured aliases. Probing an alias runs a fixed diagnostic script on that host and may first
 upload and start the `lilac-remote` runner on supported systems. A heartbeat cannot supply its

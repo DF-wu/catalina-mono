@@ -173,13 +173,12 @@ const CONFIRM_REQUEST_PUBLICATION_SCRIPT = `
 local claim = redis.call("GET", KEYS[2])
 if not claim or claim ~= ARGV[1] then return "fenced" end
 local marker = redis.call("GET", KEYS[1])
-if not marker then
-  redis.call("DEL", KEYS[2])
-  return "absent"
-end
-if marker ~= ARGV[2] then return "mismatch" end
-redis.call("DEL", KEYS[1], KEYS[2])
-return "confirmed"
+if marker and marker ~= ARGV[2] then return "mismatch" end
+redis.call("DEL", KEYS[1])
+if #redis.call("XRANGE", KEYS[3], ARGV[2], ARGV[2]) == 0 then return "entry-missing" end
+redis.call("DEL", KEYS[2])
+if marker then return "confirmed" end
+return "absent"
 `;
 
 const ABANDON_REQUEST_PUBLICATION_CLAIM_SCRIPT = `
@@ -1339,15 +1338,17 @@ export class RedisStreamsBus implements RawBus {
   ): Promise<RequestPublicationConfirmation> {
     const confirmed = await this.redis.eval(
       CONFIRM_REQUEST_PUBLICATION_SCRIPT,
-      2,
+      3,
       this.requestPublicationKey(claim.requestDeliveryId),
       this.requestPublicationClaimKey(claim.requestDeliveryId),
+      this.streamKey("cmd.request"),
       claim.token,
       expectedStreamId,
     );
     if (
       confirmed === "absent" ||
       confirmed === "confirmed" ||
+      confirmed === "entry-missing" ||
       confirmed === "fenced" ||
       confirmed === "mismatch"
     ) {
@@ -1897,6 +1898,7 @@ export class RedisStreamsBus implements RawBus {
       const physicalGroup = group;
       const durableConsumerId = consumerId;
       const managed = managedDelivery;
+      let orderedGroupDrained = false;
 
       type CapturedTransport<T> =
         | { readonly status: "ok"; readonly value: T }
@@ -2184,6 +2186,7 @@ export class RedisStreamsBus implements RawBus {
               return { status: "transport-error", error: committed.error };
             }
             if (committed.value.status !== "committed") return { status: "advance" };
+            orderedGroupDrained = ordered && committed.value.drained === true;
             this.scheduleAcknowledgedTrim(topic, streamKey);
             if (action.observePostCommit === undefined) return { status: "advance" };
             const observed = await settlePromiseResult(action.observePostCommit);
@@ -2303,11 +2306,16 @@ export class RedisStreamsBus implements RawBus {
 
       let recoveryBatchSize = 0;
       while (!abortController.signal.aborted) {
-        const recovered = await captureTransport(
-          () => managed.claimRecoverable(),
-          "read",
-          "Redis managed delivery recovery failed",
-        );
+        // Only the next read can use the commit's empty pending list. beginFresh still checks
+        // the oldest entry atomically if another reader took over in the meantime.
+        const recovered = orderedGroupDrained
+          ? ({ status: "ok", value: { status: "none" } } as const)
+          : await captureTransport(
+              () => managed.claimRecoverable(),
+              "read",
+              "Redis managed delivery recovery failed",
+            );
+        orderedGroupDrained = false;
         if (recovered.status === "error") return Result.err(recovered.error);
 
         let recoveryHandled: EntryHandlingResult | null = null;

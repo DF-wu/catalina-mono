@@ -12,7 +12,8 @@ import {
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Panic } from "better-result";
+import { localRunner, RunnerProcess } from "@stanley2058/lilac-remote-runner";
+import { Panic, Result } from "better-result";
 
 import { getTestBlobStore } from "../../blob-storage/tests/helpers/blob-store";
 import { isAlive, SETSID, useShortGracePeriods } from "./ssh/remote-runner-hosts";
@@ -438,6 +439,54 @@ rmdir "$media_dir"`,
       const result = await runWithDaemon({ timeoutMs: 200 });
       expect(result.executionError).toMatchObject({ type: "timeout", timeoutKind: "wall_clock" });
     });
+  });
+
+  it("resolves a relative cwd against Core's working directory", async () => {
+    const parent = path.basename(process.cwd());
+    for (const [cwd, expected] of [
+      [".", process.cwd()],
+      [`../${parent}`, process.cwd()],
+    ] as const) {
+      const result = await executeBash({ command: "pwd -P", cwd }, { environmentProvider });
+      expect(result.stdout.trim()).toBe(expected);
+    }
+  });
+
+  it.each([
+    ["the connection drops", (command: RunnerProcess) => command.lose()],
+    ["Core gives up", (command: RunnerProcess) => command.release()],
+  ])("does not call a command cancelled when %s before it ends", async (_case, leave) => {
+    const controller = new AbortController();
+    const ignore = () => undefined;
+    using _spawn = spyOn(localRunner, "spawn").mockImplementation(async () => {
+      const command: RunnerProcess = new RunnerProcess(
+        1,
+        { acknowledge: ignore, terminate: () => leave(command), kill: ignore, release: ignore },
+        ignore,
+      );
+      queueMicrotask(() => controller.abort());
+      return Result.ok(command);
+    });
+    const result = await executeBash(
+      { command: "true" },
+      { environmentProvider, abortSignal: controller.signal },
+    );
+    expect(result.executionError).toMatchObject({ type: "exception", code: "connection_lost" });
+  });
+
+  it("reads `..` after a link in the cwd as text, as the file tools and SSH hosts do", async () => {
+    const root = await fs.mkdtemp(path.join(await fs.realpath(tmpdir()), "lilac-bash-link-"));
+    try {
+      await fs.mkdir(path.join(root, "other/child"), { recursive: true });
+      await fs.symlink("other/child", path.join(root, "link"));
+      for (const base of [root, path.relative(process.cwd(), root)]) {
+        const cwd = `${base}/link/..`;
+        const result = await executeBash({ command: "pwd -P", cwd }, { environmentProvider });
+        expect(result.stdout.trim()).toBe(root);
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("returns an exception executionError when cwd is invalid", async () => {

@@ -74,8 +74,9 @@ import {
   normalizeResourceImagePreview,
   normalizeResourceDetectedMediaType,
   normalizeResourceRecordV1,
-  normalizeStoredMessagesV1,
-  StoredMessageValidationError,
+  parseNormalizedCanonicalMessages,
+  prepareStoredMessagesV2,
+  type StoredMessageValidationError,
   TRANSCRIPT_PERSISTENCE_SCHEMA_VERSION,
   type CompactionCheckpointMeta as PersistedCompactionCheckpointMeta,
   type CoreNamedClaudeAttemptRow,
@@ -859,6 +860,8 @@ export type TranscriptStore = {
     requestId: string;
     created: readonly MsgRef[];
     last: MsgRef;
+    /** Cursor of the final answer before the run that posted the messages. Absent for the first run. */
+    outputStart?: string;
   }): void;
 
   getTranscriptBySurfaceMessage(input: {
@@ -976,7 +979,7 @@ export type TranscriptStore = {
     attemptIndex: number;
   }): ResultType<boolean, CoreClaudeAttemptMutationError>;
 
-  listSurfaceMessagesForRequest?(input: { requestId: string }): MsgRef[];
+  listSurfaceMessagesForRequest?(input: { requestId: string; firstRunOnly?: boolean }): MsgRef[];
 
   listRecentAgentWrites?(input?: {
     limit?: number;
@@ -1158,8 +1161,7 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
   }): ResultType<void, TranscriptStoreWriteError> {
     const now = Date.now();
     const preparedMessages = Result.gen(function* () {
-      const messages = yield* parseNormalizedCanonicalMessages(input.messages);
-      const digest = yield* hashCanonicalStoredMessagesV2(messages);
+      const { messages, digest } = yield* prepareStoredMessagesV2(input.messages);
       const resourceIds = yield* collectStoredResourceIds(messages);
       const blobReferences = yield* collectStoredBlobReferences(messages);
       return Result.ok({ messages, digest, resourceIds, blobReferences });
@@ -2622,16 +2624,19 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
   getCoreRequestAtomMetadata(input: {
     requestId: string;
   }): ResultType<CoreRequestAtomMetadata | null, TranscriptStoreReadError> {
-    return this.getRequestTranscript(input).andThen((transcript) => {
+    return Result.gen(function* (this: SqliteTranscriptStore) {
+      const transcript = yield* this.getRequestTranscript(input);
       if (!transcript?.providerState) return Result.ok(null);
       const providerState = transcript.providerState;
-      return hashCanonicalStoredMessagesV2(transcript.messages).map((computed) => ({
+      return Result.ok({
         requestId: transcript.requestId,
-        transcriptDigest: transcript.transcriptDigest ?? computed.hash,
+        transcriptDigest:
+          transcript.transcriptDigest ??
+          (yield* hashCanonicalStoredMessagesV2(transcript.messages)).hash,
         providerFamily: providerState.lastFamily,
         containsCrossFamilyTurns: providerState.containsCrossFamilyTurns,
-      }));
-    });
+      });
+    }, this);
   }
 
   private saveCorePrimaryLineageManifestInTransaction(
@@ -2829,10 +2834,7 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
             continue;
           }
           if (atom.kind === "synthetic") {
-            const storedMessages = yield* parseNormalizedCanonicalMessages(
-              segment.canonicalMessages,
-            );
-            const digest = yield* hashCanonicalStoredMessagesV2(storedMessages);
+            const { digest } = yield* prepareStoredMessagesV2(segment.canonicalMessages);
             if (digest.hash !== atom.messageDigest) {
               return Result.ok("stale-synthetic-lineage");
             }
@@ -2907,8 +2909,7 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
       const surfaceAtoms = segment.atoms.filter((atom) => atom.kind === "surface");
       if (surfaceAtoms.length === 0) return Result.ok(null);
       const surfaceMessageIds = surfaceAtoms.map((atom) => atom.messageId);
-      const storedMessages = yield* parseNormalizedCanonicalMessages(segment.canonicalMessages);
-      const segmentDigest = (yield* hashCanonicalStoredMessagesV2(storedMessages)).hash;
+      const segmentDigest = (yield* prepareStoredMessagesV2(segment.canonicalMessages)).digest.hash;
       const projectedMessages: StoredMessageV1[] = [];
       let regrouped = false;
       for (const atom of surfaceAtoms) {
@@ -3320,6 +3321,7 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     requestId: string;
     created: readonly MsgRef[];
     last: MsgRef;
+    outputStart?: string;
   }): void {
     const now = Date.now();
     const all = [...input.created];
@@ -3338,11 +3340,18 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
       this.db.run(
         `
         INSERT INTO surface_message_to_request (
-          platform, channel_id, message_id, request_id, created_ts
-        ) VALUES (?, ?, ?, ?, ?)
+          platform, channel_id, message_id, request_id, created_ts, output_start
+        ) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(platform, channel_id, message_id) DO NOTHING;
         `,
-        [ref.platform, ref.channelId, ref.messageId, input.requestId, now],
+        [
+          ref.platform,
+          ref.channelId,
+          ref.messageId,
+          input.requestId,
+          now,
+          input.outputStart ?? null,
+        ],
       );
     }
   }
@@ -4154,19 +4163,19 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     );
   }
 
-  listSurfaceMessagesForRequest(input: { requestId: string }): MsgRef[] {
+  listSurfaceMessagesForRequest(input: { requestId: string; firstRunOnly?: boolean }): MsgRef[] {
     const rows = this.db
-      .query<PersistedSurfaceMessageLinkRow, [string, string, string, string, string]>(
+      .query<PersistedSurfaceMessageLinkRow, [string, number, string, string, string, string]>(
         `
         SELECT request_id, platform, channel_id, message_id
         FROM surface_message_to_request
         WHERE request_id = ?1
-          AND platform IN (${surfaceRefPlatformPlaceholders(2)})
-          AND deleted_ts IS NULL
+          AND platform IN (${surfaceRefPlatformPlaceholders(3)})
+          AND deleted_ts IS NULL AND (?2 = 0 OR output_start IS NULL)
         ORDER BY created_ts ASC, rowid ASC
         `,
       )
-      .all(input.requestId, ...SURFACE_REF_PLATFORMS);
+      .all(input.requestId, input.firstRunOnly ? 1 : 0, ...SURFACE_REF_PLATFORMS);
 
     const refs: MsgRef[] = [];
     for (const row of rows) {
@@ -5266,20 +5275,6 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     });
     return decoded.map((value) => value.value.count > 0);
   }
-}
-
-function parseNormalizedCanonicalMessages(
-  value: unknown,
-): ResultType<StoredMessageV1[], StoredMessageValidationError> {
-  const normalized = normalizeStoredMessagesV1(value);
-  if (normalized === null) {
-    return Result.err(
-      new StoredMessageValidationError({
-        message: "Stored transcript messages contain inline or invalid binary content",
-      }),
-    );
-  }
-  return Result.ok(normalized);
 }
 
 function decodeCoreOwnedBlobRow(

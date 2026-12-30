@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import type { NativeThreadStore } from "../../../../packages/client/src/index";
 import { BOUNDS, Lane, reportTo, type Report } from "./harness/audit";
 import { Browser, type Measured, type Tab } from "./harness/browser";
@@ -128,6 +128,7 @@ async function answerTest(
     readonly records?: Payload;
     readonly end: string;
     readonly durationMs?: number;
+    readonly toolFirst?: boolean;
     /** What the page has to show before the answer ends. */
     readonly part?: string;
     readonly during?: (tab: Tab, report: Report) => Promise<void>;
@@ -142,8 +143,12 @@ async function answerTest(
     thread,
     payloadBytes: text.length,
     expected: records?.text === text ? records : undefined,
-    modelCalls: 1,
-    script: () => ({ text, pace: durationMs ? { delta: 64, durationMs } : undefined }),
+    modelCalls: options.toolFirst ? 2 : 1,
+    script: (_request, model) => {
+      if (options.toolFirst && model.step === 0)
+        return { toolCalls: [{ name: "bash", args: { command: "true" } }] };
+      return { text, pace: durationMs ? { delta: 64, durationMs } : undefined };
+    },
     fault: async (_core, report) => {
       if (part) await checkGrowth(id, thread, tab, part, report);
       await during?.(tab, report);
@@ -158,10 +163,22 @@ async function answerTest(
 
 test("a long answer that streams", async () => {
   const records = payload("paragraphs", 220 * KIB);
+  const part = record(1_000);
   await answerTest("browser-stream", records.text, {
     ...whole(records),
     durationMs: 15_000,
-    part: record(1_000),
+    toolFirst: true,
+    part,
+    during: async ({ page }) => {
+      const response = page.locator(".agent-response");
+      const body = await response
+        .locator("[data-citation-text]", { hasText: part })
+        .evaluateHandle((node) => node);
+      await response
+        .locator('[data-ui="message-controls"]')
+        .waitFor({ state: "attached", timeout: 60_000 });
+      expect(await body.evaluate((node) => node.isConnected)).toBe(true);
+    },
   });
 });
 
@@ -366,6 +383,160 @@ test("a draft while the page stores an answer", async () => {
   });
 });
 
+test("the composer respects search focus taken while it mounts", async () => {
+  const thread = await lane.session.createThread("browser-search-focus");
+  const tab = await browser.open(lane, thread);
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => tab.close());
+  const { page } = tab;
+  const editor = '[aria-label="Message"][contenteditable="true"]';
+  await page.locator(`${editor}:focus`).waitFor();
+
+  // Take focus as soon as the editor appears, before TipTap's next animation frame.
+  await page.addInitScript((selector) => {
+    const observer = new MutationObserver(() => {
+      const search = document.querySelector<HTMLInputElement>(
+        '[aria-label="Search conversations"]',
+      );
+      if (!search || !document.querySelector(selector)) return;
+      observer.disconnect();
+      search.focus();
+    });
+    observer.observe(document, { attributes: true, childList: true, subtree: true });
+  }, editor);
+  await page.reload();
+  await page.locator(editor).waitFor();
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+  await page.keyboard.insertText("nightingale");
+  expect(await page.getByLabel("Search conversations").inputValue()).toBe("nightingale");
+  expect(await page.locator(editor).textContent()).toBe("");
+});
+
+test("clearing a search does not request its results again", async () => {
+  const thread = await lane.session.createThread("browser-search");
+  const tag = lane.core.model.script("search", () => ({ text: "The nightingale sings." }));
+  await lane.ask(thread, `${tag} Which bird?`, 30_000);
+  const tab = await browser.open(lane, thread);
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => tab.close());
+  const { page } = tab;
+  const search = page.getByLabel("Search conversations");
+  const results = page.getByRole("list", { name: "Search results" });
+  await page.locator('[aria-label="Message"][contenteditable="true"]').waitFor();
+  await search.click();
+  await search.fill("nightingale");
+  await results
+    .getByRole("button", { name: /nightingale/i })
+    .first()
+    .waitFor();
+  await page.getByRole("button", { name: "Clear search" }).click();
+  await page.locator("[data-dm-card]").waitFor();
+  expect((await tab.measure()).calls["/search/query"]).toBe(1);
+});
+
+test("sending before the draft notification clears the composer", async () => {
+  const thread = await lane.session.createThread("browser-send-clear");
+  const tag = lane.core.model.script("send-clear", () => ({ text: "Message received." }));
+  const tab = await browser.open(lane, thread);
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => tab.close());
+  const { page } = tab;
+  const editor = page.locator('[aria-label="Message"][contenteditable="true"]');
+  await editor.focus();
+  // Paste and submit before TanStack Query delivers the intermediate nonempty draft.
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1_000));
+  await page.keyboard.insertText(`${tag} First message.`);
+  await page.keyboard.press("Enter");
+  expect(await editor.textContent()).toBe("");
+  await page.keyboard.insertText("Second message.");
+  await page.clock.resume();
+  await page.getByText("Message received.", { exact: true }).last().waitFor();
+  expect(await editor.textContent()).toBe("Second message.");
+});
+
+test("switching drafts does not open completions from the previous caret", async () => {
+  const thread = await lane.session.createThread("browser-draft-completions");
+  const tab = await browser.open(lane, thread);
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => tab.close());
+  const { page } = tab;
+  const editor = page.locator('[aria-label="Message"][contenteditable="true"]');
+  const dm = page.locator("[data-dm-card]");
+  const completions = page.locator("#composer-completions");
+  await dm.click();
+  await page.waitForURL("**/dm");
+  await tab.compose("second draft");
+  await page.goBack();
+  await page.waitForURL(`**/threads/${thread}`);
+  await tab.compose("first draft /");
+  await completions.waitFor();
+  await editor.press("Control+Home");
+  await completions.waitFor({ state: "hidden" });
+  await dm.click();
+  await editor.getByText("second draft", { exact: true }).waitFor();
+  const send = page.getByRole("button", { name: "Send message", exact: true });
+  await send.click({ trial: true });
+  expect(await completions.isVisible()).toBe(false);
+});
+
+test("moving a file in a saved thread keeps the draft caret and undo history", async () => {
+  const thread = await lane.session.createThread("browser-attachment-paste");
+  const tab = await browser.open(lane, thread);
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => tab.close());
+  const { page } = tab;
+  const editor = page.locator('[aria-label="Message"][contenteditable="true"]');
+  const chip = editor.locator('[data-ui="composer-attachment-chip"][data-state="ready"]');
+  await editor.focus();
+  await page.locator('input[type="file"][aria-label="Attach files"]').setInputFiles({
+    name: "draft.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("test"),
+  });
+  await chip.waitFor();
+  await editor.press("Control+End");
+  await page.keyboard.insertText("hello world");
+  const original = await editor.textContent();
+
+  // Exercise the composer's clipboard format without touching the system clipboard.
+  const clipboard = await page.evaluateHandle(() => new DataTransfer());
+  const transfer = (type: "cut" | "paste") =>
+    editor.evaluate(
+      async (element, { type, clipboardData }) => {
+        const selection = document.getSelection()!;
+        const changed = new Promise<void>((resolve) =>
+          document.addEventListener("selectionchange", () => resolve(), { once: true }),
+        );
+        if (type === "cut") {
+          const range = document.createRange();
+          range.selectNode(element.querySelector("[data-composer-badge]")!);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        } else {
+          const text = element.querySelector("p")!.firstChild!;
+          selection.collapse(text, text.textContent!.indexOf("hello world") + 3);
+        }
+        await changed;
+        const event = new ClipboardEvent(type, { clipboardData, bubbles: true, cancelable: true });
+        element.dispatchEvent(event);
+        return event.defaultPrevented;
+      },
+      { type, clipboardData: clipboard },
+    );
+  expect(await transfer("cut")).toBe(true);
+  await chip.waitFor({ state: "detached" });
+  expect(await transfer("paste")).toBe(true);
+  await chip.waitFor();
+  await editor.press("Shift+End");
+  expect(await page.evaluate(() => document.getSelection()?.toString())).toBe("lo world");
+  await editor.press("Control+z");
+  await chip.waitFor({ state: "detached" });
+  await editor.press("Control+z");
+  await chip.waitFor();
+  expect(await editor.textContent()).toBe(original);
+});
+
 test("a draft in a browser without space", async () => {
   const id = "browser-no-space";
   const records = payload("paragraphs", 64 * KIB);
@@ -389,6 +560,527 @@ test("a draft in a browser without space", async () => {
       if (!(await tab.shows(draft, 5_000))) report("LOSS", "the page lost the draft");
     },
   });
+});
+
+test("opening the design system preserves a live chat without loading hidden history", async () => {
+  const id = "browser-gallery";
+  const thread = await lane.session.createThread(id);
+  const template = await Template.record(lane.core, () => seedTurn(lane, thread));
+  const report = reportTo([]);
+  await lane.stop(report);
+  await template.extend(thread, 100);
+  await lane.start(report);
+  const tab = await browser.open(lane, thread);
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => tab.close());
+  const { page } = tab;
+  const editor = page.locator('[aria-label="Message"][contenteditable="true"]');
+  await tab.shows("An old answer.", 20_000);
+  await tab.compose("draft");
+  await page.getByRole("button", { name: "Settings", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Design", exact: true }).click();
+  const gallery = page.getByRole("main", { name: "Foundations" });
+  await gallery.waitFor();
+  expect(await gallery.locator(".ds-section").count()).toBe(1);
+  await tab.measure();
+  const tag = lane.core.model.script("gallery", () => ({ text: "A fresh answer." }));
+  await lane.ask(thread, `${tag} Another question.`, 30_000);
+  await page.getByRole("link", { name: "Controls", exact: true }).click();
+  await page.getByRole("main", { name: "Controls" }).locator("#controls").waitFor();
+  expect((await tab.measure()).calls["/streams/hydrate"] ?? 0).toBe(0);
+  await page.getByRole("link", { name: "Back to chat" }).click();
+  await page.getByText("A fresh answer.", { exact: true }).last().waitFor();
+  expect(await editor.textContent()).toBe("draft");
+  await editor.press("Control+z");
+  expect(await editor.textContent()).toBe("");
+});
+
+async function openDesign(page: Tab["page"]) {
+  await page.getByRole("button", { name: "Settings", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Design", exact: true }).click();
+  await page.locator("#foundations").waitFor();
+}
+
+function scrollToBlock(node: Element) {
+  const element = node.closest("[data-timeline-viewport]")!;
+  const line = element.querySelector(".chat-sticky-header")!.getBoundingClientRect().bottom;
+  const before = element.scrollTop;
+  element.scrollTop += node.getBoundingClientRect().top + 5 - line;
+  if (element.scrollTop === before) return;
+  return new Promise<void>((resolve) =>
+    element.addEventListener("scroll", () => resolve(), { once: true }),
+  );
+}
+
+// Simulate reflow without changing the row's total height or its ID.
+function moveReadingBlock(node: Element) {
+  if (!(node instanceof HTMLElement)) throw new Error("Missing reading block");
+  node.style.position = "relative";
+  node.style.top = "20px";
+}
+
+test("a history page arriving in Design preserves the iPhone reading position", async () => {
+  const thread = await lane.session.createThread("browser-hidden-history");
+  const template = await Template.record(lane.core, () => seedTurn(lane, thread));
+  const report = reportTo([]);
+  await lane.stop(report);
+  await template.extend(thread, 100);
+  await lane.start(report);
+  const tab = await browser.open(lane, thread);
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => tab.close());
+  const { page } = tab;
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", { value: "iPhone" });
+  });
+  let delay = false;
+  let resume: (() => void) | undefined;
+  await page.routeWebSocket("**/*", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      if (delay && typeof message === "string" && message.includes('"/streams/hydrate"')) {
+        delay = false;
+        resume = () => server.send(message);
+        return;
+      }
+      server.send(message);
+    });
+  });
+  await page.setViewportSize({ width: 1280, height: 660 });
+  await page.reload();
+  const viewport = page.locator("[data-timeline-viewport][data-bottom-origin]");
+  await viewport.getByText("An old answer.", { exact: true }).last().waitFor();
+  delay = true;
+  await viewport.evaluate((element) => {
+    element.dispatchEvent(new WheelEvent("wheel", { deltaY: -1620, bubbles: true }));
+    element.scrollTop = -1620;
+  });
+  const pending = await poll(() => !!resume, 10_000);
+  if (!pending || !resume) throw new Error("Expected an earlier page request");
+  const turnId = await viewport.evaluate((element) => {
+    const line = element.getBoundingClientRect().top + element.clientHeight / 2;
+    const turn = [...element.querySelectorAll<HTMLElement>("[data-turn-id]")].find(
+      (node) => node.getBoundingClientRect().bottom > line,
+    );
+    if (!turn) throw new Error("No visible turn");
+    return turn.dataset.turnId;
+  });
+  const turn = viewport.locator('[data-turn-id="' + turnId + '"]');
+  await turn.locator('button[data-ui="work-summary"]').click();
+  const block = turn.locator('[data-ui="expanded-work"]').getByText("Looking.", { exact: true });
+  await block.waitFor();
+  await block.evaluate(scrollToBlock);
+  const original = await block.evaluateHandle((node) => node);
+  const before = await original.evaluate((node) => node.getBoundingClientRect().top);
+  const height = await viewport
+    .locator("[data-timeline-canvas]")
+    .evaluate((node) => (node as HTMLElement).style.height);
+  await openDesign(page);
+  await original.evaluate(moveReadingBlock);
+  await page.setViewportSize({ width: 1280, height: 760 });
+  resume();
+  await page.waitForFunction(
+    (old) => document.querySelector<HTMLElement>("[data-timeline-canvas]")?.style.height !== old,
+    height,
+  );
+  expect(await original.evaluate((node) => node.isConnected)).toBe(true);
+  await page.getByRole("link", { name: "Back to chat" }).click();
+  await viewport.waitFor();
+  expect(await original.evaluate((node) => node.isConnected)).toBe(true);
+  const top = await original.evaluate((node) => node.getBoundingClientRect().top);
+  expect(Math.abs(top - before)).toBeLessThanOrEqual(1);
+});
+
+test("the iPhone timeline keeps the reading line or follows the end as the viewport resizes", async () => {
+  const thread = await lane.session.createThread("browser-viewport-height");
+  const tag = lane.core.model.script("height", () => ({
+    text: "Reading here.\n\n" + "Another paragraph.\n\n".repeat(5),
+  }));
+  for (let i = 0; i < 8; i++) await lane.ask(thread, `${tag} Question ${i}`, 30_000);
+  const tab = await browser.open(lane, thread);
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => tab.close());
+  const { page } = tab;
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", { value: "iPhone" });
+  });
+  await page.reload();
+  const viewport = page.locator("[data-timeline-viewport][data-bottom-origin]");
+  const paragraphs = viewport.getByText("Reading here.", { exact: true });
+  await paragraphs.last().waitFor();
+  const resize = async (height: number) => {
+    const old = await viewport.evaluate((node) => node.clientHeight);
+    await page.setViewportSize({ width: 1280, height });
+    await viewport.evaluate(
+      (node, before) =>
+        new Promise<void>((resolve) => {
+          const observer = new ResizeObserver(() => {
+            if (node.clientHeight === before) return;
+            observer.disconnect();
+            resolve();
+          });
+          observer.observe(node);
+        }),
+      old,
+    );
+  };
+  await resize(750);
+  expect(await viewport.evaluate((node) => node.scrollTop)).toBe(0);
+  await viewport.evaluate((node) => {
+    node.dispatchEvent(new WheelEvent("wheel", { deltaY: -700, bubbles: true }));
+    node.scrollTop = node.clientHeight - node.scrollHeight + 20;
+    return new Promise<void>((resolve) =>
+      node.addEventListener("scroll", () => resolve(), { once: true }),
+    );
+  });
+  await page.getByRole("button", { name: "Scroll to end" }).waitFor();
+  const first = await paragraphs.first().evaluateHandle((node) => node);
+  const nearTop = await first.evaluate((node) => node.getBoundingClientRect().top);
+  // Two visual viewport events can leave the same final height before ResizeObserver runs.
+  await viewport.evaluate((node) => {
+    const height = node.clientHeight;
+    node.style.flex = "none";
+    node.style.height = height + 150 + "px";
+    window.visualViewport!.dispatchEvent(new Event("resize"));
+    void node.scrollTop;
+    node.style.removeProperty("height");
+    node.style.removeProperty("flex");
+    window.visualViewport!.dispatchEvent(new Event("resize"));
+  });
+  expect(
+    Math.abs((await first.evaluate((node) => node.getBoundingClientRect().top)) - nearTop),
+  ).toBeLessThanOrEqual(1);
+  await resize(900);
+  expect(
+    Math.abs((await first.evaluate((node) => node.getBoundingClientRect().top)) - nearTop),
+  ).toBeLessThanOrEqual(1);
+  // Growth above the reader changes the offset from the top without a native scroll event.
+  const second = await paragraphs.nth(1).evaluateHandle((node) => node);
+  await second.evaluate(scrollToBlock);
+  const secondTop = () => second.evaluate((node) => node.getBoundingClientRect().top);
+  const beforeGrowth = await secondTop();
+  const row = await second.evaluateHandle((node) => node.closest<HTMLElement>("[data-index]")!);
+  const transform = await row.evaluate((node) => {
+    (node.previousElementSibling as HTMLElement).style.paddingBottom = "60px";
+    return node.style.transform;
+  });
+  await page.waitForFunction(({ row, transform }) => row.style.transform !== transform, {
+    row,
+    transform,
+  });
+  await resize(1550);
+  expect(Math.abs((await secondTop()) - beforeGrowth)).toBeLessThanOrEqual(1);
+  await resize(900);
+  const paragraph = await paragraphs.nth(3).evaluateHandle((node) => node);
+  await paragraph.evaluate(scrollToBlock);
+  const top = () => paragraph.evaluate((node) => node.getBoundingClientRect().top);
+  const before = await top();
+  for (const height of [750, 950, 900]) {
+    await resize(height);
+    expect(await paragraph.evaluate((node) => node.isConnected)).toBe(true);
+    expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(1);
+  }
+  await openDesign(page);
+  await page.setViewportSize({ width: 1280, height: 750 });
+  await page.getByRole("link", { name: "Back to chat" }).click();
+  await viewport.waitFor();
+  expect(await paragraph.evaluate((node) => node.isConnected)).toBe(true);
+  expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(1);
+
+  const readNearEnd = () =>
+    viewport.evaluate((node) => {
+      node.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+      node.scrollTop = -120;
+      return new Promise<void>((resolve) =>
+        node.addEventListener("scroll", () => resolve(), { once: true }),
+      );
+    });
+  const settleResize = async (height: number) => {
+    await resize(height);
+    await page.waitForFunction(
+      () => !document.querySelector<HTMLElement>("[data-timeline-canvas]")?.style.marginBottom,
+    );
+  };
+  // A resize can land within the follow threshold or temporarily pass the last message.
+  await readNearEnd();
+  for (const height of [869, 900, 950]) {
+    await settleResize(height);
+    await settleResize(750);
+    expect(await viewport.evaluate((node) => node.scrollTop)).toBe(-120);
+  }
+  await viewport.evaluate((node) =>
+    node.dispatchEvent(new TouchEvent("touchstart", { bubbles: true })),
+  );
+  await resize(950);
+  expect(
+    await viewport.locator("[data-timeline-canvas]").evaluate((node) => node.style.marginBottom),
+  ).toBe("120px");
+  await openDesign(page);
+  await viewport.evaluate((node) =>
+    node.dispatchEvent(new TouchEvent("touchend", { bubbles: true })),
+  );
+  await page.setViewportSize({ width: 1280, height: 750 });
+  await page.getByRole("link", { name: "Back to chat" }).click();
+  await viewport.waitFor();
+  expect(await viewport.evaluate((node) => node.scrollTop)).toBe(-120);
+
+  await settleResize(870);
+  const editor = viewport.locator('[aria-label="Message"][contenteditable="true"]');
+  await editor.dispatchEvent("wheel", { deltaY: 60 });
+  await settleResize(750);
+  expect(await viewport.evaluate((node) => node.scrollTop)).toBe(-120);
+
+  const swipe = (...moves: [number, number, number?][]) =>
+    viewport.evaluate((node, moves) => {
+      const touch = (clientX: number, clientY: number, identifier = 0) =>
+        new Touch({ identifier, target: node, clientX, clientY });
+      const send = (type: string, touches: Touch[]) =>
+        node.dispatchEvent(new TouchEvent(type, { touches, bubbles: true }));
+      send("touchstart", [touch(200, 200)]);
+      for (const [x, y, fingers] of moves) {
+        const touches = [touch(200 + x, 200 + y)];
+        if (fingers === 2) touches.push(touch(300, 300, 1));
+        send("touchmove", touches);
+      }
+      send("touchend", []);
+    }, moves);
+  await settleResize(950);
+  await swipe([60, -2], [1, -4]);
+  await swipe([2, -60, 2], [6, -60]);
+  await viewport.dispatchEvent("wheel", { deltaX: 60, deltaY: 2 });
+  await settleResize(750);
+  expect(await viewport.evaluate((node) => node.scrollTop)).toBe(-120);
+  await settleResize(950);
+  await swipe([2, -60]);
+  await settleResize(750);
+  expect(await viewport.evaluate((node) => node.scrollTop)).toBe(0);
+
+  await readNearEnd();
+  await viewport.evaluate((node) =>
+    node.dispatchEvent(new TouchEvent("touchstart", { bubbles: true })),
+  );
+  await resize(870);
+  await viewport.evaluate((node) => {
+    node.dispatchEvent(new WheelEvent("wheel", { deltaY: 100, bubbles: true }));
+    node.dispatchEvent(new TouchEvent("touchend", { bubbles: true }));
+  });
+  expect(await viewport.evaluate((node) => node.scrollTop)).toBe(0);
+  await settleResize(750);
+  expect(await viewport.evaluate((node) => node.scrollTop)).toBe(0);
+
+  for (const key of ["End", "PageDown", "ArrowDown", " "]) {
+    await readNearEnd();
+    await settleResize(870);
+    await viewport.dispatchEvent("keydown", { key });
+    await settleResize(750);
+    expect(await viewport.evaluate((node) => node.scrollTop)).toBe(0);
+  }
+
+  await editor.focus();
+  await page.locator('input[type="file"][aria-label="Attach files"]').setInputFiles({
+    name: "reading.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("A long preview.\n".repeat(150)),
+  });
+  await editor.locator('[data-ui="composer-attachment-chip"][data-state="ready"]').waitFor();
+  await swipe([2, 60]);
+  await readNearEnd();
+  await settleResize(950);
+  await editor.getByLabel("Preview reading.txt").click();
+  const preview = page.locator(".resource-preview-dialog");
+  await preview.waitFor();
+  await preview.evaluate((node) => {
+    const point = (clientY: number) =>
+      new Touch({ identifier: 1, target: node, clientX: 200, clientY });
+    node.dispatchEvent(new TouchEvent("touchstart", { touches: [point(300)], bubbles: true }));
+    node.dispatchEvent(new TouchEvent("touchmove", { touches: [point(180)], bubbles: true }));
+    node.dispatchEvent(new TouchEvent("touchend", { bubbles: true }));
+  });
+  await page.keyboard.press("Escape");
+  await preview.waitFor({ state: "hidden" });
+  await settleResize(750);
+  expect(await viewport.evaluate((node) => node.scrollTop)).toBe(-120);
+});
+
+test("returning from Design keeps the reading line through a reflow and a rewind", async () => {
+  const thread = await lane.session.createThread("browser-hidden-rewind");
+  const tag = lane.core.model.script("reading", () => ({
+    text: "First paragraph.\n\nReading here.\n\n" + "Last paragraph.\n\n".repeat(4),
+  }));
+  for (let i = 0; i < 10; i++) await lane.ask(thread, `${tag} Question ${i}`, 30_000);
+  const tab = await browser.open(lane, thread);
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => tab.close());
+  const other = await browser.open(lane, thread);
+  cleanup.defer(() => other.close());
+  const { page } = tab;
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", { value: "iPhone" });
+  });
+  await page.reload();
+  const viewport = page.locator("[data-timeline-viewport][data-bottom-origin]");
+  await viewport.getByText("Reading here.", { exact: true }).last().waitFor();
+  await viewport.evaluate((element) => {
+    element.dispatchEvent(new WheelEvent("wheel", { deltaY: -700, bubbles: true }));
+    element.scrollTop = element.clientHeight - element.scrollHeight + 20;
+  });
+  await page.getByRole("button", { name: "Scroll to end" }).waitFor();
+  const back = async () => {
+    await page.getByRole("link", { name: "Back to chat" }).click();
+    await viewport.waitFor();
+  };
+  const growRow = (index: number) =>
+    viewport
+      .locator("[data-turn-id]")
+      .nth(index)
+      .evaluate((node) => {
+        node.closest<HTMLElement>("[data-index]")!.style.paddingBottom = "80px";
+      });
+  const firstTop = () =>
+    viewport
+      .locator("[data-turn-id]")
+      .first()
+      .evaluate((node) => node.getBoundingClientRect().top);
+  const nearTop = await firstTop();
+  await openDesign(page);
+  await growRow(2);
+  await back();
+  expect(Math.abs((await firstTop()) - nearTop)).toBeLessThanOrEqual(1);
+  const paragraph = viewport
+    .locator("[data-turn-id]")
+    .nth(3)
+    .getByText("Reading here.", { exact: true });
+  await paragraph.evaluate(scrollToBlock);
+  await page.getByRole("button", { name: "Scroll to end" }).waitFor();
+  const original = await paragraph.evaluateHandle((node) => node);
+  const top = () => original.evaluate((node) => node.getBoundingClientRect().top);
+  const before = await top();
+  const checkLocation = async () => {
+    expect(await original.evaluate((node) => node.isConnected)).toBe(true);
+    expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(1);
+  };
+  const canvasHeight = () =>
+    viewport
+      .locator("[data-timeline-canvas]")
+      .evaluate((node) => (node as HTMLElement).style.height);
+  const waitForResize = (height: string) =>
+    page.waitForFunction(
+      (old) => document.querySelector<HTMLElement>("[data-timeline-canvas]")?.style.height !== old,
+      height,
+    );
+  await openDesign(page);
+  await original.evaluate(moveReadingBlock);
+  await back();
+  await checkLocation();
+
+  // Move the extra space from row 2 across the reading line in one observer batch.
+  const row = await original.evaluateHandle((node) => node.closest<HTMLElement>("[data-index]")!);
+  const transform = await row.evaluate((node) => {
+    const above = node.previousElementSibling as HTMLElement;
+    const below = node.nextElementSibling as HTMLElement;
+    below.style.paddingBottom = above.style.paddingBottom;
+    above.style.paddingBottom = "";
+    return node.style.transform;
+  });
+  await page.waitForFunction(({ row, transform }) => row.style.transform !== transform, {
+    row,
+    transform,
+  });
+  await checkLocation();
+
+  const previous = await viewport
+    .locator("[data-turn-id]")
+    .first()
+    .evaluateHandle((node) => node.closest<HTMLElement>("[data-index]")!);
+  for (const size of [5000, 0]) {
+    const height = await canvasHeight();
+    await previous.evaluate((node, px) => {
+      node.style.paddingBottom = px + "px";
+    }, size);
+    await waitForResize(height);
+    await checkLocation();
+  }
+  await openDesign(page);
+  await growRow(0);
+  await back();
+  await checkLocation();
+  const height = await canvasHeight();
+  await openDesign(page);
+  await other.page
+    .locator('[aria-label="Rewind to this turn"]')
+    .nth(-4)
+    .evaluate((node) => (node as HTMLElement).click());
+  await other.page.getByRole("button", { name: "Rewind", exact: true }).click();
+  await waitForResize(height);
+  await page.setViewportSize({ width: 1280, height: 1000 });
+  await back();
+  await checkLocation();
+
+  const afterRewind = await canvasHeight();
+  await openDesign(page);
+  await lane.ask(thread, `${tag} Another question`, 30_000);
+  await waitForResize(afterRewind);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await back();
+  await checkLocation();
+});
+
+test("opening Foundations keeps other specimens unmounted but their editors available offline", async () => {
+  const page = await browser.newGuestPage();
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => page.close());
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const manifest = await Bun.file(`${browser.webRoot}/.vite/manifest.json`).json();
+  const previews = ["rich-math", "rich-diagram"].map(
+    (name) => `/${manifest[`src/components/${name}.tsx`].file}`,
+  );
+  const requested = new Set<string>();
+  page.on("request", (request) => requested.add(new URL(request.url()).pathname));
+  await page.goto(`${lane.core.layout.nativeUrl}/design-system`);
+  await page.locator("#foundations").waitFor();
+  // Chromium can still fetch worker scripts while the page is offline.
+  await page.context().route("**/*", (route) => route.abort("internetdisconnected"));
+  await page.context().setOffline(true);
+  expect(await page.locator("main .ds-section").count()).toBe(1);
+  expect(await page.locator("main [contenteditable=true], main .monaco-editor").count()).toBe(0);
+  expect(previews.filter((path) => requested.has(path))).toEqual([]);
+  await page.getByRole("link", { name: "Controls", exact: true }).click();
+  await page.locator("#controls").waitFor();
+  await page.getByRole("link", { name: "Composer", exact: true }).click();
+  await page.locator("#composer [contenteditable=true]").first().waitFor();
+  await page.getByRole("link", { name: "Attachments", exact: true }).click();
+  await page.getByLabel("Example YAML editor", { exact: true }).focus();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.insertText("invalid: [}");
+  await page.locator("#attachments .monaco-editor .squiggly-error").first().waitFor();
+  expect(await page.locator("main .ds-section").count()).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("gallery samples survive idle time and leaving a focused editor", async () => {
+  const page = await browser.newGuestPage();
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => page.close());
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.clock.install();
+  await page.goto(`${lane.core.layout.nativeUrl}/design-system#content`);
+  const activity = page.getByRole("button", { name: "env | sort", exact: true }).first();
+  await activity.waitFor();
+  await page.clock.fastForward(6 * 60_000);
+  await activity.click();
+  await page.getByText("SETTING_23=value-23").waitFor();
+  await page.getByRole("link", { name: "Attachments", exact: true }).click();
+  await page.getByText("Search latency investigation", { exact: true }).first().waitFor();
+  const editor = page.getByLabel("Example YAML editor", { exact: true });
+  // Leave while Monaco still has a pending highlight for the newly focused editor.
+  await editor.evaluate((element) => {
+    (element as HTMLElement).focus();
+    document.querySelector<HTMLAnchorElement>('nav a[href$="#foundations"]')!.click();
+  });
+  await page.getByRole("main", { name: "Foundations" }).locator("#foundations").waitFor();
+  expect(errors).toEqual([]);
 });
 
 test("a scroll back through a long thread", async () => {

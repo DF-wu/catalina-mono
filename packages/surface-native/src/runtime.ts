@@ -659,7 +659,10 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
             }
             if (event.payload.type === "resource") {
               const thread = yield* store.getDisplayThread(event.threadId);
-              yield* store.publishUpload(thread.starterId, event.payload.resourceId);
+              // projectTurn has already refused the output of discarded turns.
+              yield* store.publishUpload(thread.starterId, event.payload.resourceId, {
+                turnKept: true,
+              });
             }
             if (event.payload.type !== "text")
               return Result.ok(projectNativeOutput(slot, event, projection));
@@ -1010,6 +1013,8 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   }
   async function maintain() {
     return Result.gen(async function* () {
+      // Retries an input whose publication failed before its delivery was stored.
+      yield* Result.await(execution.kick());
       const config = options.getConfig();
       const maxAge = (yield* store.getDeployment()).settings.storageRetentionMaxAgeMs;
       if (maxAge !== null) {
@@ -1022,8 +1027,6 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
             }),
           );
       }
-      // A late delivery can settle after the last store notification, before Core prunes it.
-      yield* Result.await(execution.kick());
       yield* flushSurfaceSends();
       yield* resources.reconcileReferences();
       yield* surface.pruneDeleted();

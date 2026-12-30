@@ -8,7 +8,7 @@
 .gitignore  # ignores local agent state directories
 .oxfmtrc.json  # ignores local agent state directories
 AGENTS.md  # fork development lifecycle and PR closeout requirements
-DEVELOPMENT.md  # Catalina Mono project identity and SSH cancellation semantics
+DEVELOPMENT.md  # Catalina Mono lifecycle, predecessor selection and release compatibility checks
 Dockerfile  # container identity variants (CONTAINER_USER/UID build args) and the LICENSE copy in the runtime image
 LICENSE  # adds MITNC-1.1 for fork contributions above the unchanged upstream MIT text
 MIGRATIONS.md  # F16/F23: offline historical blob cutover, current compatibility and rollback boundaries
@@ -46,10 +46,9 @@ apps/core/tests/e2e/discord.e2e.ts  # quotes FIFO paths and exercises a temporar
 apps/core/tests/e2e/harness/core-process.ts  # observes crashes, fatal errors, output drains and diagnostic-directory setup
 apps/core/tests/e2e/harness/index.ts  # preserves cleanup failures after forced termination
 apps/core/tests/e2e/harness/native-session.ts  # disposes clients on setup failure
-apps/core/tests/e2e/harness/previous-release.ts  # verifies predecessor ancestry and falls back to remote release tags
+apps/core/tests/e2e/harness/previous-release.ts  # verifies Catalina predecessor ancestry and builds its native dependencies on cache hits
 apps/core/tests/e2e/harness/responses-protocol.ts  # isolates stored continuation messages from normalization mutation
 apps/core/tests/e2e/recovery.e2e.ts  # observes completed durable replay from an independent client before reconnect
-apps/core/tests/e2e/upgrade.e2e.ts  # builds the selected release's own workflow parser before starting its Core
 apps/core/tests/e2e/wire-compat.e2e.ts  # applies old-client validation only to endpoints present in its verified release
 apps/core/tests/heartbeat/heartbeat-service.test.ts  # machine-independent quiet-hours timezone test
 apps/core/tests/helpers/client-compat.ts  # historical integrity list excludes workflow endpoints absent from that release
@@ -57,7 +56,6 @@ apps/core/tests/runtime/compose-builtin-surface-runtimes.test.ts  # covers the T
 apps/core/tests/runtime/config-files.test.ts  # proves the shared patch path preserves fork settings and disabled opt-in defaults
 apps/core/tests/runtime/config-schemas.test.ts  # verifies fork editor schema acceptance and removed image config diagnostics
 apps/core/tests/runtime/core-runtime-resilience.case.ts  # verifies fresh Telegram history startup with a nested database path
-apps/core/tests/ssh/ssh-exec.test.ts  # PR119: covers overflow cleanup and exact supported SSH error paths
 apps/core/tests/surface/bridge/bus-agent-runner-auto-inject.test.ts  # F01–F08/F14/F15: Surface registration/origin/resource seams on current upstream shared owners
 apps/core/tests/surface/bridge/bus-agent-runner-controls.test.ts  # preserves deferred ordinary input after target finalization
 apps/core/tests/surface/bridge/bus-agent-runner-core-primary.test.ts  # PR119: isolates the compaction fixture system prompt from operator-owned global skills while retaining real compaction
@@ -65,7 +63,7 @@ apps/core/tests/surface/bridge/bus-agent-runner-recovery.test.ts  # checks Nativ
 apps/core/tests/surface/bridge/bus-agent-runner.test.ts  # covers expiry at the configured idle interval
 apps/core/tests/surface/bridge/subagent-profile-parity.test.ts  # PR119: verifies conversation identifiers reach Claude Code and OpenAI provider prompts
 apps/core/tests/surface/bridge/subscribe-from-bus.test.ts  # platform-generic relay refs
-apps/core/tests/surface/discord/discord-thread-control.test.ts  # PR119: covers configuration failure and exact Panic identity on Discord reads
+apps/core/tests/surface/discord/discord-thread-control.test.ts  # covers typed failures, Panic identity, posted-only access and deduplication in request composition
 apps/core/tests/surface/native/integration-fixture.ts  # shares production delivery state and receipts, the test bus and authenticated request projection for Native queue tests
 apps/core/tests/surface/native/integration-history.test.ts  # covers competing queued withdrawal from two sockets
 apps/core/tests/surface/native/integration.test.ts  # covers Native reply usage, Send Now admission, attachments, queue order and recovery
@@ -78,8 +76,7 @@ apps/core/tests/tool-server-health-state.test.ts  # Catalina incident fixture, R
 apps/core/tests/tool-server-image-generation.test.ts  # isolates the openaiCompatible provider from the environment
 apps/core/tests/tool-server-skills.test.ts  # PR119: asserts invocation-cwd skill results independently of unrelated global discovery warnings
 apps/core/tests/tool-server-surface.test.ts  # Telegram session listing
-apps/core/tests/tool-server/ssh.test.ts  # PR119: gives the SSH child fixture its real stdin pipe contract when testing stream and exit failures
-apps/core/tests/tools/context.test.ts  # cover Telegram filtering and denied relay-derived access
+apps/core/tests/tools/context.test.ts  # covers Telegram filtering, verified users and denied relay-derived access
 apps/core/tests/tools/orchestrate.test.ts  # real durable publication regression for keyed live-to-ended concurrency
 apps/core/tests/tools/tool-descriptions.test.ts  # verifies same-surface control limits and SSH probe side effects
 apps/core/tests/workflow/workflow-progress-projector.test.ts  # target authorization
@@ -89,7 +86,9 @@ apps/installer/src/main.ts  # embeds the root LICENSE for standalone installers 
 apps/installer/src/wizard.ts  # reports private data preparation for the selected runtime image
 apps/installer/tests/integration/verify-installation.ts  # verifies private installer ownership against each image's actual account
 apps/installer/tests/runtime-contract.test.ts  # resolves existing fork Docker ARG defaults without weakening runtime environment assertions
-apps/remote-runner/src/fsops.rs  # PR119: bounded prefix reads observe growth after opened-handle metadata
+apps/remote-runner/src/files/fsops.rs  # reads the requested prefix even when the opened file grows beyond its reported size
+apps/remote-runner/src/files/glob_match.rs  # exercises Catalina glob cases with upstream leading-dot semantics
+apps/remote-runner/src/files/read.rs  # bounds whole-file reads when the file grows after size preflight
 apps/tool-bridge/client.test.ts  # origin session header
 apps/tool-bridge/client.ts  # forwards the origin session header
 apps/tool-bridge/index.ts  # preserves lazy runtime configuration for content.inspect in the standalone bridge
@@ -199,12 +198,7 @@ packages/execution/src/bash-impl.ts  # forwards LILAC_ORIGIN_SESSION_ID to tool 
 packages/execution/src/bash-output-sanitizer.ts  # PR119: stops output reads after an overflow flush defers a Panic
 packages/execution/tests/bash-output-sanitizer.test.ts  # PR119: verifies a spill Panic stops before another stream read
 packages/execution/tests/bash.test.ts  # probes stdin with readSync to distinguish EBADF from EOF across cat implementations
-packages/execution/tests/ssh/remote-runner-shell-fallback.test.ts  # retains PID-before-readiness and bounded cleanup assertions after upstream relocation
-packages/fs/src/fs-impl.ts  # enforces the whole-file size limit with a bounded read
-packages/fs/src/glob-match.ts  # preserves character exclusions and ranges while matching dot-prefixed segments
-packages/fs/src/node-host.ts  # PR119: reads a bounded prefix from the opened handle without capping at stale metadata size
-packages/fs/tests/glob-match.test.ts  # cross-runtime negated-class, range and brace regressions
-packages/fs/tests/read-byte-prefix.test.ts  # PR119: rejects growth between whole-file size preflight and bounded read
+packages/fs/tests/read-byte-prefix.test.ts  # checks bounded reads and prefixes when file size metadata underreports actual data
 packages/native-store/src/store-surface.ts  # remaps checkpoint provenance on reaction refresh
 packages/native-store/src/store.ts  # committed display notifications, durable Discord child routing, ordered and revoked-steer admission, assistant attribution, and surface edit provenance
 packages/native-store/tests/store.test.ts  # covers queue withdrawal racing preparation and checks its scope and receipt
@@ -226,7 +220,7 @@ packages/surface-github/tests/github-webhook-dispatch.test.ts  # F19: Final publ
 packages/surface-github/tests/github-webhook-durable-delivery.test.ts  # regression for unfinished interrupt-stage redelivery
 packages/surface-native/src/adapter.ts  # identifies text replacement edits for checkpoint provenance
 packages/surface-native/src/conversation-attachments.ts  # reads HEIF uploads that the browser labels as generic binary files
-packages/surface-native/src/execution.ts  # restores unpublished Send Now steers in order and reports deferred admission separately from run settlement
+packages/surface-native/src/execution.ts  # restores unpublished Send Now steers in order and distinguishes pruned receipts from missing deliveries
 packages/surface-native/src/output-projection.ts  # projects Native reply usage and preserves surviving parts, reaction state, and edits after checkpoint rollback
 packages/surface-native/src/output.ts  # publish optional Native reply usage in terminal output
 packages/surface-native/src/resources-live.ts  # PR119: binds preview containment and bounded byte reads to one symlink-safe open handle

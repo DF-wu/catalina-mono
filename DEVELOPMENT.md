@@ -150,11 +150,12 @@ Discord channel/server allowlists before starting Core. The
 [configuration guide](docs/core-config.md) explains editor hover documentation and completion;
 [config migrations](docs/core-config-migrations.md) documents version changes.
 
-Build the library that parses workflow scripts. Core does not start without it. This needs `cargo`.
-Build it again after you pull a change to `packages/workflow/native`:
+Build the library that parses workflow scripts and the runner for commands and files. Core does not
+start without the first, and cannot run commands or read files without the second. This needs `cargo`.
+Build them again after you pull a change to `packages/workflow/native` or `apps/remote-runner`:
 
 ```sh
-bun run build:workflow-parser
+bun run build:native
 ```
 
 Start the runtime:
@@ -346,7 +347,11 @@ bun run test:resilience
 ```
 
 This command requires a running Docker daemon and the `redis:7-alpine` image. It creates disposable
-Redis containers with AOF persistence and loopback-only ports. It never stops the Redis instance at
+Redis containers with AOF persistence and loopback-only ports. On native Linux Docker, the containers
+share the host network and Redis binds to a free port on `127.0.0.1`. This avoids creating and removing
+virtual network interfaces that can interrupt Chromium. Docker Desktop, rootless Docker and other
+platforms keep loopback port publishing. The same helper serves end-to-end and stress tests.
+It never stops the Redis instance at
 `REDIS_URL`. The tests cut real TCP connections, restart Redis with retained data, and boot Core in
 child processes with temporary configuration and a local model endpoint. The `.case.ts` suffix keeps
 these cases out of default workspace discovery; the explicit command runs them without skipping when
@@ -368,10 +373,11 @@ Agents reach Level 2 tools through a `tools` command that runs the current tool-
 bun run test:e2e
 ```
 
-The upgrade scenario starts Core from an extracted predecessor release. The cache marker covers
-dependency installation. Before booting that Core, the scenario runs the release's own
-`build:workflow-parser` script when present, including on cache hits. Releases that predate the
-parser still run the same upgrade tests.
+The upgrade scenario starts Core from a Catalina release that is an ancestor of HEAD and upgrades
+its data to HEAD. It checks local `build-*` tags first, then searches the fork's remote tags if
+no local tag qualifies. To select a particular ancestor, set `LILAC_E2E_PREVIOUS_TAG` to its release tag.
+The cache marker covers dependency installation. Even on cache hits, the harness runs that release's
+`build:native` script or, for older releases, `build:workflow-parser` when present.
 
 A scenario script decides each model step from the conversation Core sent, so a test can assert what
 the agent saw (offered tools, tool results, history) and what clients rendered. Route a thread to a
@@ -456,30 +462,29 @@ docker stop lilac-rustfs-test
 `bun run test:s3` fails when the variables are unset instead of skipping. The bucket `PUT` is
 idempotent. Each test writes under its own random prefix, so reruns need no cleanup.
 
-### Remote runner
+### Runner
 
-`apps/remote-runner` is a Rust crate that builds `lilac-remote`, the binary Core uploads to SSH hosts.
+`apps/remote-runner` is a Rust crate that builds `lilac-remote`. Core starts it to run local commands and file
+operations, and uploads it to SSH hosts. Build it before you run Core from a checkout, and again after a
+change to the crate.
 Its toolchain, `rustfmt` and targets are pinned in `apps/remote-runner/rust-toolchain.toml`. `cargo`
 must be on `PATH`; Homebrew's `rustup` installs it in `/opt/homebrew/opt/rustup/bin`, which Homebrew
 does not link.
 
 - `bun run build:remote-runner` builds the target for this machine into
-  `apps/remote-runner/dist/<target>/lilac-remote`. The execution and Core test scripts run it first, because the SSH
-  tests drive the real binary through a shim that stands in for `ssh`.
+  `apps/remote-runner/dist/<target>/lilac-remote`. The test scripts of the packages that use the runner build it
+  first. The SSH tests drive the real binary through a shim that stands in for `ssh`.
 - `bun run build:remote-runner -- --all` builds every target, as the Docker image does. Linux targets
   link with `rust-lld`. macOS targets need `zig` on `PATH` when built off a Mac.
-- `bun --cwd=apps/remote-runner run test` runs `cargo fmt --check` and the crate's tests.
+- `bun --cwd=apps/remote-runner run test` runs `cargo fmt --check` and the tests of the crate and the client.
 
-On cancellation, Core closes stdin and schedules SIGTERM after five seconds and SIGKILL two
-seconds later for a still-running SSH client. Once the client exits, output held open by another
-process gets two seconds to drain. These timers do not bound asynchronous stdin operations or
-confirm remote termination. See the [upgrade notes](MIGRATIONS.md#upstream-sync-176).
+Core reports cancellation only after the host confirms the command ended. If the session drops,
+check the host before retrying a write. See [runner upgrade notes](MIGRATIONS.md#commands-and-files-through-one-runner-session).
 
 The runner protocol is private to one Core build and the binaries built with it, so it needs no
-version bump or compatibility window. `packages/execution/tests/ssh/remote-filesystem-parity.test.ts` runs
-every file operation locally and through the runner on the same fixtures and expects identical
-results. It catches behavior changes in the cases it covers; `plan/remote-runner.md` lists known
-differences outside them.
+compatibility window. Raise `PROTOCOL_VERSION` in `src/frame.rs` and `client/frames.ts` when you change it, so
+that a stale local build is reported. `packages/execution/tests/ssh/remote-filesystem-parity.test.ts` expects
+the same results from a local and a remote runner.
 
 ### Workflow parser
 
@@ -505,11 +510,10 @@ committed projection rows, against frozen JSON Schemas in
 `packages/client-protocol/compat/previous-release`. Docker is required. Payloads stay
 in memory and failures report the kind, JSON Pointer and upgrade guidance.
 
-The baseline comes from the newest `build-*` release tag older than HEAD (currently
-`build-1bf249baeb8b-42575334640-1`): the codegen extracts that release, as the upgrade scenario
-does, and exports its schemas there. Released clients decode only the bootstrap reply and IndexedDB
-cache rows (which hold every display part) with their strict schemas, so those payloads must match
-the baseline exactly. Other oRPC results reach clients unvalidated; for them the gate allows added
+The frozen baseline comes from a Catalina release. Codegen uses the same predecessor selection
+as the upgrade scenario and exports the schemas from that checkout. Released clients
+decode only the bootstrap reply and IndexedDB cache rows (which hold every display part) with their
+strict schemas, so those payloads must match the baseline exactly. Other oRPC results reach clients unvalidated; for them the gate allows added
 properties but fails on a removed, renamed or retyped field.
 It includes all exported protocol schemas and every oRPC output, including inline
 outputs and subscription yields. Names with the same schema share one file, and
@@ -522,8 +526,8 @@ streams, failed turns and rewind. Workflow list replies are covered; creating a
 workflow card is left to the workflow tests. This gate checks old-client decoding;
 it does not freeze execution semantics or provide a historical payload corpus.
 
-After each release, run `bun run codegen:client-protocol-compat`, review and commit the
-snapshot, and update the release tag above. Keep the
+After a release, set `LILAC_E2E_PREVIOUS_TAG` to its tag from a later checkout, run
+`bun run codegen:client-protocol-compat`, and review and commit the snapshot. Keep the
 previous-release snapshot frozen during development. For an intentional breaking
 change, first bump the protocol or cache projection version so affected clients
 reload or discard old rows, document deployment/rollback in `MIGRATIONS.md`, then

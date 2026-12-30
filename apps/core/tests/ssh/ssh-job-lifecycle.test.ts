@@ -1,85 +1,55 @@
-import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { Result } from "better-result";
+import { expect, it } from "bun:test";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 
-import * as deployment from "../../../../packages/execution/src/ssh/remote-runner-deploy";
-import * as command from "../../../../packages/execution/src/ssh/ssh-command";
-import * as config from "../../../../packages/execution/src/ssh/ssh-config";
-import { sshExecBash } from "../../../../packages/execution/src/ssh/ssh-exec";
+import { sshExecBash } from "@stanley2058/lilac-execution/ssh/ssh-exec";
+import {
+  TEST_TIMEOUT_MS,
+  useRemoteRunnerHosts,
+  writeExecutable,
+} from "../../../../packages/execution/tests/ssh/remote-runner-hosts";
 
-afterEach(() => mock.restore());
+const hosts = useRemoteRunnerHosts("launch");
 
-function configureRunner() {
-  spyOn(config, "requireConfiguredSshHost").mockResolvedValue(undefined);
-  spyOn(config, "requireConfiguredSshHostResult").mockResolvedValue(Result.ok(undefined));
-  spyOn(deployment, "resolveRemoteRunner").mockResolvedValue(
-    Result.ok({ kind: "runner", target: "x86_64-unknown-linux-musl", command: ["runner"] }),
-  );
-  return spyOn(command, "buildSshArgs").mockResolvedValue(["host", "runner"]);
-}
-
-function closedOutput(text = "") {
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      if (text) controller.enqueue(Buffer.from(text));
-      controller.close();
+for (const marked of [true, false]) {
+  it(
+    `${marked ? "retries" : "does not retry"} a runner launch that closes stdin and exits 127 ${marked ? "with" : "without"} the current token`,
+    async () => {
+      const host = hosts.freshHost();
+      const ssh = path.join(hosts.tempDir, "bin", "ssh");
+      const original = await readFile(ssh, "utf8");
+      const launches = path.join(hosts.tempDir, host + ".launches");
+      const counter = path.join(hosts.tempDir, host + ".commands");
+      const intercept = `#!/bin/bash
+if [[ "$*" == *'exec "$0" serve'* ]]; then
+  echo launch >> "${launches}"
+  if [[ ! -f "${launches}.failed" ]]; then
+    touch "${launches}.failed"
+    exec <&-
+    echo "lilac-remote-runner-missing:${marked ? "${!#}" : "old-token"}" >&2
+    exit 127
+  fi
+fi
+`;
+      await writeExecutable(ssh, intercept + original);
+      try {
+        const result = await sshExecBash({
+          host,
+          cmd: `echo ran >> "${counter}"; exit 127`,
+          maxOutputChars: 100,
+        });
+        expect(await readFile(launches, "utf8")).toBe("launch\n".repeat(marked ? 2 : 1));
+        if (!marked) {
+          expect(result.errors?.start).toContain("old-token");
+          expect(await Bun.file(counter).exists()).toBeFalse();
+          return;
+        }
+        expect(result.exitCode).toBe(127);
+        expect(await readFile(counter, "utf8")).toBe("ran\n");
+      } finally {
+        await writeExecutable(ssh, original);
+      }
     },
-  });
+    TEST_TIMEOUT_MS,
+  );
 }
-
-function handledRejection(error: Error) {
-  const promise = Promise.reject(error);
-  // The assertion must detect a lost rejection without making the test runner own it.
-  void promise.catch(() => undefined);
-  return promise;
-}
-
-function fakeChild(stderr: string) {
-  const stdin = {
-    write: mock((): number | Promise<number> => 1),
-    flush: mock((): number | Promise<number> => 1),
-    end: mock((): number | Promise<number> => 0),
-  };
-  const child = {
-    pid: 0,
-    stdin,
-    stdout: closedOutput(),
-    stderr: closedOutput(stderr),
-    exited: Promise.resolve(127),
-  } as unknown as ReturnType<typeof Bun.spawn>;
-  return { child, stdin };
-}
-
-describe("SSH job lifecycle", () => {
-  for (const operation of ["write", "flush", "end"] as const) {
-    for (const marked of [true, false]) {
-      it(`${marked ? "retries" : "does not retry"} exit 127 ${marked ? "with" : "without"} the per-call marker when stdin ${operation} fails`, async () => {
-        configureRunner();
-        const token = "11111111-1111-4111-8111-111111111111";
-        spyOn(crypto, "randomUUID").mockReturnValue(token);
-        const invalidated = spyOn(deployment, "invalidateRemoteRunner").mockImplementation(
-          () => {},
-        );
-        const { child, stdin } = fakeChild(
-          marked
-            ? `${deployment.REMOTE_RUNNER_MISSING_MARKER}:${token}\n`
-            : "ordinary command failure",
-        );
-        stdin[operation].mockImplementation(() => handledRejection(new Error("broken pipe")));
-        const nextStdin = { write: mock(() => 1), flush: mock(() => 1), end: mock(() => 0) };
-        const nextChild = {
-          ...child,
-          stdin: nextStdin,
-          stderr: closedOutput(),
-          exited: Promise.resolve(0),
-        } as unknown as ReturnType<typeof Bun.spawn>;
-        spyOn(Bun, "spawn")
-          .mockImplementationOnce(() => child)
-          .mockImplementation(() => nextChild);
-        const result = await sshExecBash({ host: "host", cmd: "true", maxOutputChars: 100 });
-        expect(result.exitCode).toBe(marked ? 0 : 127);
-        expect(invalidated).toHaveBeenCalledTimes(marked ? 1 : 0);
-        expect(Bun.spawn).toHaveBeenCalledTimes(marked ? 2 : 1);
-      });
-    }
-  }
-});

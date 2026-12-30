@@ -392,7 +392,12 @@ describe("GitHub webhook durable delivery", () => {
         transportCommitRequired: false,
       })
     ).unwrap();
-    expect((await f.coordinator.maintain()).unwrap().tombstonesDeleted).toBe(1);
+    expect((await f.coordinator.maintain()).unwrap().tombstonesDeleted).toBe(0);
+    // Simulate an older store that already pruned the record but kept the receipt.
+    expect(
+      f.store.deleteEligibleTombstones({ endedBefore: Number.MAX_SAFE_INTEGER }).unwrap(),
+    ).toBe(1);
+    expect(f.store.hasReceipt(requestDeliveryId).unwrap()).toBe(true);
     clearGithubRequest(first.requestId!);
     f.store.close();
 

@@ -272,6 +272,10 @@ These settings persist in the native service-user record; the service identity r
 Authenticated participants see the same identity across threads. Avatar URLs include a content
 revision and use the browser's private cache; changing the avatar changes its URL.
 
+The web build creates gzip copies of large JavaScript, CSS and SVG assets. The gateway serves
+them at the same URLs when the client accepts gzip. Range requests and builds without gzip copies
+use the original files.
+
 The browser caches versioned app assets and scoped conversation projections separately. Private
 API responses never enter the service worker cache. Logout clears cached conversation data. An app update
 offers a Reload button; drafts remain on the device until sent or cleared. If a stored conversation
@@ -743,8 +747,9 @@ response instead of interpreting another protocol version.
 Debug logging under `surface:native:metrics` records connection IDs, application-frame byte counts,
 bootstrap duration, replay kind/resets, queue pressure and handoff failures. Request and thread IDs
 correlate output commits with socket enqueue timing. This timing ends at the server's socket send,
-not at client rendering. Byte counters exclude TLS and WebSocket framing overhead. Metric fields
-omit credentials and conversation bodies.
+not at client rendering. WebSocket clients that negotiate per-message deflate receive compressed
+large text replies. Byte counters measure the application data before compression and exclude TLS
+and WebSocket framing. Metric fields omit credentials and conversation bodies.
 
 ### Send Now RPC
 
@@ -763,7 +768,13 @@ available once Core supports the RPC.
 
 ## Design system
 
-Open `/design-system`, or use the palette button in the sidebar, to inspect the real UI components
-with synthetic examples. The page requires no login and makes no requests for conversations or
-configuration. It includes dark/light themes, thread states, messages, composer, attachment previews,
-code blocks, controls, overlays and layout. Question cards use the ordinary composer for answers and attachments; the TUI has no question controls.
+Open `/design-system` or right-click Settings in the sidebar and choose Design. The gallery uses
+production components with synthetic examples. It requires no login and reads no conversations or
+configuration. Back to chat returns to the open conversation and its draft.
+
+Each section has a link, such as `/design-system#composer`. Only the selected section mounts.
+The gallery loads its sections and their editors together so you can switch sections after losing
+the connection. Media and rich previews can still require a connection.
+Switching sections resets local demo state and scroll position. The preview theme stays selected
+until you leave the gallery. Question cards use the ordinary composer for answers and attachments.
+The TUI has no question controls.

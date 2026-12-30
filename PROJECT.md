@@ -24,7 +24,7 @@ Core (`apps/core`) is the Redis-backed runtime that serves every surface.
 1. Authenticated Discord and Telegram ingress publish normalized adapter events to the typed bus. Verified GitHub webhooks can create request messages directly, and native input enters request delivery without the router.
 2. The Discord and Telegram routers turn eligible events into `cmd.request.message` commands. A request is the unit of agent work; `prompt`, `steer`, `followUp`, and `interrupt` describe how it enters a session's active work.
 3. The request-delivery store durably accepts each prompt or control. The bus agent runner serializes accepted work per session, checkpoints every active primary or subagent run in the agent-run WAL, publishes request lifecycle events, and streams output on `out.req.<request_id>`.
-4. A registered surface relay consumes the request output stream and renders it to Discord, Telegram, or GitHub. Relay state is live and process-local. The relay durably links each created output message. A recovered Discord run edits the latest linked message when it still exists and remains editable, otherwise it publishes a fresh continuation. A steer that its run did not take runs next under the same request ID and output stream. Each run has its own relay, which starts after the previous run's final answer and never edits an earlier run's message, so a later run that is recovered always publishes a new message. Stale partial output or duplicate terminal output is still possible after a crash.
+4. A registered surface relay consumes the request output stream and renders it to Discord, Telegram, or GitHub. Relay state is live and process-local. The relay durably links each created output message to its request. A request starts and ends once, and only a crash recovery resumes it, which publishes `running` again. When a recovered request answers on Discord, it edits its latest linked message if that message still exists and remains editable, otherwise it publishes a fresh continuation. A Discord input that its request did not take joins the request that is open in the session by then, or becomes a new one: the runner hands it to the router in process, and one transaction in the request-delivery store prepares the new delivery and ends the old one. Stale partial output or duplicate terminal output is still possible after a crash.
 5. The durable workflow engine uses the same request-delivery and agent-runner path for child-agent operations. Workflow journals, triggers, waits, receipts, and progress remain owned by the workflow engine.
 
 `packages/event-bus/lilac-spec.ts` is the event catalog. `request_id`, `session_id`, and `request_client` are the correlation headers.
@@ -38,7 +38,7 @@ The fail-closed workspace inventory is `ACTIVE_WORKSPACES` in `scripts/architect
 - `apps/computer-use-gateway`: optional authenticated MCP desktop gateway, Docker lifecycle, and session/port SQLite bookkeeping.
 - `apps/core`: Core composition and process lifetime: the runtime root, the bus agent runner and relays, plugin exposure, the Level 2 tool server, and heartbeat. It composes the packages below.
 - `apps/installer`: standalone setup CLI, provider and Discord onboarding, configuration updates, and published-image Compose deployment. See `docs/installation.md` for installation and release operations.
-- `apps/remote-runner`: the Rust `lilac-remote` binary Core uploads to SSH hosts, and the TypeScript module that locates its built targets.
+- `apps/remote-runner`: the Rust `lilac-remote` binary that runs commands and file operations for Core, on its own host and on SSH hosts, and the TypeScript client for it.
 - `apps/tui`: OpenTUI/Solid container-local operator console with temporary conversations and plaintext presentation. It reuses `packages/client`; Core owns execution and server history.
 - `apps/tool-bridge`: the native `tools` launcher, its resident Bun HTTP client, and the reduced dev-mode Core tool server entry.
 - `apps/web`: React/Vite native chat UI. Core serves its built assets from the native gateway.
@@ -59,8 +59,8 @@ The fail-closed workspace inventory is `ACTIVE_WORKSPACES` in `scripts/architect
 - `packages/conversation-memory`: indexing, summaries, embeddings, search, automatic recall, and discovery over Discord and native conversations, with their SQLite workers.
 - `packages/discord-store`: Discord message cache, search store, and relay records, with the text, embed, and attachment projections that read them.
 - `packages/event-bus`: event catalog, codecs, typed bus, delivery policy, dead letters, and Redis Streams transport.
-- `packages/execution`: Core's Bash, file, patch, and background-job tools, and SSH execution through the remote runner.
-- `packages/fs`: filesystem operations, search backends, edit/hashline primitives, and the `FileSystemHost` interface with its local implementation.
+- `packages/execution`: Core's Bash, file, patch, and background-job tools, and the deployment of the runner to SSH hosts.
+- `packages/fs`: `FileSystem`, which sends file operations to a runner and remembers which version of a file was read.
 - `packages/mcp`: MCP configuration, credentials, OAuth, the client registry, and result validation.
 - `packages/native-store`: native SQLite state, its codecs, access rules, search, and upload staging.
 - `packages/plugin-runtime`: generic Level 1/Level 2 plugin capability contracts, discovery, loading, lifecycle, and reload management.
@@ -104,7 +104,7 @@ Invariants:
 - Starter authority and history generation are rechecked at admission. Each user's permanent DM is readable only by that user.
 - Each primary transcript row holds one turn. `execution.ts` rebuilds model context by joining rows from the newest full row, which is a compaction checkpoint or a row from before turn rows.
 - Output uses the nonexpiring `evt.native.output` topic. Projection and deduplication receipts commit before bus acknowledgement, and a WAL checkpoint waits for the output it covers.
-- Rewind fences the discarded generation, waits for the runner to cancel, and finishes its persisted mutation before new work is admitted. Startup resumes unfinished mutations before recovering requests.
+- Rewind fences the output of the turns that it discards, waits for the runner to cancel, and finishes its persisted mutation before new work is admitted. Startup resumes unfinished mutations before recovering requests.
 - A question reply and the acceptance of its input commit together.
 - Surface-tool sends default to `triggerRun=false`. They are stored in request groups and delivered atomically in first-group order once the destination is idle.
 - Subagent streams reuse the thread replay and display path, stay out of the sidebar, and inherit read access through verified workflow ancestry.
@@ -140,7 +140,9 @@ Level 1 tools are model-callable AI SDK tools assembled for each run. `packages/
 
 Native Bash runs with the Core service user's authority. Static Bash checks, denied paths, redaction, `network`, and `workspaceWrites` are guardrails, not security boundaries. Use restricted execution or OS isolation when same-user files, secrets, or network access must be unavailable.
 
-Tools aimed at an SSH host run through `apps/remote-runner`. Core uploads the matching binary by content hash and starts it once per call (`packages/execution/src/ssh/remote-runner-deploy.ts`). Stdin stays open for the call; closing it makes the runner kill the command's process group. File tools run the same `FileSystem` code as local calls, with I/O through `packages/execution/src/ssh/remote-filesystem-host.ts`. Hosts without a bundled target get a shell fallback for commands and no file tools.
+Native Bash, its jobs, and file tools run through `apps/remote-runner`. Restricted Bash runs inside Core. Core talks to `lilac-remote serve` sessions over stdin and stdout. On its own host, file operations share one session and each command has its own, so that losing a runner ends nothing else. A remote host has one session for everything, through `ssh`, after Core uploaded the matching binary by content hash (`packages/execution/src/ssh/remote-runner-deploy.ts`). `apps/remote-runner/src/frame.rs` defines the frames. Several Core deployments can use one host, because each has its own session.
+
+Each command has a supervisor process, so a lost session ends its unfinished commands and nothing else. What a finished command leaves behind is up to its caller: Bash lets it run, and a job stops its process group. On macOS, which has no subreaper, a process that leaves its process group can outlive its command. For an edit with a regular expression, the runner sends the text to Core, whose JavaScript engine finds the matches. `apps/remote-runner/client/connection.ts` decides what Core repeats after a lost connection. An SSH host keeps its own environment and gets only the non-secret `LILAC_*` values of the request and the requested secret files that the command names. Hosts other than Linux and macOS on x86_64 or aarch64 are not supported.
 
 ### Background jobs
 
@@ -235,7 +237,7 @@ Surface-message aliases survive surface deletion for transcript lookup and linea
 
 `request-delivery.db` owns accepted work and the agent-run WAL. Accepted work is the recovery floor. The WAL holds replay-safe checkpoints, lineage, retained control outcomes, and run state. A background worker writes it, so model and tool work can run ahead of the latest durable checkpoint. Journal corruption resets journal progress and never rewrites accepted work.
 
-Agent recovery is at least once: a crash can repeat model calls, tools, controls, external effects, or a terminal surface write. A run becomes terminal when Core starts its terminal output write, without waiting for Discord or GitHub to acknowledge it. An exhausted failure with unresolved native input keeps its accepted deliveries and resumes at the next startup. Publication receipts outlive delivery records for 7 days so the GitHub webhook server can drop redeliveries after a restart.
+Agent recovery is at least once: a crash can repeat model calls, tools, controls, external effects, or a terminal surface write. A run becomes terminal when Core starts its terminal output write, without waiting for Discord or GitHub to acknowledge it. An exhausted failure with unresolved native input keeps its accepted deliveries and resumes at the next startup. A published record stays for 7 days after its request ends, so a repeated event does not run finished work again. Publication receipts last 7 days from the publication, so the GitHub webhook server can drop redeliveries after a restart.
 
 Redis Streams is separate durable bus state. Project workflow source and the tool workspace are user data, outside `DATA_DIR`.
 

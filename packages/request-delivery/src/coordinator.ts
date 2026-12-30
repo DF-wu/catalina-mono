@@ -29,6 +29,7 @@ import {
   type RequestPublicationClaim,
   type RequestDeliveryRecord,
   type RequestDeliveryStoreError,
+  type RequestDeliveryTakeover,
   type RequestDeliveryTerminalOutcome,
   type RequestDeliveryTerminalizeResult,
   type RequestOutputLifecycle,
@@ -40,12 +41,15 @@ type RequestToPublish<TEnvelope> = {
   readonly requestId: string;
   readonly envelope: TEnvelope;
   readonly inputHandles: readonly BlobHandleV1[];
+  readonly takesOver?: RequestDeliveryTakeover;
 };
 
 type PublicationRecoveryOptions = {
   readonly limit?: number;
   readonly claimWait?: PublicationClaimWait;
   readonly unpublishedOnly?: boolean;
+  /** With `unpublishedOnly`, also checks the published requests that no runner took for this long. */
+  readonly recheckPublishedAfterMs?: number;
   readonly signal?: AbortSignal;
 };
 
@@ -118,6 +122,14 @@ function defaultIsResolveTimeout(error: BlobResolveError): boolean {
   return taggedErrorName(error).toLowerCase().includes("timeout");
 }
 
+function ownedInputObjectIds<TEnvelope, TWork>(
+  record: RequestDeliveryRecord<TEnvelope, TWork>,
+): readonly string[] {
+  if (record.state === "prepared") return record.inputHandles.map(({ objectId }) => objectId);
+  if (record.state === "accepted") return record.inputReferences.map(({ objectId }) => objectId);
+  return record.inputCleanupPending.map(({ blob }) => blob.objectId);
+}
+
 export class RequestDeliveryCoordinator<
   TEnvelope,
   TWork,
@@ -128,6 +140,7 @@ export class RequestDeliveryCoordinator<
   readonly #admission: RequestDeliveryAdmission<TEnvelope, TWork>;
   readonly #sessionOf?: (envelope: TEnvelope) => string;
   readonly #sessionPublications = new Map<string, Promise<void>>();
+  readonly #inIntake = new Map<string, number>();
   readonly #now: () => number;
   readonly #isResolveTimeout: (error: BlobResolveError) => boolean;
   readonly #logger?: RequestDeliveryLogger;
@@ -148,6 +161,13 @@ export class RequestDeliveryCoordinator<
     this.#inputBlobRetained = options.inputBlobRetained;
   }
 
+  /**
+   * Repeating the ID of a published request publishes nothing and returns `already-published`, or
+   * `ambiguous` if Redis does not answer or another call holds the claim. Both have the record of the
+   * first call, whose state tells whether the request ended. The envelope can differ: the first one counts, and blobs that only the
+   * repeat has are deleted. This holds until `REQUEST_DELIVERY_RECEIPT_RETENTION_MS` after the end.
+   * A different envelope for a request that is not published yet is a `RequestDeliveryConflict`.
+   */
   prepareAndPublish(
     input: RequestToPublish<TEnvelope>,
     publisher: RequestDeliveryPublisher<TEnvelope>,
@@ -169,6 +189,11 @@ export class RequestDeliveryCoordinator<
   ): Promise<ResultType<PrepareAndPublishOutcome<TEnvelope, TWork>, RequestDeliveryStoreError>> {
     const prepared = this.#store.prepare({ ...input, createdAt: this.#now() });
     if (prepared.isErr()) return this.#settleFailedPreparation(input, prepared.error, publisher);
+    const { ended } = prepared.value;
+    if (ended) {
+      this.#activity?.requestSettled(ended.requestDeliveryId);
+      await this.#deleteInputTargets(ended);
+    }
     return this.#publishAfterEarlier(prepared.value.record, publisher);
   }
 
@@ -193,8 +218,29 @@ export class RequestDeliveryCoordinator<
         }),
       );
     }
+    await this.#deleteHandlesOfRepeat(existing.value, input.inputHandles);
     if (!existing.value.publication) return Result.err(prepareError);
     return this.#publishPrepared(existing.value, publisher);
+  }
+
+  /** A producer that composes its request again uploads new blobs, which no record will own. */
+  async #deleteHandlesOfRepeat(
+    record: RequestDeliveryRecord<TEnvelope, TWork>,
+    handles: readonly BlobHandleV1[],
+  ): Promise<void> {
+    const owned = new Set(ownedInputObjectIds(record));
+    for (const handle of handles) {
+      if (owned.has(handle.objectId)) continue;
+      (await this.#deleteInputBlob(handle)).match({
+        ok: () => undefined,
+        err: (error) =>
+          this.#logger?.error("input blob of a repeated request was not deleted", {
+            requestDeliveryId: record.requestDeliveryId,
+            objectId: handle.objectId,
+            errorClass: taggedErrorName(error),
+          }),
+      });
+    }
   }
 
   #sessionKey(record: PreparedRequestDelivery<TEnvelope>): string {
@@ -244,11 +290,14 @@ export class RequestDeliveryCoordinator<
     record: PreparedRequestDelivery<TEnvelope>,
   ): ResultType<boolean, RequestDeliveryStoreError> {
     return this.#store
-      .listPreparedForPublication({ limit: 1_000, unpublishedOnly: true })
+      .listPreparedForPublication({
+        limit: 1_000,
+        unpublishedOnly: true,
+        beforeUnpublishedId: record.requestDeliveryId,
+      })
       .map((rows) => {
-        const own = rows.findIndex((row) => row.requestDeliveryId === record.requestDeliveryId);
         const session = this.#sessionKey(record);
-        return rows.slice(0, own === -1 ? undefined : own).some((row) =>
+        return rows.some((row) =>
           row.record.match({
             ok: (earlier) => this.#sessionKey(earlier) === session,
             err: () => false,
@@ -328,8 +377,8 @@ export class RequestDeliveryCoordinator<
       });
     }
 
-    // A receipt here is from an earlier record of this ID, which maintenance deleted after it ended. Its
-    // entry was delivered, so nothing would end the new record.
+    // A receipt here is from an earlier record of this ID. Core deleted ended records at once until
+    // December 2026. The entry was delivered, so nothing would end the new record.
     const deliveredBefore = this.#store.hasReceipt(current.record.requestDeliveryId);
     if (deliveredBefore.isErr()) {
       await publisher.abandon({ claim: acquisition.claim });
@@ -466,35 +515,59 @@ export class RequestDeliveryCoordinator<
       claim: input.claim,
       streamId: input.streamId,
     });
-    return confirmed.match<
-      ResultType<PrepareAndPublishOutcome<TEnvelope, TWork>, RequestDeliveryStoreError>
-    >({
-      err: (publicationError) =>
-        Result.ok({
-          status: "ambiguous" as const,
-          record: input.record,
-          publicationError,
-        }),
-      ok: (outcome) =>
-        outcome === "confirmed" || outcome === "absent"
-          ? Result.ok({ status: input.status, record: input.record })
-          : Result.ok({
-              status: "ambiguous" as const,
-              record: input.record,
-              publicationError: new RequestDeliveryPublicationFenceRejected({
-                stage: "confirmation",
-                outcome,
-                message: "Request publication confirmation did not match the live fenced claim",
-              }),
-            }),
+    if (confirmed.isErr()) {
+      return Result.ok({
+        status: "ambiguous",
+        record: input.record,
+        publicationError: confirmed.error,
+      });
+    }
+    const outcome = confirmed.value;
+    if (outcome === "confirmed" || outcome === "absent")
+      return Result.ok({ status: input.status, record: input.record });
+    if (outcome === "entry-missing") return this.#settleMissingEntry(input);
+    return Result.ok({
+      status: "ambiguous",
+      record: input.record,
+      publicationError: new RequestDeliveryPublicationFenceRejected({
+        stage: "confirmation",
+        outcome,
+        message: "Request publication confirmation did not match the live fenced claim",
+      }),
     });
+  }
+
+  /** The runner took the entry and the bus trimmed it, or Redis lost it before the runner could. */
+  async #settleMissingEntry(input: {
+    readonly claim: RequestPublicationClaim;
+    readonly publisher: RequestDeliveryPublisher<TEnvelope>;
+    readonly record: RequestDeliveryRecord<TEnvelope, TWork>;
+    readonly status: "already-published" | "published";
+    readonly streamId: string;
+  }): Promise<ResultType<PrepareAndPublishOutcome<TEnvelope, TWork>, RequestDeliveryStoreError>> {
+    const { requestDeliveryId } = input.record;
+    // A runner that has read the entry does not need it any more.
+    const forgotten = this.#inIntake.has(requestDeliveryId)
+      ? Result.ok(false)
+      : this.#store.forgetLostPublication({ requestDeliveryId, streamId: input.streamId });
+    await input.publisher.abandon({ claim: input.claim });
+    if (forgotten.isErr()) return Result.err(forgotten.error);
+    if (!forgotten.value) return Result.ok({ status: input.status, record: input.record });
+    this.#logger?.error("request published again after Redis lost its entry", {
+      requestDeliveryId,
+      streamId: input.streamId,
+    });
+    return this.#publishPrepared(input.record, input.publisher);
   }
 
   /**
    * Accepted and terminal records return before any blob operation, so Redis redelivery cannot
    * hydrate or apply work twice.
    */
-  async handleDelivery(requestDeliveryId: string): Promise<RequestDeliveryHandleOutcome<TWork>> {
+  async handleDelivery(
+    requestDeliveryId: string,
+    streamId?: string,
+  ): Promise<RequestDeliveryHandleOutcome<TWork>> {
     const loaded = this.#store.load(requestDeliveryId);
     if (loaded.isErr()) {
       if (
@@ -507,10 +580,30 @@ export class RequestDeliveryCoordinator<
     const record = loaded.value;
     if (record.state === "terminal") return { disposition: "commit", reason: "already-terminal" };
     if (record.state === "accepted") return { disposition: "commit", reason: "already-accepted" };
+    // The producer may have lost the reply to its publication. It can then send this request again only
+    // if the publication is recorded before the request leaves the prepared state.
+    if (streamId !== undefined && !record.publication) {
+      const recorded = this.#store.recordPublication({
+        requestDeliveryId,
+        streamId,
+        recordedAt: this.#now(),
+      });
+      if (recorded.isErr()) return { disposition: "park", error: recorded.error };
+    }
     this.#activity?.requestStarted(requestDeliveryId);
-    const outcome = await this.#handlePrepared(record);
+    this.#countIntake(requestDeliveryId, 1);
+    const outcome = await this.#handlePrepared(record).finally(() =>
+      this.#countIntake(requestDeliveryId, -1),
+    );
     if (outcome.disposition === "park") this.#activity?.requestSettled(requestDeliveryId);
     return outcome;
+  }
+
+  /** Redis can deliver a request again while its first delivery is still in intake. */
+  #countIntake(requestDeliveryId: string, change: 1 | -1): void {
+    const count = (this.#inIntake.get(requestDeliveryId) ?? 0) + change;
+    if (count === 0) this.#inIntake.delete(requestDeliveryId);
+    else this.#inIntake.set(requestDeliveryId, count);
   }
 
   registerOutputHandle(input: {
@@ -530,6 +623,14 @@ export class RequestDeliveryCoordinator<
     readonly work: TWork;
   }): ResultType<AcceptedRequestDelivery<TWork>, RequestDeliveryStoreError> {
     return this.#store.replaceAcceptedWork(input);
+  }
+
+  loadAccepted(
+    requestDeliveryId: string,
+  ): ResultType<AcceptedRequestDelivery<TWork> | null, RequestDeliveryStoreError> {
+    return this.#store
+      .load(requestDeliveryId)
+      .map((record) => (record.state === "accepted" ? record : null));
   }
 
   observeTransportCommit(
@@ -628,12 +729,17 @@ export class RequestDeliveryCoordinator<
       if (outcome.publicationError) failures.push(outcome.publicationError);
     };
     const limit = Math.max(1, Math.min(1_000, input?.limit ?? 100));
+    const publishedCreatedBefore =
+      input?.recheckPublishedAfterMs === undefined
+        ? undefined
+        : this.#now() - input.recheckPublishedAfterMs;
     let afterSequence = 0;
     for (;;) {
       const selected = this.#store.listPreparedForPublication({
         limit,
         afterSequence,
         unpublishedOnly: input?.unpublishedOnly,
+        publishedCreatedBefore,
       });
       const page = selected.match<
         | {
@@ -800,7 +906,10 @@ export class RequestDeliveryCoordinator<
 
     const deletedTombstones =
       this.#runningPublications === 0
-        ? this.#store.deleteEligibleTombstones({ limit })
+        ? this.#store.deleteEligibleTombstones({
+            endedBefore: now - REQUEST_DELIVERY_RECEIPT_RETENTION_MS,
+            limit,
+          })
         : Result.ok(0);
     return deletedTombstones.andThen((tombstonesDeleted) =>
       this.#store

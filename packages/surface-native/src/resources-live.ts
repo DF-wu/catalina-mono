@@ -5,7 +5,7 @@ import type { Root, RootContent } from "mdast";
 import { constants } from "node:fs";
 import { open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, posix } from "node:path";
-import { expandTilde, nodeFileSystemHost, type FileSystem } from "@stanley2058/lilac-fs";
+import { canonicalizeDenyPaths, type FileSystem } from "@stanley2058/lilac-fs";
 import type { PersistedDataError } from "@stanley2058/lilac-utils";
 import { Result, type Result as ResultType } from "better-result";
 import { RESOURCE_MAX_BYTES } from "@stanley2058/lilac-transcript/resource/contracts";
@@ -57,9 +57,7 @@ export class NativeLiveFileService {
       remoteDenyPaths: readonly string[];
     },
   ) {
-    this.runFileDenyPaths = dependencies.remoteDenyPaths.flatMap((path) =>
-      nodeFileSystemHost.canonicalizeDenyPath(posix.resolve(expandTilde(path))),
-    );
+    this.runFileDenyPaths = canonicalizeDenyPaths(dependencies.remoteDenyPaths);
   }
 
   async resolve(
@@ -325,19 +323,15 @@ export class NativeLiveFileService {
           nativeFailure("forbidden", "Remote file preview is unavailable for this thread"),
         );
       if (target.kind === "ssh") {
-        const read = yield* Result.await(
-          remoteReadFileBytes({
-            host: target.host,
-            cwd: target.cwd,
-            filePath: reference.path,
-            denyPaths: this.dependencies.remoteDenyPaths,
-            maxBytes: preview ? NATIVE_TEXT_PREVIEW_BYTES : RESOURCE_MAX_BYTES,
-            ...(preview ? { prefixBytes: NATIVE_TEXT_PREVIEW_BYTES } : {}),
-            ...(signal ? { signal } : {}),
-          }).then((result) =>
-            result.mapError(() => nativeFailure("not-found", "File is missing or unreadable")),
-          ),
-        );
+        const read = await remoteReadFileBytes({
+          host: target.host,
+          cwd: target.cwd,
+          filePath: reference.path,
+          denyPaths: this.dependencies.remoteDenyPaths,
+          maxBytes: preview ? NATIVE_TEXT_PREVIEW_BYTES : RESOURCE_MAX_BYTES,
+          ...(preview ? { prefixBytes: NATIVE_TEXT_PREVIEW_BYTES } : {}),
+          ...(signal ? { signal } : {}),
+        });
         if (!read.success)
           return Result.err(nativeFailure("not-found", "File is missing or unreadable"));
         if (read.bytes.byteLength > RESOURCE_MAX_BYTES)
@@ -477,7 +471,7 @@ export function rewriteNativePublishedFileLinks(input: {
     cwd?: string,
   ) => NativeFileResult<PublishedNativePath>;
 }): NativeFileResult<string> {
-  if (isCostlyMarkdown(input.text)) return Result.ok(input.text);
+  if (!input.text.includes("](") || isCostlyMarkdown(input.text)) return Result.ok(input.text);
   const links: { start: number; end: number; marker: number; path: string }[] = [];
   function inspect(node: Root | RootContent): void {
     if (node.type === "link" || node.type === "image") {

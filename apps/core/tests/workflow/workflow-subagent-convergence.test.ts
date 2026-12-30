@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, jest, spyOn } from "bun:test";
 import { Result } from "better-result";
 import { Logger } from "@stanley2058/simple-module-logger";
 import path from "node:path";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { z } from "zod";
 import {
@@ -21,7 +21,10 @@ import {
   okResultForTest,
   startResultForTest,
 } from "../../../../packages/event-bus/tests/helpers/result-raw-bus";
-import type { TrustedSubagentDelegationRegistration } from "@stanley2058/lilac-workflow/subagent-delegation";
+import {
+  buildSubagentDelegationRegistration,
+  type TrustedSubagentDelegationRegistration,
+} from "@stanley2058/lilac-workflow/subagent-delegation";
 import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
 import { WorkflowLiveParentBridge } from "@stanley2058/lilac-workflow/workflow-live-parent-bridge";
 import { WorkflowSubagentDispatcher } from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
@@ -140,6 +143,127 @@ function registration(
         },
   };
 }
+it("reuses a durable subagent invocation across concurrent dispatch and store reopen", async () => {
+  const f = await setup();
+  const child = registration(f.projectRoot, "parent:keyed-replay");
+  const [first, concurrent] = await Promise.all([
+    f.dispatcher.delegate(child),
+    f.dispatcher.delegate(child),
+  ]);
+  expect(concurrent.runId).toBe(first.runId);
+  expect(f.store.listSubagentRuns(child.parentSessionId).unwrap()).toHaveLength(1);
+  const reopened = new DurableWorkflowStore(f.dbPath);
+  try {
+    const dispatcher = await WorkflowSubagentDispatcher.create({
+      store: reopened,
+      blobStore,
+      dataDir: f.dataDir,
+    });
+    const replay = await dispatcher.delegate(child);
+    expect(replay.runId).toBe(first.runId);
+    expect(reopened.listSubagentRuns(child.parentSessionId).unwrap()).toHaveLength(1);
+    await replay.cancel("cancel the stored run");
+    expect(reopened.getRun(first.runId).unwrap()?.state).toBe("cancelled");
+    await expect(replay.completion).resolves.toMatchObject({ status: "cancelled" });
+  } finally {
+    reopened.close();
+    f.store.close();
+  }
+});
+
+it("reuses a missed-steer invocation after a hard exit before intake terminalization", async () => {
+  const f = await createRun("parent:crash");
+  const run = f.store.getRun(f.handle.runId).unwrap()!;
+  const revision = f.store.getRevision(run.revisionId).unwrap()!;
+  const root = path.join(f.root, "crash");
+  await mkdir(root);
+  await writeFile(
+    path.join(root, "input.json"),
+    JSON.stringify({
+      run,
+      revision,
+      policy: null,
+      config: parseCoreConfigV3ToUniversal({ configVersion: 3 }),
+      task: "Continue after the missed steer",
+      idleTimeoutMs: 2000,
+      sender: { parentRequestId: "parent:retry", parentToolCallId: "tool:retry" },
+      delivery: { requestDeliveryId: Bun.randomUUIDv7(), requestId: "wfr:missed" },
+    }),
+  );
+  const worker = path.join(import.meta.dir, "fixtures/subagent-invocation-crash.ts");
+  for (const mode of ["crash", "replay"]) {
+    const child = Bun.spawn([process.execPath, "--no-env-file", worker, root, mode], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    if (mode === "crash") expect(child.signalCode, stderr).toBe("SIGKILL");
+    else expect(code, stderr).toBe(0);
+  }
+  expect(await readFile(path.join(root, "replayed-run"), "utf8")).toBe(
+    await readFile(path.join(root, "committed-run"), "utf8"),
+  );
+  const reopened = new DurableWorkflowStore(path.join(root, "workflow.db"));
+  expect(reopened.listSubagentRuns("channel:1").unwrap()).toHaveLength(1);
+  reopened.close();
+  f.store.close();
+}, 20_000);
+it("keeps identical intentional sends separate", async () => {
+  const f = await setup();
+  const makeChild = () => ({
+    ...registration(f.projectRoot),
+    ...buildSubagentDelegationRegistration({
+      ctx: { requestId: "parent:1", sessionId: "channel:1", requestClient: "discord" },
+      toolCallId: "tool:delegate",
+      mode: "deferred",
+      profile: "explore",
+      sessionName: "audit",
+      task: "same instruction",
+      idleTimeoutMs: 2000,
+      depth: 1,
+    }),
+  });
+  const a = makeChild();
+  const b = makeChild();
+  expect(a.childSessionId).toBe(b.childSessionId);
+  expect(a.childRequestId).not.toBe(b.childRequestId);
+  const first = await f.dispatcher.delegate(a);
+  const second = await f.dispatcher.delegate(b);
+  expect(first.runId).not.toBe(second.runId);
+  expect(f.store.listSubagentRuns(a.parentSessionId).unwrap()).toHaveLength(2);
+  f.store.close();
+});
+
+it("reuses a receipt at capacity and after cancellation, notifying once", async () => {
+  const f = await setup();
+  const child = registration(f.projectRoot);
+  const notifications: string[] = [];
+  const dispatcher = WorkflowSubagentDispatcher.create({
+    store: f.store,
+    dataDir: f.dataDir,
+    blobStore,
+    getMaxActiveRuns: () => 1,
+    onRunCreated: async (run) => {
+      notifications.push(run.runId);
+    },
+  });
+  const first = await dispatcher.delegate(child);
+  const second = await dispatcher.delegate(child);
+  expect(second.runId).toBe(first.runId);
+  await expect(dispatcher.delegate({ ...child, task: "different" })).rejects.toThrow(
+    "different invocation input",
+  );
+  await expect(dispatcher.delegate({ ...child, parentRequestId: "parent:other" })).rejects.toThrow(
+    "different invocation input",
+  );
+  await second.cancel("cancel the stored run");
+  const terminal = await dispatcher.delegate(child);
+  expect(terminal.runId).toBe(first.runId);
+  await expect(terminal.completion).resolves.toMatchObject({ status: "cancelled" });
+  expect(notifications).toEqual([first.runId]);
+  f.store.close();
+});
+
 async function createRun(parentRequestId = "parent:1", heartbeat = false) {
   const setupResult = await setup();
   const handle = await setupResult.dispatcher.delegate(
@@ -354,12 +478,73 @@ describe("workflow subagent convergence", () => {
       store.close();
     }
   });
+  it.each(["succeeded", "failed", "cancelled"] as const)(
+    "keeps the %s follow-up and its handle across replay",
+    async (state) => {
+      const { projectRoot, store, dataDir } = await setup();
+      const created: string[] = [];
+      const dispatcher = WorkflowSubagentDispatcher.create({
+        store,
+        dataDir,
+        blobStore,
+        getMaxActiveRuns: () => 1,
+        onRunCreated: async (run) => {
+          created.push(run.runId);
+        },
+      });
+      const input = registration(projectRoot);
+      const delivery = { requestDeliveryId: Bun.randomUUIDv7(), requestId: "wfr:original" };
+      const original = await dispatcher.delegate(input, delivery);
+      const replay = () =>
+        dispatcher.delegate(
+          { ...input, childRequestId: crypto.randomUUID(), idleTimeoutMs: 4000 },
+          delivery,
+        );
+      const active = await replay();
+      expect(active.runId).toBe(original.runId);
+      if (state === "cancelled") {
+        await active.cancel("stopped");
+      } else {
+        store.tryClaimRun({ runId: original.runId, claimerId: "engine", now: Date.now() });
+        expect(
+          store.terminalizeRun({
+            runId: original.runId,
+            from: "running",
+            to: state,
+            ownerId: "engine",
+            now: Date.now(),
+            detail: state,
+            result: state === "succeeded" ? "done" : null,
+            resultArtifact: null,
+          }),
+        ).toBe(true);
+      }
+      const terminal = await replay();
+      expect(terminal.runId).toBe(original.runId);
+      expect((await terminal.completion).status).toBe(state === "succeeded" ? "resolved" : state);
+      expect(created).toEqual([original.runId]);
+      await expect(dispatcher.delegate({ ...input, task: "different" }, delivery)).rejects.toThrow(
+        "different invocation input",
+      );
+      const another = await dispatcher.delegate(input, {
+        ...delivery,
+        requestDeliveryId: Bun.randomUUIDv7(),
+      });
+      expect(another.runId).not.toBe(original.runId);
+      expect(created).toEqual([original.runId, another.runId]);
+      store.close();
+    },
+  );
+
   it("rejects delegation at global capacity without creating partial durable state", async () => {
     const { projectRoot, dbPath, store, dispatcher } = await setup(1);
     const first = await dispatcher.delegate(registration(projectRoot, "parent:first"));
-    await expect(dispatcher.delegate(registration(projectRoot, "parent:rejected"))).rejects.toThrow(
-      "global workflow capacity is full (1/1 active runs)",
-    );
+    await expect(
+      dispatcher.delegate({
+        ...registration(projectRoot, "parent:rejected"),
+        childRequestId: "sub:child:rejected",
+      }),
+    ).rejects.toThrow("global workflow capacity is full (1/1 active runs)");
     expect(
       store
         .listRuns()

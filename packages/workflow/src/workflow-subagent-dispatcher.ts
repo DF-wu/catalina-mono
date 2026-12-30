@@ -16,7 +16,11 @@ import {
   adaptToolResultToHost,
   preserveToolPanic,
 } from "@stanley2058/lilac-utils/tool-result-adapters";
-import { DEFAULT_MAX_ACTIVE_WORKFLOW_RUNS, DurableWorkflowStore } from "./durable-workflow-store";
+import {
+  DEFAULT_MAX_ACTIVE_WORKFLOW_RUNS,
+  DurableWorkflowSqliteDriverFailure,
+  DurableWorkflowStore,
+} from "./durable-workflow-store";
 import {
   canonicalJsonSha256,
   sha256,
@@ -34,14 +38,71 @@ import {
 import { readWorkflowValueArtifact } from "./workflow-artifact-store";
 import { resolveWorkflowSubagentToolResult } from "./workflow-subagent-output";
 
-class WorkflowSubagentDispatchFailed extends TaggedError("WorkflowSubagentDispatchFailed")<{
+export class WorkflowSubagentDispatchFailed extends TaggedError("WorkflowSubagentDispatchFailed")<{
   readonly message: string;
+  readonly retryable: boolean;
 }> {}
+
+type MissedSteer = { readonly requestDeliveryId: string; readonly requestId: string };
+
+export function missedSteerInvocationKey(requestDeliveryId: string): string {
+  return `subagent:auto-steer:${requestDeliveryId}`;
+}
+
+function subagentInvocationIdentity(
+  projectId: string,
+  registration: TrustedSubagentDelegationRegistration,
+  missedSteer?: MissedSteer,
+) {
+  if (!missedSteer) {
+    // Keep Catalina's existing key and fingerprint so a retry can find a pre-upgrade run.
+    const identity = canonicalJsonSha256([
+      projectId,
+      registration.parentSessionId,
+      registration.childSessionId,
+      registration.childRequestId,
+    ]);
+    return { key: `subagent:${identity}`, fingerprintSha256: identity };
+  }
+  // The generated child request and effective model settings can change on restart.
+  return {
+    key: missedSteerInvocationKey(missedSteer.requestDeliveryId),
+    fingerprintSha256: canonicalJsonSha256({
+      requestId: missedSteer.requestId,
+      childSessionId: registration.childSessionId,
+      parentSessionId: registration.parentSessionId,
+      parentRequestId: registration.parentRequestId,
+      parentToolCallId: registration.parentToolCallId,
+      task: registration.task,
+      profile: registration.profile,
+    }),
+  };
+}
+
+// Older receipts fingerprint the child identity alone. Check the stored owner and task as well.
+function matchesRegistration(run: WorkflowRun, requested: WorkflowRun): boolean {
+  const target = run.completionTarget;
+  const next = requested.completionTarget;
+  return (
+    target.kind === "live_parent" &&
+    next.kind === "live_parent" &&
+    target.parentRequestId === next.parentRequestId &&
+    target.parentToolCallId === next.parentToolCallId &&
+    target.deferredDelivery === next.deferredDelivery &&
+    run.origin.userId === requested.origin.userId &&
+    run.origin.client === requested.origin.client &&
+    run.origin.sessionId === requested.origin.sessionId &&
+    run.argsSha256 === requested.argsSha256
+  );
+}
 
 type WorkflowSubagentDispatchResult<T> = ResultType<T, WorkflowSubagentDispatchFailed>;
 
-function subagentDispatchFailure(message: string): WorkflowSubagentDispatchFailed {
-  return new WorkflowSubagentDispatchFailed({ message });
+function subagentDispatchFailure(
+  message: string,
+  retryable = false,
+): WorkflowSubagentDispatchFailed {
+  return new WorkflowSubagentDispatchFailed({ message, retryable });
 }
 
 function workflowSubagentFinalText(result: WorkflowRun["result"]): string {
@@ -59,7 +120,7 @@ async function captureSubagentExternal<T>(
         ? settled.reason
         : new Error("Opaque workflow subagent dispatch failure");
     return Result.err(
-      subagentDispatchFailure(opaqueErrorMessage(cause, "Workflow subagent dispatch failed")),
+      subagentDispatchFailure(opaqueErrorMessage(cause, "Workflow subagent dispatch failed"), true),
     );
   }
   return Result.ok(settled.value);
@@ -248,7 +309,7 @@ export class WorkflowSubagentDispatcher {
         }).then((created) =>
           created.mapError((error) => {
             this.definitionsStores.delete(canonicalRoot);
-            return subagentDispatchFailure(error.message);
+            return subagentDispatchFailure(error.message, true);
           }),
         );
         this.definitionsStores.set(canonicalRoot, definitions);
@@ -259,12 +320,14 @@ export class WorkflowSubagentDispatcher {
 
   async delegate(
     registration: TrustedSubagentDelegationRegistration,
+    missedSteer?: MissedSteer,
   ): Promise<SubagentDelegationHandle> {
-    return adaptWorkflowSubagentResultToHost(await this.delegateResult(registration));
+    return adaptWorkflowSubagentResultToHost(await this.delegateResult(registration, missedSteer));
   }
 
   private async delegateResult(
     registration: TrustedSubagentDelegationRegistration,
+    missedSteer?: MissedSteer,
   ): Promise<WorkflowSubagentDispatchResult<SubagentDelegationHandle>> {
     return Result.gen(async function* (this: WorkflowSubagentDispatcher) {
       const definitions = yield* Result.await(this.definitions(registration.projectRoot));
@@ -285,7 +348,9 @@ export class WorkflowSubagentDispatcher {
       const snapshot = yield* Result.await(
         definitions
           .createSnapshotResult(source, validation.sourceSha256)
-          .then((created) => created.mapError((error) => subagentDispatchFailure(error.message))),
+          .then((created) =>
+            created.mapError((error) => subagentDispatchFailure(error.message, true)),
+          ),
       );
       const revisionId = `wfrev:subagent:${sha256(
         [
@@ -319,7 +384,7 @@ export class WorkflowSubagentDispatcher {
         args: { task: registration.task, profile: registration.profile },
         maxInputBytes: revision.limits.maxInputBytes,
       }).mapError((error) => subagentDispatchFailure(error.message));
-      const runId = `${SUBAGENT_RUN_ID_PREFIX}${crypto.randomUUID()}`;
+      const candidateRunId = `${SUBAGENT_RUN_ID_PREFIX}${crypto.randomUUID()}`;
       const completionTarget: WorkflowCompletionTarget = {
         kind: "live_parent",
         parentRequestId: registration.parentRequestId,
@@ -339,7 +404,7 @@ export class WorkflowSubagentDispatcher {
         deferredDelivery: registration.mode === "deferred",
       };
       const requestedRun: WorkflowRun = {
-        runId,
+        runId: candidateRunId,
         revisionId,
         state: "queued",
         inputSchemaSnapshot: revision.inputSchema,
@@ -374,17 +439,33 @@ export class WorkflowSubagentDispatcher {
           revision,
           run: requestedRun,
           maxActiveRuns,
+          idempotency: subagentInvocationIdentity(
+            definitions.canonicalProjectId,
+            registration,
+            missedSteer,
+          ),
         })
-        .mapError((error) => subagentDispatchFailure(error.message));
+        .mapError((error) =>
+          subagentDispatchFailure(error.message, DurableWorkflowSqliteDriverFailure.is(error)),
+        );
       if (invocation.status === "rejected_capacity") {
         return Result.err(
           subagentDispatchFailure(
             `Subagent delegation was not created because global workflow capacity is full (${invocation.activeRuns}/${invocation.limit} active runs); wait for a workflow to finish or cancel one, then retry`,
+            true,
           ),
         );
       }
       const { run } = invocation;
-      yield* Result.await(captureSubagentExternal(async () => this.input.onRunCreated?.(run)));
+      const { runId } = run;
+      if (!missedSteer && runId !== candidateRunId && !matchesRegistration(run, requestedRun)) {
+        return Result.err(
+          subagentDispatchFailure("Subagent request was reused with different invocation input"),
+        );
+      }
+      if (runId === candidateRunId) {
+        yield* Result.await(captureSubagentExternal(async () => this.input.onRunCreated?.(run)));
+      }
       const waitForCompletion = async () =>
         adaptWorkflowSubagentResultToHost(
           await this.waitForCompletion(runId, registration.mode === "sync"),

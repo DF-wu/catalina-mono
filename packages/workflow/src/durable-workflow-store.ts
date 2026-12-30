@@ -859,6 +859,16 @@ export class DurableWorkflowStore {
     });
   }
 
+  hasInvocationReceipt(key: string): ResultType<boolean, DurableWorkflowReadError> {
+    return captureWorkflowRead(() =>
+      Result.ok(
+        this.db
+          .query("SELECT 1 FROM workflow_invocation_receipts WHERE idempotency_key = ?")
+          .get(key) !== null,
+      ),
+    );
+  }
+
   createInvocation(input: {
     revision: WorkflowRevision;
     run: WorkflowRun;

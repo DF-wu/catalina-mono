@@ -6,9 +6,9 @@ import { subagentFollowUpRegistration } from "@stanley2058/lilac-workflow/subage
 import { WorkflowSubagentDispatcher } from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
 
 const [root, mode] = process.argv.slice(2) as [string, string];
-const input: Parameters<typeof subagentFollowUpRegistration>[0] = JSON.parse(
-  await readFile(path.join(root, "input.json"), "utf8"),
-);
+const input: Parameters<typeof subagentFollowUpRegistration>[0] & {
+  delivery: { requestDeliveryId: string; requestId: string };
+} = JSON.parse(await readFile(path.join(root, "input.json"), "utf8"));
 const registration = subagentFollowUpRegistration(input);
 if (!registration) throw new Error("Expected a follow-up registration");
 const store = new DurableWorkflowStore(path.join(root, "workflow.db"));
@@ -24,7 +24,7 @@ const dispatcher = await WorkflowSubagentDispatcher.create({
     process.kill(process.pid, "SIGKILL");
   },
 });
-const handle = await dispatcher.delegate(registration);
+const handle = await dispatcher.delegate(registration, input.delivery);
 await writeFile(path.join(root, "replayed-run"), handle.runId);
 store.close();
 await blobStore.close({ deadlineAtMs: Date.now() + 5000 });

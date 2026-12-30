@@ -64,6 +64,23 @@ image identities and [review snapshot rules](./upstream-sync.md#open-review-snap
 - Identical compatibility schemas share one stored file. Expansion preserves every previous-release
   Catalina schema byte for byte. [Upgrade notes](../MIGRATIONS.md#upstream-sync-176)
 
+## Automatic subagent steers
+
+When a new automatic steer misses a workflow child, Core uses the accepted delivery ID to
+create or recover one follow-up. Recovery checks the invocation receipt first, even while the
+target is finishing its answer. Without a committed follow-up, an active child keeps its steer
+and an interrupted child stays cancelled. A transient dispatch failure leaves the steer accepted
+for the next startup. Separate sends get separate IDs even when their text matches.
+
+Only automatic steers from the new producer use UUIDv7. Earlier deliveries (v4 or v8) may
+already have started a follow-up without a receipt, so they keep their earlier recovery
+behavior. Forced steers keep their previous behavior.
+
+Concurrent or repeated dispatch of the same child registration returns the original run.
+Each new delegation gets a fresh child request ID, even for the same task in the same session.
+Both paths use the existing workflow invocation receipt, which stays with the run after it ends.
+[Rollback](../MIGRATIONS.md#automatic-subagent-steer-recovery) · [Restart tests](../apps/core/tests/workflow/workflow-subagent-replay.test.ts)
+
 ## Roadmap summary
 
 - **Upstream PRs** · 8 merged (plus [#42](https://github.com/stanley2058/lilac-mono/pull/42) after the snapshot), 4 closed unmerged, and 0 open from this fork. [Verified PR history](#upstream-contributions)
@@ -109,7 +126,7 @@ on startup and reconciles individual requests on delivery and output changes.
 | Media input | Catalina recognizes binary HEIF filenames for Native summaries and converts HEIF for Discord summaries. | [HEIF guide](./native-surface.md#heif-attachments) |
 | Agent and compatible providers | Catalina executes parsed local tool calls on nonstandard finish reasons such as `other` and tracks provider-reported usage. | [Adapter](../packages/agent/adapters/ai-sdk/adapter.ts) |
 | Origin-session authority and context reads | Scoped tools use the initiator's session. `context` reads Native and Discord refs and handles lists and search. Telegram recall keeps conversation thread IDs and offsets. Thread sends and interrupts use the run's own surface. A Native run with a linked Discord account can read, list and search there. Discord reads return posted channel messages and reject message-target transcript reads. Catalina omits Lilac's relay-derived Native read path for Discord agents. | Recheck the caller and the allowed surface for each operation when syncing. [Tool authority](../apps/core/src/tool-server/request-control-authority.ts) · [Discord reads](../packages/surface-discord/src/discord-thread-control.ts) · [Orchestrate](../apps/core/src/tools/orchestrate.ts) |
-| Delivery and retry | Native Send Now uses the shared delivery lifecycle. An unpublished steer returns to its original position after its target ends. Later turns wait for earlier steers still owned by the runner. Subagent retries recover the accepted child identity. | [Send Now](./native-surface.md#send-now) · [Delivery](../packages/request-delivery/src/coordinator.ts) |
+| Delivery and retry | Native Send Now uses the shared delivery lifecycle. An unpublished steer returns to its original position after its target ends. Later turns wait for earlier steers still owned by the runner. For current subagent behavior, see [automatic steers](#automatic-subagent-steers). | [Send Now](./native-surface.md#send-now) · [Delivery](../packages/request-delivery/src/coordinator.ts) |
 | GitHub publication and replacement | Issue and review prompts explain automatic final publication and request `NO_REPLY` after explicit publication or successful `gh pr review`. Replacement keeps pending interrupts retryable after the new prompt is committed. | Publication guidance depends on the model. Keep redelivery coverage for unfinished interrupts. [Webhook](../packages/surface-github/src/webhook/github-webhook-server.ts) · [Durable delivery tests](../packages/surface-github/tests/github-webhook-durable-delivery.test.ts) |
 | Native HTML previews | The shared single-file preview has Catalina-specific local capture checks and producing-session temp paths. The visualize helper decodes escaped local paths and rejects `<base href>`. | Compare file access and asset inlining when syncing preview changes. [Preview capture](../packages/surface-native/src/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
 | SSH and filesystem | Catalina retains bounded file reads. Lilac owns SSH execution and remote working directories. | [SSH execution](../packages/execution/src/ssh/ssh-exec.ts) · [Runner byte reads](../apps/remote-runner/src/files/read.rs) |

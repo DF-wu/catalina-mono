@@ -134,8 +134,15 @@ import type {
   WorkflowLiveParentBridge,
   WorkflowLiveParentCompletion,
 } from "@stanley2058/lilac-workflow/workflow-live-parent-bridge";
-import type { WorkflowSubagentDispatcher } from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
-import type { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import {
+  type WorkflowSubagentDispatcher,
+  missedSteerInvocationKey,
+  WorkflowSubagentDispatchFailed,
+} from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
+import {
+  type DurableWorkflowStore,
+  DurableWorkflowSqliteDriverFailure,
+} from "@stanley2058/lilac-workflow/durable-workflow-store";
 import type { WorkflowUsage } from "@stanley2058/lilac-workflow/workflow-domain";
 import type { WorkflowRequestPolicy } from "@stanley2058/lilac-workflow/workflow-request-authority";
 import {
@@ -367,6 +374,7 @@ import {
   type MissedDiscordInput,
   type QueueLifecycleAttempt,
   type SessionQueue,
+  automaticSteerDelivery,
   collectBufferedPromptEntriesForActiveRequest,
   groupQueueCancellationEntries,
   isCancelControlEntry,
@@ -2012,8 +2020,12 @@ export async function startBusAgentRunner(params: {
                 kind === "abandoned" && requestControl.autoFollowUp
                   ? await followUpMissedSteer(entry)
                   : "skipped";
-              const outcome = followUpOutcome(followUp, { kind, code });
               if (!entry.requestDeliveryId || !params.requestDelivery) return true;
+              if (followUp === "retry") {
+                params.onRequestSettled?.(entry.requestDeliveryId);
+                return true;
+              }
+              const outcome = followUpOutcome(followUp, { kind, code });
               const terminalized = await params.requestDelivery.terminalize({
                 requestDeliveryId: entry.requestDeliveryId,
                 outcome,
@@ -2958,18 +2970,21 @@ export async function startBusAgentRunner(params: {
     return resumeAcceptedDelivery(record);
   }
 
-  async function followUpMissedSteer(entry: Enqueued): Promise<"started" | "skipped" | "failed"> {
+  async function followUpMissedSteer(
+    entry: Enqueued,
+  ): Promise<"started" | "skipped" | "failed" | "retry"> {
     const store = params.durableWorkflowStore;
     const dispatcher = params.workflowSubagentDispatcher;
     const sender = parseRequestControlFromRaw(entry.raw).autoFollowUp;
     if (!store || !dispatcher || !sender) return "skipped";
+    const delivery = automaticSteerDelivery(entry);
     const task = entry.storedMessages
       .flatMap((message) => {
         if (typeof message.content === "string") return [message.content];
         return message.content.flatMap((part) => (part.type === "text" ? [part.text] : []));
       })
       .join("\n\n");
-    const registration = Result.gen(function* () {
+    const read = Result.gen(function* () {
       const operation = yield* store.getOperationByRequestId(entry.requestId);
       const run = operation ? yield* store.getRun(operation.runId) : null;
       const revision = run ? yield* store.getRevision(run.revisionId) : null;
@@ -2986,22 +3001,23 @@ export async function startBusAgentRunner(params: {
           sender,
         }),
       );
-    }).match({
-      ok: (value) => value,
-      err: (error) => {
-        logger.error(
-          "could not read a subagent to continue a missed automatic steer",
-          formatBridgeTaggedErrorForLog(error, {
-            requestId: entry.requestId,
-            sessionId: entry.sessionId,
-          }),
-        );
-        return null;
-      },
+    }).mapError((error) => {
+      logger.error(
+        "could not read a subagent to continue a missed automatic steer",
+        formatBridgeTaggedErrorForLog(error, {
+          requestId: entry.requestId,
+          sessionId: entry.sessionId,
+        }),
+      );
+      return delivery && DurableWorkflowSqliteDriverFailure.is(error)
+        ? ("retry" as const)
+        : ("failed" as const);
     });
+    if (read.isErr()) return read.error;
+    const registration = read.value;
     if (!registration) return "failed";
     const started = await Result.tryPromise({
-      try: () => dispatcher.delegate(registration),
+      try: () => dispatcher.delegate(registration, delivery),
       catch: captureError,
     });
     return started.match({
@@ -3014,14 +3030,20 @@ export async function startBusAgentRunner(params: {
         return "started" as const;
       },
       err: ({ cause }) => {
-        // Keeping the delivery would replay it under the ended child request, which lacks
-        // dispatch authority, so the message is recorded as lost instead.
-        logger.error("could not send a missed automatic subagent steer as a follow-up", {
+        logger.error("automatic subagent follow-up dispatch reported an error", {
           requestId: entry.requestId,
           sessionId: entry.sessionId,
           error: cause.message,
         });
-        return "failed" as const;
+        if (!delivery || !WorkflowSubagentDispatchFailed.is(cause) || !cause.retryable)
+          return "failed" as const;
+        // Notification can fail after createInvocation commits. The receipt owns the handoff.
+        return store
+          .hasInvocationReceipt(missedSteerInvocationKey(delivery.requestDeliveryId))
+          .match({
+            ok: (committed) => (committed ? ("started" as const) : ("retry" as const)),
+            err: () => "retry" as const,
+          });
       },
     });
   }
@@ -3050,6 +3072,12 @@ export async function startBusAgentRunner(params: {
       if (!entry.requestDeliveryId) continue;
       if (!run.retainedRequestDeliveries.has(entry.requestDeliveryId)) continue;
       const followUp = await followUpMissedSteer(entry);
+      if (followUp === "retry") {
+        run.retainedRequestDeliveries.delete(entry.requestDeliveryId);
+        run.checkpointedRetainedRequestDeliveryIds.delete(entry.requestDeliveryId);
+        params.onRequestSettled?.(entry.requestDeliveryId);
+        continue;
+      }
       run.retainedRequestDeliveries.set(
         entry.requestDeliveryId,
         followUpOutcome(followUp, { kind: "abandoned", code: "control-unconsumed" }),
@@ -8762,6 +8790,43 @@ export async function startBusAgentRunner(params: {
     return { identityOwner: owner.value, projection: cachedProjection };
   }
 
+  async function recoverMissedSteer(entry: Enqueued): Promise<ResultType<void, Error> | undefined> {
+    const store = params.durableWorkflowStore;
+    const delivery = params.requestDelivery;
+    const requestDeliveryId = entry.requestDeliveryId;
+    if (!store || !delivery || !requestDeliveryId) return;
+    const settle = async (outcome: RequestDeliveryTerminalOutcome) =>
+      (await delivery.terminalize({ requestDeliveryId, outcome })).map(() => undefined);
+
+    // A follow-up can commit while its target is draining output, before that target ends.
+    const committed = store.hasInvocationReceipt(missedSteerInvocationKey(requestDeliveryId));
+    if (committed.isErr()) return Result.err(committed.error);
+    if (committed.value) return settle({ kind: "completed", code: "continued-as-follow-up" });
+
+    const receipt = store.getWorkflowRequestTerminalReceipt(entry.requestId);
+    if (receipt.isErr()) return Result.err(receipt.error);
+    if (receipt.value?.state === "cancelled") return settle({ kind: "cancelled" });
+
+    // An interrupt can cancel the operation after the runner records a result but before the engine adopts it.
+    const operation = store.getOperationByRequestId(entry.requestId);
+    if (operation.isErr()) return Result.err(operation.error);
+    if (operation.value?.state === "cancelled") return settle({ kind: "cancelled" });
+
+    // Interrupting during publication leaves an already terminal operation unchanged.
+    const runId = operation.value?.runId ?? receipt.value?.runId;
+    if (runId) {
+      const run = store.getRun(runId);
+      if (run.isErr()) return Result.err(run.error);
+      if (run.value?.state === "cancelled") return settle({ kind: "cancelled" });
+    }
+    if (!receipt.value) return;
+
+    const followUp = await followUpMissedSteer(entry);
+    if (followUp === "retry")
+      return Result.err(new Error("Automatic subagent follow-up deferred until the next start"));
+    return settle(followUpOutcome(followUp, { kind: "abandoned", code: "control-target-absent" }));
+  }
+
   async function resumeAcceptedDelivery(
     record: AcceptedRequestDelivery<CoreAcceptedRequestWork>,
     recoveryHead?: AgentRunRecoveryHead,
@@ -8863,6 +8928,13 @@ export async function startBusAgentRunner(params: {
         : {}),
       ...(recoveryHead ? { journalHandle: recoveryHead.handle } : {}),
     };
+    if (automaticSteerDelivery(entry)) {
+      const reconciled = await recoverMissedSteer(entry);
+      if (reconciled) {
+        releaseControlOwners([entry]);
+        return reconciled;
+      }
+    }
     // The workflow engine starts before this runner is activated. It repeats a request without an owner.
     const workflowHint = parseWorkflowRequestHintFromRaw(raw);
     if (workflowHint) {

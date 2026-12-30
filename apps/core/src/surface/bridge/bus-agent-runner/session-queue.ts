@@ -368,6 +368,18 @@ export type SessionQueue = {
   compactedToolCallIds: Set<string>;
 };
 
+// Intake validates the UUID. Its version distinguishes new steers from v4 and v8
+// deliveries that may already have an unkeyed follow-up.
+export function automaticSteerDelivery(
+  entry: Enqueued,
+  control = parseRequestControlFromRaw(entry.raw),
+) {
+  if (entry.queue !== "steer" || !control.autoFollowUp || !control.requiresActive || control.cancel)
+    return undefined;
+  if (entry.requestDeliveryId?.[14] !== "7") return undefined;
+  return { requestDeliveryId: entry.requestDeliveryId, requestId: entry.requestId };
+}
+
 /**
  * Finds the cancel that a restart left behind the run it stops, with the input that the run would
  * have taken before it. Later input stays queued, as it would after a live cancel.
@@ -393,7 +405,10 @@ export function takeRecoveredCancel(
   const cancelledInput = queue.slice(0, cancelIndex).filter((entry) => {
     if (reservedQueueEntries.has(entry)) return false;
     if (entry.requestId === first.requestId) return controlsDispatchOf(cancelControl, entry.raw);
-    return entry.queue !== "prompt" && parseRequestControlFromRaw(entry.raw).requiresActive;
+    const control = parseRequestControlFromRaw(entry.raw);
+    return (
+      entry.queue !== "prompt" && control.requiresActive && !automaticSteerDelivery(entry, control)
+    );
   });
   removeQueuedEntriesByReference(queue, [cancel, ...cancelledInput]);
   return { cancel, cancelledInput };
@@ -434,7 +449,9 @@ export function mergeQueuedControlsForRecovery(
   for (let index = 0; index < queue.length;) {
     const entry = queue[index]!;
     const control = parseRequestControlFromRaw(entry.raw);
-    const targetsRecoveredRun = entry.requestId === first.requestId || control.requiresActive;
+    const targetsRecoveredRun =
+      entry.requestId === first.requestId ||
+      (control.requiresActive && !automaticSteerDelivery(entry, control));
     const isActiveControl = entry.queue !== "prompt" && !control.cancel && targetsRecoveredRun;
     if (!isActiveControl || reservedQueueEntries.has(entry)) {
       index += 1;

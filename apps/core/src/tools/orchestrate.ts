@@ -201,18 +201,20 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
       if (target.kind !== "live_parent" || !operation.requestId)
         return unavailable("Not a subagent run");
       if (!options.bus) return unavailable("Messaging is unavailable in this runtime");
+      const automatic = (input.mode ?? "auto") === "auto";
       yield* Result.await(
         options.bus
           .publish(
             lilacEventTypes.CmdRequestMessage,
             {
-              requestDeliveryId: crypto.randomUUID(),
+              // Only new automatic steers have a workflow receipt when they miss their target.
+              requestDeliveryId: automatic ? Bun.randomUUIDv7() : crypto.randomUUID(),
               queue: "steer",
               messages: [{ role: "user", content: input.message }],
               raw: {
                 requiresActive: true,
                 // The runner sends an automatic steer that misses the run as a follow-up.
-                ...((input.mode ?? "auto") === "auto"
+                ...(automatic
                   ? {
                       autoFollowUp: {
                         parentRequestId: requestContext.requestId,

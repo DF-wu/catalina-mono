@@ -26,8 +26,9 @@ apps/core/src/generated/config-schemas/core-config.schema.json  # generated from
 apps/core/src/runtime/compose-builtin-surface-runtimes.ts  # includes the Telegram runtime descriptor entry
 apps/core/src/runtime/create-core-runtime.ts  # constructs and registers the Telegram surface module; collects worker isolate memory and starts the memory sampler; supplies Native delivery receipts
 apps/core/src/runtime/main.ts  # settles Core creation/start Results through the fork-owned startCoreRuntime helper
-apps/core/src/surface/bridge/bus-agent-runner.ts  # integrates Telegram recall, origin identity and Native usage reporting
+apps/core/src/surface/bridge/bus-agent-runner.ts  # integrates Telegram recall, origin identity, Native usage reporting and missed automatic steer recovery
 apps/core/src/surface/bridge/bus-agent-runner/auto-inject-thread-search.ts  # F01–F08/F14/F15: Surface registration/origin/resource seams on current upstream shared owners
+apps/core/src/surface/bridge/bus-agent-runner/session-queue.ts  # confines new automatic steers to the intended workflow request during recovery
 apps/core/src/surface/bridge/subscribe-from-bus.ts  # platform-generic relay refs
 apps/core/src/tool-server/create-tool-server.ts  # x-lilac-origin-session-id header and initiator-scoped restricted calls
 apps/core/src/tool-server/request-control-authority.ts  # origin session authority
@@ -38,7 +39,7 @@ apps/core/src/tool-server/tools/surface.ts  # Telegram allowlist filtering for l
 apps/core/src/tools/agent-targets.ts  # relay records cannot authorize access to Native threads
 apps/core/src/tools/context-directory.ts  # exclude Telegram memory hits from the Native and Discord ref directory
 apps/core/src/tools/context.ts  # preserve posted Discord reads and independent Native authorization
-apps/core/src/tools/orchestrate.ts  # same-surface thread control and stable keyed follow-up identity across parent request retries
+apps/core/src/tools/orchestrate.ts  # same-surface thread control and UUIDv7 for new automatic workflow child steers
 apps/core/tests/conversation/cross-surface.test.ts  # preserves current source revisions with the Telegram-aware search worker integration
 apps/core/tests/conversation/thread-store.test.ts  # covers HEIF conversion, wrong MIME labels, and summary fallback
 apps/core/tests/e2e/conversation.e2e.ts  # quotes synthetic FIFO paths
@@ -60,6 +61,7 @@ apps/core/tests/surface/bridge/bus-agent-runner-auto-inject.test.ts  # F01–F08
 apps/core/tests/surface/bridge/bus-agent-runner-controls.test.ts  # preserves deferred ordinary input after target finalization
 apps/core/tests/surface/bridge/bus-agent-runner-core-primary.test.ts  # PR119: isolates the compaction fixture system prompt from operator-owned global skills while retaining real compaction
 apps/core/tests/surface/bridge/bus-agent-runner-recovery.test.ts  # checks Native terminal usage and isolates the compaction fixture from installed skills
+apps/core/tests/surface/bridge/bus-agent-runner-session-queue.test.ts  # covers cancellation and legacy steer recovery
 apps/core/tests/surface/bridge/bus-agent-runner.test.ts  # covers expiry at the configured idle interval
 apps/core/tests/surface/bridge/subagent-profile-parity.test.ts  # PR119: verifies conversation identifiers reach Claude Code and OpenAI provider prompts
 apps/core/tests/surface/bridge/subscribe-from-bus.test.ts  # platform-generic relay refs
@@ -77,10 +79,10 @@ apps/core/tests/tool-server-image-generation.test.ts  # isolates the openaiCompa
 apps/core/tests/tool-server-skills.test.ts  # PR119: asserts invocation-cwd skill results independently of unrelated global discovery warnings
 apps/core/tests/tool-server-surface.test.ts  # Telegram session listing
 apps/core/tests/tools/context.test.ts  # covers Telegram filtering, verified users and denied relay-derived access
-apps/core/tests/tools/orchestrate.test.ts  # real durable publication regression for keyed live-to-ended concurrency
+apps/core/tests/tools/orchestrate.test.ts  # durable publication, distinct automatic sends and forced steer compatibility
 apps/core/tests/tools/tool-descriptions.test.ts  # verifies same-surface control limits and SSH probe side effects
 apps/core/tests/workflow/workflow-progress-projector.test.ts  # target authorization
-apps/core/tests/workflow/workflow-subagent-convergence.test.ts  # concurrent, reopened-store and hard-exit receipt regressions; real bus deadlines
+apps/core/tests/workflow/workflow-subagent-convergence.test.ts  # checks concurrent and reopened registrations, missed-steer receipts across terminal states and real bus deadlines
 apps/installer/src/data-files.ts  # preserves the existing image runtime identity when preparing private bind-mounted data
 apps/installer/src/main.ts  # embeds the root LICENSE for standalone installers and prints it with --license
 apps/installer/src/wizard.ts  # reports private data preparation for the selected runtime image
@@ -264,12 +266,13 @@ packages/web-tools/src/web-search/types.ts  # "openai" provider id
 packages/web-tools/src/web.ts  # openai environment/policy plumbing; web.extract skips search-only providers
 packages/web-tools/src/web/provider-page-extraction.ts  # openai environment and supportsPageExtraction
 packages/web-tools/tests/web.test.ts  # covers search-only provider skipping
-packages/workflow/src/durable-workflow-store.ts  # Telegram target revalidation
+packages/workflow/src/durable-workflow-store.ts  # Telegram target revalidation and read-only invocation receipt check for automatic steers
 packages/workflow/src/workflow-domain.ts  # Telegram workflow targets
 packages/workflow/src/workflow-engine.ts  # Telegram waitForReply and target integration
 packages/workflow/src/workflow-operation-policy.ts  # Telegram waitForReply policy
 packages/workflow/src/workflow-progress-projector.ts  # target authorization hook and Telegram ports
 packages/workflow/src/workflow-progress-view.ts  # Telegram progress card rendering
+packages/workflow/src/workflow-subagent-dispatcher.ts  # reuses workflow invocation receipts for ordinary registrations and missed automatic steers
 packages/workflow/src/workflow-trigger-scheduler.ts  # rechecks Telegram target authorization before fire
 packages/workflow/src/workflow-waits.ts  # Telegram reply waits
 packages/workflow/tests/durable-workflow-store.test.ts  # Telegram authorization and real cancellation outbox/engine/durable delivery regression (#108)

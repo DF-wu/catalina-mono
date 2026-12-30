@@ -88,7 +88,7 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 | 領域 | 固定版本間的行為差異 | 依據或維護檢查 |
 | --- | --- | --- |
 | Native checkpoint 回滾 | 從 SQLite 與客戶端 replay 移除失序且應捨棄的文字，重新排列片段索引，保留存續訊息的表情反應和替換文字。同步已追蹤的 Discord 副本，並在長度預算內補上回滾後露出的文字。截斷時以 Unicode 碼位為界。 | 更新共用文字合併或 replay 時，保留復原與鏡像回歸測試。[復原](./native-surface.md#persistence-and-rollback) · [降版](../MIGRATIONS.md#native-output-recovery-frontier) · [Catalina #163](https://github.com/DF-wu/catalina-mono/pull/163) |
-| Native 快取 | Web 依上游順序處理快取，另保留撤回收據、獨立附件與草稿。 | [快取](../apps/web/src/cache.ts) · [測試](../apps/web/tests/cache.test.ts) |
+| Native 快取 | [第 5 版投影](../MIGRATIONS.md#cached-threads-in-the-browser) 將對話快取與舊版 Catalina 分頁的寫入分開。草稿、獨立附件與撤回收據沿用原本的鍵。 | [快取](../apps/web/src/cache.ts) · [測試](../apps/web/tests/cache.test.ts) |
 | Native Web 載入驗證資訊 | Root 訂閱客戶端時，若客戶端已上線，Catalina 會直接載入驗證資訊。即使上線事件早於訂閱，帳號控制仍可載入。後續收到上線事件也會觸發載入。 | 一併確認掛載時已上線與重新連線兩條路徑。[Web 進入點](../apps/web/src/main.tsx) · [驗證資訊載入](../apps/web/src/auth-info.ts) |
 | Surface relay 切換回覆目標 | 在 commentary 階段切換輸出串流時，Catalina 會記住後續最終回答可能以階段分隔符開頭。Reducer 會追蹤此分隔符，並在新串流的最終回答中去除。 | 同步 relay 變更時，一併驗證 commentary、切換回覆目標與最終輸出。[Bus relay](../apps/core/src/surface/bridge/subscribe-from-bus.ts) · [Relay reducer](../apps/core/src/surface/bridge/relay-output-reducer.ts) |
 | 媒體輸入 | Native 摘要從二進位附件的檔名辨識 HEIF，Discord 摘要會轉換 HEIF。 | [HEIF 指南](./native-surface.md#heif-attachments) |

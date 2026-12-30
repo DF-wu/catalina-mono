@@ -242,7 +242,9 @@ IndexedDB or Web Locks keeps these messages in memory only, so a reload loses th
 
 ### Cached threads in the browser
 
-The browser stores its cached threads in a new format, so each browser loads every thread from Core once more.
+Projection 5 gives versioned thread rows their own keys. An older Catalina tab can replace a
+projection 4 checkpoint without overwriting newer offline turns. Open each conversation online
+once to refill its cache after upgrading. Drafts and pending withdrawals keep their account keys.
 Messages and drafts stay. After a rollback, or in an open tab with the older web bundle, a sign-out deletes only
 the threads that the older bundle stored. The newer copies stay in the browser until a sign-out with the newer
 bundle.
@@ -489,7 +491,7 @@ are no longer used; run the container-local operator console and remove obsolete
 Native terminal events, saved turns, and live turn-state changes may include a reply's token usage.
 Existing turns remain readable without backfill. Older Core versions reject turns and unprocessed
 events that include the added field. Update Core and native clients together. Replay cache projection
-4 stores the optional usage object under a new browser cache key. The client fetches a fresh replay
+4 introduced the optional usage object. [Projection 5](#cached-threads-in-the-browser) keeps it. The client fetches a fresh replay
 window after upgrade. Drafts and other account-scoped preferences keep their existing keys. Web stores
 the display preference under `lilac-show-token-usage-v1` for the current installation and account in
 this browser. Missing, invalid, or unavailable storage defaults to showing usage.

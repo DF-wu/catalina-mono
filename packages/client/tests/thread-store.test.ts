@@ -600,7 +600,7 @@ describe("cache and catalog", () => {
 });
 
 test("projection keys discard earlier projection records while scope keys stay stable", () => {
-  expect(JSON.parse(cacheProjectionKey(scope))).toEqual(["install", "owner", 1, 4]);
+  expect(JSON.parse(cacheProjectionKey(scope))).toEqual(["install", "owner", 1, 5]);
   expect(JSON.parse(cacheScopeKey(scope))).toEqual(["install", "owner", 1, 1]);
 });
 test("an invalid fragment publishes a restart cursor", () => {

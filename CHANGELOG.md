@@ -11,6 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — Offline conversations.** Older Catalina tabs can no longer replace newer cached
+  replies with an earlier copy. Existing drafts remain available.
+  [Browser cache upgrade](MIGRATIONS.md#cached-threads-in-the-browser) ·
+  [#176](https://github.com/DF-wu/catalina-mono/pull/176).
+
 - **Fixed — Native Send Now.** If a run ends before delivery preparation succeeds, the message
   returns to its queue position. Later turns wait for the runner to finish with an earlier steer.
   A temporary error reading a receipt or stored attachment, or publishing the next message,

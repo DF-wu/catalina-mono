@@ -1203,6 +1203,59 @@ describe("projection version changes", () => {
     expect(await reopened.read(scope, "old")).toBeUndefined();
   });
 
+  test("a projection 4 tab replacing its unreadable checkpoint cannot overwrite newer turns", async () => {
+    const factory = new IDBFactory();
+    const current = cache(factory);
+    const latest = patch(5, "new reply");
+    await current.commit(scope, "thread", { ...latest, replace: true });
+    current.close();
+
+    // The old bundle rejects the new row's version field and falls back to a full write.
+    const scopeKey = JSON.stringify(["install", "owner", 1, 4]);
+    const key = JSON.stringify([scopeKey, "thread"]);
+    const old = patch(2, "old reply");
+    const db = await openRaw(factory);
+    const tx = db.transaction(["threads", "slots", "drafts"], "readwrite");
+    tx.objectStore("threads").put({
+      key,
+      scopeKey,
+      threadId: "thread",
+      checkpoint: old.checkpoint,
+      updatedAt: 2,
+      bytes: 10,
+    });
+    tx.objectStore("slots").put({
+      key: JSON.stringify([key, "latest"]),
+      threadKey: key,
+      scopeKey,
+      data: old.put[0],
+      bytes: 10,
+    });
+    const draftScope = JSON.stringify(["install", "owner", 1, 1]);
+    tx.objectStore("drafts").put({
+      key: JSON.stringify([draftScope, "thread"]),
+      scopeKey: draftScope,
+      text: "unsent",
+      skillIds: ["skill"],
+      updatedAt: 2,
+    });
+    await new Promise((resolve, reject) => {
+      tx.oncomplete = resolve;
+      tx.onabort = reject;
+    });
+    db.close();
+
+    const reopened = cache(factory);
+    expect(await reopened.readDraft(scope, "thread")).toMatchObject({
+      text: "unsent",
+      skillIds: ["skill"],
+    });
+    expect(await reopened.read(scope, "thread")).toEqual({
+      checkpoint: latest.checkpoint,
+      slots: latest.put,
+    });
+  });
+
   async function seedVersion3(factory: IDBFactory): Promise<void> {
     const seed = cache(factory);
     await seed.commit(scope, "current", patch());

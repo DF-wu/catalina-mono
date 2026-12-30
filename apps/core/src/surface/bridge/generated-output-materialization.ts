@@ -3,13 +3,12 @@ import {
   type BlobHandleV1,
   type BlobReadError,
   type BlobReadTerminalError,
-  type BlobRefV1,
   type BlobResolveError,
   type BlobStore,
 } from "@stanley2058/lilac-blob-storage";
 import { Result, TaggedError, type Result as ResultType } from "better-result";
 
-import type { SurfaceAttachment } from "../types";
+import type { SurfaceAttachment } from "@stanley2058/lilac-surface-contracts/types";
 
 export const SURFACE_OUTPUT_BLOB_RESOLVE_TIMEOUT_MS = 60_000;
 
@@ -25,11 +24,6 @@ export class SurfaceOutputBlobMaterializationFailed extends TaggedError(
   readonly cause: SurfaceOutputBlobMaterializationCause;
   readonly message: string;
 }> {}
-
-export type MaterializedSurfaceOutputAttachment = {
-  readonly blob: BlobRefV1;
-  readonly attachment: SurfaceAttachment;
-};
 
 function materializationFailure(
   stage: SurfaceOutputBlobMaterializationFailed["stage"],
@@ -47,9 +41,7 @@ export async function materializeSurfaceOutputAttachment(input: {
   readonly blob: BlobHandleV1;
   readonly mimeType: string;
   readonly filename?: string;
-}): Promise<
-  ResultType<MaterializedSurfaceOutputAttachment, SurfaceOutputBlobMaterializationFailed>
-> {
+}): Promise<ResultType<SurfaceAttachment, SurfaceOutputBlobMaterializationFailed>> {
   return Result.gen(async function* () {
     const blob = yield* Result.await(
       input.blobStore
@@ -69,13 +61,10 @@ export async function materializeSurfaceOutputAttachment(input: {
     const kind: SurfaceAttachment["kind"] = input.mimeType.startsWith("image/") ? "image" : "file";
 
     return Result.ok({
-      blob,
-      attachment: {
-        kind,
-        mimeType: input.mimeType,
-        filename: input.filename ?? (kind === "image" ? "image" : "file"),
-        bytes,
-      },
+      kind,
+      mimeType: input.mimeType,
+      filename: input.filename ?? (kind === "image" ? "image" : "file"),
+      bytes,
     });
   });
 }

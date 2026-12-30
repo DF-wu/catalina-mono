@@ -24,6 +24,7 @@ export type AgentCapabilities = {
 
 export class AgentAdapterFailure extends TaggedError("AgentAdapterFailure")<{
   readonly preventTransportFallback?: boolean;
+  readonly messageTooLarge?: boolean;
   readonly reason: "protocol" | "unavailable" | "cancelled" | "invalid-state";
   readonly message: string;
   readonly replaySafety: "safe" | "reconcile";
@@ -134,14 +135,6 @@ export type AgentOutput = {
   readonly providerOptions?: ModelMessage["providerOptions"];
 };
 
-export type AgentContentValue =
-  | null
-  | boolean
-  | number
-  | string
-  | readonly AgentContentValue[]
-  | { readonly [key: string]: AgentContentValue };
-
 export type AgentExecutionEvent = {
   readonly attemptId: string;
   readonly sequence: number;
@@ -152,33 +145,12 @@ export type AgentExecutionEvent = {
       readonly phase: "start" | "update" | "end";
       readonly message: ModelMessage;
     }
-  | { readonly type: "turn-start"; readonly step: number }
   | {
       readonly type: "turn-end";
       readonly finishReason: FinishReason;
       readonly messages: readonly ModelMessage[];
       readonly usage: LanguageModelUsage;
       readonly totalUsage: LanguageModelUsage;
-    }
-  | {
-      readonly type: "turn-retry";
-      readonly hadPartialOutput: boolean;
-      readonly abandonedToolCallIds: readonly string[];
-    }
-  | {
-      readonly type: "turn-abort";
-      readonly reason: "cancel" | "interrupt" | "manual" | "recovery";
-      readonly phase: "model" | "tools";
-      readonly detail?: string;
-    }
-  | {
-      readonly type: "warnings";
-      readonly warnings: readonly import("ai").CallWarning[];
-    }
-  | {
-      readonly type: "content";
-      readonly kind: "source" | "file" | "reasoning-file" | "custom";
-      readonly data: AgentContentValue;
     }
   | {
       readonly type: "history-checkpoint";
@@ -193,11 +165,6 @@ export type AgentExecutionEvent = {
       readonly type: "history-commit";
       readonly messages: readonly ModelMessage[];
       readonly inputIds: readonly string[];
-    }
-  | {
-      readonly type: "tool-activity";
-      readonly callId: string;
-      readonly phase: "start" | "end";
     }
   | {
       readonly type: "usage";
@@ -275,7 +242,10 @@ function recordAssistantToolParts(
   return undefined;
 }
 
-function validateToolExchange(messages: readonly ModelMessage[]): string | undefined {
+function validateToolExchange(
+  messages: readonly ModelMessage[],
+  options: { readonly openEnd?: boolean } = {},
+): string | undefined {
   const pending = new Set<string>();
   const seen = new Set<string>();
   for (const message of messages) {
@@ -294,7 +264,8 @@ function validateToolExchange(messages: readonly ModelMessage[]): string | undef
     }
     if (pending.size > 0) return "Canonical history interrupts an unsettled tool exchange";
   }
-  if (pending.size > 0) return "Canonical history contains an unsettled tool exchange";
+  if (pending.size > 0 && !options.openEnd)
+    return "Canonical history contains an unsettled tool exchange";
   return undefined;
 }
 
@@ -302,7 +273,6 @@ function validateToolExchange(messages: readonly ModelMessage[]): string | undef
 export class AgentAttempt {
   private readonly inputs = new Map<string, OwnedInput>();
   private readonly responseUsage = new Set<string>();
-  private nextSequence = 0;
   private retired = false;
   private terminal = false;
   private history: ModelMessage[];
@@ -321,15 +291,6 @@ export class AgentAttempt {
   get pendingInputs(): readonly AgentInput[] {
     return [...this.inputs.values()]
       .filter((entry) => entry.state !== "committed")
-      .map((entry) => ({
-        ...entry.input,
-        messages: entry.input.messages.map(snapshotAgentMessage),
-      }));
-  }
-
-  get boundaryInputs(): readonly AgentInput[] {
-    return [...this.inputs.values()]
-      .filter((entry) => entry.state === "queued" || entry.state === "returned")
       .map((entry) => ({
         ...entry.input,
         messages: entry.input.messages.map(snapshotAgentMessage),
@@ -366,31 +327,6 @@ export class AgentAttempt {
   reserve(inputIds: readonly string[]): ResultType<void, AgentAdapterFailure> {
     if (this.retired || this.terminal) return invalidState("Attempt is no longer active");
     return this.transition(inputIds, ["queued", "returned"], "reserved");
-  }
-
-  prepared(input: AgentInput): ResultType<void, AgentAdapterFailure> {
-    if (this.retired || this.terminal) return invalidState("Attempt is no longer active");
-    const entry = this.inputs.get(input.id);
-    if (!entry || entry.state !== "reserved")
-      return invalidState("Input is not reserved for preparation");
-    if (entry.preparedInputIds.length !== 1)
-      return invalidState("Merged input must be prepared as a complete batch");
-    if (input.intent !== entry.input.intent)
-      return invalidState("Preparation cannot change input intent");
-    if (input.messages.length === 0)
-      return invalidState("Prepared input must contain canonical messages");
-    return Result.all(input.messages.map(cloneAgentMessage))
-      .mapError(
-        (error) =>
-          new AgentAdapterFailure({
-            reason: "invalid-state",
-            message: error.message,
-            replaySafety: "safe",
-          }),
-      )
-      .map((messages) => {
-        entry.preparedMessages = messages;
-      });
   }
 
   returnPrepared(inputIds: readonly string[]): ResultType<void, AgentAdapterFailure> {
@@ -452,10 +388,7 @@ export class AgentAttempt {
     if (this.retired || this.terminal) return invalidState("Attempt is no longer active");
     if (event.attemptId !== this.attemptId)
       return invalidState("Event belongs to a different attempt");
-    if (event.sequence !== this.nextSequence) return invalidState("Event is out of order");
-    return this.apply(event).map(() => {
-      this.nextSequence += 1;
-    });
+    return this.apply(event);
   }
 
   private apply(event: AgentExecutionEvent): ResultType<void, AgentAdapterFailure> {
@@ -465,7 +398,7 @@ export class AgentAttempt {
       case "history-commit":
         return this.commit(event.messages, event.inputIds);
       case "history-checkpoint": {
-        const invalid = validateToolExchange(event.messages);
+        const invalid = validateToolExchange(event.messages, { openEnd: true });
         if (invalid) return invalidState(invalid);
         return Result.ok(undefined);
       }
@@ -483,13 +416,7 @@ export class AgentAttempt {
         return Result.ok(undefined);
       case "message":
       case "output":
-      case "tool-activity":
-      case "turn-start":
       case "turn-end":
-      case "turn-retry":
-      case "turn-abort":
-      case "warnings":
-      case "content":
         return Result.ok(undefined);
     }
   }
@@ -504,7 +431,7 @@ export class AgentAttempt {
     const invalidInputs = this.validateCommittedInputs(messages, inputIds);
     if (invalidInputs) return invalidState(invalidInputs);
     return Result.gen(function* (this: AgentAttempt) {
-      const cloned = yield* Result.all(history.map(cloneAgentMessage)).mapError(
+      const added = yield* Result.all(messages.map(cloneAgentMessage)).mapError(
         (error) =>
           new AgentAdapterFailure({
             reason: "invalid-state",
@@ -513,7 +440,7 @@ export class AgentAttempt {
           }),
       );
       yield* this.transition(inputIds, ["reserved", "provider-owned"], "committed");
-      this.history = cloned;
+      this.history = [...this.history, ...added];
       return Result.ok(undefined);
     }, this);
   }

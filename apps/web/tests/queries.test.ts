@@ -13,9 +13,9 @@ import {
   externalReadOptions,
   profileOptions,
   subagentsOptions,
-  subagentTranscriptOptions,
-  subagentHistoryOptions,
   composerDraftOptions,
+  draftedThreadsOptions,
+  removeComposerDrafts,
   updateComposerDraft,
   loadComposerDraft,
   searchOptions,
@@ -24,7 +24,15 @@ import {
   refreshQueue,
 } from "../src/queries";
 
-import { sidebarOptions, settledCountOptions, refreshSidebar } from "../src/sidebar-queries";
+import { WebNativeCache } from "../src/cache";
+import { questionDraftKey } from "../src/question-reply";
+import {
+  createSidebarListener,
+  sidebarOptions,
+  settledCountOptions,
+  refreshSidebar,
+} from "../src/sidebar-queries";
+import { createThreadMetadataStore } from "../src/thread-metadata-store";
 
 type Rpc = NonNullable<NativeClient["rpc"]>;
 type QueryRPC = Partial<{ [K in keyof Rpc]: Partial<Rpc[K]> }>;
@@ -49,31 +57,6 @@ function clientWith(rpc: QueryRPC | (() => QueryRPC | undefined)) {
 function cache() {
   return new QueryClient({ defaultOptions: { queries: { staleTime: 30_000, retry: false } } });
 }
-
-test("participant consumers share one request and invalidation refreshes the shared entry", async () => {
-  let requests = 0;
-  const pending = Promise.withResolvers<NativeRpcOutputs["participants"]["list"]>();
-  const client = clientWith({
-    participants: {
-      list: async () => {
-        requests++;
-        return pending.promise;
-      },
-    },
-  });
-  const queries = cache();
-  const first = queries.fetchQuery(participantOptions(client, "thread"));
-  const second = queries.fetchQuery(participantOptions(client, "thread"));
-  pending.resolve({ items: [] });
-  await Promise.all([first, second]);
-  expect(requests).toBe(1);
-  await queries.fetchQuery(participantOptions(client, "thread"));
-  expect(requests).toBe(1);
-  await queries.invalidateQueries({ queryKey: ["participants", "thread"] });
-  await queries.fetchQuery(participantOptions(client, "thread"));
-  expect(requests).toBe(2);
-  queries.clear();
-});
 
 test("switching and clearing searches aborts obsolete requests and keeps late results out of the active view", async () => {
   const first = Promise.withResolvers<NativeRpcOutputs["search"]["query"]>();
@@ -205,6 +188,17 @@ test("the queue remains visible when older Core rejects the Send Now opt-in", as
   queries.clear();
 });
 
+const unread = {
+  id: "first",
+  title: "First",
+  displayStatus: "completed" as const,
+  starterId: "owner",
+  capabilities: { read: true, edit: true, share: true },
+  revision: 1,
+  updatedAt: 1,
+  archived: false,
+};
+
 test("sidebar refresh cancels a stale initial read before fetching new membership", async () => {
   const pending = Promise.withResolvers<NativeRpcOutputs["sidebar"]["list"]>();
   let requests = 0;
@@ -221,14 +215,125 @@ test("sidebar refresh cancels a stale initial read before fetching new membershi
     },
   });
   const queries = cache();
-  const observer = new InfiniteQueryObserver(queries, sidebarOptions(client, "active", true));
+  const store = createThreadMetadataStore();
+  const observer = new InfiniteQueryObserver(
+    queries,
+    sidebarOptions(client, "active", true, store),
+  );
   const stop = observer.subscribe(() => {});
   await refreshSidebar(queries);
   expect(initialSignal?.aborted).toBe(true);
   expect(requests).toBe(2);
-  pending.resolve({ items: [], total: 1 });
+  pending.resolve({ items: [unread], total: 1 });
   await pending.promise;
   expect(observer.getCurrentResult().data?.pages[0]?.total).toBe(7);
+  expect(store.getState().threads.size).toBe(0);
+  stop();
+  queries.clear();
+});
+
+test("duplicate thread and catalog reports share a sidebar read only while it is in flight", async () => {
+  const started = Promise.withResolvers<AbortSignal>();
+  const slow = Promise.withResolvers<NativeRpcOutputs["sidebar"]["list"]>();
+  let requests = 0;
+  const client = clientWith({
+    sidebar: {
+      list: async (_input, options) => {
+        if (++requests !== 2) return { items: [], total: requests };
+        started.resolve(options!.signal!);
+        return slow.promise;
+      },
+    },
+  });
+  const queries = cache();
+  const observer = new InfiniteQueryObserver(
+    queries,
+    sidebarOptions(client, "active", true, createThreadMetadataStore()),
+  );
+  const stop = observer.subscribe(() => {});
+  await observer.refetch();
+  const notify = createSidebarListener(queries);
+  const refresh = notify({ kind: "thread", thread: unread });
+  const signal = await started.promise;
+  await notify({ kind: "thread", thread: { ...unread } });
+  expect(requests).toBe(2);
+  expect(signal.aborted).toBe(false);
+  const newer = { ...unread, revision: 2, updatedAt: 2 };
+  await notify({ kind: "thread", thread: newer });
+  expect(signal.aborted).toBe(true);
+  slow.resolve({ items: [unread], total: 99 });
+  await refresh;
+  expect(observer.getCurrentResult().data?.pages[0]?.total).toBe(3);
+  await notify({ kind: "thread", thread: newer });
+  expect(requests).toBe(4);
+  await notify({ kind: "removed", threadId: unread.id });
+  expect(requests).toBe(5);
+  stop();
+  queries.clear();
+});
+
+test("live activity follows the newest matching sidebar section after settling and reopening", async () => {
+  const queries = cache();
+  const notify = createSidebarListener(queries);
+  const updates = { ...unread, revision: 2, updatedAt: 2 };
+  const snapshot = { pages: [{ items: [unread], total: 1 }], pageParams: [undefined] };
+  const active = ["sidebar", "active"];
+  const settled = ["sidebar", "settled"];
+  queries.setQueryData(settled, snapshot, { updatedAt: 1 });
+  queries.setQueryData(active, snapshot, { updatedAt: 2 });
+  await notify({ kind: "thread", thread: updates });
+  expect(queries.getQueryState(active)?.isInvalidated).toBe(false);
+  queries.setQueryData(settled, snapshot, { updatedAt: 3 });
+  await notify({ kind: "thread", thread: updates });
+  expect(queries.getQueryState(active)?.isInvalidated).toBe(true);
+  queries.setQueryData(active, snapshot, { updatedAt: 4 });
+  await notify({ kind: "thread", thread: { ...updates, archived: true } });
+  expect(queries.getQueryState(active)?.isInvalidated).toBe(true);
+  queries.clear();
+});
+
+test("a pending sidebar read preserves live receipts and removals but accepts higher revisions", async () => {
+  const pending = Promise.withResolvers<NativeRpcOutputs["sidebar"]["list"]>();
+  const client = clientWith({ sidebar: { list: () => pending.promise } });
+  const newer = { ...unread, id: "newer" };
+  const removed = { ...unread, id: "removed" };
+  const store = createThreadMetadataStore([unread, newer, removed]);
+  const queries = cache();
+  const loading = queries.fetchInfiniteQuery(sidebarOptions(client, "active", true, store));
+  store.getState().put([
+    { ...unread, displayStatus: "idle" },
+    { ...newer, displayStatus: "idle" },
+  ]);
+  store.getState().remove(removed.id);
+  pending.resolve({ items: [unread, removed, { ...newer, revision: 2 }], total: 3 });
+  await loading;
+  const { threads } = store.getState();
+  expect(threads.get(unread.id)?.displayStatus).toBe("idle");
+  expect(threads.has(removed.id)).toBe(false);
+  expect(threads.get(newer.id)?.revision).toBe(2);
+  queries.clear();
+});
+
+test("loading another sidebar page preserves a read receipt for the first page", async () => {
+  const client = clientWith({
+    sidebar: {
+      list: async ({ cursor }) =>
+        cursor
+          ? { items: [{ ...unread, id: "second" }], total: 2 }
+          : { items: [unread], total: 2, nextCursor: "more" },
+    },
+  });
+  const store = createThreadMetadataStore();
+  const queries = cache();
+  const options = sidebarOptions(client, "active", true, store);
+  const observer = new InfiniteQueryObserver(queries, options);
+  const stop = observer.subscribe(() => {});
+  await queries.fetchInfiniteQuery(options);
+  expect(store.getState().threads.get("first")?.displayStatus).toBe("completed");
+  store.getState().put([{ ...unread, displayStatus: "idle" }]);
+  await observer.fetchNextPage();
+  expect(store.getState().threads.get("first")?.displayStatus).toBe("idle");
+  expect(store.getState().threads.get("second")?.displayStatus).toBe("completed");
   stop();
   queries.clear();
 });
@@ -325,6 +430,35 @@ test("empty drafts stay cached when revisiting a thread", async () => {
   queries.clear();
 });
 
+test("the drafts of a removed conversation do not come back with the conversation", async () => {
+  const queries = cache();
+  const scope: CacheScope = {
+    installationId: "fixture",
+    principalId: "owner",
+    protocolVersion: 1,
+    projectionVersion: 1,
+  };
+  const storage = new WebNativeCache({ indexedDB: null });
+  const removed = ["shared", questionDraftKey("shared", "question", 0)];
+  const kept = ["other", questionDraftKey("other", "question", 0)];
+  const drafted = draftedThreadsOptions(scope, storage);
+  const readText = async (key: string) =>
+    (await queries.ensureQueryData(composerDraftOptions(scope, key, storage))).text;
+  for (const key of [...removed, ...kept]) {
+    await storage.saveDraft(scope, key, { text: "Unsent", skillIds: [] });
+    expect(await readText(key)).toBe("Unsent");
+  }
+  await queries.ensureQueryData(drafted);
+
+  await storage.remove(scope, "shared");
+  removeComposerDrafts(queries, "shared");
+
+  for (const key of removed) expect(await readText(key)).toBe("");
+  for (const key of kept) expect(await readText(key)).toBe("Unsent");
+  expect(queries.getQueryData(drafted.queryKey)).toEqual(new Set(kept));
+  queries.clear();
+});
+
 test("draft handoff replaces sidebar hydration and retains live attachments when reopening", async () => {
   const queries = cache();
   const options = composerDraftOptions(
@@ -362,7 +496,8 @@ test("collapsed settled queues fetch only counts across refreshes and load rows 
     },
   });
   const queries = cache();
-  const list = new InfiniteQueryObserver(queries, sidebarOptions(client, "settled", false));
+  const store = createThreadMetadataStore();
+  const list = new InfiniteQueryObserver(queries, sidebarOptions(client, "settled", false, store));
   const count = new QueryObserver(queries, settledCountOptions(client, true));
   const stopList = list.subscribe(() => {});
   const stopCount = count.subscribe(() => {});
@@ -371,10 +506,10 @@ test("collapsed settled queues fetch only counts across refreshes and load rows 
   await refreshSidebar(queries);
   expect(limits).toEqual([0, 0]);
   expect(count.getCurrentResult().data?.total).toBe(42);
-  list.setOptions(sidebarOptions(client, "settled", true));
-  await queries.fetchInfiniteQuery(sidebarOptions(client, "settled", true));
+  list.setOptions(sidebarOptions(client, "settled", true, store));
+  await queries.fetchInfiniteQuery(sidebarOptions(client, "settled", true, store));
   expect(limits).toEqual([0, 0, 100]);
-  list.setOptions(sidebarOptions(client, "settled", false));
+  list.setOptions(sidebarOptions(client, "settled", false, store));
   await refreshSidebar(queries);
   expect(limits).toEqual([0, 0, 100, 0]);
   stopList();
@@ -399,7 +534,7 @@ test("cached query options use the replacement RPC and recover when created offl
       external: { list: request, read: request },
       runs: { queue: request },
       profile: { get: request },
-      subagents: { list: request, read: request },
+      subagents: { list: request },
     };
   };
   const client = clientWith(() => current);
@@ -414,8 +549,6 @@ test("cached query options use the replacement RPC and recover when created offl
   const queue = queueOptions(client, "thread");
   const profile = profileOptions(client);
   const agents = subagentsOptions(client, "thread");
-  const transcript = subagentTranscriptOptions(client, queries, "thread", "agent");
-  const history = subagentHistoryOptions(client, "thread", "agent", 20);
   const readAll = () =>
     Promise.allSettled([
       queries.fetchQuery(participants),
@@ -428,8 +561,6 @@ test("cached query options use the replacement RPC and recover when created offl
       queries.fetchQuery(queue),
       queries.fetchQuery(profile),
       queries.fetchInfiniteQuery(agents),
-      queries.fetchQuery(transcript),
-      queries.fetchInfiniteQuery(history),
     ]);
   for (const name of [undefined, "first connection", undefined, "replacement connection"]) {
     current = name ? connection(name) : undefined;
@@ -442,45 +573,8 @@ test("cached query options use the replacement RPC and recover when created offl
           name ?? "Connection unavailable. Please retry when connected.",
         );
     }
-    expect(calls - previousCalls).toBe(name ? 12 : 0);
+    expect(calls - previousCalls).toBe(name ? 10 : 0);
   }
-  queries.clear();
-});
-
-test("subagent polling retains successful data on disconnect and refreshes through the replacement RPC", async () => {
-  const { agentWorkStages, demoSubagents, demoSubagentTranscript } =
-    await import("../src/agent-work-fixtures");
-  const slot = agentWorkStages.find((stage) => stage.id === "subagents-working")!.frames[0]!;
-  const agent = demoSubagents(slot)[0]!;
-  const messages = demoSubagentTranscript(agent);
-  const signals: AbortSignal[] = [];
-  const connection = (title: string): QueryRPC => ({
-    subagents: {
-      read: async (_, options) => {
-        if (options?.signal) signals.push(options.signal);
-        return {
-          agent: { ...agent, title },
-          messages,
-          offset: 0,
-          total: messages.length,
-          unavailable: false,
-        };
-      },
-    },
-  });
-  let current: QueryRPC | undefined = connection("First connection");
-  const client = clientWith(() => current);
-  const queries = cache();
-  const options = subagentTranscriptOptions(client, queries, "thread", agent.id);
-  await queries.fetchQuery(options);
-  await queries.invalidateQueries({ queryKey: options.queryKey });
-  current = undefined;
-  await expect(queries.fetchQuery(options)).rejects.toThrow("Connection unavailable");
-  expect(queries.getQueryData(options.queryKey)?.messages).toEqual(messages);
-  current = connection("Replacement connection");
-  expect((await queries.fetchQuery(options)).agent.title).toBe("Replacement connection");
-  expect(signals).toHaveLength(2);
-  expect(signals.every((signal) => signal instanceof AbortSignal)).toBe(true);
   queries.clear();
 });
 

@@ -4,15 +4,18 @@ import type { AdapterPlatform } from "@stanley2058/lilac-event-bus";
 import type { Level1ExecutionRequestContext } from "@stanley2058/lilac-plugin-runtime";
 import { Result, TaggedError, type Result as ResultType } from "better-result";
 
-import { isAdapterPlatform } from "../shared/is-adapter-platform";
-import type { NativeSearchService } from "../surface/native/search";
-import type { SurfaceThreadControlResolver } from "../surface/runtime-descriptor";
-import type { SurfaceThreadControlPort, ThreadControlCaller } from "../surface/thread-control";
-import type { RegisteredSurfacePlatform } from "../surface/types";
-import type { DurableWorkflowStore } from "../workflow/durable-workflow-store";
-import { sha256 } from "../workflow/workflow-definition";
-import type { WorkflowOperation, WorkflowRun } from "../workflow/workflow-domain";
-import { preserveToolPanic } from "./tool-result-adapters";
+import { isAdapterPlatform } from "@stanley2058/lilac-event-bus/is-adapter-platform";
+import type { NativeSearchService } from "@stanley2058/lilac-surface-native/search";
+import type { SurfaceThreadControlResolver } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import type {
+  SurfaceThreadControlPort,
+  ThreadControlCaller,
+} from "@stanley2058/lilac-surface-contracts/thread-control";
+import type { RegisteredSurfacePlatform } from "@stanley2058/lilac-surface-contracts/types";
+import type { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { sha256 } from "@stanley2058/lilac-workflow/workflow-definition";
+import type { WorkflowOperation, WorkflowRun } from "@stanley2058/lilac-workflow/workflow-domain";
+import { preserveToolPanic } from "@stanley2058/lilac-utils/tool-result-adapters";
 
 export class TargetInputInvalid extends TaggedError("TargetInputInvalid")<{
   readonly message: string;
@@ -98,38 +101,53 @@ export function createAgentTargets(options: AgentTargetsOptions) {
   }
 
   /** Links are looked up on each use, so an unlinked account stops working. */
-  async function userIdsOn(known: RunIdentity, platform: AdapterPlatform) {
-    if (platform === known.platform) return [known.userId];
+  async function userIdsOn(
+    known: RunIdentity,
+    platform: AdapterPlatform,
+  ): Promise<ResultType<readonly string[], TargetError>> {
+    if (platform === known.platform) return Result.ok([known.userId]);
     const native = options.native;
-    if (platform !== "discord" || known.platform !== "native" || !native) return [];
-    return native.linkedDiscordIds(known.userId);
+    if (platform !== "discord" || known.platform !== "native" || !native) return Result.ok([]);
+    const linked = await native.linkedDiscordIds(known.userId);
+    return linked.mapError(
+      () =>
+        new TargetUnavailable({
+          message: "The account provider is unavailable, so linked accounts are unknown; try again",
+        }),
+    );
   }
 
-  async function threadAccess(platform?: AdapterPlatform): Promise<ThreadAccess | null> {
+  async function threadAccess(
+    platform?: AdapterPlatform,
+  ): Promise<ResultType<ThreadAccess | null, TargetError>> {
     const known = identity();
-    if (!known || !options.threadControl) return null;
+    const resolver = options.threadControl;
+    if (!known || !resolver) return Result.ok(null);
     const surface = platform ?? known.platform;
-    const userId = (await userIdsOn(known, surface))[0];
-    const port = userId ? options.threadControl.resolve(surface) : null;
-    if (!userId || !port) return null;
-    return {
-      port,
-      caller: {
-        userId,
-        sourceThreadId: requestContext.requestInitiatorSessionId ?? requestContext.sessionId,
-      },
-    };
+    const userIds = await userIdsOn(known, surface);
+    return userIds.map(([userId]) => {
+      const port = userId ? resolver.resolve(surface) : null;
+      if (!userId || !port) return null;
+      return {
+        port,
+        caller: {
+          userId,
+          sourceThreadId: requestContext.requestInitiatorSessionId ?? requestContext.sessionId,
+        },
+      };
+    });
   }
 
   async function requireThreadAccess(
     platform: AdapterPlatform,
   ): Promise<ResultType<ThreadAccess, TargetError>> {
-    const access = await threadAccess(platform);
-    if (access) return Result.ok(access);
-    if (platform !== "discord") return unavailable(`This run cannot reach ${platform} threads`);
-    return unavailable(
-      "This run cannot reach Discord threads; a native user reaches them only through a linked Discord account",
-    );
+    return (await threadAccess(platform)).andThen((access) => {
+      if (access) return Result.ok(access);
+      if (platform !== "discord") return unavailable(`This run cannot reach ${platform} threads`);
+      return unavailable(
+        "This run cannot reach Discord threads; a native user reaches them only through a linked Discord account",
+      );
+    });
   }
 
   function runSurface(run: WorkflowRun): AdapterPlatform | undefined {
@@ -227,7 +245,7 @@ export function createAgentTargets(options: AgentTargetsOptions) {
       const root = yield* rootSession(run);
       if (root === (yield* callerRootSession())) return Result.ok(undefined);
       // The run's own surface decides; a thread id on another surface could name a different thread.
-      const access = await threadAccess(runSurface(run));
+      const access = yield* Result.await(threadAccess(runSurface(run)));
       const readable = access
         ? await access.port.read(access.caller, root, {
             view: "messages",

@@ -1,36 +1,41 @@
 import { generatedMessageMetadata } from "@stanley2058/lilac-agent";
 import { describe, expect, it } from "bun:test";
-import { decodeCorePrimaryLineageV2 } from "@stanley2058/lilac-event-bus";
+import {
+  buildCoreLineageManifestV2,
+  decodeCorePrimaryLineageV2,
+} from "@stanley2058/lilac-event-bus";
 import { parseCoreConfigV2ToUniversal, type CoreConfig } from "@stanley2058/lilac-utils";
 import { type ModelMessage } from "ai";
 import { Result } from "better-result";
 import {
   createFreshOnlyLineage,
   type RunCorePrimaryLineage,
-} from "../../../src/shared/core-primary-lineage";
+} from "@stanley2058/lilac-event-bus/run-primary-lineage";
 import type {
   ConversationThreadAutoInjectUsageAccumulator,
   ConversationThreadToolService,
-} from "../../../src/conversation/thread-service";
+} from "@stanley2058/lilac-conversation-memory/thread-service";
 import {
   createDecisionAutoInjectEvaluator,
   createDecisionAutoInjectEvaluatorForModel,
-} from "../../../src/conversation/thread-auto-inject-decision";
+} from "@stanley2058/lilac-conversation-memory/thread-auto-inject-decision";
 import {
   AUTO_INJECTED_THREAD_BRIEF_DISPLAY_LENGTH,
-  appendGeneratedContextLineage,
-  degradeCorePrimaryLineageForMutation,
   buildAutoInjectedThreadSearchMessages,
   maybeBuildAutoInjectedThreadSearchMessages,
+} from "../../../src/surface/bridge/bus-agent-runner/auto-inject-thread-search";
+import {
+  appendGeneratedContextLineage,
+  degradeCorePrimaryLineageForMutation,
+} from "../../../src/surface/bridge/bus-agent-runner/lineage";
+import {
   measureMeaningfulTextUnits,
   shouldRunAutoInjectedThreadSearch,
-} from "../../../src/surface/bridge/bus-agent-runner";
-import { formatSurfaceMetadataLine } from "../../../src/surface/bridge/surface-metadata";
-import { projectStoredMessagesV1 } from "../../../src/transcript/stored-message-materialization";
-import { hashCanonicalStoredMessagesV2 } from "../../../src/transcript/transcript-persistence-codec";
+} from "../../../src/surface/bridge/bus-agent-runner/text-units";
+import { formatSurfaceMetadataLine } from "@stanley2058/lilac-surface-contracts/surface-metadata";
+import { projectStoredMessagesV1 } from "@stanley2058/lilac-transcript/stored-message-materialization";
+import { hashCanonicalStoredMessagesV2 } from "@stanley2058/lilac-transcript/transcript-persistence-codec";
 import {
-  transcriptResultValue,
-  buildCoreLineageManifestV2,
   formatExpectedLocalThreadTimeRange,
   autoInjectPlanForQuery,
   readGeneratedPayload,
@@ -261,12 +266,12 @@ describe("buildAutoInjectedThreadSearchMessages", () => {
         },
       ],
       { currentSegmentIndex: 1 },
-    );
+    ).unwrap();
     const injected = buildAutoInjectedThreadSearchMessages({
       toolCallId: "auto-thread-deterministic",
       entries: [{ surface: "discord" as const, threadId: "thread-1", title: "Relevant thread" }],
     });
-    const storedInjected = transcriptResultValue(projectStoredMessagesV1(injected));
+    const storedInjected = projectStoredMessagesV1(injected).unwrap();
 
     const first = appendGeneratedContextLineage({
       lineage: source,
@@ -289,7 +294,7 @@ describe("buildAutoInjectedThreadSearchMessages", () => {
         {
           kind: "synthetic",
           source: "conversation-thread-auto-inject",
-          messageDigest: transcriptResultValue(hashCanonicalStoredMessagesV2(storedInjected)).hash,
+          messageDigest: hashCanonicalStoredMessagesV2(storedInjected).unwrap().hash,
         },
       ],
       canonicalMessages: storedInjected,
@@ -336,7 +341,7 @@ describe("buildAutoInjectedThreadSearchMessages", () => {
         ],
         canonicalMessages,
       },
-    ]);
+    ]).unwrap();
     const cases: (RunCorePrimaryLineage | undefined)[] = [
       undefined,
       degradeCorePrimaryLineageForMutation("already-fresh", 0),
@@ -1084,9 +1089,6 @@ describe("maybeBuildAutoInjectedThreadSearchMessages with a decision gate", () =
           return searchResults("team blockers", [
             threadResult("prior", "Team review delays", { brief: "Review delays" }),
           ]);
-        },
-        shortlistAutoInjectCandidates: async () => {
-          throw new Error("Gate must not shortlist");
         },
         metadata: async () => ({ threads: [], missing: [] }),
       },

@@ -1,7 +1,7 @@
 import { describe, expect, it, mock } from "bun:test";
 
 import { startMemorySampler } from "../../src/runtime/memory-sampler";
-import type { IsolateMemoryRound } from "../../src/shared/isolate-memory";
+import type { IsolateMemoryRound } from "@stanley2058/lilac-utils/isolate-memory";
 
 const MiB = 1024 * 1024;
 

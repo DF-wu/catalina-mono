@@ -1,0 +1,1896 @@
+import { DEFAULT_FS_DENY_PATHS } from "./deny-paths";
+import { requestedSecretsDir } from "../requested-secrets";
+import { isAudioOnlyContainer } from "@stanley2058/lilac-transcript/resource/media-probe";
+import { createReadVideoTool } from "./read-video";
+import { RemoteMediaTooLarge } from "./remote-media-download";
+import { tool } from "ai";
+import { z } from "zod/v4";
+import {
+  EDIT_ERROR_CODES,
+  FileSystem,
+  READ_ERROR_CODES,
+  expandTilde,
+  grepText,
+  type FileEdit,
+  type GrepMode,
+  type ReadFileBytesResult,
+  type ReadFileStart,
+  readTextWindow,
+} from "@stanley2058/lilac-fs";
+import { createLogger, env } from "@stanley2058/lilac-utils";
+import { boundGrepOutput } from "@stanley2058/lilac-coding-tools/search-output";
+import {
+  createReadFileInstructionClaims,
+  loadReadFileInstructions,
+  READ_FILE_INSTRUCTION_HINT,
+} from "@stanley2058/lilac-coding-tools/instructions";
+import {
+  createEditFileInputSchema,
+  createGrepInputSchema,
+  createReadFileInputSchema,
+} from "@stanley2058/lilac-coding-tools/schemas";
+import { fileTypeFromBuffer } from "file-type";
+import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { Panic, Result, type Result as ResultType } from "better-result";
+
+import {
+  adaptToolResultArtifactReadToAvailability,
+  TOOL_RESULT_UNAVAILABLE_MESSAGE,
+  type ToolResultArtifactStore,
+} from "@stanley2058/lilac-tool-results/core-artifact-store";
+import type { ToolResultOutput } from "@stanley2058/lilac-tool-results/core-output-normalizer";
+import { toolTemporaryDirectory } from "@stanley2058/lilac-utils/core-temporary-files";
+import { inferMimeTypeFromFilename } from "@stanley2058/lilac-fs/attachment-utils";
+import {
+  RESOURCE_MAX_BYTES,
+  RESOURCE_MEDIA_INLINE_MAX_BYTES,
+  RESOURCE_MODEL_INLINE_MAX_BYTES,
+  type ResourceDescriptor,
+} from "@stanley2058/lilac-transcript/resource/contracts";
+import {
+  inlineMediaType,
+  isResourceTextMediaType,
+  type InlineMediaKind,
+} from "@stanley2058/lilac-transcript/resource/resource-mime";
+import type {
+  ResourceAccess,
+  VerifiedResourceRead,
+} from "@stanley2058/lilac-transcript/resource/service";
+import {
+  bindTransientResourceAccess,
+  isCoreToolResultResourceUri,
+} from "@stanley2058/lilac-transcript/resource/transient";
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
+import { parseSshCwdTarget } from "../ssh/ssh-cwd";
+import {
+  remoteGrep,
+  remoteEditFile,
+  remoteReadFileBytes,
+  remoteReadTextFile,
+  toRemoteDebugPath,
+} from "./remote-fs";
+
+const readErrorCodeSchema = z.enum(READ_ERROR_CODES);
+const editErrorCodeSchema = z.enum(EDIT_ERROR_CODES);
+const warningZod = z.object({
+  code: z.literal("LINE_TOO_LONG_FOR_HASHLINE"),
+  message: z.string(),
+  line: z.number(),
+  maxLength: z.number(),
+  actualLength: z.number(),
+});
+
+const RESOURCE_URI_PREFIX = "resource://";
+const REDACTED_RESOURCE_LOG_PATH = "resource://[redacted]";
+
+export type ReadRemoteMedia = (input: {
+  readonly url: URL;
+  readonly abortSignal?: AbortSignal;
+  readonly maxBytes: number;
+}) => Promise<
+  ResultType<
+    {
+      readonly data: Uint8Array;
+    },
+    Error
+  >
+>;
+
+function parseRemoteMediaUrl(value: string): URL | null {
+  if (!URL.canParse(value)) return null;
+  const url = new URL(value);
+  return url.protocol === "http:" || url.protocol === "https:" ? url : null;
+}
+
+function remoteMediaFilename(url: URL, extension?: string): string {
+  const filename = path.posix.basename(url.pathname);
+  if (filename) return filename;
+  return extension ? `remote-media.${extension}` : "remote-media";
+}
+
+function remoteMediaLogPath(url: URL): string {
+  return `${url.origin}${url.pathname}`;
+}
+
+function resolveRemoteDenyPaths(dangerouslyAllow?: boolean): readonly string[] {
+  return dangerouslyAllow === true ? [] : DEFAULT_FS_DENY_PATHS;
+}
+
+// The inferred type of the shared schemas loses the hashline choice.
+type ReadFileInput = Omit<z.infer<ReturnType<typeof createReadFileInputSchema>>, "format"> & {
+  format?: "raw" | "numbered" | "hashline";
+};
+
+type GrepInput = Omit<z.infer<ReturnType<typeof createGrepInputSchema>>, "mode"> & {
+  mode?: GrepMode;
+};
+
+const grepOutputBase = z.object({
+  truncated: z.boolean(),
+  warnings: z.array(warningZod).optional(),
+  degradedFromHashline: z.boolean().optional(),
+  error: z.string().optional(),
+  truncationHint: z.string().optional(),
+});
+
+function buildGrepOutputZod(hashlineEnabled: boolean) {
+  return z.discriminatedUnion("mode", [
+    z
+      .object({
+        mode: z.literal("default"),
+      })
+      .extend(grepOutputBase.shape)
+      .extend({
+        results: z.array(
+          z.object({
+            file: z.string(),
+            line: z.number(),
+            text: z.string(),
+          }),
+        ),
+      }),
+    z
+      .object({
+        mode: z.literal("detailed"),
+      })
+      .extend(grepOutputBase.shape)
+      .extend({
+        results: z.array(
+          z.object({
+            file: z.string(),
+            line: z.number(),
+            column: z.number(),
+            text: z.string(),
+            submatches: z
+              .array(
+                z.object({
+                  match: z.string(),
+                  start: z.number(),
+                  end: z.number(),
+                }),
+              )
+              .optional(),
+          }),
+        ),
+      }),
+    ...(hashlineEnabled
+      ? [
+          z
+            .object({
+              mode: z.literal("hashline"),
+            })
+            .extend(grepOutputBase.shape)
+            .extend({
+              results: z.array(
+                z.object({
+                  file: z.string(),
+                  resolvedPath: z.string(),
+                  fileHash: z.string(),
+                  line: z.number(),
+                  text: z.string(),
+                }),
+              ),
+            }),
+        ]
+      : []),
+  ]);
+}
+
+type GrepOutput = z.infer<ReturnType<typeof buildGrepOutputZod>>;
+
+type EditFileInput = z.infer<ReturnType<typeof createEditFileInputSchema>>;
+type LegacyEditFileInput = Extract<EditFileInput, { oldText: string }>;
+
+const editFileOutputZod = z.union([
+  z.object({
+    success: z.literal(true),
+    resolvedPath: z.string(),
+    oldHash: z.string(),
+    newHash: z.string(),
+    changesMade: z.boolean(),
+    replacementsMade: z.number(),
+  }),
+  z.object({
+    success: z.literal(false),
+    resolvedPath: z.string(),
+    currentHash: z.string().optional(),
+    error: z.object({
+      code: editErrorCodeSchema,
+      message: z.string(),
+    }),
+  }),
+]);
+
+type EditFileOutput = z.infer<typeof editFileOutputZod>;
+
+function countGrepItems(output: GrepOutput): number {
+  return output.results.length;
+}
+
+function grepFailure(mode: GrepMode, error: string): GrepOutput {
+  switch (mode) {
+    case "default":
+      return { mode, truncated: false, results: [], error };
+    case "detailed":
+      return { mode, truncated: false, results: [], error };
+    case "hashline":
+      return { mode, truncated: false, results: [], error };
+  }
+}
+
+function buildInlineMediaLimitMessage(params: {
+  filename: string;
+  mimeType: string;
+  maxBytes: number;
+  detail?: string;
+}): string {
+  const guidance = params.mimeType.startsWith("image/")
+    ? "Resize or compress the image, then read the smaller file."
+    : "Reduce or compress the file, then read the smaller file.";
+  return `Cannot inline '${params.filename}' (${params.mimeType}): it exceeds the ${params.maxBytes}-byte media limit${params.detail ? ` (${params.detail})` : ""}. ${guidance}`;
+}
+
+function hasSearchFailure(output: GrepOutput): boolean {
+  return typeof output.error === "string";
+}
+
+const instructionFieldsZod = z.object({
+  loadedInstructions: z
+    .array(z.string())
+    .optional()
+    .describe("Instruction file paths loaded for this read call"),
+  instructionsText: z
+    .string()
+    .optional()
+    .describe("Instruction text auto-loaded from AGENTS.md files. Intended for model context."),
+  warnings: z.array(warningZod).optional(),
+  degradedFromHashline: z.boolean().optional(),
+});
+
+const readFileOffsetStartZod = z.object({
+  type: z.literal("offset"),
+  offset: z.number().int().nonnegative(),
+});
+const readFileLineStartZod = z.object({
+  type: z.literal("line"),
+  line: z.number().int().positive(),
+  column: z.number().int().nonnegative().optional(),
+});
+const readFileStartZod = z.discriminatedUnion("type", [
+  readFileOffsetStartZod,
+  readFileLineStartZod,
+]);
+
+const readFileSuccessBaseZod = z
+  .object({
+    success: z.literal(true),
+    resolvedPath: z.string(),
+    fileHash: z.string(),
+    startLine: z.number(),
+    endLine: z.number(),
+    totalLines: z.number(),
+    hasMoreLines: z.boolean(),
+    truncatedByChars: z.boolean(),
+    nextStart: readFileStartZod.optional(),
+  })
+  .extend(instructionFieldsZod.shape);
+
+const readFileAttachmentSuccessZod = z
+  .object({
+    success: z.literal(true),
+    kind: z.literal("attachment"),
+    resolvedPath: z.string(),
+    fileHash: z.string(),
+    filename: z.string(),
+    mimeType: z.string(),
+    bytes: z.number(),
+  })
+  .extend(instructionFieldsZod.shape);
+
+const readFileArtifactSuccessZod = z.object({
+  success: z.literal(true),
+  kind: z.literal("artifact"),
+  resolvedPath: z.string(),
+  content: z.string(),
+  startOffset: z.number(),
+  endOffset: z.number(),
+  totalCharacters: z.number(),
+  nextStart: readFileStartZod.optional(),
+  hasMore: z.boolean(),
+});
+
+function buildReadFileOutputZod(hashlineEnabled: boolean) {
+  return z.union([
+    readFileSuccessBaseZod.extend({
+      format: z.literal("raw"),
+      content: z.string(),
+    }),
+    readFileSuccessBaseZod.extend({
+      format: z.literal("numbered"),
+      numberedContent: z.string(),
+    }),
+    ...(hashlineEnabled
+      ? [
+          readFileSuccessBaseZod.extend({
+            format: z.literal("hashline"),
+            hashlineContent: z.string(),
+          }),
+        ]
+      : []),
+    readFileAttachmentSuccessZod,
+    readFileArtifactSuccessZod,
+    z.object({
+      success: z.literal(false),
+      resolvedPath: z.string(),
+      error: z.object({
+        code: readErrorCodeSchema,
+        message: z.string(),
+      }),
+    }),
+  ]);
+}
+
+type ReadFileOutput = z.infer<ReturnType<typeof buildReadFileOutputZod>>;
+
+type ReadFileAttachmentOutput = Extract<ReadFileOutput, { success: true; kind: "attachment" }>;
+type ReadFileFailureOutput = Extract<ReadFileOutput, { success: false }>;
+
+type CapturedResourceFsOperation<T> =
+  | { readonly kind: "completed"; readonly value: T }
+  | { readonly kind: "panic"; readonly panic: Panic }
+  | { readonly kind: "defect"; readonly error: Error };
+
+async function captureResourceFsOperation<T>(
+  operation: () => Promise<T>,
+): Promise<CapturedResourceFsOperation<T>> {
+  const captured = await Result.tryPromise({
+    try: operation,
+    catch: (cause) =>
+      Panic.is(cause)
+        ? { kind: "panic" as const, panic: cause }
+        : {
+            kind: "defect" as const,
+            error:
+              cause instanceof Error ? cause : new Error("Resource filesystem operation failed"),
+          },
+  });
+  return captured.match<CapturedResourceFsOperation<T>>({
+    ok: (value) => ({ kind: "completed", value }),
+    err: (failure) => failure,
+  });
+}
+
+function readResourceFailure(
+  uri: string,
+  code: (typeof READ_ERROR_CODES)[number],
+  message: string,
+): ReadFileOutput {
+  return {
+    success: false,
+    resolvedPath: uri,
+    error: { code, message },
+  };
+}
+
+type ResourceDescriptorMediaHint = "text" | "image" | "pdf" | "other";
+
+function mediaTypeHint(mediaType: string | undefined): ResourceDescriptorMediaHint {
+  if (!mediaType) return "other";
+  if (mediaType === "application/pdf") return "pdf";
+  if (mediaType.startsWith("image/")) return "image";
+  return isResourceTextMediaType(mediaType) ? "text" : "other";
+}
+
+function descriptorMediaHint(descriptor: ResourceDescriptor): ResourceDescriptorMediaHint {
+  if (descriptor.detectedMediaType) return mediaTypeHint(descriptor.detectedMediaType);
+
+  const filenameMediaType = descriptor.filename
+    ? inferMimeTypeFromFilename(descriptor.filename)
+    : undefined;
+  return mediaTypeHint(filenameMediaType);
+}
+
+function resourceGuidanceMediaType(
+  descriptor: ResourceDescriptor,
+  hint: ResourceDescriptorMediaHint,
+): string {
+  if (descriptor.detectedMediaType) return descriptor.detectedMediaType;
+  if (descriptor.declaredMediaType) return descriptor.declaredMediaType;
+  if (hint === "pdf") return "application/pdf";
+  if (hint === "image") return "image/*";
+  return "application/octet-stream";
+}
+
+function resourceExpectedClassification(
+  hint: ResourceDescriptorMediaHint,
+): "text" | "image" | "pdf" | "any" {
+  return hint === "other" ? "any" : hint;
+}
+
+function directMediaDescription(support: {
+  readonly image: boolean;
+  readonly pdf: boolean;
+  readonly audio: boolean;
+  readonly video: boolean;
+}): string {
+  const kinds = [
+    support.image ? "supported images" : null,
+    support.pdf ? "PDFs" : null,
+    support.audio ? "audio" : null,
+    support.video ? "video" : null,
+  ].filter((kind): kind is string => kind !== null);
+  if (kinds.length <= 2) return kinds.join(" and ");
+  return `${kinds.slice(0, -1).join(", ")}, and ${kinds.at(-1)}`;
+}
+
+function resourceFilename(descriptor: ResourceDescriptor): string {
+  return descriptor.filename ?? "resource";
+}
+
+function resourceMediaLimitMessage(params: {
+  readonly descriptor: ResourceDescriptor;
+  readonly mediaType: string;
+  readonly maxBytes: number;
+}): string {
+  return `Cannot inline '${resourceFilename(params.descriptor)}' (${params.mediaType}): it exceeds the ${params.maxBytes}-byte media limit. Use resource.materialize to write the resource into the working directory, transform it to a supported size or format, and then read the transformed file.`;
+}
+
+function unsupportedResourceMessage(
+  descriptor: ResourceDescriptor,
+  detectedMediaType?: string,
+): string {
+  const media = detectedMediaType ? ` (${detectedMediaType})` : "";
+  return `Cannot read '${resourceFilename(descriptor)}'${media} directly because it is not supported text, image, or PDF content. Use resource.materialize to write the resource into the working directory.`;
+}
+
+async function consumeVerifiedResource<T>(params: {
+  readonly read: VerifiedResourceRead;
+  readonly signal?: AbortSignal;
+  readonly consume: (chunk: Uint8Array) => void | Promise<void>;
+  readonly finish: () => T | Promise<T>;
+}): Promise<
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: Error }
+> {
+  const consumed = await captureResourceFsOperation(async () => {
+    for await (const chunk of params.read.stream) {
+      if (params.signal?.aborted) {
+        return adaptToolResultToHost(Result.err(new Error("Resource read was cancelled")));
+      }
+      await params.consume(chunk);
+    }
+    return await params.finish();
+  });
+  const completion = await captureResourceFsOperation(() => params.read.completion);
+
+  if (consumed.kind === "panic") return adaptToolResultToHost(Result.err(consumed.panic));
+  if (completion.kind === "panic") return adaptToolResultToHost(Result.err(completion.panic));
+  if (completion.kind === "defect") return adaptToolResultToHost(Result.err(completion.error));
+
+  const terminal = completion.value;
+  if (terminal.isErr()) return { ok: false, error: terminal.error };
+  if (consumed.kind === "defect") return { ok: false, error: consumed.error };
+  return { ok: true, value: consumed.value };
+}
+
+async function cancelVerifiedResource(read: VerifiedResourceRead): Promise<void> {
+  const cancelled = await captureResourceFsOperation(() => read.stream.cancel());
+  const completion = await captureResourceFsOperation(() => read.completion);
+  if (cancelled.kind === "panic") return adaptToolResultToHost(Result.err(cancelled.panic));
+  if (completion.kind === "panic") return adaptToolResultToHost(Result.err(completion.panic));
+  if (cancelled.kind === "defect") return adaptToolResultToHost(Result.err(cancelled.error));
+  if (completion.kind === "defect") return adaptToolResultToHost(Result.err(completion.error));
+}
+
+async function readResourceText(params: {
+  readonly read: VerifiedResourceRead;
+  readonly uri: string;
+  readonly start?: ReadFileStart;
+  readonly maxLines?: number;
+  readonly maxCharacters?: number;
+  readonly maxOutputBytes: number;
+  readonly format?: "raw" | "numbered";
+  readonly signal?: AbortSignal;
+}) {
+  const { read, uri, signal, ...request } = params;
+  const input = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = input.writable.getWriter();
+  const window = readTextWindow({
+    ...request,
+    chunks: input.readable,
+    resolvedPath: uri,
+    fileHash: read.blob.sha256,
+  });
+  // A call that fails stops reading, which would leave the next write waiting.
+  void window.then((result) => result.tapErrorAsync((failure) => writer.abort(failure)));
+  return await consumeVerifiedResource({
+    read,
+    signal,
+    consume: async (chunk) => {
+      const written = await captureResourceFsOperation(() => writer.write(chunk));
+      // The runner stopped reading, so its answer has the reason.
+      if (written.kind !== "completed") adaptToolResultToHost(await window);
+    },
+    finish: async () => {
+      await writer.close();
+      return adaptToolResultToHost(await window);
+    },
+  }).finally(() => writer.abort());
+}
+
+async function writeResourceChunk(
+  handle: Awaited<ReturnType<typeof fs.open>>,
+  chunk: Uint8Array,
+): Promise<void> {
+  let offset = 0;
+  while (offset < chunk.byteLength) {
+    const written = await handle.write(chunk, offset, chunk.byteLength - offset);
+    if (written.bytesWritten <= 0) {
+      return adaptToolResultToHost(
+        Result.err(new Error("Temporary resource write made no progress")),
+      );
+    }
+    offset += written.bytesWritten;
+  }
+}
+
+function resolveExpectedMatches(input: LegacyEditFileInput): "any" | number {
+  if (input.expectedMatches !== undefined) return input.expectedMatches;
+  return input.replaceAll ? "any" : 1;
+}
+
+function legacyFileEdit(input: LegacyEditFileInput): FileEdit {
+  return {
+    type: "replace_snippet",
+    target: input.oldText,
+    matching: input.matching,
+    newText: input.newText,
+    occurrence: input.replaceAll ? "all" : "first",
+    expectedMatches: resolveExpectedMatches(input),
+  };
+}
+
+function normalizeEditOutput(output: {
+  success: boolean;
+  resolvedPath: string;
+  oldHash?: string;
+  newHash?: string;
+  changesMade?: boolean;
+  replacementsMade?: number;
+  currentHash?: string;
+  error?: { code: (typeof EDIT_ERROR_CODES)[number]; message: string };
+}): EditFileOutput {
+  if (output.success) {
+    return {
+      success: true,
+      resolvedPath: output.resolvedPath,
+      oldHash: output.oldHash ?? "",
+      newHash: output.newHash ?? "",
+      changesMade: Boolean(output.changesMade),
+      replacementsMade: output.replacementsMade ?? 0,
+    };
+  }
+
+  return {
+    success: false,
+    resolvedPath: output.resolvedPath,
+    currentHash: output.currentHash,
+    error: output.error ?? {
+      code: "UNKNOWN",
+      message: "Unknown edit error",
+    },
+  };
+}
+
+export function fsTool(
+  cwd: string,
+  opts?: {
+    includeEditFile?: boolean;
+    experimentalHashlineEdit?: boolean;
+    readFileDirectImageSupported?: boolean;
+    readFileDirectPdfSupported?: boolean;
+    readFileDirectAudioSupported?: boolean;
+    readFileDirectVideoSupported?: boolean;
+    readRemoteMedia?: ReadRemoteMedia;
+    maxOutputBytes?: number;
+    maxInlineMediaBytesPerPart?: number;
+    maxInlineMediaBytesTotal?: number;
+    artifactOnly?: boolean;
+    toolResultArtifacts?: ToolResultArtifactStore;
+    resourceAccess?: ResourceAccess;
+    resourceGrepTempRoot?: string;
+    requestContext?: {
+      requestId: string;
+      sessionId: string;
+    };
+    loadInstructions?: boolean;
+    denyPaths?: readonly string[];
+  },
+) {
+  const logger = createLogger({
+    module: "tool:fs",
+  });
+  const includeEditFile = opts?.includeEditFile ?? false;
+  const hashlineEnabled = opts?.experimentalHashlineEdit === true;
+  const readFileDirectImageSupported = opts?.readFileDirectImageSupported === true;
+  const readFileDirectPdfSupported = opts?.readFileDirectPdfSupported === true;
+  const readFileDirectAudioSupported = opts?.readFileDirectAudioSupported === true;
+  const readFileDirectVideoSupported = opts?.readFileDirectVideoSupported === true;
+  const readFileDirectAudioVideoSupported =
+    readFileDirectAudioSupported || readFileDirectVideoSupported;
+  const readFileDirectMediaSupported =
+    readFileDirectImageSupported || readFileDirectPdfSupported || readFileDirectAudioVideoSupported;
+  const mediaDescription = directMediaDescription({
+    image: readFileDirectImageSupported,
+    pdf: readFileDirectPdfSupported,
+    audio: readFileDirectAudioSupported,
+    video: readFileDirectVideoSupported,
+  });
+  const maxOutputBytes = opts?.maxOutputBytes ?? 40 * 1024;
+  const maxInlineMediaBytesPerPart = opts?.maxInlineMediaBytesPerPart ?? 10 * 1024 * 1024;
+  const maxInlineAudioVideoBytes = Math.min(
+    maxInlineMediaBytesPerPart,
+    RESOURCE_MEDIA_INLINE_MAX_BYTES,
+  );
+  const toolResultArtifactStore = opts?.toolResultArtifacts;
+  const transientResourceAccess =
+    toolResultArtifactStore && opts?.requestContext?.sessionId
+      ? bindTransientResourceAccess(toolResultArtifactStore, opts.requestContext.sessionId)
+      : undefined;
+  function readPathDescription(): string {
+    if (opts?.artifactOnly) {
+      if (!opts?.readRemoteMedia || !readFileDirectMediaSupported) return "resource:// URI.";
+      return `resource:// URI or public HTTP(S) URL for supported ${mediaDescription}.`;
+    }
+    if (!opts?.readRemoteMedia || !readFileDirectMediaSupported) {
+      return "File path or resource:// URI.";
+    }
+    return `File path, resource:// URI, or HTTP(S) URL for supported ${mediaDescription}.`;
+  }
+  const baseReadFileSchema = createReadFileInputSchema({
+    hashlineEnabled,
+  });
+  const readFileSchema = opts?.artifactOnly
+    ? baseReadFileSchema.extend({
+        path: z.string().describe(readPathDescription()),
+        cwd: baseReadFileSchema.shape.cwd.describe("Unused in restricted mode."),
+        format: baseReadFileSchema.shape.format.describe(
+          hashlineEnabled
+            ? "Text format: default 'raw'; 'numbered' is display-only ('hashline' is rejected on retained resource://r1_... URIs; transient resource://t1_... URIs ignore format and return raw text)."
+            : "Text format: default 'raw'; 'numbered' is display-only (transient resource://t1_... URIs ignore format and return raw text).",
+        ),
+        dangerouslyAllow: baseReadFileSchema.shape.dangerouslyAllow.describe(
+          "Unused in restricted mode.",
+        ),
+      })
+    : baseReadFileSchema.extend({
+        path: z.string().describe(readPathDescription()),
+      });
+  const readFileOutputSchema = buildReadFileOutputZod(hashlineEnabled);
+  const grepInputSchema = createGrepInputSchema(hashlineEnabled);
+  const grepOutputSchema = buildGrepOutputZod(hashlineEnabled);
+  const editFileSchema = createEditFileInputSchema(hashlineEnabled);
+
+  const toolRootAbs = path.resolve(expandTilde(cwd));
+
+  const denyPaths = [
+    path.join(env.dataDir, "secret"),
+    requestedSecretsDir(env.dataDir),
+    path.join(env.dataDir, "tool-results"),
+    ...DEFAULT_FS_DENY_PATHS,
+    ...(opts?.denyPaths ?? []),
+  ];
+  const fileSystem = new FileSystem(cwd, { denyPaths });
+
+  const inlineMediaExts: ReadonlyMap<string, InlineMediaKind> = new Map([
+    [".aac", "audio"],
+    [".aif", "audio"],
+    [".aiff", "audio"],
+    [".flac", "audio"],
+    [".mp3", "audio"],
+    [".oga", "audio"],
+    [".ogg", "audio"],
+    [".opus", "audio"],
+    [".wav", "audio"],
+    [".3gp", "video"],
+    [".flv", "video"],
+    [".mov", "video"],
+    [".mp4", "video"],
+    [".mpeg", "video"],
+    [".mpg", "video"],
+    [".webm", "video"],
+  ]);
+  const attachmentExts = new Set([
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".pdf",
+    ...(readFileDirectAudioVideoSupported ? inlineMediaExts.keys() : []),
+  ]);
+
+  const imageMimeTypes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+  const attachmentMimeTypes = new Set([...imageMimeTypes, "application/pdf"]);
+
+  function inlineMediaKindSupported(kind: InlineMediaKind): boolean {
+    return kind === "audio" ? readFileDirectAudioSupported : readFileDirectVideoSupported;
+  }
+
+  function directMediaTypeSupported(mediaType: string): boolean {
+    if (imageMimeTypes.has(mediaType)) return readFileDirectImageSupported;
+    const media = inlineMediaType(mediaType);
+    if (media) return inlineMediaKindSupported(media.kind);
+    return mediaType === "application/pdf" && readFileDirectPdfSupported;
+  }
+
+  function directMediaExtensionSupported(extension: string): boolean {
+    if (extension === ".pdf") return readFileDirectPdfSupported;
+    const mediaKind = readFileDirectAudioVideoSupported
+      ? inlineMediaExts.get(extension)
+      : undefined;
+    if (mediaKind) return inlineMediaKindSupported(mediaKind);
+    return attachmentExts.has(extension) && readFileDirectImageSupported;
+  }
+
+  function inlineMediaMaxBytes(extension: string): number {
+    return readFileDirectAudioVideoSupported && inlineMediaExts.has(extension)
+      ? maxInlineAudioVideoBytes
+      : maxInlineMediaBytesPerPart;
+  }
+
+  const binaryCacheByToolCallId = new Map<
+    string,
+    {
+      resolvedPath: string;
+      filename: string;
+      mimeType: string;
+      bytes: Buffer;
+      fileHash: string;
+    }
+  >();
+  const binaryCacheAbortCleanup = new Map<string, () => void>();
+  function clearBinaryCache(toolCallId: string): void {
+    binaryCacheByToolCallId.delete(toolCallId);
+    binaryCacheAbortCleanup.get(toolCallId)?.();
+    binaryCacheAbortCleanup.delete(toolCallId);
+  }
+  const instructionClaims = createReadFileInstructionClaims();
+
+  async function finalizeAttachmentRead(params: {
+    readonly source: "file" | "url";
+    readonly resolvedPath: string;
+    readonly filename: string;
+    readonly bytes: Buffer;
+    readonly fileHash: string;
+    readonly reportedBytes?: number;
+    readonly toolCallId: string;
+  }): Promise<ReadFileAttachmentOutput | ReadFileFailureOutput> {
+    const detected = await fileTypeFromBuffer(params.bytes);
+    const detectedMedia = readFileDirectAudioVideoSupported
+      ? inlineMediaType(detected?.mime)
+      : undefined;
+    if (!detected || (!attachmentMimeTypes.has(detected.mime) && !detectedMedia)) {
+      return {
+        success: false,
+        resolvedPath: params.resolvedPath,
+        error: {
+          code: "UNKNOWN",
+          message: `Cannot attach '${params.filename}': its content is not ${readFileDirectAudioVideoSupported ? "supported image, PDF, audio, or video content" : "a supported image or PDF"}.${params.source === "url" ? " Use fetch for web pages and text URLs." : ""}`,
+        },
+      };
+    }
+
+    const mimeType = detectedMedia?.mediaType ?? detected.mime;
+    if (detectedMedia && params.bytes.byteLength > maxInlineAudioVideoBytes) {
+      return {
+        success: false,
+        resolvedPath: params.resolvedPath,
+        error: {
+          code: "UNKNOWN",
+          message: buildInlineMediaLimitMessage({
+            filename: params.filename,
+            mimeType,
+            maxBytes: maxInlineAudioVideoBytes,
+          }),
+        },
+      };
+    }
+    if (!directMediaTypeSupported(mimeType)) {
+      return {
+        success: false,
+        resolvedPath: params.resolvedPath,
+        error: {
+          code: "UNKNOWN",
+          message: `Cannot attach '${params.filename}' (${mimeType}) because this model does not accept this file type as direct input.`,
+        },
+      };
+    }
+
+    binaryCacheByToolCallId.set(params.toolCallId, {
+      resolvedPath: params.resolvedPath,
+      filename: params.filename,
+      mimeType,
+      bytes: params.bytes,
+      fileHash: params.fileHash,
+    });
+    return {
+      success: true,
+      kind: "attachment",
+      resolvedPath: params.resolvedPath,
+      fileHash: params.fileHash,
+      filename: params.filename,
+      mimeType,
+      bytes: params.reportedBytes ?? params.bytes.byteLength,
+    };
+  }
+
+  function resourceDirectMediaSupported(
+    classification: VerifiedResourceRead["classification"],
+    media: ReturnType<typeof inlineMediaType>,
+  ): boolean {
+    if (media) return inlineMediaKindSupported(media.kind);
+    if (classification.kind === "image") return readFileDirectImageSupported;
+    return readFileDirectPdfSupported;
+  }
+
+  async function executeResourceRead(
+    input: Omit<ReadFileInput, "cwd" | "dangerouslyAllow">,
+    options: { readonly toolCallId: string; readonly abortSignal?: AbortSignal },
+  ): Promise<ReadFileOutput> {
+    const uri = input.path;
+    if (input.format === "hashline") {
+      return {
+        success: false,
+        resolvedPath: uri,
+        error: {
+          code: "UNKNOWN",
+          message:
+            "read format='hashline' is unavailable for resource:// resources; use format='raw' or format='numbered'.",
+        },
+      };
+    }
+    if (!opts?.resourceAccess) {
+      return {
+        success: false,
+        resolvedPath: uri,
+        error: { code: "UNKNOWN", message: "Resource access is unavailable" },
+      };
+    }
+
+    const described = opts.resourceAccess.describe(uri);
+    if (described.isErr()) {
+      return readResourceFailure(
+        uri,
+        described.error._tag === "ResourceNotFound" ? "NOT_FOUND" : "UNKNOWN",
+        described.error.message,
+      );
+    }
+    const descriptor = described.value;
+    const mediaHint = descriptorMediaHint(descriptor);
+    const inlineMaxBytes = Math.min(RESOURCE_MODEL_INLINE_MAX_BYTES, maxInlineMediaBytesPerPart);
+    const boundedToInline = mediaHint !== "text";
+    const operationMaxBytes = boundedToInline ? inlineMaxBytes : RESOURCE_MAX_BYTES;
+    const opened = await opts.resourceAccess.open(uri, {
+      maxBytes: operationMaxBytes,
+      expected: resourceExpectedClassification(mediaHint),
+      signal: options.abortSignal,
+    });
+    if (opened.isErr()) {
+      if (opened.error._tag === "ResourceTooLarge" && boundedToInline) {
+        const mediaType = resourceGuidanceMediaType(descriptor, mediaHint);
+        return {
+          success: false,
+          resolvedPath: uri,
+          error: {
+            code: "UNKNOWN",
+            message: resourceMediaLimitMessage({ descriptor, mediaType, maxBytes: inlineMaxBytes }),
+          },
+        };
+      }
+      return readResourceFailure(
+        uri,
+        opened.error._tag === "ResourceNotFound" ? "NOT_FOUND" : "UNKNOWN",
+        opened.error.message,
+      );
+    }
+
+    const read = opened.value;
+    if (read.classification.kind === "text") {
+      if (maxOutputBytes < 4) {
+        await cancelVerifiedResource(read);
+        return {
+          success: false,
+          resolvedPath: uri,
+          error: {
+            code: "UNKNOWN",
+            message: "read maxOutputBytes must be at least 4 to fit one Unicode character",
+          },
+        };
+      }
+      const consumed = await readResourceText({
+        read,
+        uri,
+        start: input.start,
+        maxLines: input.maxLines,
+        maxCharacters: input.maxCharacters,
+        maxOutputBytes,
+        format: input.format,
+        signal: options.abortSignal,
+      });
+      return consumed.ok
+        ? consumed.value
+        : readResourceFailure(uri, "UNKNOWN", consumed.error.message);
+    }
+
+    const resourceMedia =
+      read.classification.kind === "binary" && readFileDirectAudioVideoSupported
+        ? inlineMediaType(read.classification.mediaType)
+        : undefined;
+    if (read.classification.kind === "binary" && !resourceMedia) {
+      await cancelVerifiedResource(read);
+      return {
+        success: false,
+        resolvedPath: uri,
+        error: {
+          code: "UNKNOWN",
+          message: unsupportedResourceMessage(descriptor, read.classification.mediaType),
+        },
+      };
+    }
+
+    const mediaType = resourceMedia?.mediaType ?? read.classification.mediaType ?? "";
+    const directMediaSupported = resourceDirectMediaSupported(read.classification, resourceMedia);
+    const resourceInlineMaxBytes = resourceMedia
+      ? Math.min(inlineMaxBytes, maxInlineAudioVideoBytes)
+      : inlineMaxBytes;
+    if (!directMediaSupported) {
+      await cancelVerifiedResource(read);
+      return {
+        success: false,
+        resolvedPath: uri,
+        error: {
+          code: "UNKNOWN",
+          message: `Cannot attach '${resourceFilename(descriptor)}' (${mediaType}) because this model does not accept this file type as direct input. Use resource.materialize to write the resource into the working directory.`,
+        },
+      };
+    }
+    if (read.blob.byteLength > resourceInlineMaxBytes) {
+      await cancelVerifiedResource(read);
+      return {
+        success: false,
+        resolvedPath: uri,
+        error: {
+          code: "UNKNOWN",
+          message: resourceMediaLimitMessage({
+            descriptor,
+            mediaType,
+            maxBytes: resourceInlineMaxBytes,
+          }),
+        },
+      };
+    }
+
+    const chunks: Buffer[] = [];
+    const consumed = await consumeVerifiedResource({
+      read,
+      signal: options.abortSignal,
+      consume: (chunk) => {
+        chunks.push(Buffer.from(chunk));
+      },
+      finish: () => Buffer.concat(chunks, read.blob.byteLength),
+    });
+    if (!consumed.ok) return readResourceFailure(uri, "UNKNOWN", consumed.error.message);
+
+    const filename = resourceFilename(descriptor);
+    binaryCacheByToolCallId.set(options.toolCallId, {
+      resolvedPath: uri,
+      filename,
+      mimeType: mediaType,
+      bytes: consumed.value,
+      fileHash: read.blob.sha256,
+    });
+    return {
+      success: true,
+      kind: "attachment",
+      resolvedPath: uri,
+      fileHash: read.blob.sha256,
+      filename,
+      mimeType: mediaType,
+      bytes: read.blob.byteLength,
+    };
+  }
+
+  async function executeRemoteMediaRead(
+    url: URL,
+    options: { readonly toolCallId: string; readonly abortSignal?: AbortSignal },
+  ): Promise<ReadFileOutput> {
+    const resolvedPath = remoteMediaLogPath(url);
+    const filenameHint = remoteMediaFilename(url);
+    const download = opts?.readRemoteMedia;
+    if (!download) {
+      return {
+        success: false,
+        resolvedPath,
+        error: {
+          code: "PERMISSION",
+          message: "Reading remote media is unavailable because this run cannot use web.fetch.",
+        },
+      };
+    }
+    if (!readFileDirectMediaSupported) {
+      return {
+        success: false,
+        resolvedPath,
+        error: {
+          code: "UNKNOWN",
+          message: `This model does not accept ${readFileDirectAudioVideoSupported ? "images, PDFs, audio, or video" : "images or PDFs"} as direct input.`,
+        },
+      };
+    }
+
+    const downloaded = (
+      await download({
+        url,
+        abortSignal: options.abortSignal,
+        maxBytes: maxInlineMediaBytesPerPart,
+      })
+    ).match<
+      | { readonly ok: true; readonly data: Uint8Array }
+      | { readonly ok: false; readonly error: Error }
+    >({
+      ok: (value) => ({ ok: true, ...value }),
+      err: (error) => ({ ok: false, error }),
+    });
+    if (!downloaded.ok) {
+      return remoteMediaDownloadFailure(resolvedPath, filenameHint, downloaded.error);
+    }
+
+    const bytes = Buffer.from(downloaded.data);
+    return await finalizeAttachmentRead({
+      source: "url",
+      resolvedPath,
+      filename: filenameHint,
+      bytes,
+      fileHash: createHash("sha256").update(bytes).digest("hex"),
+      toolCallId: options.toolCallId,
+    });
+  }
+
+  function remoteMediaDownloadFailure(
+    resolvedPath: string,
+    filename: string,
+    error: Error,
+  ): ReadFileFailureOutput {
+    const message = RemoteMediaTooLarge.is(error)
+      ? buildInlineMediaLimitMessage({
+          filename,
+          mimeType: inferMimeTypeFromFilename(filename),
+          maxBytes: maxInlineMediaBytesPerPart,
+          detail: error.message,
+        })
+      : error.message;
+    return {
+      success: false,
+      resolvedPath,
+      error: { code: "UNKNOWN", message },
+    };
+  }
+
+  async function executeLoggedRemoteMediaRead(
+    url: URL,
+    input: Omit<ReadFileInput, "cwd" | "dangerouslyAllow">,
+    options: { readonly toolCallId: string; readonly abortSignal?: AbortSignal },
+  ): Promise<ReadFileOutput> {
+    logger.info("fs.readFile", {
+      path: remoteMediaLogPath(url),
+      target: "url",
+      format: input.format ?? "raw",
+    });
+    return await executeRemoteMediaRead(url, options);
+  }
+
+  async function executeResourceGrep(
+    input: GrepInput & { readonly path: string },
+    options: { readonly abortSignal?: AbortSignal },
+  ): Promise<GrepOutput> {
+    const mode = input.mode ?? "default";
+    const uri = input.path;
+    if (mode === "hashline") {
+      return boundGrepOutput(
+        grepFailure(
+          mode,
+          "grep mode='hashline' is unavailable for resource:// resources; use mode='default' or mode='detailed'.",
+        ),
+        maxOutputBytes,
+      );
+    }
+    if (!opts?.resourceAccess) {
+      return boundGrepOutput(grepFailure(mode, "Resource access is unavailable"), maxOutputBytes);
+    }
+
+    const opened = await opts.resourceAccess.open(uri, {
+      maxBytes: RESOURCE_MAX_BYTES,
+      expected: "text",
+      signal: options.abortSignal,
+    });
+    if (opened.isErr()) {
+      return boundGrepOutput(grepFailure(mode, opened.error.message), maxOutputBytes);
+    }
+    const read = opened.value;
+    if (read.classification.kind !== "text") {
+      await cancelVerifiedResource(read);
+      return boundGrepOutput(
+        grepFailure(
+          mode,
+          unsupportedResourceMessage(read.descriptor, read.classification.mediaType),
+        ),
+        maxOutputBytes,
+      );
+    }
+
+    const temporaryDirectory = await captureResourceFsOperation(async () =>
+      fs.mkdtemp(
+        path.join(
+          opts.resourceGrepTempRoot ?? (await toolTemporaryDirectory()),
+          "lilac-resource-grep-",
+        ),
+      ),
+    );
+    if (temporaryDirectory.kind === "panic") {
+      return adaptToolResultToHost(Result.err(temporaryDirectory.panic));
+    }
+    if (temporaryDirectory.kind === "defect") {
+      await cancelVerifiedResource(read);
+      return boundGrepOutput(
+        grepFailure(mode, "Unable to create a private temporary resource search file"),
+        maxOutputBytes,
+      );
+    }
+
+    const tempDir = temporaryDirectory.value;
+    const tempFile = path.join(tempDir, "resource.txt");
+    let resourceOutput: GrepOutput;
+    let retainedPanic: Panic | undefined;
+    const openedFile = await captureResourceFsOperation(() => fs.open(tempFile, "wx", 0o600));
+    if (openedFile.kind === "panic") {
+      retainedPanic = openedFile.panic;
+      await cancelVerifiedResource(read);
+      resourceOutput = grepFailure(mode, "Unable to create a temporary resource search file");
+    } else if (openedFile.kind === "defect") {
+      await cancelVerifiedResource(read);
+      resourceOutput = grepFailure(mode, "Unable to create a temporary resource search file");
+    } else {
+      const handle = openedFile.value;
+      const copiedAttempt = await captureResourceFsOperation(() =>
+        consumeVerifiedResource({
+          read,
+          signal: options.abortSignal,
+          consume: (chunk) => writeResourceChunk(handle, chunk),
+          finish: () => undefined,
+        }),
+      );
+      const closed = await captureResourceFsOperation(() => handle.close());
+      if (copiedAttempt.kind === "panic") retainedPanic = copiedAttempt.panic;
+      if (closed.kind === "panic" && !retainedPanic) retainedPanic = closed.panic;
+
+      if (copiedAttempt.kind === "defect") {
+        resourceOutput = grepFailure(mode, copiedAttempt.error.message);
+      } else if (copiedAttempt.kind === "panic") {
+        resourceOutput = grepFailure(mode, "Resource search staging failed");
+      } else if (!copiedAttempt.value.ok) {
+        resourceOutput = grepFailure(mode, copiedAttempt.value.error.message);
+      } else if (closed.kind === "defect") {
+        resourceOutput = grepFailure(mode, "Unable to close the temporary resource search file");
+      } else if (options.abortSignal?.aborted) {
+        resourceOutput = grepFailure(mode, "Resource search was cancelled");
+      } else {
+        resourceOutput = await fileSystem.grep({
+          pattern: input.pattern,
+          regex: input.regex,
+          maxResults: input.maxResults,
+          fileExtensions: [],
+          baseDir: tempFile,
+          reportedFilePath: uri,
+          mode,
+          signal: options.abortSignal,
+        });
+      }
+    }
+
+    const cleaned = await captureResourceFsOperation(() =>
+      fs.rm(tempDir, { recursive: true, force: true }),
+    );
+    if (retainedPanic) return adaptToolResultToHost(Result.err(retainedPanic));
+    if (cleaned.kind === "panic") return adaptToolResultToHost(Result.err(cleaned.panic));
+    if (cleaned.kind === "defect") {
+      return boundGrepOutput(
+        grepFailure(mode, "Unable to remove the temporary resource search file"),
+        maxOutputBytes,
+      );
+    }
+    return boundGrepOutput(resourceOutput, maxOutputBytes);
+  }
+
+  function readMediaSources(): string {
+    if (opts?.artifactOnly) {
+      return opts?.readRemoteMedia ? "resource:// or public HTTP(S) URLs" : "resource://";
+    }
+    return opts?.readRemoteMedia
+      ? "paths, resource://, or direct HTTP(S) URLs"
+      : "paths or resource://";
+  }
+
+  function buildReadFileDescription(): string {
+    const sourceSentence = opts?.artifactOnly
+      ? "Read text from resource:// URIs (local paths unavailable in restricted mode)."
+      : "Read text from a local/SSH file or resource:// URI.";
+    const parts = [`${sourceSentence} Pass nextStart back unchanged to page.`];
+    if (readFileDirectMediaSupported) {
+      const hint = opts?.readRemoteMedia
+        ? "(use fetch for web pages, read_video for video)"
+        : "(use read_video for video)";
+      const convert = opts?.artifactOnly
+        ? ""
+        : " Convert unsupported/oversized media with bash first.";
+      parts.push(
+        `Analyze ${mediaDescription} already in context directly; read attaches them from ${readMediaSources()} ${hint}.${convert}`,
+      );
+    }
+    if (!opts?.artifactOnly) {
+      parts.push(READ_FILE_INSTRUCTION_HINT);
+    }
+    return parts.join(" ");
+  }
+
+  const remoteReadHashesByHost = new Map<string, Map<string, string>>();
+
+  function remoteReadHashes(host: string): Map<string, string> {
+    const existing = remoteReadHashesByHost.get(host);
+    if (existing) return existing;
+    const created = new Map<string, string>();
+    remoteReadHashesByHost.set(host, created);
+    return created;
+  }
+
+  const baseTools = {
+    read_video: createReadVideoTool({
+      cwd,
+      denyPaths,
+      resourceOnly: opts?.artifactOnly === true,
+      resourceAccess: opts?.resourceAccess,
+      frames: readFileDirectImageSupported,
+      audio: readFileDirectAudioSupported,
+      maxPart: maxInlineMediaBytesPerPart,
+      maxTotal: opts?.maxInlineMediaBytesTotal ?? 20 * 1024 * 1024,
+    }),
+    read: tool({
+      description: buildReadFileDescription(),
+      inputSchema: readFileSchema,
+      outputSchema: readFileOutputSchema,
+      execute: async ({ cwd: opCwd, dangerouslyAllow, ...input }: ReadFileInput, options) => {
+        clearBinaryCache(options.toolCallId);
+        const onAbort = () => clearBinaryCache(options.toolCallId);
+        options.abortSignal?.addEventListener("abort", onAbort, { once: true });
+        binaryCacheAbortCleanup.set(options.toolCallId, () =>
+          options.abortSignal?.removeEventListener("abort", onAbort),
+        );
+        return await (async () => {
+          if (
+            input.path.startsWith(RESOURCE_URI_PREFIX) &&
+            !isCoreToolResultResourceUri(input.path)
+          ) {
+            logger.info("fs.readFile", {
+              path: REDACTED_RESOURCE_LOG_PATH,
+              cwd: opCwd,
+              target: "resource",
+              start: input.start,
+              maxLines: input.maxLines,
+              maxCharacters: input.maxCharacters,
+              format: input.format ?? "raw",
+              dangerouslyAllow: dangerouslyAllow === true,
+            });
+            return await executeResourceRead(input, options);
+          }
+          if (isCoreToolResultResourceUri(input.path)) {
+            const artifact = transientResourceAccess
+              ? adaptToolResultArtifactReadToAvailability(
+                  await transientResourceAccess.readWindow(input.path, {
+                    start: input.start ?? { type: "offset", offset: 0 },
+                    maxCharacters: Math.max(1, input.maxCharacters ?? 10_000),
+                    maxLines: Math.max(1, input.maxLines ?? 2_000),
+                    maxOutputBytes,
+                  }),
+                )
+              : { ok: false as const };
+            if (!artifact.ok) {
+              return {
+                success: false as const,
+                resolvedPath: input.path,
+                error: {
+                  code: "UNKNOWN" as const,
+                  message: TOOL_RESULT_UNAVAILABLE_MESSAGE,
+                },
+              };
+            }
+
+            return {
+              success: true as const,
+              kind: "artifact" as const,
+              resolvedPath: input.path,
+              content: artifact.content,
+              startOffset: artifact.startOffset,
+              endOffset: artifact.endOffset,
+              totalCharacters: artifact.totalCharacters,
+              ...(artifact.nextStart ? { nextStart: artifact.nextStart } : {}),
+              hasMore: artifact.hasMore,
+            };
+          }
+
+          const remoteMediaUrl = parseRemoteMediaUrl(input.path);
+          if (remoteMediaUrl) {
+            return await executeLoggedRemoteMediaRead(remoteMediaUrl, input, options);
+          }
+
+          if (opts?.artifactOnly) {
+            return {
+              success: false as const,
+              resolvedPath: input.path,
+              error: {
+                code: "PERMISSION" as const,
+                message: "Restricted sessions can use read only with resource:// references.",
+              },
+            };
+          }
+
+          const cwdTarget = parseSshCwdTarget(opCwd);
+          const remoteDenyPaths = resolveRemoteDenyPaths(dangerouslyAllow);
+
+          logger.info("fs.readFile", {
+            path: input.path,
+            cwd: opCwd,
+            target: cwdTarget.kind,
+            start: input.start,
+            maxLines: input.maxLines,
+            maxCharacters: input.maxCharacters,
+            format: input.format ?? "raw",
+            dangerouslyAllow: dangerouslyAllow === true,
+          });
+
+          const ext = path.extname(input.path).toLowerCase();
+          const wantsAttachment = directMediaExtensionSupported(ext);
+          const rejectsAttachment =
+            readFileDirectMediaSupported && attachmentExts.has(ext) && !wantsAttachment;
+
+          const res: ReadFileOutput = await (async (): Promise<ReadFileOutput> => {
+            if (rejectsAttachment) {
+              const filename = path.basename(input.path);
+              const mimeType = inferMimeTypeFromFilename(filename);
+              return {
+                success: false,
+                resolvedPath: input.path,
+                error: {
+                  code: "UNKNOWN",
+                  message: `Cannot attach '${filename}' (${mimeType}) because this model does not accept this file type as direct input.`,
+                },
+              };
+            }
+            if (wantsAttachment) {
+              const maxBytes = inlineMediaMaxBytes(ext);
+              let bytesRes: ReadFileBytesResult;
+              if (cwdTarget.kind === "ssh") {
+                bytesRes = await remoteReadFileBytes({
+                  host: cwdTarget.host,
+                  cwd: cwdTarget.cwd,
+                  filePath: input.path,
+                  denyPaths: remoteDenyPaths,
+                  readHashes: remoteReadHashes(cwdTarget.host),
+                  maxBytes,
+                  signal: options.abortSignal,
+                });
+              } else {
+                bytesRes = await fileSystem.readFileBytes(
+                  { path: input.path, dangerouslyAllow, maxBytes },
+                  opCwd,
+                );
+              }
+              const filename = path.basename(bytesRes.resolvedPath);
+              if (!bytesRes.success) {
+                const { code, message } = bytesRes.error;
+                const tooLarge = code === "MEDIA_TOO_LARGE";
+                return {
+                  success: false,
+                  resolvedPath:
+                    cwdTarget.kind === "ssh"
+                      ? toRemoteDebugPath(cwdTarget.host, input.path)
+                      : bytesRes.resolvedPath,
+                  error: {
+                    code: tooLarge || cwdTarget.kind === "ssh" ? "UNKNOWN" : code,
+                    message: tooLarge
+                      ? buildInlineMediaLimitMessage({
+                          filename,
+                          mimeType: inferMimeTypeFromFilename(filename),
+                          maxBytes,
+                          detail: message,
+                        })
+                      : message,
+                  },
+                };
+              }
+
+              const { resolvedPath, fileHash } = bytesRes;
+              const attachment = await finalizeAttachmentRead({
+                source: "file",
+                resolvedPath:
+                  cwdTarget.kind === "ssh"
+                    ? toRemoteDebugPath(cwdTarget.host, resolvedPath)
+                    : resolvedPath,
+                filename,
+                bytes: bytesRes.bytes,
+                fileHash,
+                reportedBytes: bytesRes.bytesLength,
+                toolCallId: options.toolCallId,
+              });
+              if (!attachment.success || cwdTarget.kind === "ssh") return attachment;
+
+              const instructions = await loadReadFileInstructions({
+                resolvedPath,
+                requestedPath: input.path,
+                cwd: opCwd ?? toolRootAbs,
+                messages: options.messages,
+                denyPaths,
+                claimedInstructionPaths: instructionClaims.forMessages(options.messages),
+              });
+
+              return {
+                ...attachment,
+                ...(instructions
+                  ? {
+                      loadedInstructions: instructions.loaded,
+                      instructionsText: instructions.text,
+                    }
+                  : {}),
+              };
+            }
+            if (cwdTarget.kind === "ssh") {
+              const remoteOutput = await remoteReadTextFile({
+                host: cwdTarget.host,
+                cwd: cwdTarget.cwd,
+                input: {
+                  ...input,
+                  start: input.start,
+                  maxBytes: maxOutputBytes,
+                },
+                denyPaths: remoteDenyPaths,
+                readHashes: remoteReadHashes(cwdTarget.host),
+                signal: options.abortSignal,
+              });
+              return remoteOutput;
+            }
+            return await fileSystem.readFile(
+              {
+                ...input,
+                start: input.start,
+                maxBytes: maxOutputBytes,
+                dangerouslyAllow,
+              },
+              opCwd,
+            );
+          })();
+
+          const resQualified = (() => {
+            if (cwdTarget.kind !== "ssh") return res;
+            if (res.success && "kind" in res) {
+              switch (res.kind) {
+                case "artifact":
+                case "attachment":
+                  return res;
+              }
+            }
+            return {
+              ...res,
+              resolvedPath: toRemoteDebugPath(cwdTarget.host, res.resolvedPath),
+            };
+          })();
+
+          const withInstructions = await (async () => {
+            if (!resQualified.success) return resQualified;
+            if ("kind" in resQualified) {
+              switch (resQualified.kind) {
+                case "artifact":
+                case "attachment":
+                  return resQualified;
+              }
+            }
+            if (cwdTarget.kind === "ssh") {
+              // Skip instruction auto-loading for remote reads for now.
+              return resQualified;
+            }
+            if (opts?.loadInstructions === false) return resQualified;
+            const instructions = await loadReadFileInstructions({
+              resolvedPath: resQualified.resolvedPath,
+              requestedPath: input.path,
+              cwd: opCwd ?? toolRootAbs,
+              messages: options.messages,
+              denyPaths,
+              claimedInstructionPaths: instructionClaims.forMessages(options.messages),
+            });
+            if (!instructions) return resQualified;
+            return {
+              ...resQualified,
+              loadedInstructions: instructions.loaded,
+              instructionsText: instructions.text,
+            };
+          })();
+
+          if (
+            options.abortSignal?.aborted ||
+            !(
+              withInstructions.success &&
+              "kind" in withInstructions &&
+              withInstructions.kind === "attachment"
+            )
+          )
+            clearBinaryCache(options.toolCallId);
+          return withInstructions;
+        })().finally(() => {
+          if (options.abortSignal?.aborted || !binaryCacheByToolCallId.has(options.toolCallId))
+            clearBinaryCache(options.toolCallId);
+        });
+      },
+      toModelOutput: async ({ toolCallId, output }) => {
+        if (!output.success) return { type: "error-json", value: output };
+        if (!("kind" in output)) {
+          return { type: "json", value: output };
+        }
+        switch (output.kind) {
+          case "artifact":
+            return { type: "json", value: output };
+          case "attachment":
+            break;
+        }
+
+        const cached = binaryCacheByToolCallId.get(toolCallId);
+        clearBinaryCache(toolCallId);
+
+        const bytes = cached?.bytes;
+        const filename = cached?.filename ?? output.filename;
+        const mimeType = cached?.mimeType ?? output.mimeType;
+
+        if (
+          (output.resolvedPath.startsWith(RESOURCE_URI_PREFIX) ||
+            parseRemoteMediaUrl(output.resolvedPath)) &&
+          bytes === undefined
+        ) {
+          return {
+            type: "error-text",
+            value: `Failed to retain verified attachment bytes for '${filename}'.`,
+          };
+        }
+
+        let attachmentBytes: Uint8Array | undefined = bytes;
+        if (!attachmentBytes) {
+          const fallbackMaxBytes = inlineMediaType(mimeType)
+            ? maxInlineAudioVideoBytes
+            : maxInlineMediaBytesPerPart;
+          const bytesRes = await fileSystem.readFileBytes({
+            path: output.resolvedPath,
+            maxBytes: fallbackMaxBytes,
+          });
+          if (!bytesRes.success) {
+            const message =
+              bytesRes.error.code === "MEDIA_TOO_LARGE"
+                ? buildInlineMediaLimitMessage({
+                    filename,
+                    mimeType,
+                    maxBytes: fallbackMaxBytes,
+                    detail: bytesRes.error.message,
+                  })
+                : bytesRes.error.message;
+            return {
+              type: "error-text",
+              value: `Failed to read attachment bytes: ${message}`,
+            };
+          }
+          attachmentBytes = bytesRes.bytes;
+        }
+        if (
+          mimeType === "audio/ogg" &&
+          !readFileDirectVideoSupported &&
+          !(await isAudioOnlyContainer(attachmentBytes))
+        )
+          return {
+            type: "error-text",
+            value: "Cannot verify this Ogg file as audio-only. Use read_video for video.",
+          };
+        const base64 = Buffer.from(attachmentBytes).toString("base64");
+
+        const intro = `Attached file from read: ${filename} (${mimeType}, ${output.bytes} bytes).`;
+
+        const instructionsText = output.instructionsText;
+        const instructionParts =
+          typeof instructionsText === "string" && instructionsText.trim().length > 0
+            ? [{ type: "text" as const, text: instructionsText }]
+            : [];
+
+        if (imageMimeTypes.has(mimeType)) {
+          return {
+            type: "content",
+            value: [
+              { type: "text", text: intro },
+              ...instructionParts,
+              {
+                type: "file",
+                mediaType: mimeType,
+                filename,
+                data: { type: "data", data: base64 },
+              },
+            ],
+          };
+        }
+
+        return {
+          type: "content",
+          value: [
+            { type: "text", text: intro },
+            ...instructionParts,
+            {
+              type: "file",
+              mediaType: mimeType,
+              filename,
+              data: { type: "data", data: base64 },
+            },
+          ],
+        };
+      },
+    }),
+
+    grep: tool({
+      description:
+        "Search text in a local/SSH path or resource:// URI. Searches hidden files, skips .git, respects .gitignore unless targeted directly. Inline output truncates with narrowing guidance.",
+      inputSchema: grepInputSchema,
+      outputSchema: grepOutputSchema,
+      execute: async ({ dangerouslyAllow, ...input }: GrepInput, options): Promise<GrepOutput> => {
+        const mode = input.mode ?? "default";
+        const targetPath = input.path;
+        if (
+          targetPath?.startsWith(RESOURCE_URI_PREFIX) &&
+          !isCoreToolResultResourceUri(targetPath)
+        ) {
+          logger.info("fs.grep", {
+            pattern: input.pattern,
+            path: REDACTED_RESOURCE_LOG_PATH,
+            target: "resource",
+            regex: input.regex,
+            fileExtensions: input.fileExtensions,
+            maxResults: input.maxResults,
+            mode,
+            dangerouslyAllow: dangerouslyAllow === true,
+          });
+          const result = await executeResourceGrep({ ...input, path: targetPath }, options);
+          logger.info("fs.grep done", {
+            resultCount: countGrepItems(result),
+            truncated: result.truncated,
+            failureMessage: result.error,
+            mode: result.mode,
+          });
+          return result;
+        }
+        if (targetPath && isCoreToolResultResourceUri(targetPath)) {
+          const artifact = transientResourceAccess
+            ? adaptToolResultArtifactReadToAvailability(
+                await transientResourceAccess.read(targetPath),
+              )
+            : { ok: false as const };
+          if (!artifact.ok) {
+            return boundGrepOutput(
+              grepFailure(mode, TOOL_RESULT_UNAVAILABLE_MESSAGE),
+              maxOutputBytes,
+            );
+          }
+          if (mode === "hashline") {
+            return boundGrepOutput(
+              grepFailure(
+                mode,
+                "grep mode='hashline' is unavailable for transient resources; use mode='default' or mode='detailed'.",
+              ),
+              maxOutputBytes,
+            );
+          }
+
+          const searched = await grepText({
+            content: artifact.content,
+            reportedPath: targetPath,
+            pattern: input.pattern,
+            regex: input.regex,
+            maxMatches: input.maxResults ?? 100,
+            signal: options.abortSignal,
+          });
+          if (searched.isErr()) {
+            return boundGrepOutput(grepFailure(mode, searched.error.message), maxOutputBytes);
+          }
+          const searchValue = adaptToolResultToHost(searched);
+          if (mode === "default") {
+            return boundGrepOutput(
+              {
+                mode,
+                truncated: searchValue.truncated,
+                results: searchValue.matches.map(({ file, line, text }) => ({
+                  file,
+                  line,
+                  text,
+                })),
+              },
+              maxOutputBytes,
+            );
+          }
+          return boundGrepOutput(
+            {
+              mode,
+              truncated: searchValue.truncated,
+              results: searchValue.matches,
+            },
+            maxOutputBytes,
+          );
+        }
+
+        const pathTarget = parseSshCwdTarget(targetPath);
+        const remoteDenyPaths = resolveRemoteDenyPaths(dangerouslyAllow);
+
+        logger.info("fs.grep", {
+          pattern: input.pattern,
+          path: targetPath,
+          target: pathTarget.kind,
+          regex: input.regex,
+          fileExtensions: input.fileExtensions,
+          maxResults: input.maxResults,
+          mode,
+          dangerouslyAllow: dangerouslyAllow === true,
+        });
+
+        if (pathTarget.kind === "ssh") {
+          const res = await remoteGrep({
+            host: pathTarget.host,
+            cwd: pathTarget.cwd,
+            input: {
+              pattern: input.pattern,
+              regex: input.regex,
+              maxResults: input.maxResults,
+              fileExtensions: input.fileExtensions,
+              mode,
+            },
+            denyPaths: remoteDenyPaths,
+            readHashes: remoteReadHashes(pathTarget.host),
+            signal: options.abortSignal,
+          });
+
+          return boundGrepOutput(res, maxOutputBytes);
+        }
+
+        const res = await fileSystem.grep({
+          pattern: input.pattern,
+          regex: input.regex,
+          maxResults: input.maxResults,
+          fileExtensions: input.fileExtensions,
+          baseDir: targetPath,
+          mode,
+          dangerouslyAllow,
+          signal: options.abortSignal,
+        });
+
+        logger.info("fs.grep done", {
+          resultCount: countGrepItems(res),
+          truncated: res.truncated,
+          failureMessage: res.error,
+          mode: res.mode,
+        });
+
+        return boundGrepOutput(res, maxOutputBytes);
+      },
+      toModelOutput: ({ output }): ToolResultOutput =>
+        hasSearchFailure(output)
+          ? { type: "error-json", value: output }
+          : { type: "json", value: output },
+    }),
+  };
+
+  if (!includeEditFile) {
+    return baseTools;
+  }
+
+  return {
+    ...baseTools,
+    edit: tool({
+      description: hashlineEnabled
+        ? "Edit a UTF-8 file using hashline anchors from read(format='hashline') or grep(mode='hashline'). Batch all edits for one file into one call, then re-read before editing again. Verifies prior read hash. Use bash for non-UTF-8 or unanchorable long lines."
+        : "Edit a UTF-8 file by find-and-replace (oldText must match uniquely unless replaceAll=true or expectedMatches is set). SSH targets require prior read or expectedHash. Use bash for non-UTF-8.",
+      inputSchema: editFileSchema,
+      outputSchema: editFileOutputZod,
+      execute: async (
+        { cwd: opCwd, dangerouslyAllow, ...input }: EditFileInput,
+        options: { abortSignal?: AbortSignal },
+      ) => {
+        const cwdTarget = parseSshCwdTarget(opCwd);
+        const remoteDenyPaths = resolveRemoteDenyPaths(dangerouslyAllow);
+        const isLegacy = "oldText" in input;
+
+        logger.info("fs.editFile", {
+          path: input.path,
+          cwd: opCwd,
+          target: cwdTarget.kind,
+          mode: hashlineEnabled ? "hashline" : "legacy",
+          replaceAll: isLegacy ? input.replaceAll : undefined,
+          matching: isLegacy ? input.matching : undefined,
+          expectedMatches: isLegacy ? resolveExpectedMatches(input) : undefined,
+          expectedHashProvided:
+            typeof input.expectedHash === "string" && input.expectedHash.length > 0,
+          dangerouslyAllow: dangerouslyAllow === true,
+        });
+
+        const { path: filePath, expectedHash } = input;
+        if (cwdTarget.kind === "ssh") {
+          const { host, cwd: remoteCwd } = cwdTarget;
+          const remoteOutput = await remoteEditFile({
+            host,
+            cwd: remoteCwd,
+            input: isLegacy
+              ? { path: filePath, edits: [legacyFileEdit(input)], expectedHash, mode: "legacy" }
+              : { path: filePath, edits: input.edits, expectedHash, mode: "hashline" },
+            denyPaths: remoteDenyPaths,
+            readHashes: remoteReadHashes(host),
+            signal: options.abortSignal,
+          });
+          return normalizeEditOutput({
+            ...remoteOutput,
+            resolvedPath: toRemoteDebugPath(host, remoteOutput.resolvedPath),
+          });
+        }
+
+        return normalizeEditOutput(
+          isLegacy
+            ? await fileSystem.editFile(
+                {
+                  path: filePath,
+                  edits: [legacyFileEdit(input)],
+                  expectedHash,
+                  dangerouslyAllow,
+                  signal: options.abortSignal,
+                },
+                opCwd,
+              )
+            : await fileSystem.hashlineEditFile(
+                {
+                  path: filePath,
+                  edits: input.edits,
+                  expectedHash,
+                  dangerouslyAllow,
+                  signal: options.abortSignal,
+                },
+                opCwd,
+              ),
+        );
+      },
+    }),
+  };
+}

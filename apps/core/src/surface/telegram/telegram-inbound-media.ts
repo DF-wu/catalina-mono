@@ -4,13 +4,13 @@ import { z } from "zod";
 
 import type { Message, PhotoSize } from "grammy/types";
 
-import { inferMimeTypeFromFilename } from "../../shared/attachment-utils";
+import { inferMimeTypeFromFilename } from "@stanley2058/lilac-fs/attachment-utils";
 import {
   decodeUtf8BestEffort,
   escapeMetadataValue,
-  isTextExtractableMimeType,
-} from "../bridge/request-composition/attachments";
-import type { SurfaceAttachmentResolver } from "../adapter";
+} from "@stanley2058/lilac-discord-store/discord-attachment-content";
+import { isTextExtractableMimeType } from "@stanley2058/lilac-transcript/resource/inline-attachment";
+import type { SurfaceAttachmentResolver } from "@stanley2058/lilac-surface-contracts/adapter";
 
 export type TelegramInboundMediaKind = "photo" | "document" | "video" | "audio" | "voice";
 

@@ -2,7 +2,7 @@ import { createLogger, formatTaggedErrorForLog, modelCatalogCache } from "@stanl
 import { Panic, Result } from "better-result";
 
 import type { CoreRuntime } from "./create-core-runtime";
-import { projectRuntimeError } from "./error-format";
+import { projectRuntimeError } from "@stanley2058/lilac-utils/runtime-error-format";
 import { createProcessHandlers } from "./process-handlers";
 import { startCoreRuntime } from "./start-core-runtime";
 

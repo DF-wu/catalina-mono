@@ -1,4 +1,5 @@
 import { Result, TaggedError, type Result as ResultType } from "better-result";
+import { z } from "zod";
 
 const BYTE_MULTIPLIERS = {
   B: 1,
@@ -21,7 +22,6 @@ const DURATION_MULTIPLIERS_MS = {
 } as const;
 
 export class FriendlyUnitInvalid extends TaggedError("FriendlyUnitInvalid")<{
-  readonly expected: string;
   readonly message: string;
 }> {}
 
@@ -34,7 +34,6 @@ function parseFriendlyUnitResult(
     if (Number.isSafeInteger(value) && value >= 0) return Result.ok(value);
     return Result.err(
       new FriendlyUnitInvalid({
-        expected,
         message: `${expected} must be a non-negative safe integer`,
       }),
     );
@@ -43,7 +42,6 @@ function parseFriendlyUnitResult(
   if (typeof value !== "string") {
     return Result.err(
       new FriendlyUnitInvalid({
-        expected,
         message: `${expected} must be a number or friendly unit string`,
       }),
     );
@@ -51,16 +49,13 @@ function parseFriendlyUnitResult(
 
   const match = /^(0|[1-9]\d*)(?:\.(\d+))?([A-Za-z]+)$/u.exec(value);
   if (!match) {
-    return Result.err(
-      new FriendlyUnitInvalid({ expected, message: `Invalid ${expected}: ${value}` }),
-    );
+    return Result.err(new FriendlyUnitInvalid({ message: `Invalid ${expected}: ${value}` }));
   }
 
   const multiplier = multipliers[match[3] ?? ""];
   if (multiplier === undefined) {
     return Result.err(
       new FriendlyUnitInvalid({
-        expected,
         message: `Unsupported ${expected} unit: ${match[3]}`,
       }),
     );
@@ -71,7 +66,6 @@ function parseFriendlyUnitResult(
   if (!Number.isSafeInteger(normalized) || normalized < 0) {
     return Result.err(
       new FriendlyUnitInvalid({
-        expected,
         message: `${expected} must normalize to a non-negative safe integer`,
       }),
     );
@@ -91,26 +85,22 @@ export function parseFriendlyDurationMsResult(
   return parseFriendlyUnitResult(value, DURATION_MULTIPLIERS_MS, "duration");
 }
 
-export function parseFriendlyByteSize(value: unknown): number {
-  const result = parseFriendlyByteSizeResult(value);
-  const resolved = result.match<
-    { readonly value: number } | { readonly error: FriendlyUnitInvalid }
-  >({
-    ok: (parsed) => ({ value: parsed }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw new Error(resolved.error.message);
-  return resolved.value;
+function valueOrIssue(
+  parsed: ResultType<number, FriendlyUnitInvalid>,
+  ctx: z.RefinementCtx,
+): number {
+  if (parsed.isErr()) {
+    ctx.addIssue({ code: "custom", message: parsed.error.message });
+    return z.NEVER;
+  }
+  return parsed.value;
 }
 
-export function parseFriendlyDurationMs(value: unknown): number {
-  const result = parseFriendlyDurationMsResult(value);
-  const resolved = result.match<
-    { readonly value: number } | { readonly error: FriendlyUnitInvalid }
-  >({
-    ok: (parsed) => ({ value: parsed }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw new Error(resolved.error.message);
-  return resolved.value;
+/** The config schema generator recognizes the two preprocessors by identity. */
+export function preprocessByteSize(value: unknown, ctx: z.RefinementCtx): number {
+  return valueOrIssue(parseFriendlyByteSizeResult(value), ctx);
+}
+
+export function preprocessDurationMs(value: unknown, ctx: z.RefinementCtx): number {
+  return valueOrIssue(parseFriendlyDurationMsResult(value), ctx);
 }

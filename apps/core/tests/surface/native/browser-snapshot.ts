@@ -5,8 +5,8 @@ import { copyFile, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { NativeStore } from "../../../src/surface/native/store";
-import { SqliteTranscriptStore } from "../../../src/transcript/transcript-store";
+import { NativeStore } from "@stanley2058/lilac-native-store/store";
+import { SqliteTranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
 import { seedNativeBrowserFixture } from "./browser-seed";
 
 const repoRoot = path.resolve(import.meta.dir, "../../../../..");

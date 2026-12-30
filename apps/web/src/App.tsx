@@ -26,6 +26,7 @@ import { FileViewerProvider } from "./components/file-viewer-context";
 import { RightPanel } from "./components/FileViewer";
 import { hasFileEdits } from "./file-editors";
 import { useEventCallback } from "./use-event-callback";
+import { mergeThread, threadHeaderDetails } from "./thread-metadata-store";
 import { ActorAvatar } from "./components/ActorAvatar";
 import { AvatarConnectionContext } from "./components/ui/avatar";
 import { defaultRightPanel } from "./panel-store";
@@ -43,6 +44,7 @@ import {
 } from "@tanstack/react-query";
 import {
   refreshModelCatalog,
+  removeComposerDrafts,
   updateComposerDraft,
   profileOptions,
   searchOptions,
@@ -51,8 +53,19 @@ import {
   useNativeOnline,
 } from "./queries";
 import { useStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import { WorkspaceProvider, useWorkspace } from "./workspace-context";
-import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  Activity,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Tooltip } from "@base-ui/react/tooltip";
 import {
   Plus,
@@ -75,11 +88,19 @@ import type {
   SearchHit,
   SkillChoice,
 } from "@stanley2058/lilac-client-protocol";
+import type { WebDraft } from "./cache";
 import type { AppProps, ComposerSubmission } from "./types";
 import { resolveAttachmentIds } from "./uploads";
 import { readyUploadReference, referencedAttachment } from "./attachment-reference";
 import { Chat, type Draft, type PendingInput } from "./components/Chat";
-import { patchPendingInputs } from "./pending-input";
+import { UNCERTAIN_SEND_ERROR } from "./pending-input";
+import {
+  restoredCreation,
+  restoredInput,
+  storedSend,
+  storePendingChange,
+  type ThreadSend,
+} from "./stored-send";
 import { isNarrowWorkspace, useNarrowWorkspace } from "./workspace-breakpoint";
 import { useModalSidebar } from "./modal-sidebar";
 import { Settings } from "./components/Settings";
@@ -142,6 +163,28 @@ const External = lazy(() =>
 
 export type { AppProps } from "./types";
 const noSkills: readonly SkillChoice[] = [];
+
+function listedDirectThread(state: { listed: readonly NativeThread[] }) {
+  return state.listed.find((thread) => thread.kind === "dm");
+}
+
+function SidebarDirectThread({
+  selected,
+  onSelect,
+}: {
+  selected: boolean;
+  onSelect: (id: string) => void;
+}) {
+  const { threadMetadata } = useWorkspace();
+  const thread = useStore(threadMetadata, listedDirectThread);
+  if (!thread) return null;
+  return (
+    <div className="sidebar-direct mb-2 border-b border-border/70 pb-2">
+      <DirectThreadCard thread={thread} selected={selected} onSelect={onSelect} />
+    </div>
+  );
+}
+
 export function App(props: AppProps) {
   const online = useNativeOnline(props.client);
   return (
@@ -149,6 +192,7 @@ export function App(props: AppProps) {
       <AvatarConnectionContext value={online}>
         <Workspace {...props} />
       </AvatarConnectionContext>
+      <ThemeSync client={props.client} online={online} />
     </WorkspaceProvider>
   );
 }
@@ -184,9 +228,9 @@ function Workspace(props: AppProps) {
   const deviceOnline = useDeviceOnline();
   const profile = useQuery({ ...profileOptions(client), enabled: online });
   const viewer = profile.data ?? initial.viewer;
-  const [threads, setThreads] = useState(initial.threads.items);
-  const directThread = threads.find((thread) => thread.kind === "dm");
-  const routeThreadId = isDmRoute ? directThread?.id : explicitThreadId;
+  const setThreads = threadMetadata.getState().setListed;
+  const directThreadId = useStore(threadMetadata, (state) => listedDirectThread(state)?.id);
+  const routeThreadId = isDmRoute ? directThreadId : explicitThreadId;
   const [workingIndicators, setWorkingIndicators] = useState(
     initial.workingIndicators ?? FALLBACK_WORKING_INDICATORS,
   );
@@ -215,7 +259,7 @@ function Workspace(props: AppProps) {
       });
       return;
     }
-    if (selectedId === directThread?.id) {
+    if (selectedId === directThreadId) {
       void navigate({ to: "/dm", search: true, hash: true, replace: true });
       return;
     }
@@ -226,7 +270,7 @@ function Workspace(props: AppProps) {
       hash: true,
       replace: true,
     });
-  }, [active, routePathname, routeThreadId, routeDraftId, selectedId, directThread?.id, navigate]);
+  }, [active, routePathname, routeThreadId, routeDraftId, selectedId, directThreadId, navigate]);
   const [catalog, setCatalog] = useState<DisplayCatalog | undefined>(() =>
     initial.catalog.kind === "catalog" ? initial.catalog.catalog : client.catalogs.get(props.scope),
   );
@@ -331,13 +375,12 @@ function Workspace(props: AppProps) {
   const searchResults = useInfiniteQuery({
     ...searchOptions(client, searchQuery),
     enabled: online && !!searchQuery && !workflowsView,
-    placeholderData: online ? keepPreviousData : undefined,
+    placeholderData: online && searchQuery ? keepPreviousData : undefined,
   });
-  const changeSearchQuery = useEventCallback((query: string) => {
-    // Clearing ends the search, so the next query must not show these results as placeholders.
-    if (!query) void queries.resetQueries({ queryKey: ["search"] });
-    setSearchQuery(query);
-  });
+  useEffect(() => {
+    // Reset after the observer leaves the old query. Resetting an active search refetches it.
+    if (!searchQuery) void queries.resetQueries({ queryKey: ["search"], type: "inactive" });
+  }, [queries, searchQuery]);
   // The workflows view searches workflow titles, so the same query filters its lists instead.
   const results =
     searchQuery && !workflowsView
@@ -366,6 +409,12 @@ function Workspace(props: AppProps) {
     return pool.subscribeReady((threadId, attachment, originalKey) => {
       const reference = readyUploadReference(attachment);
       if (!reference) return;
+      const waiting = draftStore
+        .getState()
+        .pending.get(threadId)
+        ?.find((entry) => entry.submission.attachments.some((item) => item.key === reference.key));
+      if (waiting && waiting.state !== "accepted")
+        void cache.updateSend?.(props.scope, threadId, storedSend(waiting, pool.get(threadId)));
       const original = queries.getQueryData<Draft>(["composer-draft", originalKey]);
       // A closed question can move its draft into the main composer before the upload finishes.
       const key = original?.attachments.includes(reference.key) ? originalKey : threadId;
@@ -383,21 +432,41 @@ function Workspace(props: AppProps) {
       if (key === threadId) drafts.current.set(threadId, next);
       void attempt(() => cache.saveDraft(props.scope, key, next), setError);
     });
-  }, [pool, props.draftCache, props.scope, queries, setError]);
-  const [pendingInputs, setPendingInputs] = useState(new Map<string, PendingInput[]>());
-  const pending = useRef(pendingInputs);
-  pending.current = pendingInputs;
+  }, [pool, props.draftCache, props.scope, queries, setError, draftStore]);
+  const showPending = draftStore.getState().setPending;
   const patchPending = useCallback(
     (id: string, update: (entries: PendingInput[]) => PendingInput[]) => {
-      const changed = patchPendingInputs(pending.current, id, update);
-      pending.current = changed;
-      setPendingInputs(changed);
+      const before = draftStore.getState().pending.get(id) ?? [];
+      showPending(id, update);
+      const cache = props.draftCache;
+      if (!cache) return;
+      const after = draftStore.getState().pending.get(id) ?? [];
+      storePendingChange(cache, props.scope, id, before, after, pool.get(id));
     },
-    [],
+    [showPending, draftStore, props.draftCache, props.scope, pool],
   );
+  const showRestoredSends = useEventCallback((sends: ThreadSend[]) => {
+    for (const { threadId, send } of sends) {
+      const creation = restoredCreation(send);
+      if (creation) {
+        const localDrafts = new Map(draftStore.getState().localDrafts);
+        const draft = localDrafts.get(threadId) ?? { ...newDraftThread(), id: threadId };
+        if (draft.creation) continue;
+        localDrafts.set(threadId, { ...draft, creation });
+        setLocalDrafts(localDrafts);
+        continue;
+      }
+      showPending(threadId, (entries) =>
+        entries.some((entry) => entry.commandId === send.commandId)
+          ? entries
+          : [...entries, restoredInput(send)].sort((a, b) => a.createdAt - b.createdAt),
+      );
+    }
+  });
   // Metadata comes from the shared store, so a conversation found only in a sidebar page still has it.
-  const selected = useStore(threadMetadata, (state) =>
-    selectedId ? state.threads.get(selectedId) : undefined,
+  const selected = useStore(
+    threadMetadata,
+    useShallow((state) => threadHeaderDetails(state.threads.get(selectedId))),
   );
   const owner = viewer.role === "owner";
   const activeRef = useRef(active);
@@ -422,6 +491,24 @@ function Workspace(props: AppProps) {
     }),
     [catalog?.agent, viewer],
   );
+  function showSavedDrafts(saved: readonly { threadId: string; draft: WebDraft }[]) {
+    const changed = new Map(draftStore.getState().localDrafts);
+    for (const { threadId, draft } of saved) {
+      if (changed.has(threadId) || removedDrafts.current.has(threadId)) continue;
+      changed.set(threadId, {
+        id: threadId,
+        draft: {
+          ...draft,
+          attachments: draft.attachmentReferences?.map((item) => item.key) ?? [],
+        },
+        attachments: draft.attachmentReferences?.map(referencedAttachment) ?? [],
+        title: draft.title,
+        modelId: draft.modelId,
+        fileEdits: hasFileEdits(fileEditors.getState().dirty, threadId),
+      });
+    }
+    setLocalDrafts(changed);
+  }
   const [draftsHydrated, setDraftsHydrated] = useState(!props.draftCache);
   const routeDraftExists = useStore(
     draftStore,
@@ -431,26 +518,11 @@ function Workspace(props: AppProps) {
     const cache = props.draftCache;
     if (!cache) return;
     let canceled = false;
-    void attempt(() => cache.listLocalDrafts(props.scope), setError).then((saved) => {
+    void attempt(() => cache.listLocalDrafts(props.scope), setError).then(async (saved) => {
       if (canceled) return;
-      setDraftsHydrated(true);
-      if (!saved) return;
-      const changed = new Map(draftStore.getState().localDrafts);
-      for (const { threadId, draft } of saved) {
-        if (changed.has(threadId) || removedDrafts.current.has(threadId)) continue;
-        changed.set(threadId, {
-          id: threadId,
-          draft: {
-            ...draft,
-            attachments: draft.attachmentReferences?.map((item) => item.key) ?? [],
-          },
-          attachments: draft.attachmentReferences?.map(referencedAttachment) ?? [],
-          title: draft.title,
-          modelId: draft.modelId,
-          fileEdits: hasFileEdits(fileEditors.getState().dirty, threadId),
-        });
-      }
-      setLocalDrafts(changed);
+      if (saved) showSavedDrafts(saved);
+      await cache.restoreSends?.(props.scope, showRestoredSends);
+      if (!canceled) setDraftsHydrated(true);
     });
     return () => {
       canceled = true;
@@ -482,15 +554,16 @@ function Workspace(props: AppProps) {
   const upsert = useCallback(
     (thread: NativeThread) =>
       setThreads((current) => {
-        if (current.some((entry) => entry === thread)) return current;
-        const found = current.some((entry) => entry.id === thread.id);
+        const found = current.find((entry) => entry.id === thread.id);
+        const next = mergeThread(found, thread);
+        if (next === found) return current;
         if (!found && thread.archived !== archivedRef.current && thread.id !== selectedRef.current)
           return current;
-        return [...current.filter((entry) => entry.id !== thread.id), thread].sort(
+        return [...current.filter((entry) => entry.id !== thread.id), next].sort(
           (a, b) => b.updatedAt - a.updatedAt,
         );
       }),
-    [],
+    [setThreads],
   );
   async function listThreads(showArchived: boolean, cursor?: string) {
     if (!client.rpc || (cursor && threadListRequest.current.loading)) return;
@@ -558,7 +631,7 @@ function Workspace(props: AppProps) {
               void listThreads(true);
               return;
             }
-            setThreads(event.bootstrap.threads.items);
+            setThreads(() => event.bootstrap.threads.items);
             setNextCursor(event.bootstrap.threads.nextCursor);
             return;
           case "thread":
@@ -568,11 +641,9 @@ function Workspace(props: AppProps) {
             setThreads((items) => items.filter((thread) => thread.id !== event.threadId));
             queries.removeQueries({ queryKey: ["participants", event.threadId] });
             drafts.current.delete(event.threadId);
-            if (pending.current.has(event.threadId)) {
-              pending.current = patchPendingInputs(pending.current, event.threadId, null);
-              setPendingInputs(pending.current);
-            }
+            showPending(event.threadId, null);
             if (activeRef.current && selectedRef.current === event.threadId) createThread();
+            removeComposerDrafts(queries, event.threadId);
             return;
           case "catalog":
             setCatalog(client.catalogs.get(props.scope));
@@ -583,13 +654,11 @@ function Workspace(props: AppProps) {
           case "error":
             setError(event.error.message);
             return;
-          case "checkpoint":
-            return;
           case "input":
             return;
         }
       }),
-    [client, props.scope, upsert],
+    [client, props.scope, upsert, setThreads, showPending],
   );
   useEffect(() => {
     void client.selectThread(selectedId?.startsWith("draft:") ? undefined : selectedId);
@@ -671,7 +740,7 @@ function Workspace(props: AppProps) {
       void navigate({ to: "/", state: { draftThreadId: id }, search });
       return;
     }
-    if (id === directThread?.id) {
+    if (id === directThreadId) {
       void navigate({ to: "/dm", search });
       return;
     }
@@ -691,7 +760,12 @@ function Workspace(props: AppProps) {
     }
     const location = router.state.location;
     if (location.pathname !== "/design-system" || location.state.draftThreadId !== draftId) return;
-    void navigate({ to: "/design-system", state: { chatThreadId: threadId }, replace: true });
+    void navigate({
+      to: "/design-system",
+      hash: true,
+      state: { chatThreadId: threadId },
+      replace: true,
+    });
   }
   async function submitDraft(id: string, submission: ComposerSubmission) {
     const current = draftStore.getState().localDrafts.get(id);
@@ -711,6 +785,12 @@ function Workspace(props: AppProps) {
         ? {}
         : { attachments: [], draft: { text: "", skillIds: [], attachments: [] } }),
     }));
+    if (!current.creation)
+      void props.draftCache?.createSend?.(
+        props.scope,
+        id,
+        storedSend(creation.entry, [], creation),
+      );
     const initialThread = await attempt(
       () =>
         rpc.threads.create({
@@ -747,6 +827,8 @@ function Workspace(props: AppProps) {
     const files = moveAttachments(creation.entry.submission.attachments);
     const entry: PendingInput = {
       ...creation.entry,
+      state: "preparing",
+      error: undefined,
       optimisticSlotIds: [],
       submission: {
         ...creation.entry.submission,
@@ -764,7 +846,13 @@ function Workspace(props: AppProps) {
         attachments: files,
       },
     };
-    patchPending(created.id, (entries) => [...entries, entry]);
+    void props.draftCache?.updateSend?.(
+      props.scope,
+      created.id,
+      storedSend(entry, pool.get(created.id)),
+      id,
+    );
+    showPending(created.id, (entries) => [...entries, entry]);
     if (latest) {
       const unsent = moveAttachments(latest.attachments);
       const transferredDraft = {
@@ -846,9 +934,18 @@ function Workspace(props: AppProps) {
     }
     patch(
       outcome.kind === "uncertain"
-        ? { state: "uncertain", error: "Send not confirmed. Retry safely when connected." }
+        ? { state: "uncertain", error: UNCERTAIN_SEND_ERROR }
         : { state: "rejected", error: outcome.error.message },
     );
+  }
+
+  function discardCreation(id: string) {
+    const current = draftStore.getState().localDrafts.get(id);
+    if (!current?.creation || current.sending) return;
+    const { entry } = current.creation;
+    releaseDraftAttachments(entry.submission.attachments);
+    void props.draftCache?.deleteSend?.(props.scope, id, entry.commandId);
+    changeLocalDraft(id, (draft) => ({ ...draft, creation: undefined, error: undefined }));
   }
 
   const listedArchived = useRef(false);
@@ -914,19 +1011,8 @@ function Workspace(props: AppProps) {
     setConfirmDelete(undefined);
     if (activeRef.current && selectedRef.current === id) createThread();
   }
-  const sidebarThreads = [
-    ...(!archived ? draftIds.map((id) => ({ id, source: undefined })) : []),
-    ...threads
-      .filter((thread) => thread.archived === archived)
-      .map((thread) => ({
-        id: thread.id,
-        title: thread.title,
-        draft: false,
-        editable: thread.capabilities.edit,
-        archived: thread.archived,
-        source: thread,
-      })),
-  ];
+  const listed = useStore(threadMetadata, (state) => (archived ? state.listed : undefined));
+  const archivedThreads = listed?.filter((thread) => thread.archived) ?? [];
   const dropConnectionError = useEventCallback(() => {
     setError(undefined);
     void client.checkConnection();
@@ -1010,7 +1096,7 @@ function Workspace(props: AppProps) {
   const openWorkflowThread = useEventCallback((threadId: string, source?: MessageLocation) => {
     blurForThreadNavigation();
     if (source) openThreadAtWorkflowCard(threadId, source);
-    if (threadId === directThread?.id) {
+    if (threadId === directThreadId) {
       void navigate({ to: "/dm", search: {} });
       return;
     }
@@ -1027,7 +1113,7 @@ function Workspace(props: AppProps) {
       <div className="sidebar-search-row flex items-center gap-1 min-w-0 mb-3">
         <SidebarSearch
           label={workflowsView ? "Search workflows" : "Search conversations"}
-          onSearch={changeSearchQuery}
+          onSearch={setSearchQuery}
         />
         <nav
           className="sidebar-tabs flex items-center gap-0.5"
@@ -1081,17 +1167,89 @@ function Workspace(props: AppProps) {
     ),
     [viewer, openSettings, openDesign, logout, settingsKeys.label],
   );
-  const actionThread =
-    !external && !workflowsView && !reference ? (selected ?? selectedMetadata.data) : undefined;
+  const chatThread = selected ?? threadHeaderDetails(selectedMetadata.data);
+  const actionThread = !external && !workflowsView && !reference ? chatThread : undefined;
+  const saveDraft = useCallback((id: string, value: Draft) => {
+    drafts.current.set(id, value);
+  }, []);
+  const onLocalChange = useEventCallback(changeLocalDraft);
+  const onLocalSubmit = useEventCallback(
+    (id: string, submission: ComposerSubmission) => void submitDraft(id, submission),
+  );
+  const onDiscardCreation = useEventCallback(discardCreation);
+  const retryThread = useEventCallback(() => {
+    if (!selectedId) return;
+    void selectedMetadata.refetch();
+    void client.selectThread(selectedId);
+  });
+  const chatHeader = useCallback(
+    (promptJump: ReactNode) => {
+      const thread = chatThread;
+      if (!thread) return;
+      const conversationActions = (
+        <>
+          {thread.canShare ? (
+            <IconButton label="Share conversation" tooltip="Share" onClick={() => setSharing(true)}>
+              <Users />
+            </IconButton>
+          ) : null}
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <IconButton label="Conversation actions" tooltip="Options">
+                  <MoreHorizontal />
+                </IconButton>
+              }
+            />
+            <DropdownMenuContent align="end" className="min-w-44">
+              {thread.canEdit && thread.kind !== "dm" ? (
+                <>
+                  <DropdownMenuItem onClick={() => renameSidebarThread(thread.id, thread.title)}>
+                    <Pencil />
+                    Rename
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={() => archiveSidebarThread(thread.id, !thread.archived)}
+                  >
+                    {thread.archived ? <ArchiveRestore /> : <Archive />}
+                    {thread.archived ? "Unarchive" : "Archive"}
+                  </DropdownMenuItem>
+                </>
+              ) : null}
+              <CopySessionIdMenuItem threadId={thread.id} />
+              {thread.canEdit && thread.kind !== "dm" ? (
+                <DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(thread.id)}>
+                  <Trash2 />
+                  Delete
+                </DropdownMenuItem>
+              ) : null}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </>
+      );
+      return (
+        <header className="thread-header flex items-center gap-2 h-[var(--ui-header-height)] min-h-0 px-6 py-0.5 [&_h1]:truncate [&_.icon-button]:size-8 max-workspace:gap-1 max-workspace:pl-15 group-[.sidebar-hidden]/workspace:pl-15 group-[.right-panel-hidden]/workspace:pr-[calc(var(--ui-space-unit)*5+2rem)]">
+          {thread.kind === "dm" ? <DirectThreadTitle /> : <h1>{thread.title || "Untitled"}</h1>}
+          {thread.archived ? (
+            <span className="badge inline-flex items-center gap-1 bg-surface-hover text-muted-foreground rounded-sm py-1 px-2 text-xs whitespace-nowrap">
+              Archived
+            </span>
+          ) : null}
+          <span className="toolbar-spacer flex-1" />
+          {promptJump}
+          <div className="hidden workspace:flex items-center gap-2">{conversationActions}</div>
+        </header>
+      );
+    },
+    [chatThread, renameSidebarThread, archiveSidebarThread],
+  );
   return (
     <MessageIdentityContext.Provider value={identities}>
-      <ThemeSync client={client} />
       <WorkingIndicatorsContext value={workingIndicators}>
         <SkillCatalogContext value={catalog?.skills ?? noSkills}>
           <FileViewerProvider threadId={selectedId}>
             <NativeSubagentProvider
               threadId={selectedId ?? ""}
-              running={selected?.displayStatus === "working"}
               foreground={active && !external && !workflowsView && !reference}
             >
               <Tooltip.Provider delay={350}>
@@ -1122,19 +1280,19 @@ function Workspace(props: AppProps) {
                     onNewThread={createThread}
                     threadId={actionThread?.id}
                     archived={actionThread?.archived}
-                    onShare={actionThread?.capabilities.share ? () => setSharing(true) : undefined}
+                    onShare={actionThread?.canShare ? () => setSharing(true) : undefined}
                     onRename={
-                      actionThread?.capabilities.edit && actionThread.kind !== "dm"
+                      actionThread?.canEdit && actionThread.kind !== "dm"
                         ? () => setRename({ id: actionThread.id, title: actionThread.title })
                         : undefined
                     }
                     onArchive={
-                      actionThread?.capabilities.edit && actionThread.kind !== "dm"
+                      actionThread?.canEdit && actionThread.kind !== "dm"
                         ? () => void update(actionThread.id, { archived: !actionThread.archived })
                         : undefined
                     }
                     onDelete={
-                      actionThread?.capabilities.edit && actionThread.kind !== "dm"
+                      actionThread?.canEdit && actionThread.kind !== "dm"
                         ? () => setConfirmDelete(actionThread.id)
                         : undefined
                     }
@@ -1173,15 +1331,15 @@ function Workspace(props: AppProps) {
                         {sidebarToolbar}
                         {archived && !results && !external ? (
                           <ThreadShortcutTargets
-                            ids={sidebarThreads.map((thread) => thread.id)}
+                            ids={archivedThreads.map((thread) => thread.id)}
                             select={select}
                           />
                         ) : null}
                         {results ? (
                           <ThreadShortcutTargets
-                            ids={results.items.map((hit) => hit.threadId)}
+                            ids={results.items.map(({ hit }) => hit.threadId)}
                             select={(id) => {
-                              const hit = results.items.find((hit) => hit.threadId === id);
+                              const hit = results.items.find(({ hit }) => hit.threadId === id)?.hit;
                               if (hit?.surface === "native") select(id);
                               else selectExternal(id);
                             }}
@@ -1198,18 +1356,16 @@ function Workspace(props: AppProps) {
                             <>
                               <VirtualList
                                 items={results.items}
-                                itemKey={(hit) => hit.key}
+                                itemKey={(item) => item.key}
                                 label="Search results"
                                 className="thread-list flex-1"
                                 roving={{ selected: "[aria-current]" }}
                                 estimate={92}
-                                render={(hit) => (
+                                render={({ hit }) => (
                                   <SearchThreadButton
-                                    id={hit.threadId}
-                                    title={hit.title}
-                                    excerpt={hit.excerpt}
+                                    hit={hit}
                                     query={searchQuery}
-                                    onSelect={() => selectSearchHit(hit)}
+                                    onSelect={selectSearchHit}
                                   />
                                 )}
                               />
@@ -1236,17 +1392,11 @@ function Workspace(props: AppProps) {
                             <>
                               {!archived ? (
                                 <>
-                                  {directThread ? (
-                                    <div className="sidebar-direct mb-2 border-b border-border/70 pb-2">
-                                      <DirectThreadCard
-                                        thread={directThread}
-                                        selected={selectedId === directThread.id}
-                                        onSelect={select}
-                                      />
-                                    </div>
-                                  ) : null}
+                                  <SidebarDirectThread
+                                    selected={selectedId === directThreadId}
+                                    onSelect={select}
+                                  />
                                   <SidebarQueue
-                                    fallbackThreads={threads}
                                     draftIds={draftIds}
                                     viewer={viewer}
                                     external={external}
@@ -1265,11 +1415,11 @@ function Workspace(props: AppProps) {
                                   emptyState={
                                     !loadingThreads &&
                                     !threadListError &&
-                                    sidebarThreads.length === 0 ? (
+                                    archivedThreads.length === 0 ? (
                                       <SidebarEmptyState view="archived" />
                                     ) : null
                                   }
-                                  items={sidebarThreads}
+                                  items={archivedThreads}
                                   itemKey={(thread) => thread.id}
                                   label="Conversations"
                                   roving={{
@@ -1287,12 +1437,11 @@ function Workspace(props: AppProps) {
                                   render={(thread) => (
                                     <SidebarThread
                                       id={thread.id}
-                                      thread={thread.source}
+                                      thread={thread}
                                       viewer={viewer}
                                       modelLabel={
-                                        catalog?.models.find(
-                                          (model) => model.id === thread.source?.modelId,
-                                        )?.label
+                                        catalog?.models.find((model) => model.id === thread.modelId)
+                                          ?.label
                                       }
                                       external={external}
                                       onSelect={select}
@@ -1337,107 +1486,23 @@ function Workspace(props: AppProps) {
                         {/* Hidden instead of unmounted, so switching views does not rebuild the timeline. */}
                         {!reference && selectedId && routeDraftExists ? (
                           <Activity mode={!external && !workflowsView ? "visible" : "hidden"}>
-                            {(() => {
-                              const thread = selected ?? selectedMetadata.data;
-                              const conversationActions = thread ? (
-                                <>
-                                  {thread.capabilities.share ? (
-                                    <IconButton
-                                      label="Share conversation"
-                                      tooltip="Share"
-                                      onClick={() => setSharing(true)}
-                                    >
-                                      <Users />
-                                    </IconButton>
-                                  ) : null}
-                                  <DropdownMenu>
-                                    <DropdownMenuTrigger
-                                      render={
-                                        <IconButton label="Conversation actions" tooltip="Options">
-                                          <MoreHorizontal />
-                                        </IconButton>
-                                      }
-                                    />
-                                    <DropdownMenuContent align="end" className="min-w-44">
-                                      {thread.capabilities.edit && thread.kind !== "dm" ? (
-                                        <>
-                                          <DropdownMenuItem
-                                            onClick={() =>
-                                              setRename({ id: thread.id, title: thread.title })
-                                            }
-                                          >
-                                            <Pencil />
-                                            Rename
-                                          </DropdownMenuItem>
-                                          <DropdownMenuItem
-                                            onClick={() =>
-                                              void update(thread.id, { archived: !thread.archived })
-                                            }
-                                          >
-                                            {thread.archived ? <ArchiveRestore /> : <Archive />}
-                                            {thread.archived ? "Unarchive" : "Archive"}
-                                          </DropdownMenuItem>
-                                        </>
-                                      ) : null}
-                                      <CopySessionIdMenuItem threadId={thread.id} />
-                                      {thread.capabilities.edit && thread.kind !== "dm" ? (
-                                        <DropdownMenuItem
-                                          variant="destructive"
-                                          onClick={() => setConfirmDelete(thread.id)}
-                                        >
-                                          <Trash2 />
-                                          Delete
-                                        </DropdownMenuItem>
-                                      ) : null}
-                                    </DropdownMenuContent>
-                                  </DropdownMenu>
-                                </>
-                              ) : null;
-                              return (
-                                <Chat
-                                  threadId={selectedId}
-                                  thread={thread}
-                                  foreground={active}
-                                  autoFocus={active && !settings && !search.ref && !search.message}
-                                  catalog={catalog}
-                                  onError={setError}
-                                  draft={drafts.current.get(selectedId)}
-                                  onDraft={(id, value) => drafts.current.set(id, value)}
-                                  pending={pendingInputs.get(selectedId) ?? []}
-                                  onPending={patchPending}
-                                  onLocalChange={changeLocalDraft}
-                                  onLocalSubmit={(id, submission) =>
-                                    void submitDraft(id, submission)
-                                  }
-                                  onRetryLoad={() => {
-                                    void selectedMetadata.refetch();
-                                    void client.selectThread(selectedId);
-                                  }}
-                                  loadError={selectedMetadata.error?.message}
-                                  header={(promptJump) =>
-                                    thread ? (
-                                      <header className="thread-header flex items-center gap-2 h-[var(--ui-header-height)] min-h-0 px-6 py-0.5 [&_h1]:truncate [&_.icon-button]:size-8 max-workspace:gap-1 max-workspace:pl-15 group-[.sidebar-hidden]/workspace:pl-15 group-[.right-panel-hidden]/workspace:pr-[calc(var(--ui-space-unit)*5+2rem)]">
-                                        {thread.kind === "dm" ? (
-                                          <DirectThreadTitle />
-                                        ) : (
-                                          <h1>{thread.title || "Untitled"}</h1>
-                                        )}
-                                        {thread.archived ? (
-                                          <span className="badge inline-flex items-center gap-1 bg-surface-hover text-muted-foreground rounded-sm py-1 px-2 text-xs whitespace-nowrap">
-                                            Archived
-                                          </span>
-                                        ) : null}
-                                        <span className="toolbar-spacer flex-1" />
-                                        {promptJump}
-                                        <div className="hidden workspace:flex items-center gap-2">
-                                          {conversationActions}
-                                        </div>
-                                      </header>
-                                    ) : undefined
-                                  }
-                                />
-                              );
-                            })()}
+                            <Chat
+                              threadId={selectedId}
+                              fallbackThread={selectedMetadata.data}
+                              foreground={active}
+                              autoFocus={active && !settings && !search.ref && !search.message}
+                              catalog={catalog}
+                              onError={setError}
+                              draft={drafts.current.get(selectedId)}
+                              onDraft={saveDraft}
+                              onPending={patchPending}
+                              onLocalChange={onLocalChange}
+                              onLocalSubmit={onLocalSubmit}
+                              onDiscardCreation={onDiscardCreation}
+                              onRetryLoad={retryThread}
+                              loadError={selectedMetadata.error?.message}
+                              header={chatHeader}
+                            />
                           </Activity>
                         ) : null}
                         {!reference && !external && !workflowsView && !selectedId ? (
@@ -1550,7 +1615,7 @@ function Workspace(props: AppProps) {
                         active &&
                         !external &&
                         !reference &&
-                        !!actionThread?.capabilities.edit &&
+                        !!actionThread?.canEdit &&
                         actionThread.kind !== "dm"
                       }
                     />

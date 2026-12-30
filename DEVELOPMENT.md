@@ -150,11 +150,12 @@ Discord channel/server allowlists before starting Core. The
 [configuration guide](docs/core-config.md) explains editor hover documentation and completion;
 [config migrations](docs/core-config-migrations.md) documents version changes.
 
-Build the library that parses workflow scripts. Core does not start without it. This needs `cargo`.
-Build it again after you pull a change to `apps/core/native`:
+Build the library that parses workflow scripts and the runner for commands and files. Core does not
+start without the first, and cannot run commands or read files without the second. This needs `cargo`.
+Build them again after you pull a change to `packages/workflow/native` or `apps/remote-runner`:
 
 ```sh
-bun run build:workflow-parser
+bun run build:native
 ```
 
 Start the runtime:
@@ -179,6 +180,12 @@ The repository's [compose.yaml](compose.yaml) builds Core from source and includ
 the `data/core-config.yaml` bind mount and pass the required environment variables into the service.
 Compose only forwards variables declared in its service configuration; a provider key in your host
 environment or root `.env` file alone does not put it in the container.
+
+Compose reads overrides from your shell and the root `.env`. Leave `REDIS_URL` empty to use the
+bundled Redis service. Use paths inside the container for `DATA_DIR` and `LILAC_WORKSPACE_DIR`.
+Changing `DATA_DIR` leaves the bind mount at `/data` and the other path defaults unchanged.
+If you also run Core on the host, keep host-only settings in a separate env file and unset them in the
+shell you use for Compose.
 
 ```sh
 bun run docker:compose:build
@@ -295,9 +302,9 @@ normal workspace test scripts and CI.
 Each request producer needs coverage that invokes the real producer and observes its event through
 the production bus. A successful `publish` stub does not establish contract compatibility. Stub
 external GitHub, Discord, and model calls at their boundaries. Use
-`apps/core/tests/helpers/real-core-bus.ts` for isolated Core bus tests, await observable delivery or
-commit with a deadline, and close the fixture in cleanup. Restart tests retain and reopen their
-SQLite store. Tests must not synchronize with fixed sleeps.
+`packages/request-delivery/tests/helpers/real-core-bus.ts` for isolated Core bus tests, await
+observable delivery or commit with a deadline, and close the fixture in cleanup. Restart tests retain
+and reopen their SQLite store. Tests must not synchronize with fixed sleeps.
 
 Coverage lives with the subsystem:
 
@@ -305,12 +312,12 @@ Coverage lives with the subsystem:
 | --- | --- |
 | Every catalog event: publish, consume, fetch, reject invalid payloads, quarantine malformed entries | `packages/event-bus/tests/event-contract-redis.test.ts` |
 | Redis delivery leases, retries, acknowledgements, recovery, stream retention | `packages/event-bus/tests/redis-streams-bus.test.ts`, `event-delivery.test.ts` |
-| Durable request publication, ambiguous outcomes, restart, acceptance and commit races | `apps/core/tests/surface/bridge/request-delivery-real-bus.test.ts` |
-| GitHub webhook ingress, review replacement, duplicate delivery and failed publication retries | `apps/core/tests/github/github-webhook-real-bus.test.ts` |
+| Durable request publication, ambiguous outcomes, restart, acceptance and commit races | `packages/request-delivery/tests/request-delivery-real-bus.test.ts` |
+| GitHub webhook ingress, review replacement, duplicate delivery and failed publication retries | `packages/surface-github/tests/github-webhook-real-bus.test.ts` |
 | Adapter events, Discord routing, control requests and output relay | `apps/core/tests/surface/bridge/surface-real-bus.test.ts` |
 | Agent prompt queues, steering, follow-up, cancellation, output and failure lifecycle | `apps/core/tests/surface/bridge/bus-agent-runner-redis.test.ts` |
 | Native RPC requests, controls, attachment admission, output and reconnect | `apps/core/tests/surface/native/integration.test.ts`, `output-failure.test.ts` |
-| Workflow dispatch, restart, cancellation, waits, actions, scheduling and parent/child convergence | `apps/core/tests/workflow/` |
+| Workflow dispatch, restart, cancellation, waits, actions, scheduling and parent/child convergence | `packages/workflow/tests/`, `apps/core/tests/workflow/` |
 | Heartbeat lifecycle, orchestration controls and attachment output | `apps/core/tests/heartbeat/heartbeat-real-bus.test.ts`, `apps/core/tests/tools/` |
 
 The catalog test checks fixture completeness against the production event catalog. Add a fixture when
@@ -340,7 +347,11 @@ bun run test:resilience
 ```
 
 This command requires a running Docker daemon and the `redis:7-alpine` image. It creates disposable
-Redis containers with AOF persistence and loopback-only ports. It never stops the Redis instance at
+Redis containers with AOF persistence and loopback-only ports. On native Linux Docker, the containers
+share the host network and Redis binds to a free port on `127.0.0.1`. This avoids creating and removing
+virtual network interfaces that can interrupt Chromium. Docker Desktop, rootless Docker and other
+platforms keep loopback port publishing. The same helper serves end-to-end and stress tests.
+It never stops the Redis instance at
 `REDIS_URL`. The tests cut real TCP connections, restart Redis with retained data, and boot Core in
 child processes with temporary configuration and a local model endpoint. The `.case.ts` suffix keeps
 these cases out of default workspace discovery; the explicit command runs them without skipping when
@@ -362,10 +373,11 @@ Agents reach Level 2 tools through a `tools` command that runs the current tool-
 bun run test:e2e
 ```
 
-The upgrade scenario starts Core from an extracted predecessor release. The cache marker covers
-dependency installation. Before booting that Core, the scenario runs the release's own
-`build:workflow-parser` script when present, including on cache hits. Releases that predate the
-parser still run the same upgrade tests.
+The upgrade scenario starts Core from a Catalina release that is an ancestor of HEAD and upgrades
+its data to HEAD. It checks local `build-*` tags first, then searches the fork's remote tags if
+no local tag qualifies. To select a particular ancestor, set `LILAC_E2E_PREVIOUS_TAG` to its release tag.
+The cache marker covers dependency installation. Even on cache hits, the harness runs that release's
+`build:native` script or, for older releases, `build:workflow-parser` when present.
 
 A scenario script decides each model step from the conversation Core sent, so a test can assert what
 the agent saw (offered tools, tool results, history) and what clients rendered. Route a thread to a
@@ -377,6 +389,49 @@ To debug a failure, keep Core's output with `LILAC_E2E_LOG_DIR=<dir>` and raise 
 `LILAC_E2E_LOG_LEVEL=debug`. Failure messages include every model request and reply. A known bug can
 land as `test.failing` with a comment that names it; its fix flips the test back. Like the resilience
 cases, these need Docker and the `redis:7-alpine` image. CI runs them after the resilience cases.
+
+### Stress harness
+
+`apps/core/tests/stress` sends large and awkward data through the production entry point, then audits every
+case the same way: lost or altered text, stuck work, event-loop stalls, memory, stored bytes, growth, damage
+to an unrelated thread, and whether Core stops cleanly.
+
+```sh
+bun run test:stress
+bun run test:stress:full
+bun test --timeout=600000 ./apps/core/tests/stress/state.stress.ts
+```
+
+`timings.json` lets `test:stress` start the slowest lanes first. After a lane changes a lot, measure again with
+`bun run test:stress --update-timings`. With 6 lanes at once instead of 4, cases missed their time limits.
+
+Each lane is one file, and the last command runs one of them:
+
+| Lane | What it covers |
+| --- | --- |
+| `reply` | One model answer: size, shape, and reasoning |
+| `state` | Old data in bulk, then restarts |
+| `crash` | A crash or a stop at each point of a turn |
+| `faults` | A slow or lost Redis, a Discord outage, a full disk, a large provider error |
+| `tools` | Output, files, searches, jobs, and edits |
+| `history` | Long threads, compaction, images, and steering |
+| `fanout` | Wide workflows, many threads at once, and agents after many old requests |
+| `memory` | Search, summaries, and discovery over old threads and Discord messages |
+| `storage` | Attachments, large and cut-off uploads, and slow S3 |
+| `browser` | The web app in a headless browser: long answers, lost connections, and a full browser store |
+
+All of them take about 9 minutes with four lanes at a time, or 25 at the full sizes with two. None runs in CI. They
+keep the disk busy, which slows other work on the machine. They need Linux with a systemd user session, `bwrap`,
+`unshare`, and Docker. `storage` also needs `openssl`, and `browser` needs Chrome or Chromium, from `PATH` or
+`CHROMIUM_PATH`. Core runs under a 4 GiB memory limit with its own Redis, data directory, home, and `/tmp`. With `perf`
+installed, growth is also measured in instructions.
+
+`random-crash` prints its seed. Set `LILAC_STRESS_SEED` to run the same moments again. `LILAC_STRESS_ROOT` runs
+the Core of another checkout, which shows whether a case still finds a bug that is fixed here. That checkout
+must not be under `/tmp`.
+
+A case fails when its verdicts differ from its entry in `harness/known.ts`. Remove the entry when you fix
+the bug it names. The remaining lanes are planned in `plan/stress-harness.md`.
 
 ### S3 blob storage against rustfs
 
@@ -407,38 +462,36 @@ docker stop lilac-rustfs-test
 `bun run test:s3` fails when the variables are unset instead of skipping. The bucket `PUT` is
 idempotent. Each test writes under its own random prefix, so reruns need no cleanup.
 
-### Remote runner
+### Runner
 
-`apps/remote-runner` is a Rust crate that builds `lilac-remote`, the binary Core uploads to SSH hosts.
+`apps/remote-runner` is a Rust crate that builds `lilac-remote`. Core starts it to run local commands and file
+operations, and uploads it to SSH hosts. Build it before you run Core from a checkout, and again after a
+change to the crate.
 Its toolchain, `rustfmt` and targets are pinned in `apps/remote-runner/rust-toolchain.toml`. `cargo`
 must be on `PATH`; Homebrew's `rustup` installs it in `/opt/homebrew/opt/rustup/bin`, which Homebrew
 does not link.
 
 - `bun run build:remote-runner` builds the target for this machine into
-  `apps/remote-runner/dist/<target>/lilac-remote`. Core's test script runs it first, because the SSH
-  tests drive the real binary through a shim that stands in for `ssh`.
+  `apps/remote-runner/dist/<target>/lilac-remote`. The test scripts of the packages that use the runner build it
+  first. The SSH tests drive the real binary through a shim that stands in for `ssh`.
 - `bun run build:remote-runner -- --all` builds every target, as the Docker image does. Linux targets
   link with `rust-lld`. macOS targets need `zig` on `PATH` when built off a Mac.
-- `bun --cwd=apps/remote-runner run test` runs `cargo fmt --check` and the crate's tests.
+- `bun --cwd=apps/remote-runner run test` runs `cargo fmt --check` and the tests of the crate and the client.
 
-Cancellation closes the runner's stdin. The local SSH process group receives SIGTERM after five seconds
-and SIGKILL two seconds later; pending stdin writes, flushes and closes share that seven-second cleanup
-bound. Abort and deadline monitoring remain active until stdin settles. If output stays open after the
-terminated SSH client exits, Core stops capture after two seconds. That output-drain limit does not mean
-the remote process has already exited. Normally completed commands may leave background processes running.
+Core reports cancellation only after the host confirms the command ended. If the session drops,
+check the host before retrying a write. See [runner upgrade notes](MIGRATIONS.md#commands-and-files-through-one-runner-session).
 
 The runner protocol is private to one Core build and the binaries built with it, so it needs no
-version bump or compatibility window. `apps/core/tests/ssh/remote-filesystem-parity.test.ts` runs
-every file operation locally and through the runner on the same fixtures and expects identical
-results. It catches behavior changes in the cases it covers; `plan/remote-runner.md` lists known
-differences outside them.
+compatibility window. Raise `PROTOCOL_VERSION` in `src/frame.rs` and `client/frames.ts` when you change it, so
+that a stale local build is reported. `packages/execution/tests/ssh/remote-filesystem-parity.test.ts` expects
+the same results from a local and a remote runner.
 
 ### Workflow parser
 
-`apps/core/native/workflow-parser` is a Rust crate that builds the shared library Core loads through
+`packages/workflow/native/workflow-parser` is a Rust crate that builds the shared library Core loads through
 `bun:ffi` to check workflow scripts and find their host calls. `bun run build:workflow-parser` builds it
-into the crate's `dist` directory. Core's test script, `test:e2e` and the Docker image build it too. The library and
-`apps/core/src/workflow/workflow-parser.ts` ship together, so their JSON answers need no version.
+into the crate's `dist` directory. The workflow and Core test scripts, `test:e2e` and the Docker image build it too. The library and
+`packages/workflow/src/workflow-parser.ts` ship together, so their JSON answers need no version.
 
 The crate and the architecture lint both use the `tsrs` crates. When you upgrade `tsrs` in the root
 `package.json`, change the versions in both `Cargo.toml` files.
@@ -457,14 +510,14 @@ committed projection rows, against frozen JSON Schemas in
 `packages/client-protocol/compat/previous-release`. Docker is required. Payloads stay
 in memory and failures report the kind, JSON Pointer and upgrade guidance.
 
-The baseline comes from the newest `build-*` release tag older than HEAD (currently
-`build-1bf249baeb8b-42575334640-1`): the codegen extracts that release, as the upgrade scenario
-does, and exports its schemas there. Released clients decode only the bootstrap reply and IndexedDB
-cache rows (which hold every display part) with their strict schemas, so those payloads must match
-the baseline exactly. Other oRPC results reach clients unvalidated; for them the gate allows added
+The frozen baseline comes from a Catalina release. Codegen uses the same predecessor selection
+as the upgrade scenario and exports the schemas from that checkout. Released clients
+decode only the bootstrap reply and IndexedDB cache rows (which hold every display part) with their
+strict schemas, so those payloads must match the baseline exactly. Other oRPC results reach clients unvalidated; for them the gate allows added
 properties but fails on a removed, renamed or retyped field.
 It includes all exported protocol schemas and every oRPC output, including inline
-outputs and subscription yields. Cache envelopes mirror the TypeScript-only types
+outputs and subscription yields. Names with the same schema share one file, and
+`aliases.json` maps the other names to it. Cache envelopes mirror the TypeScript-only types
 in `packages/client/src/cache.ts`; update their test schema if those types change.
 Zod's JSON Schema export preserves structural constraints, but cannot represent
 custom refinements such as replay byte budgets. Existing Zod tests still own those.
@@ -473,8 +526,8 @@ streams, failed turns and rewind. Workflow list replies are covered; creating a
 workflow card is left to the workflow tests. This gate checks old-client decoding;
 it does not freeze execution semantics or provide a historical payload corpus.
 
-After each release, run `bun run codegen:client-protocol-compat`, review and commit the
-snapshot, and update the release tag above. Keep the
+After a release, set `LILAC_E2E_PREVIOUS_TAG` to its tag from a later checkout, run
+`bun run codegen:client-protocol-compat`, and review and commit the snapshot. Keep the
 previous-release snapshot frozen during development. For an intentional breaking
 change, first bump the protocol or cache projection version so affected clients
 reload or discard old rows, document deployment/rollback in `MIGRATIONS.md`, then

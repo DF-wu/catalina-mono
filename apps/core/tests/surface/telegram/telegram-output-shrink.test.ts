@@ -8,7 +8,7 @@ import {
 } from "../../../src/surface/telegram/output/telegram-output-stream";
 import { classifySurplusDeletionFailure } from "../../../src/surface/telegram/output/telegram-output-stream";
 import { projectTelegramError } from "../../../src/surface/telegram/telegram-error-projection";
-import type { MsgRef, TelegramSessionRef } from "../../../src/surface/types";
+import type { MsgRef, TelegramSessionRef } from "@stanley2058/lilac-surface-contracts/types";
 
 const SESSION: TelegramSessionRef = { platform: "telegram", channelId: "1001" };
 

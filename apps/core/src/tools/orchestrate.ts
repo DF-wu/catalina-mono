@@ -1,3 +1,4 @@
+import { acceptPendingPublication } from "@stanley2058/lilac-event-bus/event-bus-result";
 import { tool } from "ai";
 import { z } from "zod";
 import { lilacEventTypes, type LilacBus } from "@stanley2058/lilac-event-bus";
@@ -11,23 +12,27 @@ import {
 import type { Level1ExecutionRequestContext } from "@stanley2058/lilac-plugin-runtime";
 import { Result, type Result as ResultType } from "better-result";
 
-import { deriveRequestDeliveryId } from "../shared/request-delivery-id";
-import { parseDiscordMessageTarget } from "../surface/discord/discord-relay";
-import type { SurfaceThreadControlResolver } from "../surface/runtime-descriptor";
-import type { ThreadInterruptResult, ThreadSendResult } from "../surface/thread-control";
-import { formatThreadRef, parseThreadRef, type ThreadRef } from "../surface/thread-ref";
-import type { RegisteredSurfacePlatform } from "../surface/types";
-import type { SubagentReader } from "../surface/native/subagents";
-import type { DurableWorkflowStore } from "../workflow/durable-workflow-store";
-import { followUpRunSettings } from "../workflow/subagent-follow-up";
-import { sha256 } from "../workflow/workflow-definition";
+import type { SurfaceThreadControlResolver } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import type {
+  ThreadInterruptResult,
+  ThreadSendResult,
+} from "@stanley2058/lilac-surface-contracts/thread-control";
+import {
+  formatThreadRef,
+  parseThreadRef,
+  type ThreadRef,
+} from "@stanley2058/lilac-surface-contracts/thread-ref";
+import type { RegisteredSurfacePlatform } from "@stanley2058/lilac-surface-contracts/types";
+import type { SubagentReader } from "@stanley2058/lilac-surface-native/subagents";
+import type { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { followUpRunSettings } from "@stanley2058/lilac-workflow/subagent-follow-up";
 import {
   SUBAGENT_RUN_ID_PREFIX,
   type WorkflowOperation,
   type WorkflowRun,
-} from "../workflow/workflow-domain";
-import type { WorkflowProgressCardService } from "../workflow/workflow-progress-projector";
-import { cancelWorkflowRun } from "../workflow/workflow-run-cancel";
+} from "@stanley2058/lilac-workflow/workflow-domain";
+import type { WorkflowProgressCardService } from "@stanley2058/lilac-workflow/workflow-progress-projector";
+import { cancelWorkflowRun } from "@stanley2058/lilac-workflow/workflow-run-cancel";
 import {
   createAgentTargets,
   denied,
@@ -44,22 +49,32 @@ import {
 } from "./agent-targets";
 import {
   buildSubagentDelegationRegistration,
+  type SubagentDelegationHandle,
+  type SubagentDelegationRegistration,
+} from "@stanley2058/lilac-workflow/subagent-delegation";
+import {
   delegablePermissionProfiles,
-  MODEL_PROVIDER_OPTIONS_DESCRIPTION,
   modelProviderOptionsInputSchema,
   parseSubagentDepth,
   subagentModelSelectionIssue,
-  type SubagentDelegationHandle,
-  type SubagentDelegationRegistration,
 } from "./subagent";
-import { adaptToolResultToHost } from "./tool-result-adapters";
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
+import { parseDiscordMessageTarget } from "@stanley2058/lilac-surface-contracts/discord/discord-tool-targets";
 
 export const orchestrateActions = ["send", "interrupt", "create"] as const;
 export type OrchestrateAction = (typeof orchestrateActions)[number];
 const CONTROL_ACTIONS = ["send", "interrupt"] as const satisfies readonly OrchestrateAction[];
 
+function orchestrateModeDescription(isPrimary: boolean): string {
+  if (!isPrimary) {
+    return "send: 'auto' (default: steer live subagent or start idle follow-up), 'queue' (wait for active run), or 'steer' (steer live subagent; idle subagent gets follow-up).";
+  }
+  return "send: 'auto' (default: steer live or start idle), 'queue' (wait for active run), or 'steer' (steer live; idle subagent gets follow-up; idle native thread may start a run per deployment policy).";
+}
+
 function createOrchestrateInputSchema(
   actions: readonly [OrchestrateAction, ...OrchestrateAction[]],
+  isPrimary = true,
 ) {
   return z.strictObject({
     action: z.enum(actions),
@@ -69,63 +84,45 @@ function createOrchestrateInputSchema(
       .min(1)
       .max(512)
       .optional()
-      .describe(
-        "send, interrupt: the target, as context returns it. wfrun:… for a subagent or workflow run (subagent_delegate's workflowRunId), or native:<threadId> for a native thread.",
-      ),
+      .describe("send/interrupt: ref from context or subagent_delegate."),
     message: z
       .string()
       .min(1)
       .max(65_536)
       .optional()
-      .describe("send: the message to deliver. create: the new thread's first message."),
+      .describe("send: body. create: first message."),
     title: z
       .string()
       .trim()
       .min(1)
       .max(200)
       .optional()
-      .describe(
-        "create: the new thread's title. Without one, Lilac titles the thread only if its first message starts a run.",
-      ),
+      .describe("create: optional title (auto-titled only if first message starts a run)."),
     mode: z
       .enum(["auto", "queue", "steer"])
       .optional()
-      .describe(
-        "send: auto (default) steers a running target and starts an idle one; queue waits for the current run to finish; steer delivers to a running target, and a subagent that is not running gets a follow-up run as with auto.",
-      ),
+      .describe(orchestrateModeDescription(isPrimary)),
     model: z
       .string()
       .min(1)
       .max(200)
       .optional()
-      .describe(
-        "send to a subagent: run the follow-up on this model alias or provider/model. Omit to keep the model it last ran with.",
-      ),
+      .describe("subagent send: alias or provider/model (omit to keep current)."),
     reasoning: z
       .enum(MODEL_REASONING_EFFORTS)
       .optional()
-      .describe(
-        "send to a subagent: reasoning for the follow-up. When omitted, the last setting carries over while the model stays the same.",
-      ),
+      .describe("subagent send: reasoning override (carries over if model unchanged)."),
     options: modelProviderOptionsInputSchema
       .optional()
       .describe(
-        `send to a subagent: provider options for the follow-up. They replace the earlier options; {} clears them. When omitted, the earlier options carry over while the provider stays the same. ${MODEL_PROVIDER_OPTIONS_DESCRIPTION}`,
-      ),
-    commandId: z
-      .string()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe(
-        "send, create: idempotency key. Retrying with the same key does not send or create twice.",
+        "subagent send: provider options JSON (replaces prior; {} clears; carries over on same provider). See model_catalog.",
       ),
     runId: z
       .string()
       .min(1)
       .max(256)
       .optional()
-      .describe("interrupt, thread targets: stop only if this run is still the active one."),
+      .describe("interrupt (threads): stop only if this run is active."),
   });
 }
 
@@ -154,8 +151,6 @@ export type OrchestrateToolOptions = {
   readonly workflows?: DurableWorkflowStore;
   readonly liveSubagents?: () => SubagentReader | undefined;
   readonly threadControl?: SurfaceThreadControlResolver;
-  /** Whether a request delivery was already accepted, so a keyed retry is not sent twice. */
-  readonly requestDeliveryKnown?: (requestDeliveryId: string) => boolean;
   readonly bus?: LilacBus;
   readonly progressCards?: Pick<WorkflowProgressCardService, "requestProjection">;
   readonly native?: AgentTargetsOptions["native"];
@@ -164,8 +159,6 @@ export type OrchestrateToolOptions = {
 };
 
 const logger = createLogger({ module: "tool:orchestrate" });
-// Only serializes live decisions within one runtime; existing receipts own durable replay.
-const keyedSubagentSends = new WeakMap<DurableWorkflowStore, Map<string, Promise<void>>>();
 
 type SurfaceThreadRef = ThreadRef & { readonly kind: "native" | "discord" };
 
@@ -188,10 +181,12 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
   const requestContext = options.requestContext;
   const targets = createAgentTargets({ ...options, canControl: true });
   const { authorizeSubagentControl, latestAgentOperation, loadRun, requireWorkflows } = targets;
+  const isPrimary = options.runProfile === "primary";
   // Only a native primary run acts for a native user who can own a new thread.
-  const canCreate = options.runProfile === "primary" && requestContext.requestClient === "native";
+  const canCreate = isPrimary && requestContext.requestClient === "native";
   const inputSchema = createOrchestrateInputSchema(
     canCreate ? orchestrateActions : CONTROL_ACTIONS,
+    isPrimary,
   );
   const now = options.now ?? Date.now;
 
@@ -206,21 +201,20 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
       if (target.kind !== "live_parent" || !operation.requestId)
         return unavailable("Not a subagent run");
       if (!options.bus) return unavailable("Messaging is unavailable in this runtime");
+      const automatic = (input.mode ?? "auto") === "auto";
       yield* Result.await(
         options.bus
           .publish(
             lilacEventTypes.CmdRequestMessage,
             {
-              // The durable bus publishes a delivery ID once, so a keyed retry is not sent twice.
-              requestDeliveryId: input.commandId
-                ? keyedSteerDeliveryId(run, input.commandId)
-                : crypto.randomUUID(),
+              // Only new automatic steers have a workflow receipt when they miss their target.
+              requestDeliveryId: automatic ? Bun.randomUUIDv7() : crypto.randomUUID(),
               queue: "steer",
               messages: [{ role: "user", content: input.message }],
               raw: {
                 requiresActive: true,
                 // The runner sends an automatic steer that misses the run as a follow-up.
-                ...((input.mode ?? "auto") === "auto"
+                ...(automatic
                   ? {
                       autoFollowUp: {
                         parentRequestId: requestContext.requestId,
@@ -239,53 +233,13 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
               },
             },
           )
-          .then((published) => published.mapError(storeFailure)),
+          .then((published) => acceptPendingPublication(published).mapError(storeFailure)),
       );
       return Result.ok({
         kind: "subagent" as const,
         disposition: "steered" as const,
         runId: run.runId,
       });
-    });
-  }
-
-  function keyedSteerDeliveryId(run: WorkflowRun, commandId: string): string {
-    return deriveRequestDeliveryId(
-      "orchestrate.subagent-steer",
-      requestContext.sessionId,
-      run.runId,
-      commandId,
-    );
-  }
-
-  /** A keyed follow-up's child request ID ends with this, so a retry finds the run it started. */
-  function followUpKeySuffix(commandId: string): string {
-    return `:cmd-${sha256(`${requestContext.sessionId}:${commandId}`).slice(0, 40)}`;
-  }
-
-  function existingFollowUp(
-    childSessionId: string,
-    commandId: string,
-  ): ResultType<WorkflowRun | null, TargetError> {
-    return Result.gen(function* () {
-      const workflows = yield* requireWorkflows();
-      const suffix = followUpKeySuffix(commandId);
-      // Each page holds up to 100 runs plus one that signals another page.
-      for (let offset = 0; ; offset += 100) {
-        const runs = yield* workflows
-          .listSubagentRuns(requestContext.sessionId, offset)
-          .mapError(storeFailure);
-        const found = runs
-          .slice(0, 100)
-          .find(
-            (candidate) =>
-              candidate.completionTarget.kind === "live_parent" &&
-              candidate.completionTarget.childSessionId === childSessionId &&
-              candidate.completionTarget.childRequestId.endsWith(suffix),
-          );
-        if (found) return Result.ok(found);
-        if (runs.length <= 100) return Result.ok(null);
-      }
     });
   }
 
@@ -314,26 +268,6 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
         }
         if (runs.length <= 100) return Result.ok(newest);
       }
-    });
-  }
-
-  function replayKeyedSend(run: WorkflowRun, commandId: string | undefined) {
-    return Result.gen(function* () {
-      if (!commandId || run.completionTarget.kind !== "live_parent") return Result.ok(null);
-      if (options.requestDeliveryKnown?.(keyedSteerDeliveryId(run, commandId)))
-        return Result.ok({
-          kind: "subagent" as const,
-          disposition: "steered" as const,
-          runId: run.runId,
-        });
-      const followUp = yield* existingFollowUp(run.completionTarget.childSessionId, commandId);
-      if (!followUp) return Result.ok(null);
-      return Result.ok({
-        kind: "subagent" as const,
-        disposition: "started" as const,
-        runId: followUp.runId,
-        previousRunId: run.runId,
-      });
     });
   }
 
@@ -398,11 +332,6 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
         profile: target.profile,
         sessionName: target.sessionName,
         task: input.message,
-        ...(input.commandId
-          ? {
-              childRequestId: `sub:${sha256(target.childSessionId).slice(0, 40)}${followUpKeySuffix(input.commandId)}`,
-            }
-          : {}),
         ...(target.title ? { title: target.title } : {}),
         idleTimeoutMs: options.idleTimeoutMs,
         depth: depth + 1,
@@ -446,39 +375,8 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
   async function sendSubagent(run: WorkflowRun, input: SendInput, toolCallId: string) {
     return Result.gen(async function* () {
       yield* authorizeSubagentControl(run);
-      if (!input.commandId)
-        return Result.ok(yield* Result.await(decideSubagentSend(run, input, toolCallId)));
-      const workflows = yield* requireWorkflows();
-      let pending = keyedSubagentSends.get(workflows);
-      if (!pending) {
-        pending = new Map();
-        keyedSubagentSends.set(workflows, pending);
-      }
-      const childSessionId =
-        run.completionTarget.kind === "live_parent"
-          ? run.completionTarget.childSessionId
-          : run.runId;
-      const key = JSON.stringify([requestContext.sessionId, childSessionId, input.commandId]);
-      const previous = pending.get(key);
-      const released = Promise.withResolvers<void>();
-      pending.set(key, released.promise);
-      using cleanup = new DisposableStack();
-      cleanup.defer(() => {
-        if (pending.get(key) === released.promise) pending.delete(key);
-        released.resolve();
-      });
-      await previous;
-      return Result.ok(yield* Result.await(decideSubagentSend(run, input, toolCallId)));
-    });
-  }
-
-  async function decideSubagentSend(run: WorkflowRun, input: SendInput, toolCallId: string) {
-    return Result.gen(async function* () {
       const mode = input.mode ?? "auto";
       const operation = yield* latestAgentOperation(run);
-      // A keyed retry returns what the first attempt did, even if the child has changed state.
-      const replayed = yield* replayKeyedSend(run, input.commandId);
-      if (replayed) return Result.ok(replayed);
       const live = mode !== "queue" && operation && isLive(run, operation) ? operation : null;
       if (live && changesModelSettings(input) && mode === "steer")
         return invalid("model, reasoning, and options apply to a new run; use mode auto or queue");
@@ -507,7 +405,6 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
           .send(access.caller, ref.id, {
             text: input.message,
             mode: input.mode ?? "auto",
-            ...(input.commandId ? { commandId: input.commandId } : {}),
           })
           .then((value) => value.mapError((error) => new TargetDenied({ message: error.message }))),
       );
@@ -527,25 +424,19 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
         return denied("Only a native primary run can start a thread");
     }
     return Result.gen(async function* () {
-      const access = await targets.threadAccess("native");
+      const access = yield* Result.await(targets.threadAccess("native"));
       const create = access?.port.create?.bind(access.port);
       if (!access || !create) return unavailable("This run cannot start native threads");
       const created = yield* Result.await(
         create(access.caller, {
           ...(input.title ? { title: input.title } : {}),
-          ...(input.commandId ? { commandId: input.commandId } : {}),
         }).then((value) => value.mapError((error) => new TargetDenied({ message: error.message }))),
       );
-      // Send keys are scoped to the user, so the new thread's id keeps this key from colliding
-      // with the same key used to create a thread from another source thread.
       const sent = yield* Result.await(
         access.port
           .send(access.caller, created.threadId, {
             text: input.message!,
             mode: input.mode ?? "auto",
-            ...(input.commandId
-              ? { commandId: `create:${created.threadId}:${input.commandId}` }
-              : {}),
           })
           .then((value) =>
             value.mapError(
@@ -678,16 +569,19 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
 
   return tool({
     description: [
-      "Message or stop your subagents, workflow runs, and other threads, or start a thread. Find and read them with context.",
-      "- send: returns once the message is accepted, without waiting for a reply. A running target is steered; an idle subagent gets a follow-up run that reports back as a subagent_result. With model, reasoning, or options, the message waits for the subagent's current run. A native thread may only post the message (disposition posted), as the deployment decides.",
-      "- interrupt: stop the target's current run.",
-      ...(canCreate
+      isPrimary
+        ? `Message or interrupt subagents and threads, interrupt workflow runs${canCreate ? ", or create a native thread" : ""}. Find refs with context; start subagents with subagent_delegate.`
+        : "Message or interrupt this conversation's subagents. Find refs with context; start subagents with subagent_delegate.",
+      isPrimary
+        ? "- send: returns on acceptance. On subagents and native threads, steers a live target or starts a subagent follow-up (reports as subagent_result). Changing model/reasoning/options while a child is live requires mode='auto' or 'queue' and waits for that run (mode='steer' is rejected while live). Native threads may only post (disposition:'posted')."
+        : "- send: returns on acceptance. Steers a live subagent or starts an idle follow-up (reports as subagent_result). Changing model/reasoning/options while a child is live requires mode='auto' or 'queue' and waits for that run (mode='steer' is rejected while live).",
+      `- interrupt: stop active run.${isPrimary ? " Workflows accept interrupt only." : ""}`,
+      ...(canCreate ? ["- create: start a native thread with message and return its ref."] : []),
+      ...(isPrimary
         ? [
-            "- create: start a native thread, send message as its first message, and return its ref.",
+            "Thread sends and interrupts stay on this run's surface. Linking Native and Discord accounts does not grant cross-surface control.",
           ]
         : []),
-      "You can act on the subagents this conversation launched. A primary run can also interrupt workflow runs, which accept no messages, and act on other threads its user can write to. To start a subagent, use subagent_delegate.",
-      "Discord channels are read-only. Use context to read posted messages.",
     ].join("\n"),
     inputSchema,
     execute: async (input, { toolCallId }) => {
@@ -706,7 +600,6 @@ export function createOrchestrateTool(options: OrchestrateToolOptions) {
         model: input.model,
         reasoning: input.reasoning,
         hasOptions: input.options !== undefined,
-        commandId: input.commandId,
         targetRunId: input.runId,
         messageChars: input.message?.length,
       });

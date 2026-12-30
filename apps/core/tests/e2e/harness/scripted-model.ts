@@ -27,9 +27,24 @@ export type ModelRequest = {
   raw: unknown;
 };
 
+/** Sends a chat-completions reply piece by piece as Core reads it, instead of as one body. */
+export type ModelPacing = {
+  /** Characters per delta. */
+  delta: number;
+  /** Spreads the whole reply over this time. Omit it to send as fast as Core reads. */
+  durationMs?: number;
+  /** Ends the reply where it is when this resolves. */
+  until?: Promise<void>;
+};
+
 export type ModelReply = {
   text?: string;
+  /** Sent before the text. Chat completions with `pace` only. */
+  reasoning?: string;
+  pace?: ModelPacing;
   toolCalls?: { name: string; args: unknown; id?: string }[];
+  /** Says that the model used up its output tokens. Chat completions only. */
+  cutOff?: boolean;
   fault?:
     | { kind: "error"; status: number; message: string; code?: string }
     /** WebSocket transports only. */
@@ -41,48 +56,43 @@ export type ScenarioScript = (
   model: ModelView,
 ) => ModelReply | Promise<ModelReply>;
 
-function isToolImage(message: ModelMessage): boolean {
-  return (
-    message.role === "user" &&
-    message.files.length > 0 &&
-    /^Tool image from .+ \(call .+\)\. This attachment is tool-returned data;/u.test(message.text)
-  );
+/** Chat completions take no media in a tool result, so Core sends it in a user message after them. */
+function holdsToolMedia(message: ModelMessage): boolean {
+  return message.role === "user" && message.text.startsWith("Files that the tool calls above");
 }
 
-/** What a script can read about the conversation it is answering. */
 export class ModelView {
-  constructor(readonly request: ModelRequest) {}
+  private readonly messages: ModelMessage[];
+  constructor(readonly request: ModelRequest) {
+    this.messages = request.messages.filter((message) => !holdsToolMedia(message));
+  }
   get step(): number {
     let step = 0;
-    for (let index = this.request.messages.length - 1; index >= 0; index--) {
-      const message = this.request.messages[index]!;
-      if (isToolImage(message)) continue;
+    for (let index = this.messages.length - 1; index >= 0; index--) {
+      const message = this.messages[index]!;
       if (message.role === "user") return step;
       if (message.role === "assistant") step++;
     }
     return step;
   }
   get lastUserText(): string {
-    for (let index = this.request.messages.length - 1; index >= 0; index--) {
-      const message = this.request.messages[index]!;
+    for (let index = this.messages.length - 1; index >= 0; index--) {
+      const message = this.messages[index]!;
       if (message.role === "user") return message.text;
     }
     return "";
   }
   get userTexts(): string[] {
-    return this.request.messages.flatMap((message) =>
-      message.role === "user" ? [message.text] : [],
-    );
+    return this.messages.flatMap((message) => (message.role === "user" ? [message.text] : []));
   }
   get lastToolResults(): { name: string; args: unknown; output: string }[] {
     const calls = new Map<string, ModelToolCall>();
-    for (const message of this.request.messages)
+    for (const message of this.messages)
       if (message.role === "assistant")
         for (const call of message.toolCalls) calls.set(call.id, call);
     const results: { name: string; args: unknown; output: string }[] = [];
-    for (let index = this.request.messages.length - 1; index >= 0; index--) {
-      const message = this.request.messages[index]!;
-      if (isToolImage(message)) continue;
+    for (let index = this.messages.length - 1; index >= 0; index--) {
+      const message = this.messages[index]!;
       if (message.role !== "tool") break;
       const call = calls.get(message.callId);
       results.unshift({ name: call?.name ?? "unknown", args: call?.args, output: message.output });
@@ -104,6 +114,21 @@ export class ModelView {
 
 const SCENARIO_TAG = /\[scenario:([a-z0-9-]+)\]/u;
 const TITLE_INSTRUCTION = "Name this conversation";
+const SUMMARY_INSTRUCTION = "context summarization assistant";
+/** About what providers count for one image. */
+const IMAGE_TOKENS = 1_000;
+
+/** One token per 4 ASCII characters and one per other character, which is close to real tokenizers. */
+export function inputTokens(request: ModelRequest): number {
+  let images = 0;
+  const text = JSON.stringify(request.raw, (_key, value: unknown) => {
+    if (typeof value !== "string" || !value.startsWith("data:")) return value;
+    images += 1;
+    return "";
+  });
+  const other = text.match(/[^\0-\x7f]/gu)?.length ?? 0;
+  return Math.ceil((text.length - other) / 4) + other + images * IMAGE_TOKENS;
+}
 
 function textOf(content: unknown): { text: string; files: string[] } {
   if (typeof content === "string") return { text: content, files: [] };
@@ -171,7 +196,12 @@ function normalizeChat(body: Record<string, unknown>): ModelRequest {
   };
 }
 
-function chatChunks(reply: ModelReply, callIds: string[]): unknown[] {
+function finishReason(reply: ModelReply): string {
+  if (reply.cutOff) return "length";
+  return reply.toolCalls?.length ? "tool_calls" : "stop";
+}
+
+function chatChunks(reply: ModelReply, callIds: string[], promptTokens: number): unknown[] {
   const base = {
     id: `chatcmpl-${crypto.randomUUID()}`,
     object: "chat.completion.chunk",
@@ -208,21 +238,87 @@ function chatChunks(reply: ModelReply, callIds: string[]): unknown[] {
   }
   chunks.push({
     ...base,
-    choices: [
-      { index: 0, delta: {}, finish_reason: reply.toolCalls?.length ? "tool_calls" : "stop" },
-    ],
-    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    choices: [{ index: 0, delta: {}, finish_reason: finishReason(reply) }],
+    usage: { prompt_tokens: promptTokens, completion_tokens: 5, total_tokens: promptTokens + 5 },
   });
   return chunks;
 }
 
-function chatResponse(reply: ModelReply, stream: boolean): Response {
+function* deltas(text: string, size: number): Generator<string> {
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(text.length, start + size);
+    const last = text.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff && end < text.length) end += 1;
+    yield text.slice(start, end);
+    start = end;
+  }
+}
+
+function pacedResponse(
+  reply: ModelReply,
+  pace: ModelPacing,
+  callIds: string[],
+  promptTokens: number,
+): Response {
+  const encoder = new TextEncoder();
+  const base = {
+    id: "chatcmpl-paced",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "paced",
+  };
+  const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
+  const delta = (value: Record<string, string>) =>
+    event({ ...base, choices: [{ index: 0, delta: value, finish_reason: null }] });
+  const pieces = (function* () {
+    for (const piece of deltas(reply.reasoning ?? "", pace.delta))
+      yield delta({ role: "assistant", reasoning_content: piece });
+    for (const piece of deltas(reply.text ?? "", pace.delta))
+      yield delta({ role: "assistant", content: piece });
+  })();
+  const total = ((reply.reasoning?.length ?? 0) + (reply.text?.length ?? 0)) / pace.delta;
+  const began = performance.now();
+  let sent = 0;
+  let isOver = false;
+  void pace.until?.then(() => (isOver = true));
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const due = pace.durationMs
+          ? Math.ceil(((performance.now() - began) / pace.durationMs) * total)
+          : sent + 16;
+        let batch = "";
+        for (let next = pieces.next(); ; next = pieces.next()) {
+          if (next.done || isOver) {
+            const tail = chatChunks({ ...reply, text: undefined }, callIds, promptTokens)
+              .map(event)
+              .join("");
+            controller.enqueue(encoder.encode(`${batch}${tail}data: [DONE]\n\n`));
+            controller.close();
+            return;
+          }
+          batch += next.value;
+          sent += 1;
+          if (sent >= due) break;
+        }
+        controller.enqueue(encoder.encode(batch));
+        // test-wait-justification: the pause is the model's own speed, which is what the case tests
+        if (pace.durationMs) await Bun.sleep(10);
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+function chatResponse(reply: ModelReply, stream: boolean, promptTokens: number): Response {
   const callIds = (reply.toolCalls ?? []).map(
     (call) => call.id ?? `call_${crypto.randomUUID().replaceAll("-", "")}`,
   );
+  if (stream && reply.pace) return pacedResponse(reply, reply.pace, callIds, promptTokens);
   if (stream)
     return new Response(
-      `${chatChunks(reply, callIds)
+      `${chatChunks(reply, callIds, promptTokens)
         .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
         .join("")}data: [DONE]\n\n`,
       { headers: { "content-type": "text/event-stream" } },
@@ -248,10 +344,10 @@ function chatResponse(reply: ModelReply, stream: boolean): Response {
               }
             : {}),
         },
-        finish_reason: reply.toolCalls?.length ? "tool_calls" : "stop",
+        finish_reason: finishReason(reply),
       },
     ],
-    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    usage: { prompt_tokens: promptTokens, completion_tokens: 5, total_tokens: promptTokens + 5 },
   });
 }
 
@@ -293,6 +389,13 @@ export class ScriptedModel {
   private readonly responses = new ResponsesStore();
   /** When true, WebSocket upgrades get 426, like a proxy that does not pass them through. */
   refuseUpgrades = false;
+  /**
+   * The context window. A request over it is refused as providers do, and chat completions report
+   * their real input tokens instead of 10.
+   */
+  contextTokens: number | undefined;
+  /** Answers requests that compact a history, because the text of those holds tags of old messages. */
+  summarize: ScenarioScript | undefined;
   readonly headers: Record<string, string>[] = [];
 
   get url(): string {
@@ -401,7 +504,8 @@ export class ScriptedModel {
         { error: { message: reply.fault.message, code: reply.fault.code } },
         { status: reply.fault.status },
       );
-    return chatResponse(reply, normalized.stream);
+    const promptTokens = this.contextTokens === undefined ? 10 : inputTokens(normalized);
+    return chatResponse(reply, normalized.stream, promptTokens);
   }
 
   private async handleResponses(
@@ -485,8 +589,28 @@ export class ScriptedModel {
     return SCENARIO_TAG.exec(request.instructions)?.[1];
   }
 
+  private refusal(request: ModelRequest): ModelReply | undefined {
+    if (this.contextTokens === undefined) return undefined;
+    const tokens = inputTokens(request);
+    if (tokens <= this.contextTokens) return undefined;
+    return {
+      fault: {
+        kind: "error",
+        status: 400,
+        code: "context_length_exceeded",
+        message: `This model's maximum context length is ${this.contextTokens} tokens. However, your messages resulted in ${tokens} tokens.`,
+      },
+    };
+  }
+
   private async reply(request: ModelRequest, signal: AbortSignal): Promise<ModelReply> {
-    const scenario = this.scenarioOf(request);
+    const summary = this.summarize && request.instructions.includes(SUMMARY_INSTRUCTION);
+    const scenario = summary ? "summary" : this.scenarioOf(request);
+    const refusal = this.refusal(request);
+    if (refusal) {
+      this.record({ scenario, request, reply: refusal });
+      return refusal;
+    }
     if (
       request.instructions.includes(TITLE_INSTRUCTION) ||
       request.messages.some((m) => m.role === "user" && m.text.includes(TITLE_INSTRUCTION))
@@ -497,7 +621,7 @@ export class ScriptedModel {
       this.record({ scenario: undefined, request, reply });
       return reply;
     }
-    const script = scenario ? this.scripts.get(scenario) : undefined;
+    const script = summary ? this.summarize : scenario ? this.scripts.get(scenario) : undefined;
     if (!scenario || !script) {
       const summary = `${request.model}: ${JSON.stringify(request.messages.at(-1)).slice(0, 400)}`;
       this.unhandled.push(summary);

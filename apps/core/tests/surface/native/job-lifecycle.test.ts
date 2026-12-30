@@ -3,34 +3,23 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
+import { Result } from "better-result";
 
-import type { JobOwner, JobRecord } from "../../../src/jobs/job-domain";
-import { JobService } from "../../../src/jobs/job-service";
-import { SqliteJobStore } from "../../../src/jobs/job-store";
-import { nativeSessionId } from "../../../src/surface/native/native-protocol";
-import type { NativeStore } from "../../../src/surface/native/store";
+import type { JobOwner, JobRecord } from "@stanley2058/lilac-execution/jobs/job-domain";
+import { JobService } from "@stanley2058/lilac-execution/jobs/job-service";
+import { SqliteJobStore } from "@stanley2058/lilac-execution/jobs/job-store";
+import { nativeSessionId } from "@stanley2058/lilac-surface-contracts/native/native-protocol";
+import { nativeFailure } from "@stanley2058/lilac-native-store/errors";
 import {
+  completed,
   createNativeIntegrationFixture,
-  integrationValue,
   nativeFixtureTextResponse,
+  nativePrompt,
+  turnSettled,
+  waitForStore,
 } from "./integration-fixture";
 
-function waitForStore(store: NativeStore, predicate: () => boolean): Promise<void> {
-  if (predicate()) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const stop = store.subscribeChanges(() => {
-      if (!predicate()) return;
-      stop();
-      resolve();
-    });
-    if (predicate()) {
-      stop();
-      resolve();
-    }
-  });
-}
-
-async function harness() {
+async function harness(reply: (call: number) => string = () => "NO_REPLY") {
   const dir = mkdtempSync(path.join(tmpdir(), "lilac-native-jobs-"));
   const jobStore = new SqliteJobStore({ dbPath: path.join(dir, "jobs.db") });
   const jobs = new JobService({ store: jobStore, logDir: path.join(dir, "logs") });
@@ -44,7 +33,7 @@ async function harness() {
       modelId: "job-lifecycle-fixture",
       doStream: async ({ prompt }) => {
         prompts.push(JSON.stringify(prompt));
-        return nativeFixtureTextResponse("NO_REPLY");
+        return nativeFixtureTextResponse(reply(prompts.length));
       },
     }),
   });
@@ -69,19 +58,20 @@ async function harness() {
         label: "dev server",
         launch: {
           kind: "process" as const,
-          args: ["bash", "-c", "sleep 60"],
+          target: { kind: "local" as const },
+          spec: {
+            args: ["bash", "-c", "sleep 60"],
+            cwd: tmpdir(),
+            env: process.env,
+            inheritEnv: false,
+            killTree: false,
+          },
           cwd: tmpdir(),
-          env: process.env,
           literalSecrets: [],
           redactedCommand: "sleep 60",
         },
       })
-    ).match({
-      ok: (job) => job,
-      err: (error) => {
-        throw error;
-      },
-    });
+    ).unwrap();
   const read = (jobId: string) =>
     jobStore.get(jobId).match<JobRecord | null>({ ok: (job) => job, err: () => null });
   const untilStopped = (jobId: string) =>
@@ -102,6 +92,9 @@ async function harness() {
     thread,
     jobs,
     prompts,
+    /** What a new Core process does with the jobs of one that crashed. */
+    reconcileJobs: () =>
+      new JobService({ store: jobStore, logDir: path.join(dir, "logs") }).reconcileAfterRestart(),
     startService,
     read,
     untilStopped,
@@ -113,6 +106,29 @@ async function harness() {
     },
   };
 }
+
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+async function submit(h: Harness, text: string) {
+  const receipt = await h.client.inputs.submit(nativePrompt(h.thread.id, text));
+  await completed(h.fixture.store, receipt.inputId);
+  return receipt;
+}
+
+const deliver = (h: Harness, wakeId: string) =>
+  h.fixture.runtime.deliverJobWake({
+    wakeId,
+    threadId: h.thread.id,
+    userId: h.thread.starterId,
+    text: "Background job update:\n- dev server exited with code 1",
+  });
+const wake = (h: Harness, wakeId = crypto.randomUUID()) => deliver(h, wakeId).unwrap();
+const idle = (h: Harness) =>
+  waitForStore(h.fixture.store, () =>
+    h.fixture.store
+      .getThreadRecord(h.thread.id)
+      .match({ ok: (thread) => thread.activeRunId === undefined, err: () => false }),
+  );
 
 describe("native thread actions stop jobs without telling the agent", () => {
   test("settling the thread", async () => {
@@ -186,25 +202,8 @@ describe("rewinding", () => {
     const h = await harness();
     try {
       const kept = await h.startService();
-      const submit = async (text: string) => {
-        const receipt = await h.client.inputs.submit({
-          threadId: h.thread.id,
-          commandId: crypto.randomUUID(),
-          historyGeneration: 0,
-          text,
-          mode: "prompt",
-          attachmentIds: [],
-          skillIds: [],
-        });
-        await waitForStore(
-          h.fixture.store,
-          () =>
-            integrationValue(h.fixture.store.getInput(receipt.inputId)).completedAt !== undefined,
-        );
-        return receipt;
-      };
-      await submit("first");
-      const target = await submit("second");
+      await submit(h, "first");
+      const target = await submit(h, "second");
       const discarded = await h.startService();
       if (!target.turnId) throw new Error("Full turn missing stable identity");
       const before = await h.client.threads.sync({ threadId: h.thread.id });
@@ -223,40 +222,40 @@ describe("rewinding", () => {
       await h.close();
     }
   });
+
+  test("a restart that finishes the rewind silences the same jobs", async () => {
+    const h = await harness();
+    try {
+      await submit(h, "first");
+      const kept = await h.startService();
+      const target = await submit(h, "second");
+      const discarded = await h.startService();
+      if (!target.turnId) throw new Error("Full turn missing stable identity");
+      const { store, runtime } = h.fixture;
+      await turnSettled(store, h.thread.id, target.turnId);
+      store
+        .beginRewind("owner", {
+          threadId: h.thread.id,
+          commandId: crypto.randomUUID(),
+          turnId: target.turnId,
+          historyGeneration: 0,
+          revision: store.getThreadRecord(h.thread.id).unwrap().revision,
+        })
+        .unwrap();
+
+      h.reconcileJobs();
+      (await runtime.execution.recoverMutations()).unwrap();
+
+      expect(store.getThreadRecord(h.thread.id).unwrap().mutationPending).toBe(false);
+      expect(h.read(discarded.jobId)).toMatchObject({ status: "lost", delivery: "suppressed" });
+      expect(h.read(kept.jobId)).toMatchObject({ status: "lost", delivery: "pending" });
+    } finally {
+      await h.close();
+    }
+  });
 });
 
 describe("native job wakes", () => {
-  const wake = (h: Awaited<ReturnType<typeof harness>>, wakeId = crypto.randomUUID()) =>
-    integrationValue(
-      h.fixture.runtime.deliverJobWake({
-        wakeId,
-        threadId: h.thread.id,
-        userId: h.thread.starterId,
-        text: "Background job update:\n- dev server exited with code 1",
-      }),
-    );
-  const idle = (h: Awaited<ReturnType<typeof harness>>) =>
-    waitForStore(h.fixture.store, () =>
-      h.fixture.store
-        .getThreadRecord(h.thread.id)
-        .match({ ok: (thread) => thread.activeRunId === undefined, err: () => false }),
-    );
-  const submit = async (h: Awaited<ReturnType<typeof harness>>, text: string) => {
-    const receipt = await h.client.inputs.submit({
-      threadId: h.thread.id,
-      commandId: crypto.randomUUID(),
-      historyGeneration: 0,
-      text,
-      mode: "prompt",
-      attachmentIds: [],
-      skillIds: [],
-    });
-    await waitForStore(
-      h.fixture.store,
-      () => integrationValue(h.fixture.store.getInput(receipt.inputId)).completedAt !== undefined,
-    );
-  };
-
   test("the model sees the wake, and a silent reply leaves nothing for people", async () => {
     const h = await harness();
     try {
@@ -297,7 +296,7 @@ describe("native job wakes", () => {
       await idle(h);
 
       expect(wake(h, wakeId)).toBe("accepted");
-      expect(integrationValue(h.fixture.store.listPendingInputs(h.thread.id))).toEqual([]);
+      expect(h.fixture.store.listPendingInputs(h.thread.id).unwrap()).toEqual([]);
       await h.fixture.runtime.execution.kick(h.thread.id);
       expect(h.prompts).toHaveLength(sent + 1);
     } finally {
@@ -321,7 +320,23 @@ describe("native job wakes", () => {
     }
   });
 
-  async function latestTurnId(h: Awaited<ReturnType<typeof harness>>) {
+  test("keeps the wake for a retry when the store cannot be read", async () => {
+    const h = await harness();
+    const busy = Result.err(nativeFailure("sqlite", "SQLITE_BUSY"));
+    try {
+      for (const method of ["getThreadRecord", "authorizeThread"] as const) {
+        const lookup = spyOn(h.fixture.store, method).mockReturnValueOnce(busy);
+        expect(deliver(h, crypto.randomUUID()).isErr()).toBe(true);
+        lookup.mockRestore();
+      }
+      expect(wake(h)).toBe("accepted");
+      await idle(h);
+    } finally {
+      await h.close();
+    }
+  });
+
+  async function latestTurnId(h: Harness) {
     const synced = await h.client.threads.sync({ threadId: h.thread.id });
     return synced.kind === "window"
       ? synced.slots.findLast((slot) => slot.kind === "ready")?.turnId
@@ -331,66 +346,20 @@ describe("native job wakes", () => {
 
 describe("a wake the agent answers", () => {
   test("appears as a reply, with no wake message above it", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "lilac-native-jobs-reply-"));
-    const jobStore = new SqliteJobStore({ dbPath: path.join(dir, "jobs.db") });
-    const jobs = new JobService({ store: jobStore, logDir: path.join(dir, "logs") });
-    let modelCalls = 0;
-    const fixture = await createNativeIntegrationFixture({
-      jobs,
-      model: new MockLanguageModelV4({
-        modelId: "job-reply-fixture",
-        doStream: async () => {
-          modelCalls += 1;
-          return nativeFixtureTextResponse(`Reply number ${modelCalls}.`);
-        },
-      }),
-    });
+    const h = await harness((call) => `Reply number ${call}.`);
     try {
-      const { client } = fixture.connect();
-      const thread = await client.threads.create({ commandId: crypto.randomUUID(), title: "Jobs" });
-      const receipt = await client.inputs.submit({
-        threadId: thread.id,
-        commandId: crypto.randomUUID(),
-        historyGeneration: 0,
-        text: "start",
-        mode: "prompt",
-        attachmentIds: [],
-        skillIds: [],
-      });
-      await waitForStore(
-        fixture.store,
-        () => integrationValue(fixture.store.getInput(receipt.inputId)).completedAt !== undefined,
-      );
+      await submit(h, "start");
+      expect(wake(h)).toBe("accepted");
+      await waitForStore(h.fixture.store, () => h.prompts.length === 2);
+      await idle(h);
 
-      expect(
-        integrationValue(
-          fixture.runtime.deliverJobWake({
-            wakeId: crypto.randomUUID(),
-            threadId: thread.id,
-            userId: thread.starterId,
-            text: "Background job update",
-          }),
-        ),
-      ).toBe("accepted");
-      await waitForStore(
-        fixture.store,
-        () =>
-          modelCalls === 2 &&
-          fixture.store
-            .getThreadRecord(thread.id)
-            .match({ ok: (value) => value.activeRunId === undefined, err: () => false }),
-      );
-
-      const synced = JSON.stringify(await client.threads.sync({ threadId: thread.id }));
+      const synced = JSON.stringify(await h.client.threads.sync({ threadId: h.thread.id }));
       expect(synced).not.toContain("Background job update");
       expect(synced).toContain("Reply number 2.");
-      const summary = await client.threads.get({ threadId: thread.id });
+      const summary = await h.client.threads.get({ threadId: h.thread.id });
       expect(summary.displayStatus).toBe("completed");
     } finally {
-      await jobs.close();
-      await fixture.close();
-      jobStore.close();
-      rmSync(dir, { recursive: true, force: true });
+      await h.close();
     }
   });
 });

@@ -13,9 +13,15 @@ import {
   type SurfaceOperationError,
   type SurfaceOperationResult,
   type SurfaceSendPreparationInput,
-} from "../adapter";
-import type { MsgRef, SendOpts, SessionRef, TelegramMsgRef, TelegramSessionRef } from "../types";
-import { captureError } from "../../shared/error-capture";
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import type {
+  MsgRef,
+  SendOpts,
+  SessionRef,
+  TelegramMsgRef,
+  TelegramSessionRef,
+} from "@stanley2058/lilac-surface-contracts/types";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import {
   projectTelegramError,
   TelegramAdapterUnavailable,
@@ -143,8 +149,7 @@ export function telegramNestedMsgRefResult(input: {
           new SurfaceSessionMismatch({
             operation: input.operation,
             refRole: input.refRole,
-            expectedSessionId: input.sessionRef.channelId,
-            receivedSessionId: ref.channelId,
+
             message: `Expected ${input.refRole} in Telegram session ${input.sessionRef.channelId}`,
           }),
         ),

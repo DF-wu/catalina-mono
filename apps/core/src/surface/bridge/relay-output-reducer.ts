@@ -4,13 +4,17 @@ import {
   type OutReqTopic,
 } from "@stanley2058/lilac-event-bus";
 
-import type { SurfaceOutputPart, SurfaceToolStatusUpdate } from "../adapter";
-import { mergeSubagentToolStatus } from "../subagent-tool-status";
+import type {
+  SurfaceOutputPart,
+  SurfaceToolStatusUpdate,
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import { mergeSubagentToolStatus } from "@stanley2058/lilac-surface-contracts/subagent-tool-status";
 import { REASONING_DETAIL_MAX_CHARS } from "./bus-agent-runner/output-publisher";
-import { isPossibleNoReplyPrefix } from "./reply-directive";
+import { isPossibleNoReplyPrefix } from "@stanley2058/lilac-surface-contracts/reply-directive";
 
 export type RelayStreamState = {
   readonly totalTextChars: number;
+  readonly lastTextSeq: number | undefined;
   readonly streamTextPrefixChars: number;
   readonly streamPhaseBoundaryPrefixChars: number;
   readonly streamPhaseBoundaryOffsetChars: number;
@@ -22,7 +26,6 @@ export type RelayStreamState = {
   readonly finalAnswerText: string;
   readonly phaseSegmentsValid: boolean;
   readonly reasoningStartedAtMs: number | undefined;
-  readonly reasoningFrozenAtMs: number | undefined;
   readonly reasoningDetailText: string;
   readonly pendingNoReplyPrefix: string;
   readonly bufferNoReplyPrefix: boolean;
@@ -46,6 +49,7 @@ export type RelayStreamEvent = Extract<
 export function createRelayStreamState(): RelayStreamState {
   return {
     totalTextChars: 0,
+    lastTextSeq: undefined,
     streamTextPrefixChars: 0,
     streamPhaseBoundaryPrefixChars: 0,
     streamPhaseBoundaryOffsetChars: 0,
@@ -57,7 +61,6 @@ export function createRelayStreamState(): RelayStreamState {
     finalAnswerText: "",
     phaseSegmentsValid: true,
     reasoningStartedAtMs: undefined,
-    reasoningFrozenAtMs: undefined,
     reasoningDetailText: "",
     pendingNoReplyPrefix: "",
     bufferNoReplyPrefix: true,
@@ -114,6 +117,8 @@ export function reduceRelayStreamEvent(
 ): { readonly state: RelayStreamState; readonly part: SurfaceOutputPart | null } {
   let {
     totalTextChars,
+    lastTextSeq,
+    streamTextPrefixChars,
     streamPhaseBoundaryPrefixChars,
     streamPhaseBoundaryOffsetChars,
     streamPhaseBoundaryPrefix,
@@ -124,13 +129,11 @@ export function reduceRelayStreamEvent(
     finalAnswerText,
     phaseSegmentsValid,
     reasoningStartedAtMs,
-    reasoningFrozenAtMs,
     reasoningDetailText,
     pendingNoReplyPrefix,
     bufferNoReplyPrefix,
     toolStatusById,
   } = current;
-  const { streamTextPrefixChars } = current;
   let part: SurfaceOutputPart | null = null;
 
   switch (outMsg.type) {
@@ -153,7 +156,6 @@ export function reduceRelayStreamEvent(
         type: "reasoning.status",
         update: {
           startedAtMs,
-          frozenAtMs: reasoningFrozenAtMs,
           detailText: reasoningDetailText,
         },
       };
@@ -161,6 +163,10 @@ export function reduceRelayStreamEvent(
     }
 
     case lilacEventTypes.EvtAgentOutputDeltaText: {
+      // Redis stores an event twice when it gets the command again after a lost reply.
+      const isRepeated = outMsg.data.seq !== undefined && outMsg.data.seq === lastTextSeq;
+      if (isRepeated) return { state: current, part: null };
+      lastTextSeq = outMsg.data.seq;
       const incomingPhase = outMsg.data.phase;
       const visibleDelta = outMsg.data.delta;
       let phasedDelta = outMsg.data.delta;
@@ -199,10 +205,6 @@ export function reduceRelayStreamEvent(
       textPhase = incomingPhase ?? textPhase;
       totalTextChars += outMsg.data.delta.length;
 
-      if (typeof reasoningStartedAtMs === "number" && typeof reasoningFrozenAtMs !== "number") {
-        reasoningFrozenAtMs = outMsg.ts;
-      }
-
       if (!bufferNoReplyPrefix) {
         part = { type: "text.delta", delta: visibleDelta, phase: incomingPhase };
         visibleTextAcc += visibleDelta;
@@ -226,11 +228,9 @@ export function reduceRelayStreamEvent(
     }
 
     case lilacEventTypes.EvtAgentOutputTextReset: {
-      const clampedStreamPrefixChars = Math.max(
-        0,
-        Math.min(streamTextPrefixChars, outMsg.data.text.length),
-      );
-      const laneText = outMsg.data.text.slice(clampedStreamPrefixChars);
+      lastTextSeq = undefined;
+      streamTextPrefixChars = Math.min(streamTextPrefixChars, outMsg.data.text.length);
+      const laneText = outMsg.data.text.slice(streamTextPrefixChars);
       totalTextChars = outMsg.data.text.length;
       visibleTextAcc = laneText;
       pendingNoReplyPrefix = "";
@@ -297,6 +297,7 @@ export function reduceRelayStreamEvent(
   return {
     state: {
       totalTextChars,
+      lastTextSeq,
       streamTextPrefixChars,
       streamPhaseBoundaryPrefixChars,
       streamPhaseBoundaryOffsetChars,
@@ -308,7 +309,6 @@ export function reduceRelayStreamEvent(
       finalAnswerText,
       phaseSegmentsValid,
       reasoningStartedAtMs,
-      reasoningFrozenAtMs,
       reasoningDetailText,
       pendingNoReplyPrefix,
       bufferNoReplyPrefix,

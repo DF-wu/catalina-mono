@@ -26,16 +26,9 @@ export type RetentionLimit =
   | { readonly kind: "bounded"; readonly value: number }
   | { readonly kind: "unlimited" };
 
-export const DEFAULT_TRANSCRIPT_RETENTION_MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000;
+export const DEFAULT_TRANSCRIPT_RETENTION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const DEFAULT_TRANSCRIPT_RETENTION_MAX_REQUESTS = 10_000;
 export const DEFAULT_DISCORD_ATTACHMENT_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-
-export type DecisionAutoInjectProbabilities = {
-  recallMinProbability: number;
-  durableSubjectMinProbability: number;
-  casualMaxProbability: number;
-  relevanceMinProbability: number;
-};
 
 export type OpenAICompatibleServerConfig = {
   baseUrl: string;
@@ -197,6 +190,25 @@ export type VoiceConfig = {
   };
 };
 
+/** How old a run must be before its Discord preview is shown. */
+export type DiscordOutputPreviewDelayMs = {
+  readonly withCommentary: number;
+  readonly withoutCommentary: number;
+};
+
+export const DEFAULT_DISCORD_OUTPUT_PREVIEW_DELAY_SECONDS: [number, number] = [60, 90];
+
+export function discordOutputPreviewDelayMs(
+  delaySeconds: number | readonly [number, number],
+): DiscordOutputPreviewDelayMs {
+  const [withCommentary, withoutCommentary] =
+    typeof delaySeconds === "number" ? [delaySeconds, delaySeconds] : delaySeconds;
+  return {
+    withCommentary: withCommentary * 1_000,
+    withoutCommentary: withoutCommentary * 1_000,
+  };
+}
+
 export type UniversalCoreConfig = {
   configVersion: CoreConfigVersion;
 
@@ -205,7 +217,6 @@ export type UniversalCoreConfig = {
   telemetry: TelemetryConfig;
 
   tools: {
-    fsBackend: "fff" | "node-rg";
     web: {
       extract: {
         providers: Array<"tavily" | "exa" | "firecrawl" | "openai">;
@@ -232,9 +243,6 @@ export type UniversalCoreConfig = {
       enabled: boolean;
       protectTokens: number;
       minimumTokens: number;
-    };
-    batch: {
-      maxCalls: number;
     };
     media: {
       maxInlineBytesPerPart: number;
@@ -281,16 +289,6 @@ export type UniversalCoreConfig = {
         mode: "hybrid" | "semantic" | "lexical";
         filterCurrentParticipants: boolean;
       };
-      // Legacy input compatibility. Runtime uses autoInject.gate.
-      autoInjectMode: "llm" | "decision";
-      decisionAutoInject: {
-        model: string[];
-        limit: number;
-        candidateLimit: number;
-        semanticFallback: boolean;
-        jev: DecisionAutoInjectProbabilities;
-        luna: DecisionAutoInjectProbabilities;
-      };
     };
   };
 
@@ -331,11 +329,9 @@ export type UniversalCoreConfig = {
       outputMode: "inline" | "preview";
       outputPreviewModeFinalStyle: "embed" | "plain";
       outputPreviewModeFinalText: "flat" | "reply-chain";
+      outputPreviewDelayMs: DiscordOutputPreviewDelayMs;
       outputNotification?: boolean;
       workingIndicators: string[];
-      attachmentCache: {
-        ttlMs: RetentionLimit;
-      };
       markdownTableRender: {
         enabled: boolean;
         style: "unicode" | "ascii" | "image";
@@ -448,8 +444,3 @@ export type RouterSessionConfigScope = {
   parentChannelId?: string | null;
   guildId?: string | null;
 };
-
-export interface ConfigParser {
-  readonly version: CoreConfigVersion;
-  parse(input: object, options?: CoreConfigParseOptions): Promise<UniversalCoreConfig>;
-}

@@ -15,7 +15,7 @@ import {
   resolveSubagentConversation,
   selectWorkspaceSystemPrompt,
 } from "../../../src/surface/bridge/bus-agent-runner/subagent-prompt";
-import { DurableWorkflowSqliteDriverFailure } from "../../../src/workflow/durable-workflow-store";
+import { DurableWorkflowSqliteDriverFailure } from "@stanley2058/lilac-workflow/durable-workflow-store";
 
 describe("subagent permission profile prompts", () => {
   const config = parseCoreConfigV3ToUniversal({
@@ -136,12 +136,11 @@ describe("subagent permission profile prompts", () => {
         runProfile: "full",
         requestClient: "native",
         resolved,
-        editingToolMode: "apply_patch",
+
         skillsSection: null,
         additionalSessionPrompts: [],
         messages: [],
         safetyMode: "trusted",
-        sessionId: "child-session",
         subagentConversation: {
           threadRef: "native:origin-thread",
           parentRunId: "wfrun:subagent:parent",
@@ -209,7 +208,6 @@ describe("subagent permission profile prompts", () => {
 
   it("keeps the thread id when the workflow store cannot be read", () => {
     const failure = new DurableWorkflowSqliteDriverFailure({
-      operation: "get-run",
       code: "SQLITE_BUSY",
       message: "database is locked",
     });

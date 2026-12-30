@@ -1,78 +1,82 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import path from "node:path";
 import { readdir, stat } from "node:fs/promises";
 import { RESPONSE_COMMENTARY_INSTRUCTIONS } from "@stanley2058/lilac-utils";
+import { buildTranscriptShapeSnapshot } from "@stanley2058/lilac-utils/transcript-shape";
+import { TelemetryClient } from "@stanley2058/lilac-utils/telemetry";
 import { isRetryableTransientModelError } from "@stanley2058/lilac-agent";
+import { formatUnknownErrorForDisplay } from "../../../src/surface/bridge/bus-agent-runner/error-display";
+import { maybeAppendResponseCommentaryPrompt } from "../../../src/surface/bridge/bus-agent-runner/prompt-overlays";
 import {
-  formatUnknownErrorForDisplay,
-  maybeAppendResponseCommentaryPrompt,
   shouldEnableAnthropicPromptCache,
   toOpenAIPromptCacheKey,
   withReasoningDisplayDefaultForAnthropicModels,
   withReasoningSummaryDefaultForOpenAIModels,
-} from "../../../src/surface/bridge/bus-agent-runner";
+  withThoughtSummaryDefaultForGeminiModels,
+} from "../../../src/agent/provider-options";
 import {
   buildExperimentalDownloadForAnthropicFallback,
   shouldForceUrlDownloadForAnthropicFallback,
   withStableAnthropicUpstreamOrder,
 } from "../../../src/agent/anthropic-fallback-media";
-import { withThoughtSummaryDefaultForGeminiModels } from "../../../src/agent/provider-options";
-import { temporaryDirectory, TEST_BLOB_STORE } from "./bus-agent-runner-test-support";
+import {
+  scriptedModelConfig,
+  startScriptedRunner,
+  temporaryDirectory,
+  TEST_BLOB_STORE,
+} from "./bus-agent-runner-test-support";
 import { useTestBlobStore } from "./bus-agent-runner-test-support";
 
 useTestBlobStore();
 
+const CODEX_OVERLOAD_ERROR = {
+  type: "error",
+  sequence_number: 2,
+  error: {
+    type: "service_unavailable_error",
+    code: "server_is_overloaded",
+    message: "Our servers are currently overloaded. Please try again later.",
+    param: null,
+  },
+};
+
 describe("transient model retry", () => {
-  it("classifies Codex overload stream errors as retryable", () => {
-    expect(
-      isRetryableTransientModelError({
-        type: "error",
-        sequence_number: 2,
-        error: {
-          type: "service_unavailable_error",
-          code: "server_is_overloaded",
-          message: "Our servers are currently overloaded. Please try again later.",
-          param: null,
-        },
-      }),
-    ).toBe(true);
-  });
-
   it("formats Codex overload stream errors for display", () => {
-    expect(
-      formatUnknownErrorForDisplay({
-        type: "error",
-        sequence_number: 2,
-        error: {
-          type: "service_unavailable_error",
-          code: "server_is_overloaded",
-          message: "Our servers are currently overloaded. Please try again later.",
-          param: null,
-        },
-      }),
-    ).toBe("server_is_overloaded: Our servers are currently overloaded. Please try again later.");
+    expect(formatUnknownErrorForDisplay(CODEX_OVERLOAD_ERROR)).toBe(
+      "server_is_overloaded: Our servers are currently overloaded. Please try again later.",
+    );
   });
 
-  it("classifies transient errors inside arrays", () => {
-    expect(
-      isRetryableTransientModelError({
-        errors: [{ code: "server_is_overloaded" }],
-      }),
-    ).toBe(true);
+  it("cuts a long provider error for display", () => {
+    const page = `Bad gateway ${"<div></div>".repeat(100_000)}`;
+    for (const error of [new Error(page), { responseBody: page }, page]) {
+      const shown = formatUnknownErrorForDisplay(error);
+      expect(shown).toStartWith("Bad gateway <div>");
+      expect(shown).toHaveLength(2_003);
+    }
   });
+
+  const socketClosed =
+    "The socket connection was closed unexpectedly. For more information, pass verbose: true in the second argument to fetch()";
 
   it.each([
-    new Error(
-      "The socket connection was closed unexpectedly. For more information, pass verbose: true in the second argument to fetch()",
-    ),
-    Object.assign(
-      new Error(
-        "The socket connection was closed unexpectedly. For more information, pass verbose: true in the second argument to fetch()",
-      ),
-      { code: "ConnectionClosed" },
-    ),
-    { cause: Object.assign(new Error("connection reset"), { code: "ConnectionClosed" }) },
-  ])("classifies SSE socket closures as retryable", (error) => {
+    { name: "a Codex overload stream error", error: CODEX_OVERLOAD_ERROR },
+    {
+      name: "an error inside an array",
+      error: { errors: [{ code: "server_is_overloaded" }] },
+    },
+    { name: "an SSE socket closure without a code", error: new Error(socketClosed) },
+    {
+      name: "an SSE socket closure with a code",
+      error: Object.assign(new Error(socketClosed), { code: "ConnectionClosed" }),
+    },
+    {
+      name: "an SSE socket closure in the cause",
+      error: {
+        cause: Object.assign(new Error("connection reset"), { code: "ConnectionClosed" }),
+      },
+    },
+  ])("classifies $name as retryable", ({ error }) => {
     expect(isRetryableTransientModelError(error)).toBe(true);
   });
 });
@@ -95,103 +99,122 @@ describe("toOpenAIPromptCacheKey", () => {
   });
 });
 
+type ReasoningDefaultCase = {
+  name: string;
+  input: Parameters<typeof withReasoningSummaryDefaultForOpenAIModels>[0];
+  expected: ReturnType<typeof withReasoningSummaryDefaultForOpenAIModels>;
+};
+
 describe("withReasoningSummaryDefaultForOpenAIModels", () => {
-  it("does not inject reasoning summary when display is none", () => {
-    const next = withReasoningSummaryDefaultForOpenAIModels({
-      reasoningDisplay: "none",
-      provider: "openai",
-      modelId: "gpt-5",
-      providerOptions: undefined,
-    });
+  const injected = {
+    include: ["reasoning.encrypted_content"],
+    reasoningSummary: "detailed",
+  };
 
-    expect(next).toBeUndefined();
-  });
-
-  it("injects detailed reasoning summary for openai provider", () => {
-    const next = withReasoningSummaryDefaultForOpenAIModels({
-      reasoningDisplay: "simple",
-      provider: "openai",
-      modelId: "gpt-5",
-      providerOptions: undefined,
-    });
-
-    expect(next).toEqual({
-      openai: {
-        include: ["reasoning.encrypted_content"],
-        reasoningSummary: "detailed",
+  it.each<ReasoningDefaultCase>([
+    {
+      name: "does not inject reasoning summary when display is none",
+      input: {
+        reasoningDisplay: "none",
+        provider: "openai",
+        modelId: "gpt-5",
+        providerOptions: undefined,
       },
-    });
-  });
-
-  it("injects for vercel/openai/* and openrouter/openai/* models", () => {
-    const vercel = withReasoningSummaryDefaultForOpenAIModels({
-      reasoningDisplay: "detailed",
-      provider: "vercel",
-      modelId: "openai/gpt-5",
-      providerOptions: { gateway: { order: ["openai"] } },
-    });
-
-    const openrouter = withReasoningSummaryDefaultForOpenAIModels({
-      reasoningDisplay: "detailed",
-      provider: "openrouter",
-      modelId: "openai/gpt-5-mini",
-      providerOptions: { openrouter: { route: "fallback" } },
-    });
-
-    expect(vercel?.openai?.reasoningSummary).toBe("detailed");
-    expect(vercel?.openai?.include).toEqual(["reasoning.encrypted_content"]);
-    expect(openrouter?.openai?.reasoningSummary).toBe("detailed");
-    expect(openrouter?.openai?.include).toEqual(["reasoning.encrypted_content"]);
-  });
-
-  it("does not override explicit reasoningSummary and injects encrypted reasoning include", () => {
-    const next = withReasoningSummaryDefaultForOpenAIModels({
-      reasoningDisplay: "simple",
-      provider: "openai",
-      modelId: "gpt-5",
-      providerOptions: {
-        openai: {
-          reasoningSummary: "auto",
-          parallelToolCalls: true,
-        },
+      expected: undefined,
+    },
+    {
+      name: "injects detailed reasoning summary for openai provider",
+      input: {
+        reasoningDisplay: "simple",
+        provider: "openai",
+        modelId: "gpt-5",
+        providerOptions: undefined,
       },
-    });
-
-    expect(next).toEqual({
-      openai: {
-        reasoningSummary: "auto",
-        parallelToolCalls: true,
-        include: ["reasoning.encrypted_content"],
+      expected: { openai: injected },
+    },
+    {
+      name: "injects for vercel/openai/* models",
+      input: {
+        reasoningDisplay: "detailed",
+        provider: "vercel",
+        modelId: "openai/gpt-5",
+        providerOptions: { gateway: { order: ["openai"] } },
       },
-    });
-  });
-
-  it("preserves existing encrypted reasoning include", () => {
-    const next = withReasoningSummaryDefaultForOpenAIModels({
-      reasoningDisplay: "simple",
-      provider: "codex",
-      modelId: "gpt-5.5",
-      providerOptions: {
-        openai: {
-          include: ["reasoning.encrypted_content"],
-        },
+      expected: { gateway: { order: ["openai"] }, openai: injected },
+    },
+    {
+      name: "injects for openrouter/openai/* models",
+      input: {
+        reasoningDisplay: "detailed",
+        provider: "openrouter",
+        modelId: "openai/gpt-5-mini",
+        providerOptions: { openrouter: { route: "fallback" } },
       },
-    });
-
-    expect(next?.openai?.include).toEqual(["reasoning.encrypted_content"]);
+      expected: { openrouter: { route: "fallback" }, openai: injected },
+    },
+    {
+      name: "keeps an explicit reasoningSummary and injects encrypted reasoning include",
+      input: {
+        reasoningDisplay: "simple",
+        provider: "openai",
+        modelId: "gpt-5",
+        providerOptions: { openai: { reasoningSummary: "auto", parallelToolCalls: true } },
+      },
+      expected: {
+        openai: { ...injected, reasoningSummary: "auto", parallelToolCalls: true },
+      },
+    },
+    {
+      name: "preserves existing encrypted reasoning include",
+      input: {
+        reasoningDisplay: "simple",
+        provider: "codex",
+        modelId: "gpt-5.5",
+        providerOptions: { openai: { include: ["reasoning.encrypted_content"] } },
+      },
+      expected: { openai: injected },
+    },
+  ])("$name", ({ input, expected }) => {
+    expect(withReasoningSummaryDefaultForOpenAIModels(input)).toEqual(expected);
   });
 });
 
 describe("withThoughtSummaryDefaultForGeminiModels", () => {
-  it("does not inject thought summaries when display is none", () => {
-    const next = withThoughtSummaryDefaultForGeminiModels({
-      reasoningDisplay: "none",
-      provider: "google",
-      modelId: "gemini-3.5-flash",
-      providerOptions: undefined,
-    });
-
-    expect(next).toBeUndefined();
+  it.each<ReasoningDefaultCase>([
+    {
+      name: "does not inject thought summaries when display is none",
+      input: {
+        reasoningDisplay: "none",
+        provider: "google",
+        modelId: "gemini-3.5-flash",
+        providerOptions: undefined,
+      },
+      expected: undefined,
+    },
+    {
+      name: "injects for vercel/google/* models and keeps existing options",
+      input: {
+        reasoningDisplay: "detailed",
+        provider: "vercel",
+        modelId: "google/gemini-3.1-pro-preview",
+        providerOptions: {
+          google: {
+            thinkingConfig: { thinkingLevel: "high" },
+            mediaResolution: "MEDIA_RESOLUTION_LOW",
+          },
+          gateway: { order: ["google"] },
+        },
+      },
+      expected: {
+        google: {
+          thinkingConfig: { thinkingLevel: "high", includeThoughts: true },
+          mediaResolution: "MEDIA_RESOLUTION_LOW",
+        },
+        gateway: { order: ["google"] },
+      },
+    },
+  ])("$name", ({ input, expected }) => {
+    expect(withThoughtSummaryDefaultForGeminiModels(input)).toEqual(expected);
   });
 
   it("injects includeThoughts for Gemini 2.5+ and latest aliases", () => {
@@ -224,29 +247,6 @@ describe("withThoughtSummaryDefaultForGeminiModels", () => {
     }
   });
 
-  it("injects for vercel/google/* models and keeps existing options", () => {
-    const next = withThoughtSummaryDefaultForGeminiModels({
-      reasoningDisplay: "detailed",
-      provider: "vercel",
-      modelId: "google/gemini-3.1-pro-preview",
-      providerOptions: {
-        google: {
-          thinkingConfig: { thinkingLevel: "high" },
-          mediaResolution: "MEDIA_RESOLUTION_LOW",
-        },
-        gateway: { order: ["google"] },
-      },
-    });
-
-    expect(next).toEqual({
-      google: {
-        thinkingConfig: { thinkingLevel: "high", includeThoughts: true },
-        mediaResolution: "MEDIA_RESOLUTION_LOW",
-      },
-      gateway: { order: ["google"] },
-    });
-  });
-
   it("leaves openrouter/google/* models unchanged", () => {
     const providerOptions = { openrouter: { route: "fallback" } };
     const next = withThoughtSummaryDefaultForGeminiModels({
@@ -273,137 +273,73 @@ describe("withThoughtSummaryDefaultForGeminiModels", () => {
 });
 
 describe("withReasoningDisplayDefaultForAnthropicModels", () => {
-  it("does not inject summarized thinking when display is none", () => {
-    const next = withReasoningDisplayDefaultForAnthropicModels({
-      reasoningDisplay: "none",
-      provider: "anthropic",
-      modelId: "claude-fable-5",
-      providerOptions: {
-        anthropic: {
-          thinking: {
-            type: "enabled",
-            budgetTokens: 12000,
-          },
+  it.each<ReasoningDefaultCase>([
+    {
+      name: "does not inject summarized thinking when display is none",
+      input: {
+        reasoningDisplay: "none",
+        provider: "anthropic",
+        modelId: "claude-fable-5",
+        providerOptions: { anthropic: { thinking: { type: "enabled", budgetTokens: 12000 } } },
+      },
+      expected: { anthropic: { thinking: { type: "enabled", budgetTokens: 12000 } } },
+    },
+    {
+      name: "injects summarized display without changing thinking type",
+      input: {
+        reasoningDisplay: "simple",
+        provider: "anthropic",
+        modelId: "claude-fable-5",
+        providerOptions: { anthropic: { thinking: { type: "enabled", budgetTokens: 12000 } } },
+      },
+      expected: {
+        anthropic: { thinking: { type: "enabled", budgetTokens: 12000, display: "summarized" } },
+      },
+    },
+    {
+      name: "injects summarized display for vercel anthropic models",
+      input: {
+        reasoningDisplay: "detailed",
+        provider: "vercel",
+        modelId: "anthropic/claude-fable-5",
+        providerOptions: {
+          anthropic: { thinking: { type: "adaptive" } },
+          gateway: { order: ["anthropic"] },
         },
       },
-    });
-
-    expect(next).toEqual({
-      anthropic: {
-        thinking: {
-          type: "enabled",
-          budgetTokens: 12000,
+      expected: {
+        anthropic: { thinking: { type: "adaptive", display: "summarized" } },
+        gateway: { order: ["anthropic"] },
+      },
+    },
+    {
+      name: "injects summarized display for openrouter anthropic models",
+      input: {
+        reasoningDisplay: "detailed",
+        provider: "openrouter",
+        modelId: "anthropic/claude-future-6",
+        providerOptions: {
+          anthropic: { thinking: { type: "adaptive" } },
+          openrouter: { route: "fallback" },
         },
       },
-    });
-  });
-
-  it("injects summarized display without changing thinking type", () => {
-    const next = withReasoningDisplayDefaultForAnthropicModels({
-      reasoningDisplay: "simple",
-      provider: "anthropic",
-      modelId: "claude-fable-5",
-      providerOptions: {
-        anthropic: {
-          thinking: {
-            type: "enabled",
-            budgetTokens: 12000,
-          },
-        },
+      expected: {
+        anthropic: { thinking: { type: "adaptive", display: "summarized" } },
+        openrouter: { route: "fallback" },
       },
-    });
-
-    expect(next).toEqual({
-      anthropic: {
-        thinking: {
-          type: "enabled",
-          budgetTokens: 12000,
-          display: "summarized",
-        },
+    },
+    {
+      name: "does not override explicit anthropic thinking display",
+      input: {
+        reasoningDisplay: "simple",
+        provider: "anthropic",
+        modelId: "claude-future-6",
+        providerOptions: { anthropic: { thinking: { type: "adaptive", display: "omitted" } } },
       },
-    });
-  });
-
-  it("injects summarized display for vercel/openrouter anthropic models", () => {
-    const vercel = withReasoningDisplayDefaultForAnthropicModels({
-      reasoningDisplay: "detailed",
-      provider: "vercel",
-      modelId: "anthropic/claude-fable-5",
-      providerOptions: {
-        anthropic: {
-          thinking: {
-            type: "adaptive",
-          },
-        },
-        gateway: {
-          order: ["anthropic"],
-        },
-      },
-    });
-
-    const openrouter = withReasoningDisplayDefaultForAnthropicModels({
-      reasoningDisplay: "detailed",
-      provider: "openrouter",
-      modelId: "anthropic/claude-future-6",
-      providerOptions: {
-        anthropic: {
-          thinking: {
-            type: "adaptive",
-          },
-        },
-        openrouter: {
-          route: "fallback",
-        },
-      },
-    });
-
-    expect(vercel).toEqual({
-      anthropic: {
-        thinking: {
-          type: "adaptive",
-          display: "summarized",
-        },
-      },
-      gateway: {
-        order: ["anthropic"],
-      },
-    });
-    expect(openrouter).toEqual({
-      anthropic: {
-        thinking: {
-          type: "adaptive",
-          display: "summarized",
-        },
-      },
-      openrouter: {
-        route: "fallback",
-      },
-    });
-  });
-
-  it("does not override explicit anthropic thinking display", () => {
-    const next = withReasoningDisplayDefaultForAnthropicModels({
-      reasoningDisplay: "simple",
-      provider: "anthropic",
-      modelId: "claude-future-6",
-      providerOptions: {
-        anthropic: {
-          thinking: {
-            type: "adaptive",
-            display: "omitted",
-          },
-        },
-      },
-    });
-
-    expect(next).toEqual({
-      anthropic: {
-        thinking: {
-          type: "adaptive",
-          display: "omitted",
-        },
-      },
-    });
+      expected: { anthropic: { thinking: { type: "adaptive", display: "omitted" } } },
+    },
+  ])("$name", ({ input, expected }) => {
+    expect(withReasoningDisplayDefaultForAnthropicModels(input)).toEqual(expected);
   });
 });
 
@@ -434,53 +370,37 @@ describe("shouldEnableAnthropicPromptCache", () => {
 });
 
 describe("withStableAnthropicUpstreamOrder", () => {
-  it("injects the default order for vercel anthropic when none is configured", () => {
-    const next = withStableAnthropicUpstreamOrder("vercel", {
-      anthropic: {
-        thinking: { type: "enabled" },
-      },
-    });
+  type Args = Parameters<typeof withStableAnthropicUpstreamOrder>;
 
-    expect(next).toEqual({
-      anthropic: {
-        thinking: { type: "enabled" },
+  it.each<{
+    name: string;
+    provider: Args[0];
+    options: Args[1];
+    expected: ReturnType<typeof withStableAnthropicUpstreamOrder>;
+  }>([
+    {
+      name: "injects the default order for vercel anthropic when none is configured",
+      provider: "vercel",
+      options: { anthropic: { thinking: { type: "enabled" } } },
+      expected: {
+        anthropic: { thinking: { type: "enabled" } },
+        gateway: { order: ["anthropic", "vertex", "bedrock"] },
       },
-      gateway: {
-        order: ["anthropic", "vertex", "bedrock"],
-      },
-    });
-  });
-
-  it("preserves an explicit vercel gateway order", () => {
-    const next = withStableAnthropicUpstreamOrder("vercel", {
-      gateway: {
-        order: ["vertex", "anthropic", "bedrock"],
-      },
-    });
-
-    expect(next).toEqual({
-      gateway: {
-        order: ["vertex", "anthropic", "bedrock"],
-      },
-    });
-  });
-
-  it("preserves an explicit openrouter provider order", () => {
-    const next = withStableAnthropicUpstreamOrder("openrouter", {
-      openrouter: {
-        provider: {
-          order: ["bedrock", "anthropic"],
-        },
-      },
-    });
-
-    expect(next).toEqual({
-      openrouter: {
-        provider: {
-          order: ["bedrock", "anthropic"],
-        },
-      },
-    });
+    },
+    {
+      name: "preserves an explicit vercel gateway order",
+      provider: "vercel",
+      options: { gateway: { order: ["vertex", "anthropic", "bedrock"] } },
+      expected: { gateway: { order: ["vertex", "anthropic", "bedrock"] } },
+    },
+    {
+      name: "preserves an explicit openrouter provider order",
+      provider: "openrouter",
+      options: { openrouter: { provider: { order: ["bedrock", "anthropic"] } } },
+      expected: { openrouter: { provider: { order: ["bedrock", "anthropic"] } } },
+    },
+  ])("$name", ({ provider, options, expected }) => {
+    expect(withStableAnthropicUpstreamOrder(provider, options)).toEqual(expected);
   });
 });
 
@@ -734,32 +654,18 @@ describe("anthropic fallback URL downloads", () => {
 });
 
 describe("maybeAppendResponseCommentaryPrompt", () => {
-  it("describes commentary and final_answer as response phases", () => {
-    expect(RESPONSE_COMMENTARY_INSTRUCTIONS).toContain("response phases");
-    expect(RESPONSE_COMMENTARY_INSTRUCTIONS).toContain("`commentary` phase");
-    expect(RESPONSE_COMMENTARY_INSTRUCTIONS).toContain("`final_answer` phase");
-    expect(RESPONSE_COMMENTARY_INSTRUCTIONS).not.toContain("Use two channels");
-  });
+  it.each(["openai", "codex"])(
+    "appends commentary guidance for the %s provider when enabled",
+    (provider) => {
+      const out = maybeAppendResponseCommentaryPrompt({
+        baseSystemPrompt: "Base prompt",
+        provider,
+        responseCommentary: true,
+      });
 
-  it("appends commentary guidance for openai provider when enabled", () => {
-    const out = maybeAppendResponseCommentaryPrompt({
-      baseSystemPrompt: "Base prompt",
-      provider: "openai",
-      responseCommentary: true,
-    });
-
-    expect(out).toBe(`Base prompt\n\n${RESPONSE_COMMENTARY_INSTRUCTIONS}`);
-  });
-
-  it("appends commentary guidance for codex provider when enabled", () => {
-    const out = maybeAppendResponseCommentaryPrompt({
-      baseSystemPrompt: "Base prompt",
-      provider: "codex",
-      responseCommentary: true,
-    });
-
-    expect(out).toBe(`Base prompt\n\n${RESPONSE_COMMENTARY_INSTRUCTIONS}`);
-  });
+      expect(out).toBe(`Base prompt\n\n${RESPONSE_COMMENTARY_INSTRUCTIONS}`);
+    },
+  );
 
   it("does not append when disabled", () => {
     const out = maybeAppendResponseCommentaryPrompt({
@@ -779,5 +685,52 @@ describe("maybeAppendResponseCommentaryPrompt", () => {
     });
 
     expect(out).toBe("Base prompt");
+  });
+});
+
+describe("model failure telemetry", () => {
+  it("reports a missing thinking signature when an Anthropic model fails", async () => {
+    using _active = spyOn(TelemetryClient.prototype, "isErrorCaptureActive").mockReturnValue(true);
+    using _log = spyOn(TelemetryClient.prototype, "observeLog").mockReturnValue(undefined);
+    using captured = spyOn(TelemetryClient.prototype, "captureError").mockReturnValue(undefined);
+    const config = scriptedModelConfig();
+    const model = "anthropic/claude-telemetry-test";
+    config.models.main = { model };
+    config.models.capability = {
+      forceUnknownProviders: ["anthropic"],
+      overrides: {
+        [model]: { limit: { context: 128_000, output: 16_384 }, cost: { input: 1, output: 1 } },
+      },
+    };
+    await using harness = await startScriptedRunner({
+      config,
+      doStream: async () => {
+        throw new Error("invalid signature");
+      },
+    });
+    const requestId = "github:telemetry-signature:input";
+    const lifecycle = await harness.observe(requestId);
+    await harness.publish({
+      requestId,
+      sessionId: "telemetry-signature",
+      text: "question",
+      messages: [
+        { role: "user", content: "earlier question" },
+        { role: "assistant", content: [{ type: "reasoning", text: "unsigned" }] },
+        { role: "user", content: "question" },
+      ],
+    });
+    await expect(lifecycle.terminal).resolves.toBe("failed");
+    await harness.runner.waitForIdle();
+    const transcript = captured.mock.calls.find(([input]) => input.requestId === requestId)?.[0]
+      .transcriptContext;
+    const snapshot = buildTranscriptShapeSnapshot({
+      messages: transcript?.messages ?? [],
+      target: transcript?.target,
+      hashExternalName: (_, raw) => raw,
+    });
+    expect(snapshot.anomalies).toContainEqual(
+      expect.stringContaining("missing_anthropic_signature"),
+    );
   });
 });

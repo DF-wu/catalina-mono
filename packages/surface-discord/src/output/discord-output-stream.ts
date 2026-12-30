@@ -1,0 +1,2150 @@
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
+import { Buffer } from "node:buffer";
+import type { AdapterPlatform } from "@stanley2058/lilac-event-bus";
+
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  Colors,
+  type Client,
+  type Channel,
+  EmbedBuilder,
+  GuildPremiumTier,
+  type Message,
+  type MessageCreateOptions,
+  MessageFlags,
+  SnowflakeUtil,
+} from "discord.js";
+
+import {
+  createLogger,
+  createWorkingIndicatorQueue,
+  formatWorkingStatus,
+  redactErrorTextForLog,
+} from "@stanley2058/lilac-utils";
+import type { DiscordOutputPreviewDelayMs } from "@stanley2058/lilac-utils/core-config/types";
+import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
+
+import type {
+  StartOutputOpts,
+  SurfaceOutputPart,
+  SurfaceOutputPartDisposition,
+  SurfaceOutputResult,
+  SurfaceOutputStream,
+  SurfaceToolStatusUpdate,
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import {
+  SurfaceMessageNotFound,
+  SurfacePlatformMismatch,
+  SurfaceOperationPartiallyCompleted,
+  SurfaceUnavailable,
+  surfaceRetryAfterMs,
+  type SurfaceOperation,
+  type SurfaceOperationError,
+  type SurfaceOperationResult,
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import type {
+  ContentOpts,
+  DiscordSessionRef,
+  MsgRef,
+  SessionRef,
+  SurfaceAttachment,
+} from "@stanley2058/lilac-surface-contracts/types";
+import {
+  isSubagentToolDisplay,
+  mergeSubagentToolStatus,
+} from "@stanley2058/lilac-surface-contracts/subagent-tool-status";
+import { parseRequestId } from "@stanley2058/lilac-surface-contracts/request-ids";
+import type { MarkdownTableRenderOptions } from "./markdown-table-renderer";
+import {
+  RetryBudget,
+  retryTemporary,
+  type RetryClock,
+} from "@stanley2058/lilac-utils/retry-temporary";
+
+import {
+  CLOSING_TAG_BUFFER,
+  DiscordEmbedSyncFailed,
+  STREAMING_INDICATOR,
+  createEmbedPusher,
+  type EmbedEditOutcome,
+  type EmbedPusher,
+} from "./embed-pusher";
+import { chunkMarkdownForEmbeds } from "./markdown-chunker";
+import { normalizeDiscordBlockquotes } from "./discord-markdown-normalize";
+import {
+  renderDiscordMarkdownMath,
+  type DiscordMarkdownMathRenderOptions,
+  type DiscordMarkdownMathRenderPhase,
+} from "./discord-markdown-math-renderer";
+import { renderMarkdownTablesAsCodeBlocks } from "./markdown-table-renderer";
+import { buildCancelCustomId } from "../discord-cancel";
+import { renderDiscordTableImages } from "./discord-table-image-renderer";
+import { buildDiscordTableChunks, type DiscordPlainChunk } from "./discord-table-chunks";
+import { isTextSendableChannel, type SendableDiscordChannel } from "../discord-channel-guards";
+import { callOr, callSyncOr } from "../discord-external-call";
+import { captureDiscordSurfaceError, classifyDiscordSurfaceError } from "../discord-adapter";
+
+const outputLogger = createLogger({ module: "surface:discord:output" });
+
+function asDiscordMsgRef(channelId: string, messageId: string): MsgRef {
+  return { platform: "discord", channelId, messageId };
+}
+
+function isDiscordSessionRef(sessionRef: SessionRef): sessionRef is SessionRef & {
+  platform: "discord";
+  channelId: string;
+} {
+  return sessionRef.platform === "discord";
+}
+
+function normalizeContent(content: ContentOpts): {
+  text: string;
+  attachments: SurfaceAttachment[];
+} {
+  return {
+    text: content.text ?? "",
+    attachments: content.attachments ?? [],
+  };
+}
+
+export function escapeDiscordMarkdown(text: string): string {
+  // Avoids cases like "**/*" being interpreted as emphasis.
+  return text.replace(/([\\*_`~|>[\]()])/g, "\\$1");
+}
+
+const PROGRESS_REASONING_MAX_CHARS = 500;
+const WORKING_INDICATOR_ROTATE_MIN_MS = 10_000;
+const WORKING_INDICATOR_ROTATE_MAX_MS = 30_000;
+const TASK_CHANGE_FORCE_ROTATE_MIN_WORD_AGE_MS = 5_000;
+const PREVIEW_TEXT_TAIL_CHARS = 2000;
+const DISCORD_CONTENT_MAX_CHARS = 2000;
+const PROGRESS_MAX_LINES = 5;
+const SUBAGENT_MODEL_MAX_CHARS = 12;
+const SUBAGENT_MODEL_HEAD_CHARS = 2;
+const SUBAGENT_MODEL_TAIL_CHARS = 7;
+const SUBAGENT_CHILD_DISPLAY_MAX_CHARS = 48;
+const SUBAGENT_CURRENT_TOOL_MAX_CHARS = 16;
+const PROGRESS_LINE_MAX_CHARS = 90;
+
+class DiscordOutputPlatformUnsupported extends TaggedError("DiscordOutputPlatformUnsupported")<{
+  readonly platform: AdapterPlatform;
+  readonly message: string;
+}> {}
+
+class DiscordOutputChannelUnavailable extends TaggedError("DiscordOutputChannelUnavailable")<{
+  readonly message: string;
+}> {}
+
+class DiscordOutputInvariantViolation extends TaggedError("DiscordOutputInvariantViolation")<{
+  readonly message: string;
+}> {}
+
+function discordOutputFailure(operation: SurfaceOperation, error: Error): SurfaceOperationError {
+  if (error instanceof DiscordOutputPlatformUnsupported) {
+    return new SurfacePlatformMismatch({
+      operation,
+      refRole: "sessionRef",
+      expectedPlatform: "discord",
+      receivedPlatform: error.platform,
+      message: error.message,
+    });
+  }
+  if (error instanceof DiscordOutputChannelUnavailable) {
+    return new SurfaceUnavailable({ platform: "discord", operation, message: error.message });
+  }
+  if (error instanceof DiscordEmbedSyncFailed) return discordOutputFailure(operation, error.cause);
+  const classified = classifyDiscordSurfaceError(operation, error);
+  if (classified) return classified;
+  outputLogger.error("unexpected discord output failure", {
+    operation,
+    errorMessage: redactErrorTextForLog(error.message),
+    stack: redactErrorTextForLog(error.stack ?? error.name),
+  });
+  return new SurfaceUnavailable({ platform: "discord", operation, message: error.message });
+}
+
+function discordRetryAfterMs(error: Error): number | null {
+  const classified = classifyDiscordSurfaceError("finish-output", error);
+  return classified && surfaceRetryAfterMs(classified);
+}
+
+async function captureDiscordOutputOperation<T>(
+  operation: SurfaceOperation,
+  effect: () => Promise<T>,
+): Promise<SurfaceOperationResult<T>> {
+  const captured = await Result.tryPromise({
+    try: effect,
+    catch: captureDiscordSurfaceError,
+  });
+  if (captured.isErr()) {
+    const error = captured.error;
+    if (Panic.is(error)) return adaptToolResultToHost(Result.err(error));
+    return Result.err(discordOutputFailure(operation, error));
+  }
+  return Result.ok(captured.value);
+}
+
+function discordOutputSessionResult(
+  sessionRef: SessionRef,
+): ResultType<DiscordSessionRef, DiscordOutputPlatformUnsupported> {
+  if (sessionRef.platform === "discord") return Result.ok(sessionRef);
+  return Result.err(
+    new DiscordOutputPlatformUnsupported({
+      platform: sessionRef.platform,
+      message: `Unsupported surface platform: ${sessionRef.platform}`,
+    }),
+  );
+}
+
+function finalDiscordMessageResult(
+  message: Message | undefined,
+): ResultType<Message, DiscordOutputInvariantViolation> {
+  if (message) return Result.ok(message);
+  return Result.err(
+    new DiscordOutputInvariantViolation({
+      message: "DiscordOutputStream produced no final messages",
+    }),
+  );
+}
+
+type DiscordNonceOptions = { readonly nonce: string; readonly enforceNonce: true };
+type DiscordCreateOptions = DiscordNonceOptions & Pick<MessageCreateOptions, "flags">;
+
+/** The relay handles nothing else for the request while an ended lane posts its text. */
+const UNSEEN_TEXT_RETRY_LIMIT_MS = 10_000;
+
+function newDiscordNonce(): string {
+  return SnowflakeUtil.generate().toString();
+}
+
+type DiscordOutputMode = "inline" | "preview";
+type DiscordPreviewFinalOutputStyle = "embed" | "plain";
+type DiscordPreviewFinalText = "flat" | "reply-chain";
+const NOTIFY_PARSE_USERS = ["users"] as const;
+
+function clampWithEllipsis(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars === 1) return "…";
+  return `${text.slice(0, maxChars - 1)}…`;
+}
+
+export function clampReasoningDetail(
+  text: string,
+  maxChars = PROGRESS_REASONING_MAX_CHARS,
+): string {
+  if (maxChars <= 0) return "";
+
+  const normalized = text.replace(/\r\n?/g, "\n").trim();
+  return clampWithEllipsis(normalized, maxChars);
+}
+
+export function formatReasoningAsBlockquote(text: string): string {
+  if (!text) return "";
+  return text
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+}
+
+export function buildWorkingTitle(input: {
+  nowMs: number;
+  startedAtMs: number;
+  indicator: string;
+}): string {
+  return formatWorkingStatus(input);
+}
+
+function isBatchToolDisplay(display: string): boolean {
+  const trimmed = display.trimStart();
+  // Back-compat: older displays used "[batch]".
+  return trimmed.startsWith("batch") || trimmed.startsWith("[batch]");
+}
+
+function normalizeRestoredBuiltinToolDisplay(display: string): string {
+  return display.replace(
+    /^(?<prefix>(?:[|`]-\s+(?:[▶…✓✗]\s+)?)?)(?<name>read_file|edit_file|apply_patch)(?=$|\s|\()/u,
+    (_match, prefix: string, name: string) => {
+      switch (name) {
+        case "read_file":
+          return `${prefix}read`;
+        case "edit_file":
+          return `${prefix}edit`;
+        case "apply_patch":
+          return `${prefix}patch`;
+        default:
+          return `${prefix}${name}`;
+      }
+    },
+  );
+}
+
+function normalizeToolDisplayForDiscord(display: string): string {
+  if (isSubagentToolDisplay(display)) return display;
+  if (isBatchToolDisplay(display)) {
+    return display.split("\n").map(normalizeRestoredBuiltinToolDisplay).join("\n");
+  }
+  return normalizeRestoredBuiltinToolDisplay(display)
+    .replace(/\s*\n+\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function buildToolLine(update: SurfaceToolStatusUpdate): string {
+  const normalized = normalizeToolDisplayForDiscord(update.display);
+  const escapedDisplay = escapeDiscordMarkdown(normalized);
+
+  if (update.status === "start") {
+    return `▶ ${escapedDisplay}`;
+  }
+
+  if (update.status === "update") {
+    return `… ${escapedDisplay}`;
+  }
+
+  if (update.ok) {
+    return `✓ ${escapedDisplay}`;
+  }
+
+  return `✗ ${escapedDisplay}`;
+}
+
+export type DiscordProgressEntry = {
+  toolCallId: string;
+  update: SurfaceToolStatusUpdate;
+  updatedSeq: number;
+};
+
+type ParsedSubagentChild = {
+  icon: ">" | "+" | "x";
+  display: string;
+};
+
+type ParsedSubagentDisplay = {
+  profile: string;
+  model?: string;
+  effort?: string;
+  done?: number;
+  total?: number;
+  state?: string;
+  children: ParsedSubagentChild[];
+};
+
+const SUBAGENT_STATES = new Set([
+  "starting",
+  "queued",
+  "running",
+  "blocked",
+  "resolved",
+  "failed",
+  "cancelled",
+  "timeout",
+]);
+
+const EFFORT_LABELS: Readonly<Record<string, string>> = {
+  none: "no",
+  minimal: "mi",
+  low: "lo",
+  medium: "md",
+  high: "hi",
+  xhigh: "xh",
+};
+
+function truncateMiddle(
+  input: string,
+  maxChars: number,
+  headChars: number,
+  tailChars: number,
+): string {
+  if (input.length <= maxChars) return input;
+  return `${input.slice(0, headChars)}...${input.slice(-tailChars)}`;
+}
+
+function parseSubagentDisplay(display: string): ParsedSubagentDisplay | null {
+  const [rawHeader = "", ...rawChildren] = display.trim().split("\n");
+  const header = rawHeader.trim();
+  const delegateMatch = /^subagent_delegate\s+\((explore|general|self)\)/u.exec(header);
+  if (delegateMatch?.[1]) {
+    return { profile: delegateMatch[1], state: "starting", children: [] };
+  }
+  const match = /^(?:subagent|\[subagent\])\s*\((.*)\)$/u.exec(header);
+  if (!match) return null;
+
+  const segments = (match[1] ?? "")
+    .split(";")
+    .map((segment) => segment.trim())
+    .filter(Boolean);
+  const profile = segments.shift() ?? "agent";
+  let model: string | undefined;
+  let effort: string | undefined;
+  let done: number | undefined;
+  let total: number | undefined;
+  let state: string | undefined;
+
+  for (const segment of segments) {
+    const countMatch = /^(\d+)\/(\d+)(?:\s+done)?$/u.exec(segment);
+    if (countMatch) {
+      done = Number(countMatch[1]);
+      total = Number(countMatch[2]);
+      continue;
+    }
+    if (SUBAGENT_STATES.has(segment)) {
+      state = segment;
+      continue;
+    }
+    if (!model && !state) {
+      const modelMatch = /^(.*?)(?:\s+\[([^\]]+)\])?$/u.exec(segment);
+      const candidate = modelMatch?.[1]?.trim();
+      if (candidate) {
+        model = candidate;
+        effort = modelMatch?.[2]?.trim() || undefined;
+      }
+    }
+  }
+
+  const children = rawChildren.flatMap((line): ParsedSubagentChild[] => {
+    const childMatch = /^(?:\|-|`-)\s+([>+x])\s+(.+)$/u.exec(line.trim());
+    if (!childMatch) return [];
+    const icon = childMatch[1];
+    const childDisplay = childMatch[2]?.trim();
+    if ((icon !== ">" && icon !== "+" && icon !== "x") || !childDisplay) return [];
+    return [{ icon, display: childDisplay }];
+  });
+
+  return {
+    profile,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(done !== undefined ? { done } : {}),
+    ...(total !== undefined ? { total } : {}),
+    ...(state ? { state } : {}),
+    children,
+  };
+}
+
+function statusIcon(update: SurfaceToolStatusUpdate): "▶" | "…" | "✓" | "✗" {
+  if (update.status === "start") return "▶";
+  if (update.status === "update") return "…";
+  return update.ok ? "✓" : "✗";
+}
+
+function currentToolName(parsed: ParsedSubagentDisplay): string | null {
+  const child = [...parsed.children].reverse().find((candidate) => candidate.icon === ">") ?? null;
+  if (!child) return null;
+  const display = normalizeRestoredBuiltinToolDisplay(child.display);
+  const bracketed = /^\[([^\]]+)\]/u.exec(display)?.[1];
+  const tool = bracketed ?? display.split(/[\s(]/u, 1)[0];
+  if (!tool) return null;
+  return clampWithEllipsis(tool, SUBAGENT_CURRENT_TOOL_MAX_CHARS);
+}
+
+function buildSubagentHeader(
+  entry: DiscordProgressEntry,
+  parsed: ParsedSubagentDisplay | null,
+  includeCurrentTool: boolean,
+): string {
+  if (!parsed) return `${statusIcon(entry.update)} agent (starting)`;
+
+  const details: string[] = [];
+  if (parsed.model) {
+    const model = truncateMiddle(
+      parsed.model,
+      SUBAGENT_MODEL_MAX_CHARS,
+      SUBAGENT_MODEL_HEAD_CHARS,
+      SUBAGENT_MODEL_TAIL_CHARS,
+    );
+    const effort = parsed.effort ? EFFORT_LABELS[parsed.effort] : undefined;
+    details.push(`${model}${effort ? ` [${effort}]` : ""}`);
+  }
+  if (parsed.done !== undefined && parsed.total !== undefined) {
+    details.push(`${parsed.done}/${parsed.total}`);
+  } else if (parsed.state) {
+    details.push(
+      parsed.state === "running" || parsed.state === "queued" ? "starting" : parsed.state,
+    );
+  }
+  if (includeCurrentTool) {
+    const currentTool = currentToolName(parsed);
+    if (currentTool) details.push(currentTool);
+  }
+  if (details.length === 0) details.push("starting");
+
+  return `${statusIcon(entry.update)} ${escapeDiscordMarkdown(
+    `${parsed.profile} (${details.join("; ")})`,
+  )}`;
+}
+
+function buildSubagentChildLines(parsed: ParsedSubagentDisplay, maxChildren: number): string[] {
+  const children = parsed.children.slice(-maxChildren);
+  return children.map((child, index) => {
+    const branch = index === children.length - 1 ? "`-" : "|-";
+    const display = clampWithEllipsis(
+      normalizeRestoredBuiltinToolDisplay(child.display).replace(/\s+/gu, " ").trim(),
+      SUBAGENT_CHILD_DISPLAY_MAX_CHARS,
+    );
+    return escapeDiscordMarkdown(`${branch} ${child.icon} ${display}`);
+  });
+}
+
+export function buildDiscordProgressLines(input: {
+  tools: readonly DiscordProgressEntry[];
+  subagents: readonly DiscordProgressEntry[];
+}): string[] {
+  const rankedSubagents = input.subagents
+    .filter((entry) => entry.update.status !== "end")
+    .sort((a, b) => b.updatedSeq - a.updatedSeq);
+  const visibleSubagents = rankedSubagents.slice(0, 3);
+  const overflow = Math.max(0, rankedSubagents.length - visibleSubagents.length);
+  const agentLines: string[] = [];
+
+  if (rankedSubagents.length === 1) {
+    const entry = visibleSubagents[0];
+    if (entry) {
+      const parsed = parseSubagentDisplay(entry.update.display);
+      agentLines.push(buildSubagentHeader(entry, parsed, false));
+      if (entry.update.status !== "end" && parsed) {
+        agentLines.push(...buildSubagentChildLines(parsed, 2));
+      }
+    }
+  } else if (rankedSubagents.length === 2) {
+    for (const entry of visibleSubagents) {
+      const parsed = parseSubagentDisplay(entry.update.display);
+      agentLines.push(buildSubagentHeader(entry, parsed, false));
+      if (entry.update.status !== "end" && parsed) {
+        agentLines.push(...buildSubagentChildLines(parsed, 1));
+      }
+    }
+  } else {
+    for (const entry of visibleSubagents) {
+      const parsed = parseSubagentDisplay(entry.update.display);
+      agentLines.push(buildSubagentHeader(entry, parsed, true));
+    }
+  }
+
+  if (overflow > 0 && agentLines.length > 0) {
+    const lastIndex = agentLines.length - 1;
+    agentLines[lastIndex] = `${agentLines[lastIndex]} · +${overflow} more`;
+  }
+
+  let remainingToolLines = Math.max(0, PROGRESS_MAX_LINES - agentLines.length);
+  const toolChunks: string[][] = [];
+  const historyByRecency = [
+    ...input.tools.map((entry) => ({
+      entry,
+      rows: buildToolLine(entry.update).split("\n"),
+    })),
+    ...input.subagents
+      .filter((entry) => entry.update.status === "end")
+      .map((entry) => ({
+        entry,
+        rows: [buildSubagentHeader(entry, parseSubagentDisplay(entry.update.display), false)],
+      })),
+  ].sort((a, b) => b.entry.updatedSeq - a.entry.updatedSeq);
+  for (const { rows } of historyByRecency) {
+    if (remainingToolLines === 0) break;
+    let selectedRows = rows;
+    if (rows.length > remainingToolLines) {
+      selectedRows =
+        remainingToolLines === 1
+          ? rows.slice(0, 1)
+          : [rows[0]!, ...rows.slice(-(remainingToolLines - 1))];
+    }
+    toolChunks.unshift(selectedRows);
+    remainingToolLines -= selectedRows.length;
+  }
+
+  return [...toolChunks.flat(), ...agentLines]
+    .slice(-PROGRESS_MAX_LINES)
+    .map((line) => clampWithEllipsis(line, PROGRESS_LINE_MAX_CHARS));
+}
+
+export function toPreviewTail(
+  text: string,
+  maxChars = PREVIEW_TEXT_TAIL_CHARS,
+  preferCompleteBlock = false,
+): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 3) return "...".slice(0, maxChars);
+
+  const tailLength = maxChars - 3;
+  const rawStart = text.length - tailLength;
+  if (!preferCompleteBlock) return `...${text.slice(rawStart)}`;
+
+  const completeBlockStart = text.indexOf("\n\n", rawStart);
+  if (completeBlockStart >= 0) {
+    const completeBlocks = text.slice(completeBlockStart + 2);
+    if (completeBlocks.length > 0 && completeBlocks.length <= tailLength) {
+      return `...${completeBlocks}`;
+    }
+  }
+
+  return `...${text.slice(rawStart)}`;
+}
+
+export function buildOutputAllowedMentions(input: {
+  notificationsEnabled: boolean;
+  previewMode: boolean;
+  isReply: boolean;
+  isFinalLane: boolean;
+}): MessageCreateOptions["allowedMentions"] {
+  if (!input.notificationsEnabled) {
+    return { parse: [], repliedUser: false };
+  }
+
+  // In preview mode, transient messages are deleted; avoid notifying from them.
+  if (input.previewMode && !input.isFinalLane) {
+    return { parse: [], repliedUser: false };
+  }
+
+  return {
+    parse: [...NOTIFY_PARSE_USERS],
+    repliedUser: input.isReply,
+  };
+}
+
+function msgRefKey(ref: MsgRef): string {
+  return `${ref.platform}:${ref.channelId}:${ref.messageId}`;
+}
+
+function buildFinalStatsFieldValue(line: string): string {
+  const wrapped = line.startsWith("*") && line.endsWith("*") ? line : `*${line}*`;
+  const maxLength = 1024;
+  const overflow = "...*";
+  if (wrapped.length <= maxLength) return wrapped;
+  return wrapped.slice(0, maxLength - overflow.length) + overflow;
+}
+
+const DISCORD_MAX_FILES_PER_MESSAGE = 10;
+const MIB = 1024 * 1024;
+const DISCORD_DEFAULT_FILE_LIMIT_BYTES = 20 * MIB;
+const DISCORD_REQUEST_LIMIT_BYTES = 25 * MIB;
+// The JSON payload and multipart framing share the request limit with the files.
+const DISCORD_REQUEST_FILE_BUDGET_BYTES = DISCORD_REQUEST_LIMIT_BYTES - MIB;
+
+/** Discord raises the per-file upload limit for boosted guilds; DMs keep the default. */
+function discordFileLimitBytes(channel: Channel): number {
+  const tier = "guild" in channel ? channel.guild?.premiumTier : undefined;
+  switch (tier) {
+    case GuildPremiumTier.Tier2:
+      return 50 * MIB;
+    case GuildPremiumTier.Tier3:
+      return 100 * MIB;
+    default:
+      return DISCORD_DEFAULT_FILE_LIMIT_BYTES;
+  }
+}
+
+type AttachmentBatch = {
+  batch: SurfaceAttachment[];
+  rest: SurfaceAttachment[];
+  skipped: SurfaceAttachment[];
+};
+
+/**
+ * A single file over the request budget but within the per-file limit still goes alone, because
+ * boosted guilds accept files larger than the budget.
+ */
+function takeAttachmentBatch(
+  attachments: readonly SurfaceAttachment[],
+  maxFiles: number,
+  fileLimitBytes: number,
+): AttachmentBatch {
+  const batch: SurfaceAttachment[] = [];
+  const skipped: SurfaceAttachment[] = [];
+  let bytes = 0;
+  let index = 0;
+  for (; index < attachments.length; index++) {
+    const attachment = attachments[index]!;
+    const size = attachment.bytes.byteLength;
+    if (size > fileLimitBytes) {
+      skipped.push(attachment);
+      continue;
+    }
+    if (batch.length >= maxFiles) break;
+    if (batch.length > 0 && bytes + size > DISCORD_REQUEST_FILE_BUDGET_BYTES) break;
+    batch.push(attachment);
+    bytes += size;
+  }
+  return { batch, rest: attachments.slice(index), skipped };
+}
+
+function formatMib(bytes: number): string {
+  return `${(bytes / MIB).toFixed(1).replace(/\.0$/, "")} MiB`;
+}
+
+function skippedAttachmentNotice(
+  skipped: readonly SurfaceAttachment[],
+  fileLimitBytes: number,
+): string {
+  const lines = skipped.map(
+    (attachment) =>
+      `Skipped attachment \`${attachment.filename.replaceAll("`", "")}\` (${formatMib(
+        attachment.bytes.byteLength,
+      )}): over the ${formatMib(fileLimitBytes)} Discord upload limit for this channel.`,
+  );
+  const notice = lines.join("\n");
+  if (notice.length <= DISCORD_CONTENT_MAX_CHARS) return notice;
+  return `${notice.slice(0, DISCORD_CONTENT_MAX_CHARS - 1)}…`;
+}
+
+async function fetchTextChannelResult(
+  client: Client,
+  channelId: string,
+): Promise<ResultType<Channel & SendableDiscordChannel, DiscordOutputChannelUnavailable>> {
+  const ch = await client.channels.fetch(channelId);
+  if (!isTextSendableChannel(ch)) {
+    return Result.err(
+      new DiscordOutputChannelUnavailable({
+        message: `Discord channel not found or not text-based: ${channelId}`,
+      }),
+    );
+  }
+  return Result.ok(ch);
+}
+
+function toDiscordFiles(attachments: readonly SurfaceAttachment[]): MessageCreateOptions["files"] {
+  if (attachments.length === 0) return undefined;
+
+  // Discord infers the mime-type from the filename; passing `contentType` is not part of the public
+  // type.
+  return attachments.map((a) => ({
+    attachment: Buffer.from(a.bytes),
+    name: a.filename,
+  }));
+}
+
+async function editMessage(
+  msg: Message,
+  options: Parameters<Message["edit"]>[0],
+): Promise<EmbedEditOutcome> {
+  const edited = await Result.tryPromise({
+    try: () => msg.edit(options),
+    catch: captureDiscordSurfaceError,
+  });
+  return edited.match<EmbedEditOutcome>({
+    ok: () => ({ kind: "edited" }),
+    err: (cause) => {
+      if (Panic.is(cause)) return adaptToolResultToHost(Result.err(cause));
+      if (classifyDiscordSurfaceError("edit-message", cause) instanceof SurfaceMessageNotFound) {
+        return { kind: "not-found" };
+      }
+      return { kind: "failed", cause };
+    },
+  });
+}
+
+async function captureDiscordCall<T>(call: () => Promise<T>): Promise<ResultType<T, Error>> {
+  const captured = await Result.tryPromise({ try: call, catch: captureDiscordSurfaceError });
+  if (captured.isErr()) {
+    const cause = captured.error;
+    if (Panic.is(cause)) return adaptToolResultToHost(Result.err(cause));
+    return Result.err(cause);
+  }
+  return Result.ok(captured.value);
+}
+
+async function safeEdit(msg: Message, options: Parameters<Message["edit"]>[0]): Promise<boolean> {
+  return (await editMessage(msg, options)).kind === "edited";
+}
+
+function scheduleUnrefTimeout(callback: () => void, delayMs: number): () => void {
+  const timeout = setTimeout(callback, delayMs);
+  timeout.unref();
+  return () => clearTimeout(timeout);
+}
+
+/** The time of the message that asked for the output, so that time in the queue counts too. */
+function requestMessageSentAtMs(requestId: string | undefined): number | null {
+  const parsed = requestId ? parseRequestId(requestId) : null;
+  // A job wake names the message that started the job, which can be hours old.
+  if (parsed?.kind !== "discord_message" || parsed.wakeId) return null;
+  if (!/^\d+$/u.test(parsed.messageId)) return null;
+  return SnowflakeUtil.timestampFrom(parsed.messageId);
+}
+
+export class DiscordOutputStream implements SurfaceOutputStream {
+  private readonly created: MsgRef[] = [];
+  private readonly transientPreviewRefs: MsgRef[] = [];
+  private readonly transientPreviewRefKeys = new Set<string>();
+  private readonly toolLines: DiscordProgressEntry[] = [];
+  private readonly subagentLines: DiscordProgressEntry[] = [];
+  private progressUpdateSeq = 0;
+  private readonly requestStartedAtMs: number;
+  private readonly workingIndicators: readonly string[];
+  private readonly workingIndicatorQueue: string[];
+  private statsForNerdsLine: string | null = null;
+  private hasReasoningStatus = false;
+  private reasoningDetailText = "";
+  private activeWorkingIndicator = "";
+  private activeWorkingIndicatorSetAtMs = 0;
+  private nextWorkingIndicatorRotateAtMs = 0;
+  private latestTaskProgressKey: string | null = null;
+  private pendingTaskDrivenIndicatorChange = false;
+
+  private textAcc = "";
+  private previewTextAcc = "";
+  private pendingAttachments: SurfaceAttachment[] = [];
+  private readonly skippedAttachments = new Set<SurfaceAttachment>();
+  private fileLimitBytes = DISCORD_DEFAULT_FILE_LIMIT_BYTES;
+
+  private firstMsg: Message | null = null;
+  private lastMsg: Message | null = null;
+  private readonly done: { promise: Promise<void>; resolve(): void };
+
+  private cancelCustomId: string | null = null;
+
+  private starting: Promise<void> | null = null;
+  private running: Promise<void> | null = null;
+  private readonly previewClockStartMs: number;
+  private hasCommentary = false;
+  private previewTimer: { readonly dueAtMs: number; cancel(): void } | null = null;
+  private timedPreview: Promise<void> = Promise.resolve();
+  private embedPusher: EmbedPusher | null = null;
+  private displayFailed = false;
+  // Only an answer waits for Discord. A cancel, a tool call, or a notice gets one attempt.
+  private finalRetries = RetryBudget.none();
+  private finishing: Promise<SurfaceOperationResult<SurfaceOutputResult>> | null = null;
+  /** True once `finish` or `abort` runs, so that no later push can start the output. */
+  private ending = false;
+  /** A recovered message that Discord did not serve. It still shows its Cancel button. */
+  private unfetchedRecoveredRef: MsgRef | null = null;
+  private previewNonce: string | null = null;
+  private isSilentReply = false;
+  private finalTextSegments: readonly string[] | null = null;
+  private renderedTextCacheInput: string | null = null;
+  private renderedTextCachePhase: DiscordMarkdownMathRenderPhase | null = null;
+  private renderedTextCacheOutput = "";
+
+  constructor(
+    private readonly deps: {
+      client: Client;
+      sessionRef: SessionRef;
+      opts?: StartOutputOpts;
+      rewriteText?: (text: string) => string;
+      markdownTableRender?: MarkdownTableRenderOptions;
+      renderTableImages?: typeof renderDiscordTableImages;
+      markdownMathRender?: DiscordMarkdownMathRenderOptions;
+      outputMode: DiscordOutputMode;
+      outputPreviewModeFinalStyle?: DiscordPreviewFinalOutputStyle;
+      outputPreviewModeFinalText?: DiscordPreviewFinalText;
+      /** A run that ends sooner posts only its final reply. Without it, the preview shows at once. */
+      outputPreviewDelayMs?: DiscordOutputPreviewDelayMs;
+      outputNotification?: boolean;
+      reasoningDisplayMode: "none" | "simple" | "detailed";
+      workingIndicators: readonly string[];
+      retryClock?: RetryClock;
+      scheduleTimeout?: (callback: () => void, delayMs: number) => () => void;
+    },
+  ) {
+    const startTs = this.deps.opts?.requestStartedAtMs;
+    this.requestStartedAtMs =
+      typeof startTs === "number" && Number.isFinite(startTs) ? Math.max(0, startTs) : Date.now();
+    this.previewClockStartMs = Math.min(
+      this.requestStartedAtMs,
+      requestMessageSentAtMs(this.deps.opts?.requestId) ?? this.requestStartedAtMs,
+    );
+
+    const normalizedIndicators = this.deps.workingIndicators
+      .map((word) => word.trim())
+      .filter((word) => word.length > 0);
+
+    this.workingIndicators = normalizedIndicators.length > 0 ? normalizedIndicators : ["Working"];
+    this.workingIndicatorQueue = createWorkingIndicatorQueue(this.workingIndicators);
+
+    let resolveFn: (() => void) | null = null;
+    const promise = new Promise<void>((resolve) => {
+      resolveFn = resolve;
+    });
+    this.done = {
+      promise,
+      resolve: () => {
+        resolveFn?.();
+      },
+    };
+  }
+
+  private notifyCreated(msgRef: MsgRef) {
+    callSyncOr(() => this.deps.opts?.onMessageCreated?.(msgRef), null);
+  }
+
+  private isPreviewMode(): boolean {
+    return this.deps.outputMode === "preview";
+  }
+
+  private usesFlatPreviewFinalText(): boolean {
+    return (
+      this.isPreviewMode() &&
+      this.deps.outputPreviewModeFinalStyle === "plain" &&
+      this.deps.outputPreviewModeFinalText === "flat"
+    );
+  }
+
+  private previewDueAtMs(): number {
+    // A recovered preview is already in the channel, so nothing is gained by waiting.
+    const delay = this.deps.outputPreviewDelayMs;
+    if (!delay || !this.isPreviewMode() || this.deps.opts?.resumeAt) return 0;
+    return (
+      this.previewClockStartMs +
+      (this.hasCommentary ? delay.withCommentary : delay.withoutCommentary)
+    );
+  }
+
+  /** False once a preview may be in the channel, even if Discord's answer to its creation was lost. */
+  private isPreviewWithheld(): boolean {
+    return (
+      this.isPreviewMode() &&
+      !this.deps.opts?.resumeAt &&
+      this.running === null &&
+      this.previewNonce === null
+    );
+  }
+
+  private async showProgress(): Promise<void> {
+    const dueAtMs = this.previewDueAtMs();
+    const waitMs = dueAtMs - Date.now();
+    if (this.running || waitMs <= 0) {
+      await this.displayBestEffort(() => this.startOnce());
+      return;
+    }
+    if (this.previewTimer?.dueAtMs === dueAtMs) return;
+    this.previewTimer?.cancel();
+    const schedule = this.deps.scheduleTimeout ?? scheduleUnrefTimeout;
+    const cancel = schedule(() => {
+      this.timedPreview = this.displayBestEffort(() => this.startOnce());
+      // A defect is reported by the finish or abort that awaits this promise.
+      void Promise.allSettled([this.timedPreview]);
+    }, waitMs);
+    this.previewTimer = { dueAtMs, cancel };
+  }
+
+  private async stopPreviewTimer(): Promise<void> {
+    this.previewTimer?.cancel();
+    await this.timedPreview;
+  }
+
+  private trackTransientPreviewRef(ref: MsgRef): void {
+    if (!this.isPreviewMode()) return;
+
+    const key = msgRefKey(ref);
+    if (this.transientPreviewRefKeys.has(key)) return;
+    this.transientPreviewRefKeys.add(key);
+    this.transientPreviewRefs.push(ref);
+  }
+
+  private getRenderedText(phase: DiscordMarkdownMathRenderPhase): string {
+    if (this.renderedTextCacheInput === this.textAcc && this.renderedTextCachePhase === phase) {
+      return this.renderedTextCacheOutput;
+    }
+
+    const rendered = this.renderText(this.textAcc, phase);
+
+    this.renderedTextCacheInput = this.textAcc;
+    this.renderedTextCachePhase = phase;
+    this.renderedTextCacheOutput = rendered;
+    return rendered;
+  }
+
+  private renderText(text: string, phase: DiscordMarkdownMathRenderPhase): string {
+    return this.renderPreparedText(this.prepareText(text), phase);
+  }
+
+  private prepareText(text: string): string {
+    const rewrite = this.deps.rewriteText;
+    return normalizeDiscordBlockquotes(rewrite ? rewrite(text) : text);
+  }
+
+  private renderPreparedText(text: string, phase: DiscordMarkdownMathRenderPhase): string {
+    let rendered = text;
+
+    const tableRender = this.deps.markdownTableRender;
+    if (tableRender) {
+      rendered = renderMarkdownTablesAsCodeBlocks(rendered, tableRender);
+    }
+
+    const mathRender = this.deps.markdownMathRender;
+    if (mathRender) {
+      rendered = renderDiscordMarkdownMath(rendered, mathRender, phase);
+    }
+
+    return rendered;
+  }
+
+  private getStreamingDisplayText(isStreaming: boolean): string {
+    const phase = isStreaming ? "streaming" : "terminal";
+    const rendered = this.usesFlatPreviewFinalText()
+      ? this.renderText(this.previewTextAcc, phase)
+      : this.getRenderedText(phase);
+    if (!this.isPreviewMode()) return rendered;
+    return toPreviewTail(rendered, PREVIEW_TEXT_TAIL_CHARS, this.usesFlatPreviewFinalText());
+  }
+
+  private getAllowedMentions(input: {
+    isReply: boolean;
+    isFinalLane: boolean;
+  }): MessageCreateOptions["allowedMentions"] {
+    return buildOutputAllowedMentions({
+      notificationsEnabled: this.deps.outputNotification === true,
+      previewMode: this.isPreviewMode(),
+      isReply: input.isReply,
+      isFinalLane: input.isFinalLane,
+    });
+  }
+
+  private async deleteTransientPreviewMessages(): Promise<void> {
+    if (!this.isPreviewMode()) return;
+    if (this.transientPreviewRefs.length === 0) return;
+
+    const refs = [...this.transientPreviewRefs];
+    this.transientPreviewRefs.length = 0;
+    this.transientPreviewRefKeys.clear();
+
+    for (let i = refs.length - 1; i >= 0; i--) {
+      const ref = refs[i];
+      if (!ref) continue;
+      await this.deleteMessageRef(ref);
+    }
+  }
+
+  private async deleteMessageRef(ref: MsgRef): Promise<void> {
+    const msg = await this.fetchMessageRef(ref);
+    if (!msg) return;
+    await callOr(() => msg.delete(), null);
+  }
+
+  private async removeUnfetchedCancelButton(): Promise<void> {
+    if (!this.unfetchedRecoveredRef) return;
+    const msg = await this.fetchMessageRef(this.unfetchedRecoveredRef);
+    if (msg) await safeEdit(msg, { components: [] });
+  }
+
+  private async fetchMessageRef(ref: MsgRef): Promise<Message | null> {
+    const { client } = this.deps;
+    if (ref.platform !== "discord") return null;
+
+    const channel = await callOr(() => client.channels.fetch(ref.channelId), null);
+    if (!channel || !("messages" in channel) || !channel.messages?.fetch) return null;
+    return await callOr(() => channel.messages.fetch(ref.messageId), null);
+  }
+
+  private shouldShowProgressTitle(): boolean {
+    if (this.toolLines.length > 0 || this.subagentLines.length > 0) return true;
+    return this.deps.reasoningDisplayMode !== "none" && this.hasReasoningStatus;
+  }
+
+  private scheduleNextWorkingIndicatorRotation(nowMs: number): void {
+    const spread = WORKING_INDICATOR_ROTATE_MAX_MS - WORKING_INDICATOR_ROTATE_MIN_MS;
+    const randomOffset = Math.floor(Math.random() * (spread + 1));
+    this.nextWorkingIndicatorRotateAtMs = nowMs + WORKING_INDICATOR_ROTATE_MIN_MS + randomOffset;
+  }
+
+  private markTaskProgress(nextTaskKey: string): void {
+    if (this.latestTaskProgressKey === nextTaskKey) return;
+    this.latestTaskProgressKey = nextTaskKey;
+    this.pendingTaskDrivenIndicatorChange = true;
+  }
+
+  private rotateWorkingIndicator(nowMs: number): void {
+    this.activeWorkingIndicator = this.pickRandomWorkingIndicator(this.activeWorkingIndicator);
+    this.activeWorkingIndicatorSetAtMs = nowMs;
+    this.pendingTaskDrivenIndicatorChange = false;
+    this.scheduleNextWorkingIndicatorRotation(nowMs);
+  }
+
+  private pickRandomWorkingIndicator(previous?: string): string {
+    if (this.workingIndicatorQueue.length === 0) return "Working";
+    if (this.workingIndicatorQueue.length === 1) {
+      return this.workingIndicatorQueue[0] ?? "Working";
+    }
+
+    const next = this.workingIndicatorQueue.shift();
+    if (!next) return this.workingIndicators[0] ?? "Working";
+
+    if (previous && next === previous) {
+      const alternate = this.workingIndicatorQueue.shift();
+      if (alternate) {
+        this.workingIndicatorQueue.push(next);
+        this.workingIndicatorQueue.push(alternate);
+        return alternate;
+      }
+    }
+
+    this.workingIndicatorQueue.push(next);
+    return next;
+  }
+
+  private getWorkingIndicator(nowMs: number): string {
+    if (this.activeWorkingIndicator.length === 0) {
+      this.activeWorkingIndicator = this.pickRandomWorkingIndicator();
+      this.activeWorkingIndicatorSetAtMs = nowMs;
+      this.pendingTaskDrivenIndicatorChange = false;
+      this.scheduleNextWorkingIndicatorRotation(nowMs);
+      return this.activeWorkingIndicator;
+    }
+
+    if (this.workingIndicators.length < 2) {
+      this.pendingTaskDrivenIndicatorChange = false;
+      return this.activeWorkingIndicator;
+    }
+
+    const workingIndicatorAgeMs = Math.max(0, nowMs - this.activeWorkingIndicatorSetAtMs);
+    const shouldForceRotateForTaskProgress =
+      this.pendingTaskDrivenIndicatorChange &&
+      workingIndicatorAgeMs >= TASK_CHANGE_FORCE_ROTATE_MIN_WORD_AGE_MS;
+
+    if (shouldForceRotateForTaskProgress) {
+      this.rotateWorkingIndicator(nowMs);
+      return this.activeWorkingIndicator;
+    }
+
+    if (this.nextWorkingIndicatorRotateAtMs > 0 && nowMs >= this.nextWorkingIndicatorRotateAtMs) {
+      this.rotateWorkingIndicator(nowMs);
+    }
+
+    return this.activeWorkingIndicator;
+  }
+
+  private getProgressTitle(): string | null {
+    if (!this.shouldShowProgressTitle()) return null;
+
+    const nowMs = Date.now();
+    // Discord's progress title is intentionally a rotating product indicator.
+    // Provider reasoning summaries belong in the detailed block below, not here.
+    const indicator = this.getWorkingIndicator(nowMs);
+    return buildWorkingTitle({
+      nowMs,
+      startedAtMs: this.requestStartedAtMs,
+      indicator,
+    });
+  }
+
+  private getReasoningValue(): string | null {
+    if (this.deps.reasoningDisplayMode !== "detailed") return null;
+
+    const clamped = clampReasoningDetail(this.reasoningDetailText, PROGRESS_REASONING_MAX_CHARS);
+    if (!clamped) return null;
+
+    return clampWithEllipsis(formatReasoningAsBlockquote(clamped), PROGRESS_REASONING_MAX_CHARS);
+  }
+
+  private isProgressTimerLive(): boolean {
+    return this.shouldShowProgressTitle();
+  }
+
+  /** For output that a later message or edit shows again, so that its failure stops nothing. */
+  private async displayBestEffort(effect: () => Promise<void>): Promise<void> {
+    const shown = await captureDiscordOutputOperation("push-output", effect);
+    shown.match({ ok: () => undefined, err: (error) => this.noteDisplayFailure(error) });
+  }
+
+  private noteDisplayFailure(error: Error): void {
+    if (this.displayFailed) return;
+    this.displayFailed = true;
+    outputLogger.warn("discord output is behind", {
+      requestId: this.deps.opts?.requestId,
+      channelId: this.deps.sessionRef.channelId,
+      errorMessage: redactErrorTextForLog(error.message),
+    });
+  }
+
+  /** Discord returns the first message for a repeated nonce, so a retry cannot leave a second one. */
+  private async createPreviewMessage(
+    create: (once: DiscordCreateOptions) => Promise<Message>,
+  ): Promise<Message> {
+    this.previewNonce ??= newDiscordNonce();
+    const message = await create({
+      nonce: this.previewNonce,
+      enforceNonce: true,
+      ...(this.isPreviewMode() ? { flags: MessageFlags.SuppressNotifications } : {}),
+    });
+    this.previewNonce = null;
+    return message;
+  }
+
+  private async retryFinal<T>(call: () => Promise<T>): Promise<T> {
+    const settled = await retryTemporary(
+      this.finalRetries,
+      () => captureDiscordCall(call),
+      discordRetryAfterMs,
+    );
+    return adaptToolResultToHost(settled);
+  }
+
+  /** Discord returns the first message for a repeated nonce, so a retry cannot post a part twice. */
+  private async createFinalMessage(
+    create: (once: DiscordCreateOptions) => Promise<Message>,
+  ): Promise<Message> {
+    const once: DiscordCreateOptions = {
+      nonce: newDiscordNonce(),
+      enforceNonce: true,
+      ...(this.isSilentReply ? { flags: MessageFlags.SuppressNotifications } : {}),
+    };
+    return await this.retryFinal(() => create(once));
+  }
+
+  private async fetchFinalChannel(channelId: string): Promise<Channel & SendableDiscordChannel> {
+    const fetched = await this.retryFinal(() =>
+      fetchTextChannelResult(this.deps.client, channelId),
+    );
+    return adaptToolResultToHost(fetched);
+  }
+
+  /** While the run goes on, a temporary failure leaves the start to the next push or the end. */
+  private async fetchRecoveredMessage(
+    resumeAt: MsgRef,
+    fetch: () => Promise<Message>,
+  ): Promise<Message | null> {
+    const fetched = await retryTemporary(
+      this.finalRetries,
+      () => captureDiscordCall(fetch),
+      discordRetryAfterMs,
+    );
+    this.unfetchedRecoveredRef = null;
+    if (fetched.isErr()) {
+      const { error } = fetched;
+      if (classifyDiscordSurfaceError("read-message", error) instanceof SurfaceMessageNotFound) {
+        return null;
+      }
+      this.unfetchedRecoveredRef = resumeAt;
+      this.trackTransientPreviewRef(resumeAt);
+      if (!this.ending && discordRetryAfterMs(error) !== null) {
+        return adaptToolResultToHost(Result.err(error));
+      }
+      outputLogger.warn("recovered discord output could not be fetched; posting a new message", {
+        requestId: this.deps.opts?.requestId,
+        channelId: resumeAt.channelId,
+        messageId: resumeAt.messageId,
+        errorMessage: redactErrorTextForLog(error.message),
+      });
+      return null;
+    }
+    return fetched.value;
+  }
+
+  /** The preview timer and a push can ask at the same time, and must share one first message. */
+  private startOnce(): Promise<void> {
+    this.starting ??= this.ensureStarted().finally(() => {
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
+  private hasDisplayContent(): boolean {
+    const hasText = this.usesFlatPreviewFinalText()
+      ? this.getStreamingDisplayText(true).length > 0
+      : this.textAcc.length > 0;
+    return (
+      hasText ||
+      this.toolLines.length > 0 ||
+      this.subagentLines.length > 0 ||
+      this.hasReasoningStatus ||
+      this.statsForNerdsLine !== null
+    );
+  }
+
+  private async ensureStarted(): Promise<void> {
+    if (this.running) return;
+
+    const { client, sessionRef } = this.deps;
+    const sessionResult = discordOutputSessionResult(sessionRef);
+    const discordSessionRef = adaptToolResultToHost(sessionResult);
+
+    const channelResult = await fetchTextChannelResult(client, discordSessionRef.channelId);
+    const channel = adaptToolResultToHost(channelResult);
+    this.fileLimitBytes = discordFileLimitBytes(channel);
+    let recoveredMessage: Message | null = null;
+    const resumeAt = this.deps.opts?.resumeAt;
+    if (
+      resumeAt?.platform === "discord" &&
+      resumeAt.channelId === discordSessionRef.channelId &&
+      "messages" in channel &&
+      channel.messages?.fetch
+    ) {
+      recoveredMessage = await this.fetchRecoveredMessage(resumeAt, () =>
+        channel.messages.fetch(resumeAt.messageId),
+      );
+    }
+
+    this.cancelCustomId = (() => {
+      const requestId = this.deps.opts?.requestId;
+      return requestId
+        ? buildCancelCustomId({ sessionId: discordSessionRef.channelId, requestId })
+        : null;
+    })();
+
+    const buildCancelComponents = (
+      enabled: boolean,
+    ): MessageCreateOptions["components"] | undefined => {
+      if (!this.cancelCustomId) return undefined;
+      const btn = new ButtonBuilder()
+        .setCustomId(this.cancelCustomId)
+        .setLabel("Cancel")
+        .setStyle(ButtonStyle.Danger)
+        .setDisabled(!enabled);
+      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(btn);
+      return [row];
+    };
+
+    const registerFirstMessage = (message: Message): void => {
+      const ref = asDiscordMsgRef(discordSessionRef.channelId, message.id);
+      this.created.push(ref);
+      this.trackTransientPreviewRef(ref);
+      this.notifyCreated(ref);
+      this.firstMsg = message;
+      this.lastMsg = message;
+    };
+
+    const claimRecoveredMessage = async (
+      options: Parameters<Message["edit"]>[0],
+    ): Promise<Message | null> => {
+      const message = recoveredMessage;
+      recoveredMessage = null;
+      if (!message) return null;
+      const edited = await safeEdit(message, options);
+      if (!edited) return null;
+      registerFirstMessage(message);
+      return message;
+    };
+
+    // An output that ends without displayable text or progress gets one placeholder, because an
+    // embed pusher has nothing to create.
+    if (!this.hasDisplayContent()) {
+      const first =
+        (await claimRecoveredMessage({
+          content: "*Replying...*",
+          embeds: [],
+          components: buildCancelComponents(true),
+        })) ??
+        (await this.createPreviewMessage((once) =>
+          channel.send({
+            ...once,
+            content: "*Replying...*",
+            reply:
+              this.deps.opts?.replyTo && this.deps.opts.replyTo.platform === "discord"
+                ? { messageReference: this.deps.opts.replyTo.messageId }
+                : undefined,
+            components: buildCancelComponents(true),
+            allowedMentions: this.getAllowedMentions({ isReply: true, isFinalLane: false }),
+          }),
+        ));
+      if (!this.firstMsg) registerFirstMessage(first);
+      this.running = Promise.resolve();
+      return;
+    }
+
+    const getMaxLength = (isStreaming: boolean) => {
+      const max = 4096 - CLOSING_TAG_BUFFER;
+      return isStreaming ? max - STREAMING_INDICATOR.length : max;
+    };
+
+    const firstMessageReady = Promise.withResolvers<void>();
+    this.embedPusher = createEmbedPusher({
+      createFirst: async (emb) => {
+        const recovered = await claimRecoveredMessage({
+          content: null,
+          embeds: [emb],
+          components: buildCancelComponents(true),
+        });
+        if (recovered) {
+          firstMessageReady.resolve();
+          return Result.ok(recovered);
+        }
+        const sent = await captureDiscordCall(() =>
+          this.createPreviewMessage((once) =>
+            channel.send({
+              ...once,
+              embeds: [emb],
+              reply:
+                this.deps.opts?.replyTo && this.deps.opts.replyTo.platform === "discord"
+                  ? { messageReference: this.deps.opts.replyTo.messageId }
+                  : undefined,
+              components: buildCancelComponents(true),
+              allowedMentions: this.getAllowedMentions({ isReply: true, isFinalLane: false }),
+            }),
+          ),
+        );
+        return sent.map((first) => {
+          registerFirstMessage(first);
+          firstMessageReady.resolve();
+          return first;
+        });
+      },
+      createReply: async (parent, emb) => {
+        const sent = await captureDiscordCall(() =>
+          this.createPreviewMessage((once) =>
+            parent.reply({
+              ...once,
+              embeds: [emb],
+              allowedMentions: this.getAllowedMentions({ isReply: false, isFinalLane: false }),
+            }),
+          ),
+        );
+        return sent.map((msg) => {
+          // Notify immediately so the router can treat replies-to-this message as "active".
+          const ref = asDiscordMsgRef(discordSessionRef.channelId, msg.id);
+          this.created.push(ref);
+          this.trackTransientPreviewRef(ref);
+          this.notifyCreated(ref);
+          return msg;
+        });
+      },
+      repeatsCreate: () => this.previewNonce !== null,
+      getContent: (isStreaming) => this.getStreamingDisplayText(isStreaming),
+      getProgressTitle: () => this.getProgressTitle(),
+      getReasoningValue: () => this.getReasoningValue(),
+      shouldHeartbeatProgress: () => this.isProgressTimerLive(),
+      getActionsLines: () =>
+        buildDiscordProgressLines({ tools: this.toolLines, subagents: this.subagentLines }),
+      getStatsLine: () => this.statsForNerdsLine,
+      getMaxLength,
+      streamDone: this.done.promise,
+      editMessage,
+      onFailedTick: (error) => {
+        this.noteDisplayFailure(error.cause);
+        firstMessageReady.resolve();
+      },
+      waitToRepeatLastTick: async (cause) => {
+        if (this.isPreviewMode()) return false;
+        const retryAfterMs = discordRetryAfterMs(cause);
+        return retryAfterMs !== null && (await this.finalRetries.wait(retryAfterMs));
+      },
+      getFirstMessageEditExtras: (isStreaming) => ({
+        components: isStreaming ? buildCancelComponents(true) : [],
+      }),
+    });
+    const pusher = this.embedPusher;
+    this.running = (async () => {
+      this.lastMsg = adaptToolResultToHost(await pusher.run()).lastMsg;
+    })();
+    const runningSettlement = Promise.allSettled([this.running]);
+    void runningSettlement.then(([settled]) => {
+      if (settled?.status === "rejected") firstMessageReady.reject(settled.reason);
+      firstMessageReady.resolve();
+    });
+    await firstMessageReady.promise;
+  }
+
+  async push(
+    part: SurfaceOutputPart,
+  ): Promise<SurfaceOperationResult<SurfaceOutputPartDisposition>> {
+    return await captureDiscordOutputOperation("push-output", () => this.pushOutput(part));
+  }
+
+  private async pushOutput(part: SurfaceOutputPart): Promise<SurfaceOutputPartDisposition> {
+    const disposition = this.applyOutputPartLocally(part);
+    // An inline output stays in the message that it starts with, and the placeholder never changes.
+    if (!this.isPreviewMode() && !this.running && !this.hasDisplayContent()) return disposition;
+    if (
+      part.type !== "attachment.add" &&
+      !(part.type === "reasoning.status" && this.deps.reasoningDisplayMode === "none")
+    ) {
+      await this.showProgress();
+    }
+    return disposition;
+  }
+
+  private applyOutputPartLocally(part: SurfaceOutputPart): SurfaceOutputPartDisposition {
+    switch (part.type) {
+      case "text.delta":
+        this.finalTextSegments = null;
+        this.textAcc += part.delta;
+        if (part.phase === "commentary" && part.delta.trim()) this.hasCommentary = true;
+        if (!this.usesFlatPreviewFinalText() || part.phase !== "final_answer") {
+          this.previewTextAcc += part.delta;
+        }
+        return "visible";
+      case "text.set":
+        this.textAcc = part.text;
+        this.finalTextSegments = part.finalSegments?.slice() ?? null;
+        if (
+          this.usesFlatPreviewFinalText() &&
+          part.phase === "final_answer" &&
+          part.finalSegments &&
+          part.finalSegments.length > 1
+        ) {
+          this.previewTextAcc = part.finalSegments[0] ?? this.previewTextAcc;
+        } else if (!this.usesFlatPreviewFinalText() || part.phase !== "final_answer") {
+          this.previewTextAcc = part.text;
+        }
+        return "visible";
+      case "meta.stats":
+        this.statsForNerdsLine = part.line.trim().length > 0 ? part.line : null;
+        return "visible";
+      case "reasoning.status": {
+        if (this.deps.reasoningDisplayMode === "none") {
+          return "terminal";
+        }
+        if (!this.hasReasoningStatus) {
+          this.markTaskProgress("reasoning");
+        }
+        this.hasReasoningStatus = true;
+        this.reasoningDetailText = part.update.detailText ?? "";
+        return "visible";
+      }
+      case "tool.status": {
+        if (part.update.status === "start" || part.update.status === "update") {
+          this.markTaskProgress(`tool:${part.update.toolCallId}`);
+        }
+        const subagentIdx = this.subagentLines.findIndex(
+          (entry) => entry.toolCallId === part.update.toolCallId,
+        );
+        const isSubagent = subagentIdx >= 0 || isSubagentToolDisplay(part.update.display);
+        const entries = isSubagent ? this.subagentLines : this.toolLines;
+        const idx = entries.findIndex((entry) => entry.toolCallId === part.update.toolCallId);
+        const previous = idx >= 0 ? entries[idx]?.update : undefined;
+        const update = isSubagent ? mergeSubagentToolStatus(previous, part.update) : part.update;
+        const entry = {
+          toolCallId: update.toolCallId,
+          update,
+          updatedSeq: ++this.progressUpdateSeq,
+        } satisfies DiscordProgressEntry;
+        if (idx >= 0) {
+          entries[idx] = entry;
+        } else {
+          entries.push(entry);
+        }
+        if (isSubagent) {
+          const ordinaryIdx = this.toolLines.findIndex(
+            (candidate) => candidate.toolCallId === update.toolCallId,
+          );
+          if (ordinaryIdx >= 0) this.toolLines.splice(ordinaryIdx, 1);
+        }
+        return "visible";
+      }
+      case "attachment.add": {
+        // Buffer during stream; attach at terminal phase so files land on final message.
+        this.pendingAttachments.push(part.attachment);
+        return "visible";
+      }
+      default: {
+        const _exhaustive: never = part;
+        return _exhaustive;
+      }
+    }
+  }
+
+  private async flushPendingAttachments(replyTo: Message): Promise<MsgRef[]> {
+    const { sessionRef } = this.deps;
+    if (!isDiscordSessionRef(sessionRef)) return [];
+    if (this.pendingAttachments.length === 0) return [];
+
+    const created: MsgRef[] = [];
+
+    let remaining = this.pendingAttachments;
+    while (remaining.length > 0) {
+      const { batch: chunk, rest } = this.takeUploadBatch(remaining, DISCORD_MAX_FILES_PER_MESSAGE);
+      remaining = rest;
+      if (chunk.length === 0) break;
+      const msg = await this.createFinalMessage((once) =>
+        replyTo.reply({
+          ...once,
+          files: toDiscordFiles(chunk),
+          allowedMentions: { parse: [], repliedUser: false },
+        }),
+      );
+
+      const ref = asDiscordMsgRef(sessionRef.channelId, msg.id);
+      created.push(ref);
+      this.created.push(ref);
+      this.notifyCreated(ref);
+      this.lastMsg = msg;
+    }
+
+    this.pendingAttachments = [];
+    return created;
+  }
+
+  /** Records files over the per-file limit so the terminal notice can name them. */
+  private takeUploadBatch(
+    attachments: readonly SurfaceAttachment[],
+    maxFiles: number,
+  ): { batch: SurfaceAttachment[]; rest: SurfaceAttachment[] } {
+    const { batch, rest, skipped } = takeAttachmentBatch(
+      attachments,
+      maxFiles,
+      this.fileLimitBytes,
+    );
+    for (const attachment of skipped) this.skippedAttachments.add(attachment);
+    return { batch, rest };
+  }
+
+  private async postSkippedAttachmentNotice(replyTo: Message): Promise<MsgRef[]> {
+    const { sessionRef } = this.deps;
+    if (!isDiscordSessionRef(sessionRef)) return [];
+    if (this.skippedAttachments.size === 0) return [];
+
+    const content = skippedAttachmentNotice([...this.skippedAttachments], this.fileLimitBytes);
+    this.skippedAttachments.clear();
+    const msg = await this.createFinalMessage((once) =>
+      replyTo.reply({
+        ...once,
+        content,
+        allowedMentions: { parse: [], repliedUser: false },
+      }),
+    );
+    const ref = asDiscordMsgRef(sessionRef.channelId, msg.id);
+    this.created.push(ref);
+    this.notifyCreated(ref);
+    this.lastMsg = msg;
+    return [ref];
+  }
+
+  private async attachPendingAttachmentsToFinalMessage(target: Message): Promise<MsgRef[]> {
+    const created = await this.attachPendingFiles(target);
+    const notice = await this.postSkippedAttachmentNotice(this.lastMsg ?? target);
+    return [...created, ...notice];
+  }
+
+  private async attachPendingFiles(target: Message): Promise<MsgRef[]> {
+    if (this.pendingAttachments.length === 0) return [];
+
+    const available = DISCORD_MAX_FILES_PER_MESSAGE - target.attachments.size;
+    if (available <= 0) return this.flushPendingAttachments(target);
+    const { batch: filesForFinal, rest: overflow } = this.takeUploadBatch(
+      this.pendingAttachments,
+      available,
+    );
+
+    if (filesForFinal.length === 0) {
+      this.pendingAttachments = overflow;
+      return [];
+    }
+
+    const keepAttachmentIds = [...target.attachments.keys()].map((id) => ({ id }));
+    const edited = await safeEdit(target, {
+      files: toDiscordFiles(filesForFinal),
+      attachments: keepAttachmentIds.length > 0 ? keepAttachmentIds : undefined,
+    });
+
+    if (!edited) {
+      // Fallback: if edit-with-files fails, preserve delivery via follow-up attachment replies.
+      return this.flushPendingAttachments(target);
+    }
+
+    this.lastMsg = target;
+    this.pendingAttachments = overflow;
+
+    if (this.pendingAttachments.length === 0) {
+      return [];
+    }
+
+    return this.flushPendingAttachments(target);
+  }
+
+  private async postFinalReplyEmbeds(): Promise<{ created: MsgRef[]; lastMsg: Message }> {
+    const { sessionRef } = this.deps;
+    const sessionResult = discordOutputSessionResult(sessionRef);
+    const discordSessionRef = adaptToolResultToHost(sessionResult);
+
+    const channel = await this.fetchFinalChannel(discordSessionRef.channelId);
+    this.fileLimitBytes = discordFileLimitBytes(channel);
+    const fullText = this.getRenderedText("terminal");
+    const content = fullText.length > 0 ? fullText : "*<empty_string>*";
+
+    const maxChunkLength = 4096 - CLOSING_TAG_BUFFER;
+    const chunks = chunkMarkdownForEmbeds(content, {
+      maxChunkLength,
+      maxLastChunkLength: maxChunkLength,
+      hardMaxChunkLength: 4096,
+      completeLastChunk: true,
+    });
+
+    const { batch: filesForLastMessage, rest: overflowAttachments } = this.takeUploadBatch(
+      this.pendingAttachments,
+      DISCORD_MAX_FILES_PER_MESSAGE,
+    );
+
+    const displayChunks = chunks.length > 0 ? chunks : ["*<empty_string>*"];
+    const createdMsgs: Message[] = [];
+    let parent: Message | null = null;
+
+    for (let i = 0; i < displayChunks.length; i++) {
+      const chunk = displayChunks[i] ?? "";
+      const isLast = i === displayChunks.length - 1;
+
+      const emb = new EmbedBuilder()
+        .setDescription(chunk || "*<empty_string>*")
+        .setColor(Colors.Blue);
+
+      if (isLast && this.statsForNerdsLine) {
+        emb.addFields({
+          name: " ",
+          value: buildFinalStatsFieldValue(this.statsForNerdsLine),
+          inline: false,
+        });
+      }
+
+      const previous: Message | null = parent;
+      const msg: Message = await this.createFinalMessage((once) =>
+        previous === null
+          ? channel.send({
+              ...once,
+              embeds: [emb],
+              files: isLast ? toDiscordFiles(filesForLastMessage) : undefined,
+              reply:
+                this.deps.opts?.replyTo && this.deps.opts.replyTo.platform === "discord"
+                  ? { messageReference: this.deps.opts.replyTo.messageId }
+                  : undefined,
+              allowedMentions: this.getAllowedMentions({ isReply: true, isFinalLane: true }),
+            })
+          : previous.reply({
+              ...once,
+              embeds: [emb],
+              files: isLast ? toDiscordFiles(filesForLastMessage) : undefined,
+              allowedMentions: this.getAllowedMentions({ isReply: false, isFinalLane: true }),
+            }),
+      );
+
+      createdMsgs.push(msg);
+      const ref = asDiscordMsgRef(discordSessionRef.channelId, msg.id);
+      this.created.push(ref);
+      this.notifyCreated(ref);
+      parent = msg;
+    }
+
+    const created = createdMsgs.map((msg) => asDiscordMsgRef(discordSessionRef.channelId, msg.id));
+
+    const lastMessageResult = finalDiscordMessageResult(createdMsgs[createdMsgs.length - 1]);
+    const lastMsg = adaptToolResultToHost(lastMessageResult);
+
+    this.pendingAttachments = overflowAttachments;
+    this.lastMsg = lastMsg;
+    return {
+      created,
+      lastMsg,
+    };
+  }
+
+  private async buildFinalPlainChunks(): Promise<DiscordPlainChunk[]> {
+    const maxChunkLength = DISCORD_CONTENT_MAX_CHARS - CLOSING_TAG_BUFFER;
+    const selectedFinalTexts =
+      this.usesFlatPreviewFinalText() && this.finalTextSegments
+        ? this.finalTextSegments.slice(-1)
+        : this.finalTextSegments;
+    const finalTexts =
+      selectedFinalTexts && selectedFinalTexts.length > 0 ? selectedFinalTexts : [this.textAcc];
+    const chunkText = (text: string): string[] =>
+      chunkMarkdownForEmbeds(text, {
+        maxChunkLength,
+        maxLastChunkLength: maxChunkLength,
+        hardMaxChunkLength: DISCORD_CONTENT_MAX_CHARS,
+        completeLastChunk: true,
+      });
+    const chunks: DiscordPlainChunk[] = [];
+    for (const text of finalTexts) {
+      if (this.usesFlatPreviewFinalText() && this.deps.markdownTableRender?.style === "image") {
+        chunks.push(
+          ...(await buildDiscordTableChunks(this.prepareText(text), {
+            renderText: (segment) => this.renderPreparedText(segment, "terminal"),
+            chunkText,
+            renderImages: (tables) =>
+              (this.deps.renderTableImages ?? renderDiscordTableImages)(tables, {
+                requestId: this.deps.opts?.requestId,
+                channelId: this.deps.sessionRef.channelId,
+              }),
+          })),
+        );
+        continue;
+      }
+      const rendered = this.renderText(text, "terminal");
+      chunks.push(...chunkText(rendered || "*<empty_string>*").map((chunk) => ({ text: chunk })));
+    }
+    if (chunks.length === 0) chunks.push({ text: "*<empty_string>*" });
+    if (chunks.at(-1)?.tableImage && this.pendingAttachments.length > 0) chunks.push({ text: "" });
+    return chunks;
+  }
+
+  private async postFinalReplyPlain(): Promise<{ created: MsgRef[]; lastMsg: Message }> {
+    const { sessionRef } = this.deps;
+    const sessionResult = discordOutputSessionResult(sessionRef);
+    const discordSessionRef = adaptToolResultToHost(sessionResult);
+    const imageOutput = this.deps.markdownTableRender?.style === "image";
+    const logContext = {
+      requestId: this.deps.opts?.requestId,
+      channelId: discordSessionRef.channelId,
+    };
+    const preparationStartedAt = performance.now();
+    const channel = await this.fetchFinalChannel(discordSessionRef.channelId);
+    this.fileLimitBytes = discordFileLimitBytes(channel);
+    const channelFetchedAt = performance.now();
+    const displayChunks = await this.buildFinalPlainChunks();
+    if (imageOutput) {
+      outputLogger.debug("table_image.output.prepared", {
+        ...logContext,
+        channelFetchMs: channelFetchedAt - preparationStartedAt,
+        buildChunksMs: performance.now() - channelFetchedAt,
+        chunkCount: displayChunks.length,
+      });
+    }
+
+    const { batch: filesForLastMessage, rest: overflowAttachments } = this.takeUploadBatch(
+      this.pendingAttachments,
+      DISCORD_MAX_FILES_PER_MESSAGE,
+    );
+
+    const createdMsgs: Message[] = [];
+    let parent: Message | null = null;
+
+    const sendChunk = async (options: MessageCreateOptions): Promise<Message> => {
+      if (parent === null) {
+        return await channel.send({
+          ...options,
+          reply:
+            this.deps.opts?.replyTo && this.deps.opts.replyTo.platform === "discord"
+              ? { messageReference: this.deps.opts.replyTo.messageId }
+              : undefined,
+          allowedMentions: this.getAllowedMentions({ isReply: true, isFinalLane: true }),
+        });
+      }
+      if (this.usesFlatPreviewFinalText()) {
+        return await channel.send({
+          ...options,
+          allowedMentions: this.getAllowedMentions({ isReply: false, isFinalLane: true }),
+        });
+      }
+      return await parent.reply({
+        ...options,
+        allowedMentions: this.getAllowedMentions({ isReply: false, isFinalLane: true }),
+      });
+    };
+
+    for (let i = 0; i < displayChunks.length; i++) {
+      const chunk = displayChunks[i]!;
+      const isLast = i === displayChunks.length - 1;
+      const embeds =
+        isLast && this.statsForNerdsLine
+          ? [
+              new EmbedBuilder().setColor(Colors.Blue).addFields({
+                name: " ",
+                value: buildFinalStatsFieldValue(this.statsForNerdsLine),
+                inline: false,
+              }),
+            ]
+          : undefined;
+
+      let files = isLast ? toDiscordFiles(filesForLastMessage) : undefined;
+      if (chunk.tableImage) {
+        files = [
+          {
+            attachment: Buffer.from(chunk.tableImage.bytes),
+            name: chunk.tableImage.filename,
+            description: chunk.tableImage.description,
+          },
+        ];
+      }
+      const sendStartedAt = performance.now();
+      if (imageOutput) {
+        outputLogger.debug("table_image.output.send.start", {
+          ...logContext,
+          chunkIndex: i,
+          tableImageBytes: chunk.tableImage?.bytes.byteLength ?? 0,
+        });
+      }
+      const msg = await this.createFinalMessage((once) =>
+        sendChunk({
+          ...once,
+          content: chunk.text.trim() ? chunk.text : undefined,
+          embeds,
+          files,
+        }),
+      );
+
+      if (imageOutput) {
+        outputLogger.debug("table_image.output.send.complete", {
+          ...logContext,
+          chunkIndex: i,
+          messageId: msg.id,
+          durationMs: performance.now() - sendStartedAt,
+        });
+      }
+      createdMsgs.push(msg);
+      const ref = asDiscordMsgRef(discordSessionRef.channelId, msg.id);
+      this.created.push(ref);
+      this.notifyCreated(ref);
+      parent = msg;
+    }
+
+    const created = createdMsgs.map((msg) => asDiscordMsgRef(discordSessionRef.channelId, msg.id));
+
+    const lastMessageResult = finalDiscordMessageResult(createdMsgs[createdMsgs.length - 1]);
+    const lastMsg = adaptToolResultToHost(lastMessageResult);
+
+    this.pendingAttachments = overflowAttachments;
+    this.lastMsg = lastMsg;
+    return {
+      created,
+      lastMsg,
+    };
+  }
+
+  async finish(): Promise<SurfaceOperationResult<SurfaceOutputResult>> {
+    this.ending = true;
+    this.finishing = this.captureFinishOutput(() => this.finishOutput());
+    return await this.finishing;
+  }
+
+  async sendPlain(
+    text: string,
+    attachments: readonly SurfaceAttachment[],
+  ): Promise<SurfaceOperationResult<SurfaceOutputResult>> {
+    this.textAcc = text;
+    this.pendingAttachments = [...attachments];
+    return await this.captureFinishOutput(async () =>
+      this.completeFinalReply(await this.postFinalReplyPlain()),
+    );
+  }
+
+  async sendEmbeds(
+    text: string,
+    attachments: readonly SurfaceAttachment[],
+  ): Promise<SurfaceOperationResult<SurfaceOutputResult>> {
+    this.textAcc = text;
+    this.pendingAttachments = [...attachments];
+    return await this.captureFinishOutput(async () =>
+      this.completeFinalReply(await this.postFinalReplyEmbeds()),
+    );
+  }
+
+  private async captureFinishOutput(
+    effect: () => Promise<SurfaceOutputResult>,
+  ): Promise<SurfaceOperationResult<SurfaceOutputResult>> {
+    const finished = await captureDiscordOutputOperation("finish-output", effect);
+    if (this.created.length === 0) return finished;
+    return finished.mapError(
+      (error) =>
+        new SurfaceOperationPartiallyCompleted({
+          platform: "discord",
+          operation: "finish-output",
+          created: this.created[this.created.length - 1]!,
+          message: `Discord output partially completed: ${error.message}`,
+        }),
+    );
+  }
+
+  private async completeFinalReply(finalReply: {
+    created: MsgRef[];
+    lastMsg: Message;
+  }): Promise<SurfaceOutputResult> {
+    const attachmentCreated = await this.attachPendingAttachmentsToFinalMessage(finalReply.lastMsg);
+    return {
+      created: [...finalReply.created, ...attachmentCreated],
+      last:
+        attachmentCreated.at(-1) ??
+        asDiscordMsgRef(finalReply.lastMsg.channelId, finalReply.lastMsg.id),
+    };
+  }
+
+  private async postPreviewModeReply(): Promise<{ created: MsgRef[]; lastMsg: Message }> {
+    return this.deps.outputPreviewModeFinalStyle === "plain"
+      ? await this.postFinalReplyPlain()
+      : await this.postFinalReplyEmbeds();
+  }
+
+  /** The next lane leaves this text out and nobody saw it, so it is posted whole. */
+  private async postUnseenText(): Promise<void> {
+    this.isSilentReply = true;
+    this.finalRetries = new RetryBudget(this.deps.retryClock, UNSEEN_TEXT_RETRY_LIMIT_MS);
+    await this.completeFinalReply(await this.postPreviewModeReply());
+  }
+
+  private async showFinalText(): Promise<void> {
+    await this.startOnce();
+    this.done.resolve();
+    await this.running;
+  }
+
+  private async finishOutput(): Promise<SurfaceOutputResult> {
+    this.finalRetries = new RetryBudget(this.deps.retryClock);
+
+    const previewStartedAt = performance.now();
+    await this.stopPreviewTimer();
+    if (this.isPreviewMode() && !this.isPreviewWithheld())
+      await this.displayBestEffort(() => this.showFinalText());
+    if (!this.isPreviewMode()) {
+      await this.retryFinal(() => this.startOnce());
+      await this.showFinalText();
+    }
+    if (this.deps.markdownTableRender?.style === "image") {
+      outputLogger.debug("table_image.output.preview.settled", {
+        requestId: this.deps.opts?.requestId,
+        durationMs: performance.now() - previewStartedAt,
+      });
+    }
+
+    if (this.isPreviewMode()) {
+      // The preview stays until the final reply lands, so a failed reply never leaves the
+      // channel without any visible output.
+      const [finalReplySettled] = await Promise.allSettled([this.postPreviewModeReply()]);
+      if (finalReplySettled.status === "rejected") {
+        if (finalReplySettled.reason instanceof Error) throw finalReplySettled.reason;
+        throw new DiscordOutputInvariantViolation({
+          message: "Discord final reply rejected with a non-Error value",
+        });
+      }
+      await this.deleteTransientPreviewMessages();
+      return await this.completeFinalReply(finalReplySettled.value);
+    }
+
+    if (this.firstMsg && this.cancelCustomId) {
+      await safeEdit(this.firstMsg, { components: [] });
+    }
+    await this.removeUnfetchedCancelButton();
+
+    const { sessionRef } = this.deps;
+    if (isDiscordSessionRef(sessionRef) && this.pendingAttachments.length > 0) {
+      const replyTo = this.lastMsg ?? this.firstMsg;
+      if (!replyTo) {
+        throw new DiscordOutputInvariantViolation({
+          message: "DiscordOutputStream missing reply anchor",
+        });
+      }
+      await this.attachPendingAttachmentsToFinalMessage(replyTo);
+    }
+
+    const last = this.created.at(-1);
+    if (!last) {
+      throw new DiscordOutputInvariantViolation({
+        message: "DiscordOutputStream produced no messages",
+      });
+    }
+
+    return {
+      created: [...this.created],
+      last,
+    };
+  }
+
+  /** During `finish`, this ends the wait for another attempt. A finished output stays as it is. */
+  async abort(_reason?: string): Promise<SurfaceOperationResult<void>> {
+    this.finalRetries.cancel();
+    const finished = await this.finishing;
+    if (finished?.isOk()) return Result.ok(undefined);
+    return await captureDiscordOutputOperation("abort-output", () => this.abortOutput(_reason));
+  }
+
+  /** An answer that failed to post must not appear after all, so only its cancel shows. */
+  private setUnseenCancelText(): void {
+    const unseenText = this.finishing ? "" : this.textAcc.trimEnd();
+    this.textAcc = unseenText ? `${unseenText}\n\nCancelled.` : "Cancelled.";
+    this.previewTextAcc = this.textAcc;
+  }
+
+  private async abortOutput(_reason?: string): Promise<void> {
+    this.ending = true;
+    const reason = _reason;
+    const isReanchor = reason === "reanchor" || reason === "reanchor_interrupt";
+    const isInterruptReanchor = reason === "reanchor_interrupt";
+    const isCancel = reason === "cancel";
+    const reanchorPlaceholder = isInterruptReanchor ? "*Interrupted...*" : "*Steering...*";
+
+    await this.stopPreviewTimer();
+    const isWithheld = this.isPreviewWithheld();
+    const isUnseenCancel = isCancel && isWithheld;
+
+    if (isReanchor && isWithheld && this.textAcc.trim().length > 0) {
+      await this.displayBestEffort(() => this.postUnseenText());
+      return;
+    }
+    if (isReanchor && isWithheld && this.pendingAttachments.length === 0) return;
+
+    if (isUnseenCancel) this.setUnseenCancelText();
+    if (isCancel && this.textAcc.trim().length === 0) {
+      this.textAcc = "Cancelled.";
+    }
+
+    const isStartOverdue = this.unfetchedRecoveredRef !== null && !this.finishing;
+    const cancelNeedsMessage =
+      isCancel &&
+      (this.pendingAttachments.length > 0 ||
+        isUnseenCancel ||
+        this.deps.opts?.resumeAt !== undefined);
+    if ((isStartOverdue || cancelNeedsMessage) && !this.firstMsg) {
+      // Ensure there is a message that shows the cancel or the text no push could show, and that
+      // anchors buffered attachments.
+      await this.displayBestEffort(() => this.startOnce());
+    }
+
+    if (isReanchor) {
+      if (this.textAcc.trim().length === 0) {
+        this.textAcc = reanchorPlaceholder;
+      }
+      if (this.usesFlatPreviewFinalText() && this.previewTextAcc.trim().length === 0) {
+        this.previewTextAcc = reanchorPlaceholder;
+      }
+
+      // Ensure the placeholder message exists so we can "freeze" it.
+      await this.displayBestEffort(() => this.startOnce());
+    }
+
+    this.done.resolve();
+    await this.displayBestEffort(async () => await (this.running ?? undefined));
+    if (this.displayFailed) {
+      // An answer that failed, or whose last write was cancelled, must not appear after all.
+      const answerEnded = reason === "failed" || this.finishing !== null;
+      await this.displayBestEffort(async () =>
+        answerEnded ? this.embedPusher?.freeze() : this.embedPusher?.settle(),
+      );
+    }
+
+    if ((isReanchor || isCancel) && this.firstMsg && !this.embedPusher) {
+      await safeEdit(this.firstMsg, {
+        content: toPreviewTail(
+          isReanchor
+            ? this.getStreamingDisplayText(false) || reanchorPlaceholder
+            : this.textAcc || "Cancelled.",
+        ),
+      });
+    }
+
+    if (this.firstMsg && this.cancelCustomId) {
+      await safeEdit(this.firstMsg, { components: [] });
+    }
+    await this.removeUnfetchedCancelButton();
+
+    if (isReanchor || isCancel) {
+      const { sessionRef } = this.deps;
+      if (isDiscordSessionRef(sessionRef) && this.pendingAttachments.length > 0) {
+        const replyTo = this.lastMsg ?? this.firstMsg;
+        if (replyTo) {
+          await this.attachPendingAttachmentsToFinalMessage(replyTo);
+        }
+      }
+
+      // Keep frozen preview lane messages after reanchor so reply-thread
+      // lineage remains intact for follow-up steering turns.
+    }
+  }
+}
+
+export async function sendDiscordStyledMessage(params: {
+  client: Client;
+  sessionRef: SessionRef;
+  content: ContentOpts;
+  opts?: StartOutputOpts;
+  rewriteText?: (text: string) => string;
+  markdownTableRender?: MarkdownTableRenderOptions;
+  markdownMathRender?: DiscordMarkdownMathRenderOptions;
+  outputNotification?: boolean;
+}): Promise<SurfaceOperationResult<MsgRef>> {
+  const { text, attachments } = normalizeContent(params.content);
+  const out = new DiscordOutputStream({
+    client: params.client,
+    sessionRef: params.sessionRef,
+    opts: params.opts,
+    rewriteText: params.rewriteText,
+    markdownTableRender: params.markdownTableRender,
+    markdownMathRender: params.markdownMathRender,
+    outputMode: "inline",
+    outputNotification: params.outputNotification,
+    reasoningDisplayMode: "none",
+    workingIndicators: ["Working"],
+  });
+
+  const sent =
+    params.content.style === "plain"
+      ? await out.sendPlain(text, attachments)
+      : await out.sendEmbeds(text, attachments);
+  return sent.map((value) => value.last);
+}

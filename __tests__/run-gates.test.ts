@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import path from "node:path";
+import manifest from "../package.json";
 import {
   buildGates,
   discoverWorkspaces,
+  gateEnvironment,
   gateSettings,
   parseOptions,
   runWithinBudget,
@@ -19,6 +22,26 @@ describe("check gates", () => {
       expect(ids).toContain(`typecheck ${dir}`);
       expect(ids).toContain(`test ${dir}`);
     }
+  });
+
+  test("a root test script runs every test file outside the workspaces", async () => {
+    const tracked = await Bun.$`git ls-files ${"*.test.ts"}`
+      .cwd(path.resolve(import.meta.dir, ".."))
+      .text();
+    const { scripts } = manifest;
+    const commands = `${scripts["test:root"]} ${scripts["test:architecture"]}`;
+    const missed = tracked
+      .trim()
+      .split("\n")
+      .filter(
+        (file) => !/^(?:apps|packages|examples\/plugins\/(?:speech|custom-media))\//u.test(file),
+      )
+      // This archived cutover fixture only runs inside the historical migration checkout.
+      .filter(
+        (file) => file !== "docs/fork-integration-20261111/fixtures/fork-cutover-evidence.test.ts",
+      )
+      .filter((file) => !commands.includes(`./${path.dirname(file)}`));
+    expect(missed).toEqual([]);
   });
 
   test("external plugins and fork typechecking run locally and in their CI groups", () => {
@@ -107,6 +130,21 @@ describe("check gates", () => {
     breaks.reject(new Error("could not start"));
     await expect(done).rejects.toThrow("could not start");
     expect(started).toEqual(["passes", "breaks", "next"]);
+  });
+
+  test("gates do not see provider keys from the host", () => {
+    const host = {
+      PATH: "/bin",
+      REDIS_URL: "redis://host",
+      LILAC_STRESS_TIER: "full",
+      OPENROUTER_API_KEY: "key",
+    };
+    expect(gateEnvironment({ env: { RAYON_NUM_THREADS: "4" } }, host)).toEqual({
+      PATH: "/bin",
+      REDIS_URL: "redis://host",
+      LILAC_STRESS_TIER: "full",
+      RAYON_NUM_THREADS: "4",
+    });
   });
 
   test("worker counts fit the machine", () => {

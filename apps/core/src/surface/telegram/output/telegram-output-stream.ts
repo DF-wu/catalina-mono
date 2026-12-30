@@ -22,22 +22,33 @@ import { Panic, Result } from "better-result";
 import {
   SurfaceOperationPartiallyCompleted,
   type StartOutputOpts,
-  type SurfaceFinalTextMode,
   type SurfaceOperationResult,
   type SurfaceOutputPart,
   type SurfaceOutputPartDisposition,
   type SurfaceOutputResult,
   type SurfaceOutputStream,
   type SurfaceToolStatusUpdate,
-} from "../../adapter";
-import type { MsgRef, SurfaceAttachment, TelegramSessionRef } from "../../types";
-import { isSubagentToolDisplay, mergeSubagentToolStatus } from "../../subagent-tool-status";
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import type {
+  MsgRef,
+  SurfaceAttachment,
+  TelegramSessionRef,
+} from "@stanley2058/lilac-surface-contracts/types";
+import {
+  isSubagentToolDisplay,
+  mergeSubagentToolStatus,
+} from "@stanley2058/lilac-surface-contracts/subagent-tool-status";
 import {
   type MarkdownTableRenderOptions,
   renderMarkdownTablesAsCodeBlocks,
-} from "../../../shared/markdown-table-renderer";
-import { captureError } from "../../../shared/error-capture";
-import { chatIdOf, parseTelegramMessageId, telegramMsgRef, threadIdOf } from "../telegram-ids";
+} from "@stanley2058/lilac-surface-discord/output/markdown-table-renderer";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
+import {
+  chatIdOf,
+  parseTelegramMessageId,
+  telegramMsgRef,
+  threadIdOf,
+} from "@stanley2058/lilac-surface-contracts/telegram/telegram-ids";
 import { captureTelegramOperation } from "../telegram-operation-result";
 import { projectTelegramError, type TelegramErrorProjection } from "../telegram-error-projection";
 
@@ -342,7 +353,7 @@ export class TelegramOutputStream implements SurfaceOutputStream {
     }
   }
 
-  getFinalTextMode(): SurfaceFinalTextMode {
+  getFinalTextMode(): "full" {
     return "full";
   }
 
@@ -400,9 +411,7 @@ export class TelegramOutputStream implements SurfaceOutputStream {
         if (this.reasoningStartedAtMs === null) {
           this.reasoningStartedAtMs = part.update.startedAtMs;
         }
-        if (part.update.frozenAtMs !== undefined) {
-          this.reasoningFrozenAtMs = part.update.frozenAtMs;
-        }
+
         await this.onStateChanged();
         return "visible";
       }

@@ -75,6 +75,20 @@ const accepted: CommandOutcome = {
   receipt: { inputId: "input", messageId: "message", state: "queued" },
 };
 
+test("preparation leaves a new send alone but clears the prior error on retry", async () => {
+  const f = fixture();
+  f.outcomes.push(rejected, accepted);
+  const first = f.entry();
+  const sending = f.send();
+  expect(f.entry()).toBe(first);
+  await sending;
+  expect(f.entry().error).toBe("Thread changed");
+  const retry = f.send();
+  expect(f.entry()).toMatchObject({ state: "preparing", error: undefined });
+  await retry;
+  expect(f.removed()).toBe(true);
+});
+
 test("a definitive rejection rebuilds generation and delivery mode on retry", async () => {
   const f = fixture();
   f.outcomes.push(rejected, accepted);
@@ -184,6 +198,27 @@ test("a retry delivered as steering does not retain an optimistic turn", async (
   f.entry().optimisticSlotIds = [];
   f.state.active = true;
   f.outcomes.push({ ...accepted, receipt: { ...accepted.receipt, turnId: "active-turn" } });
+  await f.send();
+  expect(f.removed()).toBe(true);
+});
+
+test("a restored prompt shows as a turn only once Core has queued it", async () => {
+  const f = fixture();
+  f.entry().restored = { opensTurn: true };
+  f.outcomes.push({ ...accepted, receipt: { ...accepted.receipt, turnId: "turn" } });
+  await f.send();
+  expect(f.removed()).toBe(false);
+  expect(f.entry()).toMatchObject({ state: "accepted", optimisticSlotIds: [] });
+  expect(f.entry().restored).toBeUndefined();
+});
+
+test("a restored send whose turn was removed meanwhile does not wait for it", async () => {
+  const f = fixture();
+  f.entry().restored = { opensTurn: true };
+  f.outcomes.push({
+    ...accepted,
+    receipt: { ...accepted.receipt, turnId: "removed", state: "canceled" },
+  });
   await f.send();
   expect(f.removed()).toBe(true);
 });

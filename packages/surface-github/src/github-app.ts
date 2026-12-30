@@ -1,0 +1,150 @@
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
+import path from "node:path";
+import fs from "node:fs/promises";
+import { Result, TaggedError, type Result as ResultType } from "better-result";
+import { z } from "zod";
+
+import { captureSecretFs, ensureSecretDir, writePrivateFile } from "./github-secret-file";
+
+const githubAppSecretSchema = z.object({
+  type: z.literal("github_app"),
+  appId: z.coerce.number().int().positive(),
+  installationId: z.coerce.number().int().positive(),
+  /** Used for gh (GH_HOST) and/or to derive apiBaseUrl. */
+  host: z.string().min(1).optional(),
+  /** Optional; used to mint tokens against GHES. Example: https://github.example.com/api/v3 */
+  apiBaseUrl: z.url().optional(),
+  /** Absolute path. */
+  privateKeyPath: z.string().min(1),
+});
+
+export type GithubAppSecret = z.infer<typeof githubAppSecretSchema>;
+
+export class GithubAppSecretReadError extends TaggedError("GithubAppSecretReadError")<{
+  readonly cause: unknown;
+  readonly message: string;
+}> {}
+
+export function decodeGithubAppSecret(
+  secretPath: string,
+  value: unknown,
+): ResultType<GithubAppSecret, GithubAppSecretReadError> {
+  const decoded = githubAppSecretSchema.safeParse(value);
+  if (decoded.success) return Result.ok(decoded.data);
+  return Result.err(
+    new GithubAppSecretReadError({
+      cause: decoded.error,
+      message: `Invalid GitHub App secret at ${secretPath}`,
+    }),
+  );
+}
+
+export function resolveGithubAppSecretPaths(dataDir: string): {
+  jsonPath: string;
+  pemPath: string;
+} {
+  const secretDir = path.join(dataDir, "secret");
+  return {
+    jsonPath: path.join(secretDir, "github-app.json"),
+    pemPath: path.join(secretDir, "github-app.private-key.pem"),
+  };
+}
+
+export function deriveApiBaseUrl(input: { host?: string; apiBaseUrl?: string }): string {
+  if (input.apiBaseUrl) return input.apiBaseUrl;
+  const host = input.host;
+  if (!host || host === "github.com") return "https://api.github.com";
+  return `https://${host.replace(/^https?:\/\//, "")}/api/v3`;
+}
+
+export async function readGithubAppSecretResult(
+  dataDir: string,
+): Promise<ResultType<GithubAppSecret | null, GithubAppSecretReadError>> {
+  const { jsonPath } = resolveGithubAppSecretPaths(dataDir);
+  const file = Bun.file(jsonPath);
+  const loaded = await captureSecretFs(
+    async (): Promise<unknown | null> => {
+      if (!(await file.exists())) return null;
+      return JSON.parse(await file.text()) as unknown;
+    },
+    (cause) =>
+      new GithubAppSecretReadError({
+        cause,
+        message: `Invalid GitHub App secret at ${jsonPath}`,
+      }),
+  );
+  return loaded.andThen((value) =>
+    value === null ? Result.ok(null) : decodeGithubAppSecret(jsonPath, value),
+  );
+}
+
+export async function readGithubAppSecret(dataDir: string): Promise<GithubAppSecret | null> {
+  return adaptToolResultToHost(await readGithubAppSecretResult(dataDir));
+}
+
+export async function writeGithubAppSecret(params: {
+  dataDir: string;
+  appId: number;
+  installationId: number;
+  host?: string;
+  apiBaseUrl?: string;
+  privateKeyPem: string;
+}): Promise<{ jsonPath: string; pemPath: string; overwritten: boolean }> {
+  await ensureSecretDir(params.dataDir);
+  const { jsonPath, pemPath } = resolveGithubAppSecretPaths(params.dataDir);
+  const existed = await Bun.file(jsonPath).exists();
+
+  await writePrivateFile(pemPath, params.privateKeyPem);
+
+  const secret: GithubAppSecret = {
+    type: "github_app",
+    appId: params.appId,
+    installationId: params.installationId,
+    host: params.host,
+    apiBaseUrl: params.apiBaseUrl,
+    privateKeyPath: pemPath,
+  };
+
+  await writePrivateFile(jsonPath, JSON.stringify(secret, null, 2));
+
+  return { jsonPath, pemPath, overwritten: existed };
+}
+
+export async function clearGithubAppSecret(dataDir: string): Promise<void> {
+  const { jsonPath, pemPath } = resolveGithubAppSecretPaths(dataDir);
+  for (const secretPath of [jsonPath, pemPath]) {
+    await captureSecretFs(
+      () => fs.rm(secretPath, { force: true }),
+      (cause) => cause,
+    );
+  }
+}
+
+export class GithubAppPrivateKeyReadError extends TaggedError("GithubAppPrivateKeyReadError")<{
+  readonly cause: unknown;
+  readonly message: string;
+}> {}
+
+export async function readGithubAppPrivateKeyPemResult(
+  secret: GithubAppSecret,
+): Promise<ResultType<string, GithubAppPrivateKeyReadError>> {
+  const loaded = await captureSecretFs(
+    () => Bun.file(secret.privateKeyPath).text(),
+    (cause) =>
+      new GithubAppPrivateKeyReadError({
+        cause,
+        message: `Failed to read GitHub App private key: ${secret.privateKeyPath}`,
+      }),
+  );
+  return loaded.andThen((raw) => {
+    if (!raw.trim()) {
+      return Result.err(
+        new GithubAppPrivateKeyReadError({
+          cause: new Error("GitHub App private key is empty"),
+          message: `GitHub App private key is empty: ${secret.privateKeyPath}`,
+        }),
+      );
+    }
+    return Result.ok(raw);
+  });
+}

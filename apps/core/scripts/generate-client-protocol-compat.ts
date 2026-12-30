@@ -9,6 +9,9 @@ export const baselineDirectory = path.resolve(
   "../../../packages/client-protocol/compat/previous-release",
 );
 
+/** Maps a schema name to the name of the snapshot file with the same content. */
+export const aliasesPath = path.join(baselineDirectory, "aliases.json");
+
 const EXPORT_OPTIONS = { target: "draft-2020-12", io: "input" } as const;
 
 if (import.meta.main) {
@@ -31,8 +34,31 @@ if (import.meta.main) {
         );
     } else exported = await exportPreviousRelease(staged);
     if (!exported || !(await formatBaseline(staged))) process.exitCode = 1;
-    if (!process.exitCode) await replaceBaseline(staged);
+    if (!process.exitCode) {
+      await mergeIdenticalSnapshots(staged);
+      await replaceBaseline(staged);
+    }
   }
+}
+
+/** An RPC output and the named schema it uses export the same content, so keep it once. */
+async function mergeIdenticalSnapshots(directory: string): Promise<void> {
+  const stored = new Map<string, string>();
+  const aliases: Record<string, string> = {};
+  for (const file of (await readdir(directory)).sort()) {
+    if (!file.endsWith(".schema.json")) continue;
+    const name = file.slice(0, -".schema.json".length);
+    const snapshotPath = path.join(directory, file);
+    const source = await Bun.file(snapshotPath).text();
+    const identical = stored.get(source);
+    if (!identical) {
+      stored.set(source, name);
+      continue;
+    }
+    aliases[name] = identical;
+    await rm(snapshotPath);
+  }
+  await Bun.write(path.join(directory, "aliases.json"), `${JSON.stringify(aliases, null, 2)}\n`);
 }
 
 async function replaceBaseline(directory: string): Promise<void> {
@@ -68,7 +94,7 @@ async function formatBaseline(directory: string): Promise<boolean> {
  */
 async function exportPreviousRelease(directory: string): Promise<boolean> {
   const { previousRelease } = await import("../tests/e2e/harness/previous-release");
-  const { root, tag } = await previousRelease();
+  const { root, commit } = await previousRelease();
   await Bun.write(
     path.join(root, "apps/core/tests/helpers/client-compat-schemas.ts"),
     Bun.file(path.join(import.meta.dir, "../tests/helpers/client-compat-schemas.ts")),
@@ -93,9 +119,9 @@ for (const [name, schema] of Object.entries(compatSchemas()))
   });
   const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
   if (code !== 0) {
-    console.error(`Could not export ${tag} schemas: ${stderr}`);
+    console.error(`Could not export ${commit} schemas: ${stderr}`);
     return false;
   }
-  console.log(`Exported client schemas from ${tag}`);
+  console.log(`Exported client schemas from ${commit}`);
   return true;
 }

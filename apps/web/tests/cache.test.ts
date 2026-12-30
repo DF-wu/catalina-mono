@@ -1,8 +1,20 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { IDBDatabase, IDBFactory, IDBIndex, IDBObjectStore, IDBTransaction } from "fake-indexeddb";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import {
+  IDBDatabase,
+  IDBFactory,
+  IDBIndex,
+  IDBKeyRange,
+  IDBObjectStore,
+  IDBTransaction,
+  IDBOpenDBRequest,
+  IDBVersionChangeEvent,
+} from "fake-indexeddb";
 import { NativeClient, type CachePatch, type CacheScope } from "@stanley2058/lilac-client";
 import type { BootstrapReply } from "@stanley2058/lilac-client-protocol";
 import { mergeCachePatches, WebNativeCache } from "../src/cache";
+import { questionDraftKey } from "../src/question-reply";
+
+globalThis.IDBKeyRange = IDBKeyRange;
 
 const scope: CacheScope = {
   installationId: "install",
@@ -10,6 +22,7 @@ const scope: CacheScope = {
   protocolVersion: 1,
   projectionVersion: 1,
 };
+const emptyDraft = { text: "", skillIds: [] };
 const caches: WebNativeCache[] = [];
 const withdrawal = {
   threadId: "thread",
@@ -18,11 +31,17 @@ const withdrawal = {
   historyGeneration: 0,
 };
 afterEach(() => {
+  mock.restore();
   for (const cache of caches.splice(0)) cache.close();
 });
 function cache(
   factory: IDBFactory | null = new IDBFactory(),
-  options: { maxThreads?: number; maxBytes?: number; draftWriteDelayMs?: number } = {},
+  options: {
+    maxThreads?: number;
+    maxDrafts?: number;
+    maxBytes?: number;
+    draftWriteDelayMs?: number;
+  } = {},
 ) {
   const instance = new WebNativeCache({ indexedDB: factory, draftWriteDelayMs: 0, ...options });
   caches.push(instance);
@@ -187,9 +206,13 @@ describe("WebNativeCache", () => {
     });
     await first.commit(scope, "thread", initial);
     const puts = spyOn(IDBObjectStore.prototype, "put");
+    const reads = spyOn(IDBObjectStore.prototype, "get");
+    const deletes = spyOn(IDBObjectStore.prototype, "delete");
     await first.commit(scope, "thread", patch(2));
     expect(puts.mock.calls).toHaveLength(2);
-    puts.mockRestore();
+    // Only the thread version is read. IndexedDB replaces the old slot in place.
+    expect(reads.mock.calls).toHaveLength(1);
+    expect(deletes).not.toHaveBeenCalled();
   });
 
   test("streamed patches that arrive during a write share the next transaction", async () => {
@@ -224,6 +247,197 @@ describe("WebNativeCache", () => {
     expect(await cache(factory).read(scope, "thread")).toBeUndefined();
   });
 
+  test("a stored copy that loads late does not replace a newer one", async () => {
+    const factory = new IDBFactory();
+    const seed = cache(factory);
+    await seed.commit(scope, "thread", patch());
+    seed.close();
+    const second = cache(factory);
+    const loading = second.read(scope, "thread");
+    const newer = patch(1, "newer");
+    newer.checkpoint = { ...newer.checkpoint, projectionRevision: 5, cursor: "cursor_5" };
+    const writing = second.commit(scope, "thread", newer);
+    expect((await loading)?.checkpoint.projectionRevision).toBe(5);
+    await writing;
+    const value = await second.read(scope, "thread");
+    expect(value?.checkpoint.projectionRevision).toBe(5);
+    expect(value?.slots[0]?.slot).toMatchObject({ messages: [{ parts: [{ text: "newer" }] }] });
+  });
+
+  test("a copy committed at any moment after the stored rows loaded is kept", async () => {
+    const newer = patch(1, "newer");
+    newer.checkpoint = { ...newer.checkpoint, projectionRevision: 5, cursor: "cursor_5" };
+    const put = IDBObjectStore.prototype.put;
+    for (let steps = 0; steps < 20; steps++) {
+      const factory = new IDBFactory();
+      const seed = cache(factory);
+      await seed.commit(scope, "thread", patch());
+      seed.close();
+      const second = cache(factory);
+      const written = Promise.withResolvers<void>();
+      const loading = spyOn(IDBObjectStore.prototype, "put").mockImplementationOnce(function (
+        this: IDBObjectStore,
+        ...args
+      ) {
+        this.transaction.addEventListener("complete", async () => {
+          for (let step = 0; step < steps; step++) await undefined;
+          await second.commit(scope, "thread", newer);
+          written.resolve();
+        });
+        return put.apply(this, args);
+      });
+      await second.read(scope, "thread");
+      await written.promise;
+      loading.mockRestore();
+      expect((await second.read(scope, "thread"))?.checkpoint.projectionRevision).toBe(5);
+    }
+  });
+
+  test.each(["remove", "purge"] as const)(
+    "%s during a load leaves no copy, also not one committed meanwhile",
+    async (action) => {
+      const factory = new IDBFactory();
+      const seed = cache(factory);
+      await seed.commit(scope, "thread", patch());
+      seed.close();
+      const second = cache(factory);
+      const loading = second.read(scope, "thread");
+      const writing = second.commit(scope, "thread", patch());
+      const cleared = action === "purge" ? second.purge(scope) : second.remove(scope, "thread");
+      expect(await loading).toBeUndefined();
+      await Promise.all([writing, cleared]);
+      expect(await second.read(scope, "thread")).toBeUndefined();
+    },
+  );
+
+  test("two loads of one thread count it once under the memory cap", async () => {
+    const factory = new IDBFactory();
+    const seed = cache(factory);
+    await seed.commit(scope, "one", patch());
+    await seed.commit(scope, "two", patch(1, "two"));
+    seed.close();
+    const second = cache(factory, { maxThreads: 2 });
+    await Promise.all([second.read(scope, "one"), second.read(scope, "one")]);
+    await second.read(scope, "two");
+    const reads = spyOn(IDBDatabase.prototype, "transaction");
+    expect(await second.read(scope, "one")).toBeDefined();
+    expect(await second.read(scope, "two")).toBeDefined();
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  describe("tabs that share the stored rows", () => {
+    const turn = (slotId: string, position: number, text: string): CachePatch["put"][number] => ({
+      revision: 1,
+      slot: {
+        kind: "ready",
+        slotId,
+        turnId: `turn_${slotId}`,
+        position,
+        messages: [{ id: `msg_${slotId}`, role: "assistant", parts: [{ type: "text", text }] }],
+      },
+    });
+    const change = (
+      projectionRevision: number,
+      put: CachePatch["put"],
+      options: { historyGeneration?: number; replace?: boolean; remove?: string[] } = {},
+    ): CachePatch => ({
+      checkpoint: {
+        protocolVersion: 1,
+        historyGeneration: options.historyGeneration ?? 0,
+        projectionRevision,
+        cursor: `cursor_${projectionRevision}`,
+      },
+      replace: options.replace ?? false,
+      put,
+      remove: options.remove ?? [],
+    });
+    async function twoTabs() {
+      const factory = new IDBFactory();
+      const ahead = cache(factory);
+      const behind = cache(factory);
+      await ahead.commit(scope, "thread", change(1, [turn("a", 0, "a1")], { replace: true }));
+      await behind.read(scope, "thread");
+      const stored = async () => {
+        const value = await cache(factory).read(scope, "thread");
+        return {
+          revision: value?.checkpoint.projectionRevision,
+          texts: value?.slots.map(({ slot }) =>
+            slot.kind === "ready"
+              ? slot.messages.flatMap(({ parts }) =>
+                  parts.map((part) => (part.type === "text" ? part.text : part.type)),
+                )[0]
+              : slot.kind,
+          ),
+        };
+      };
+      return { factory, ahead, behind, stored };
+    }
+
+    test("a replacement deletes only slots absent from the new window", async () => {
+      const { ahead, stored } = await twoTabs();
+      await ahead.commit(scope, "thread", change(2, [turn("b", 1, "b2")]));
+      const deletes = spyOn(IDBObjectStore.prototype, "delete");
+      const next = change(3, [turn("b", 1, "b3"), turn("c", 2, "c3")], { replace: true });
+      await ahead.commit(scope, "thread", next);
+      expect(deletes.mock.calls).toHaveLength(1);
+      expect(await stored()).toEqual({ revision: 3, texts: ["b3", "c3"] });
+    });
+
+    test("repeated writes count only the latest bytes of each turn towards eviction", async () => {
+      const factory = new IDBFactory();
+      const writer = cache(factory, { maxBytes: 1024 });
+      const a = turn("a", 0, "first");
+      const b = turn("b", 1, "b".repeat(450));
+      await writer.commit(scope, "thread", change(1, [a, b], { replace: true }));
+      await writer.commit(scope, "thread", change(2, [turn("b", 1, "c".repeat(450))]));
+      await writer.commit(scope, "thread", change(3, [turn("b", 1, "d".repeat(450)), a]));
+      expect((await cache(factory).read(scope, "thread"))?.checkpoint.projectionRevision).toBe(3);
+      await writer.commit(scope, "thread", change(4, [turn("a", 0, "界".repeat(180))]));
+      expect(await cache(factory).read(scope, "thread")).toBeUndefined();
+    });
+
+    test.each([true, false])("a tab that lags keeps newer turns (replace: %p)", async (replace) => {
+      const { ahead, behind, stored } = await twoTabs();
+      await ahead.commit(scope, "thread", change(5, [turn("a", 0, "a5"), turn("b", 1, "b5")]));
+      await behind.commit(scope, "thread", change(3, [turn("a", 0, "a3")], { replace }));
+      expect(await stored()).toEqual({ revision: 5, texts: ["a5", "b5"] });
+      expect((await behind.read(scope, "thread"))?.checkpoint.projectionRevision).toBe(3);
+    });
+
+    test("a tab that has not seen a rewind does not bring its turns back", async () => {
+      const { ahead, behind, stored } = await twoTabs();
+      const rewound = change(6, [turn("c", 0, "c6")], { historyGeneration: 1, replace: true });
+      await ahead.commit(scope, "thread", rewound);
+      await behind.commit(scope, "thread", change(9, [turn("a", 0, "a9")]));
+      expect(await stored()).toEqual({ revision: 6, texts: ["c6"] });
+    });
+
+    test("a tab stores all its turns over the older ones of another tab", async () => {
+      const { ahead, behind, factory, stored } = await twoTabs();
+      await ahead.commit(scope, "thread", change(2, [turn("b", 1, "b2")]));
+      await cache(factory, { maxThreads: 1 }).commit(scope, "other", patch());
+      await behind.commit(scope, "thread", change(1, [turn("a", 0, "a1")], { replace: true }));
+      await ahead.commit(scope, "thread", change(3, [turn("a", 0, "a3")]));
+      expect(await stored()).toEqual({ revision: 3, texts: ["a3", "b2"] });
+      await ahead.commit(scope, "thread", change(4, [turn("b", 1, "b4")]));
+      expect(await stored()).toEqual({ revision: 4, texts: ["a3", "b4"] });
+    });
+
+    test("ranges that two tabs loaded at one revision do not mix", async () => {
+      const { ahead, behind, stored } = await twoTabs();
+      const range = (slotId: string, position: number, endPosition: number) => ({
+        revision: 2,
+        slot: { kind: "deferred" as const, slotId, position, endPosition },
+      });
+      const start = change(2, [range("old", 0, 4), turn("e", 4, "e")], { replace: true });
+      await ahead.commit(scope, "thread", start);
+      await behind.commit(scope, "thread", start);
+      await behind.commit(scope, "thread", change(2, [range("old", 0, 3), turn("d", 3, "d")]));
+      await ahead.commit(scope, "thread", change(2, [turn("a", 0, "a")], { remove: ["old"] }));
+      expect(await stored()).toEqual({ revision: 2, texts: ["deferred", "d", "e"] });
+    });
+  });
+
   test("LRU eviction never stores an incomplete incremental checkpoint", async () => {
     const factory = new IDBFactory();
     const first = cache(factory, { maxThreads: 1 });
@@ -237,48 +451,41 @@ describe("WebNativeCache", () => {
   });
 
   test("a thread evicted from IndexedDB caches again on its next update", async () => {
-    const clock = spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-    try {
-      const factory = new IDBFactory();
-      const first = cache(factory, { maxThreads: 1 });
-      const client = new NativeClient({
-        scope,
-        cache: first,
-        openSocket: () => new WebSocket("ws://unused.invalid"),
-        bootstrap: async () => bootstrap,
-      });
-      const one = client.thread("one");
-      one.replay({ kind: "window", checkpoint: patch().checkpoint, slots: [patch().put[0]!.slot] });
-      await client.loadCached("one");
-      const two = client.thread("two");
-      two.replay({ kind: "window", checkpoint: patch().checkpoint, slots: [patch().put[0]!.slot] });
-      await client.loadCached("two");
-      one.update({
-        checkpoint: patch(2).checkpoint,
-        changes: [
-          {
-            kind: "append-text",
-            turnId: "turn",
-            position: 1,
-            messageId: "msg",
-            partIndex: 0,
-            text: " again",
-          },
-        ],
-      });
-      await client.loadCached("one");
-      await client.dispose();
-      first.close();
-      const second = cache(factory, { maxThreads: 1 });
-      const reopened = await second.read(scope, "one");
-      expect(reopened?.checkpoint.projectionRevision).toBe(2);
-      expect(reopened?.slots[0]?.slot).toMatchObject({
-        messages: [{ parts: [{ text: "hello again" }] }],
-      });
-      expect(await second.read(scope, "two")).toBeUndefined();
-    } finally {
-      clock.mockRestore();
-    }
+    const factory = new IDBFactory();
+    const first = cache(factory, { maxThreads: 1 });
+    const client = new NativeClient({
+      scope,
+      cache: first,
+      openSocket: () => new WebSocket("ws://unused.invalid"),
+      bootstrap: async () => bootstrap,
+    });
+    const one = client.thread("one");
+    one.replay({ kind: "window", checkpoint: patch().checkpoint, slots: [patch().put[0]!.slot] });
+    await client.loadCached("one");
+    const two = client.thread("two");
+    two.replay({ kind: "window", checkpoint: patch().checkpoint, slots: [patch().put[0]!.slot] });
+    await client.loadCached("two");
+    one.update({
+      checkpoint: patch(2).checkpoint,
+      changes: [
+        {
+          kind: "append-text",
+          turnId: "turn",
+          position: 1,
+          messageId: "msg",
+          partIndex: 0,
+          text: " again",
+        },
+      ],
+    });
+    await client.loadCached("one");
+    await client.dispose();
+    first.close();
+    const reopened = await cache(factory, { maxThreads: 1 }).read(scope, "one");
+    expect(reopened?.checkpoint.projectionRevision).toBe(2);
+    expect(reopened?.slots[0]?.slot).toMatchObject({
+      messages: [{ parts: [{ text: "hello again" }] }],
+    });
   });
 
   test("retains the newest write when eviction timestamps share a millisecond", async () => {
@@ -311,6 +518,7 @@ describe("WebNativeCache", () => {
     const factory = new IDBFactory();
     const first = cache(factory);
     await first.commit(scope, "thread", patch());
+    await first.saveDraft(scope, "draft:before", { text: "Before", skillIds: [] });
     const put = spyOn(IDBObjectStore.prototype, "put").mockImplementationOnce(() => {
       throw new DOMException("Quota full", "QuotaExceededError");
     });
@@ -318,8 +526,15 @@ describe("WebNativeCache", () => {
     put.mockRestore();
     expect(first.persistent).toBe(false);
     expect((await first.read(scope, "thread"))?.checkpoint.projectionRevision).toBe(2);
+    await first.saveDraft(scope, "draft:after", { text: "After", skillIds: [] });
+    first.close();
+    const reopened = cache(factory);
+    expect(await reopened.read(scope, "thread")).toBeUndefined();
+    expect((await reopened.readDraft(scope, "draft:before")).text).toBe("Before");
+    expect((await reopened.readDraft(scope, "draft:after")).text).toBe("After");
     await first.purge(scope);
     expect(await first.read(scope, "thread")).toBeUndefined();
+    expect(await draftRowKeys(factory)).toEqual([]);
   });
 
   test("bootstrap and drafts persist by principal and purge on logout", async () => {
@@ -351,7 +566,7 @@ describe("WebNativeCache", () => {
       catalog: { kind: "unchanged", revision: "catalog" },
       selectedThread: { kind: "window", checkpoint: patch().checkpoint, slots: [] },
     });
-    const saved = await first.readBootstrap(scope);
+    const saved = await first.readLatestBootstrap();
     expect(saved?.bootstrap.catalog.kind).toBe("catalog");
     expect(saved?.bootstrap.selectedThread).toBeUndefined();
   });
@@ -386,18 +601,10 @@ test("malformed persisted slot is a cache miss instead of trusted display state"
   expect(await cache(factory).read(scope, "thread")).toBeUndefined();
 });
 
-test("logout purges the affected account after an aborted replay transaction", async () => {
+test("an aborted transaction never exposes its new checkpoint from persistent cache", async () => {
   const factory = new IDBFactory();
   const first = cache(factory);
-  const other = { ...scope, principalId: "other" };
   await first.commit(scope, "thread", patch());
-  expect(await first.beginWithdrawal(scope, withdrawal)).toEqual({
-    kind: "ready",
-    request: withdrawal,
-  });
-  await first.beginWithdrawal(other, withdrawal);
-  await first.saveDraft(scope, "draft:unsent", { text: "Owner draft", skillIds: [] });
-  await first.saveDraft(other, "draft:unsent", { text: "Other draft", skillIds: [] });
   const original = IDBObjectStore.prototype.put;
   const putting = spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
     this: IDBObjectStore,
@@ -410,17 +617,8 @@ test("logout purges the affected account after an aborted replay transaction", a
   await first.commit(scope, "thread", patch(2));
   putting.mockRestore();
   expect(first.persistent).toBe(false);
-  const reloaded = cache(factory);
-  expect(await reloaded.read(scope, "thread")).toBeUndefined();
-  expect(await reloaded.readWithdrawal(scope, withdrawal.threadId)).toEqual(withdrawal);
-  expect(await reloaded.readDraft(scope, "draft:unsent")).toMatchObject({ text: "Owner draft" });
-  await first.purge(scope);
-  const afterLogout = cache(factory);
-  expect(await afterLogout.readWithdrawal(scope, withdrawal.threadId)).toBeNull();
-  expect(await afterLogout.listLocalDrafts(scope)).toEqual([]);
-  expect(await afterLogout.readWithdrawal(other, withdrawal.threadId)).toEqual(withdrawal);
-  expect(await afterLogout.readDraft(other, "draft:unsent")).toMatchObject({ text: "Other draft" });
-  expect(first.persistent).toBe(false);
+  first.close();
+  expect(await cache(factory).read(scope, "thread")).toBeUndefined();
 });
 
 test("structured composer identities survive cache reload", async () => {
@@ -435,6 +633,20 @@ test("structured composer identities survive cache reload", async () => {
   await first.saveDraft(scope, "thread", draft);
   first.close();
   expect(await cache(factory).readDraft(scope, "thread")).toEqual(draft);
+});
+
+test.each([
+  { modelId: "openai/gpt-5.1", commandId: "custom:review" },
+  { modelId: "", commandId: "" },
+])("a draft keeps its text with model $modelId and command $commandId", async (choice) => {
+  const factory = new IDBFactory();
+  const first = cache(factory);
+  await first.saveDraft(scope, "draft:new", { text: "Unsent", skillIds: [], ...choice });
+  first.close();
+  const [saved] = await cache(factory).listLocalDrafts(scope);
+  expect(saved?.draft.text).toBe("Unsent");
+  expect(saved?.draft.modelId).toBe(choice.modelId || undefined);
+  expect(saved?.draft.commandId).toBe(choice.commandId || undefined);
 });
 
 test("ready attachment references survive draft reload and are cleared with the draft", async () => {
@@ -536,6 +748,19 @@ test("deleting a draft leaves other drafts intact in a read already in progress"
   expect((await listed).map(({ threadId }) => threadId)).toEqual(["draft:kept"]);
 });
 
+test("removing a conversation deletes its stored question drafts and no others", async () => {
+  const factory = new IDBFactory();
+  const removed = questionDraftKey("thread", "question", 0);
+  const kept = ["thread2", questionDraftKey("thread2", "question", 0)];
+  const writer = cache(factory);
+  for (const key of [removed, ...kept])
+    await writer.saveDraft(scope, key, { text: "Unsent", skillIds: [] });
+  await cache(factory).remove(scope, "thread");
+  expect(await cache(factory).listDraftedThreads(scope)).toEqual(new Set(kept));
+  await writer.remove(scope, "thread");
+  expect((await writer.readDraft(scope, removed)).text).toBe("");
+});
+
 test("a draft list read in progress omits a conversation removed meanwhile", async () => {
   const drafts = cache();
   await drafts.saveDraft(scope, "kept", { text: "kept", skillIds: [] });
@@ -599,7 +824,7 @@ test("local draft discovery ignores malformed keys and forged scope indexes", as
 
 test("draft writes avoid reading all draft bodies until the storage cap requires eviction", async () => {
   const factory = new IDBFactory();
-  const first = cache(factory, { maxThreads: 2 });
+  const first = cache(factory, { maxDrafts: 2 });
   const getAll = spyOn(IDBIndex.prototype, "getAll");
   await first.saveDraft(scope, "draft:first", { text: "First", skillIds: [] });
   await first.saveDraft(scope, "draft:second", { text: "Second", skillIds: [] });
@@ -609,7 +834,7 @@ test("draft writes avoid reading all draft bodies until the storage cap requires
   expect(getAll).toHaveBeenCalledTimes(1);
   getAll.mockRestore();
   first.close();
-  const reopened = cache(factory, { maxThreads: 2 });
+  const reopened = cache(factory, { maxDrafts: 2 });
   expect((await reopened.listLocalDrafts(scope)).length).toBe(2);
 });
 
@@ -646,7 +871,7 @@ async function draftRowKeys(factory: IDBFactory): Promise<string[]> {
 
 test("clearing a draft deletes its row so empty drafts never evict real ones", async () => {
   const factory = new IDBFactory();
-  const first = cache(factory, { maxThreads: 2 });
+  const first = cache(factory, { maxDrafts: 2 });
   await first.saveDraft(scope, "kept", { text: "Keep me", skillIds: [] });
   await first.saveDraft(scope, "question", { text: "Typed answer", skillIds: [] });
   await first.saveDraft(scope, "question", { text: "", skillIds: [] });
@@ -654,21 +879,21 @@ test("clearing a draft deletes its row so empty drafts never evict real ones", a
   await first.saveDraft(scope, "newer", { text: "Newer", skillIds: [] });
   first.close();
   expect(await draftRowKeys(factory)).toEqual(["kept", "newer"]);
-  const reopened = cache(factory, { maxThreads: 2 });
+  const reopened = cache(factory, { maxDrafts: 2 });
   expect((await reopened.readDraft(scope, "kept")).text).toBe("Keep me");
   expect((await reopened.readDraft(scope, "question")).text).toBe("");
 });
 
 test("draft eviction counts each principal separately", async () => {
   const factory = new IDBFactory();
-  const first = cache(factory, { maxThreads: 2 });
+  const first = cache(factory, { maxDrafts: 2 });
   const other = { ...scope, principalId: "other" };
   await first.saveDraft(scope, "draft:mine-1", { text: "Mine 1", skillIds: [] });
   await first.saveDraft(scope, "draft:mine-2", { text: "Mine 2", skillIds: [] });
   await first.saveDraft(other, "draft:theirs-1", { text: "Theirs 1", skillIds: [] });
   await first.saveDraft(other, "draft:theirs-2", { text: "Theirs 2", skillIds: [] });
   first.close();
-  const reopened = cache(factory, { maxThreads: 2 });
+  const reopened = cache(factory, { maxDrafts: 2 });
   expect((await reopened.listLocalDrafts(scope)).map((entry) => entry.threadId).sort()).toEqual([
     "draft:mine-1",
     "draft:mine-2",
@@ -676,7 +901,7 @@ test("draft eviction counts each principal separately", async () => {
 });
 
 test("in-memory drafts are capped per principal when IndexedDB is unavailable", async () => {
-  const first = cache(null, { maxThreads: 1 });
+  const first = cache(null, { maxDrafts: 1 });
   const other = { ...scope, principalId: "other" };
   await first.saveDraft(scope, "draft:mine", { text: "Mine", skillIds: [] });
   await first.saveDraft(other, "draft:theirs", { text: "Theirs", skillIds: [] });
@@ -811,6 +1036,80 @@ for (const event of ["hide", "leave"] as const)
     expect(await draftRowKeys(factory)).toEqual(["thread"]);
   });
 
+/** Resolves once the cache has begun to write the copy of a thread. */
+function copyWriteBegins(): Promise<void> {
+  const begun = Promise.withResolvers<void>();
+  const { transaction } = IDBDatabase.prototype;
+  spyOn(IDBDatabase.prototype, "transaction").mockImplementation(function (
+    this: IDBDatabase,
+    ...options
+  ) {
+    const tx = transaction.apply(this, options);
+    if (tx.objectStoreNames.contains("slots")) begun.resolve();
+    return tx;
+  });
+  return begun.promise;
+}
+
+for (const state of ["waits", "has begun"] as const)
+  test(`leaving while the write of a draft ${state} cancels open writes of thread copies`, async () => {
+    const factory = new IDBFactory();
+    await withPage(async (page) => {
+      const first = cache(factory, { draftWriteDelayMs: 60_000 });
+      await first.commit(scope, "thread", patch());
+      const begun = copyWriteBegins();
+      const abort = spyOn(IDBTransaction.prototype, "abort");
+      void first.saveDraft(scope, "thread", { text: "Typed", skillIds: [] });
+      const copied = first.commit(scope, "thread", patch());
+      await begun;
+      if (state === "has begun") void first.flushDrafts();
+      page.leave();
+      expect(abort).toHaveBeenCalledTimes(1);
+      await copied;
+      first.close();
+    });
+    expect((await cache(factory).readDraft(scope, "thread")).text).toBe("Typed");
+  });
+
+test("leaving without an unsaved draft lets the write of a thread copy end", async () => {
+  const factory = new IDBFactory();
+  await withPage(async (page) => {
+    const first = cache(factory);
+    const begun = copyWriteBegins();
+    const abort = spyOn(IDBTransaction.prototype, "abort");
+    const copied = first.commit(scope, "thread", patch());
+    await begun;
+    page.leave();
+    await copied;
+    expect(abort).not.toHaveBeenCalled();
+    first.close();
+  });
+});
+
+test("the write of a draft is committed in the same step that begins it", async () => {
+  const first = cache(new IDBFactory(), { draftWriteDelayMs: 60_000 });
+  await first.readDraft(scope, "thread");
+  const steps: string[] = [];
+  const { put } = IDBObjectStore.prototype;
+  const { commit } = IDBTransaction.prototype;
+  spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+    this: IDBObjectStore,
+    ...options
+  ) {
+    steps.push("put");
+    queueMicrotask(() => steps.push("next step"));
+    return put.apply(this, options);
+  });
+  spyOn(IDBTransaction.prototype, "commit").mockImplementation(function (this: IDBTransaction) {
+    steps.push("commit");
+    commit.apply(this);
+  });
+  void first.saveDraft(scope, "thread", { text: "Typed", skillIds: [] });
+  await first.flushDrafts();
+  expect(steps).toEqual(["put", "commit", "next step"]);
+  first.close();
+});
+
 function oversizedPatch(parts: number): CachePatch {
   const value = patch();
   const slot = value.put[0]!.slot;
@@ -903,352 +1202,311 @@ describe("projection version changes", () => {
     ]);
     expect(await reopened.read(scope, "old")).toBeUndefined();
   });
-});
 
-async function storedRows(factory: IDBFactory) {
-  const db = await openRaw(factory);
-  const tx = db.transaction(["threads", "slots"], "readonly");
-  const done = new Promise<void>((resolve) => {
-    tx.oncomplete = () => resolve();
-  });
-  const read = (name: string) =>
-    new Promise<
-      Array<{
-        key: string;
-        threadId: string;
-        updatedAt: number;
-        bytes: number;
-        threadKey: string;
-        data: unknown;
-      }>
-    >((resolve, reject) => {
-      const request = tx.objectStore(name).getAll();
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+  test("a projection 4 tab replacing its unreadable checkpoint cannot overwrite newer turns", async () => {
+    const factory = new IDBFactory();
+    const current = cache(factory);
+    const latest = patch(5, "new reply");
+    await current.commit(scope, "thread", { ...latest, replace: true });
+    current.close();
+
+    // The old bundle rejects the new row's version field and falls back to a full write.
+    const scopeKey = JSON.stringify(["install", "owner", 1, 4]);
+    const key = JSON.stringify([scopeKey, "thread"]);
+    const old = patch(2, "old reply");
+    const db = await openRaw(factory);
+    const tx = db.transaction(["threads", "slots", "drafts"], "readwrite");
+    tx.objectStore("threads").put({
+      key,
+      scopeKey,
+      threadId: "thread",
+      checkpoint: old.checkpoint,
+      updatedAt: 2,
+      bytes: 10,
     });
-  const [threads, slots] = await Promise.all([read("threads"), read("slots")]);
-  await done;
-  db.close();
-  return { threads, slots };
-}
+    tx.objectStore("slots").put({
+      key: JSON.stringify([key, "latest"]),
+      threadKey: key,
+      scopeKey,
+      data: old.put[0],
+      bytes: 10,
+    });
+    const draftScope = JSON.stringify(["install", "owner", 1, 1]);
+    tx.objectStore("drafts").put({
+      key: JSON.stringify([draftScope, "thread"]),
+      scopeKey: draftScope,
+      text: "unsent",
+      skillIds: ["skill"],
+      updatedAt: 2,
+    });
+    await new Promise((resolve, reject) => {
+      tx.oncomplete = resolve;
+      tx.onabort = reject;
+    });
+    db.close();
 
-async function setStoredRecency(factory: IDBFactory, updatedAt: number) {
-  const db = await openRaw(factory);
-  const tx = db.transaction("threads", "readwrite");
-  const done = new Promise<void>((resolve) => {
-    tx.oncomplete = () => resolve();
+    const reopened = cache(factory);
+    expect(await reopened.readDraft(scope, "thread")).toMatchObject({
+      text: "unsent",
+      skillIds: ["skill"],
+    });
+    expect(await reopened.read(scope, "thread")).toEqual({
+      checkpoint: latest.checkpoint,
+      slots: latest.put,
+    });
   });
-  const request = tx.objectStore("threads").openCursor();
-  request.onsuccess = () => {
-    const cursor = request.result;
-    if (!cursor) return;
-    cursor.update({ ...cursor.value, updatedAt });
-    cursor.continue();
-  };
-  await done;
-  db.close();
-}
 
-for (const keys of [
-  ["a", "b", "c"],
-  ["z", "y", "x"],
-]) {
-  for (const maxThreads of [1, 2]) {
-    test(`persistent recency follows writes for ${keys.join(",")} with capacity ${maxThreads}`, async () => {
-      const clock = spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-      try {
-        const factory = new IDBFactory();
-        const first = cache(factory, { maxThreads });
-        for (const key of keys) await first.commit(scope, key, patch(1, key));
-        first.close();
-        const rows = await storedRows(factory);
-        expect(rows.threads.map((row) => row.threadId).sort()).toEqual(
-          keys.slice(-maxThreads).sort(),
-        );
-        expect(rows.slots.map((row) => row.threadKey).sort()).toEqual(
-          rows.threads.map((row) => row.key).sort(),
-        );
-        const second = cache(factory, { maxThreads });
-        for (const key of keys.slice(-maxThreads)) {
-          expect((await second.read(scope, key))?.slots[0]?.slot).toMatchObject({
-            messages: [{ parts: [{ text: key }] }],
-          });
-        }
-      } finally {
-        clock.mockRestore();
+  async function seedVersion3(factory: IDBFactory): Promise<void> {
+    const seed = cache(factory);
+    await seed.commit(scope, "current", patch());
+    seed.close();
+    const db = await openRaw(factory);
+    const tx = db.transaction(["threads", "slots"], "readwrite");
+    for (const principal of ["owner", "other"]) {
+      const scopeKey = JSON.stringify(["install", principal, 1, 3]);
+      for (const threadId of ["old", "kept"]) {
+        const key = JSON.stringify([scopeKey, threadId]);
+        const { checkpoint, put } = patch();
+        tx.objectStore("threads").put({
+          key,
+          scopeKey,
+          threadId,
+          checkpoint,
+          updatedAt: 1,
+          bytes: 10,
+        });
+        tx.objectStore("slots").put({
+          key: JSON.stringify([key, "latest"]),
+          threadKey: key,
+          scopeKey,
+          data: put[0],
+          bytes: 10,
+        });
       }
-    });
-  }
-}
-
-test("byte pressure uses global recency and atomically removes evicted slots", async () => {
-  const clock = spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-  try {
-    const factory = new IDBFactory();
-    const first = cache(factory, { maxThreads: 8, maxBytes: 1024 });
-    await first.commit({ ...scope, principalId: "z-other" }, "z-old", patch(1, "x".repeat(500)));
-    await first.commit(scope, "a-new", patch(1, "y".repeat(500)));
-    first.close();
-    const rows = await storedRows(factory);
-    expect(rows.threads.map((row) => row.threadId)).toEqual(["a-new"]);
-    expect(rows.threads.reduce((sum, row) => sum + row.bytes, 0)).toBeLessThanOrEqual(1024);
-    expect(rows.slots.map((row) => row.threadKey)).toEqual(rows.threads.map((row) => row.key));
-    const second = cache(factory, { maxThreads: 8, maxBytes: 1024 });
-    const value = await second.read(scope, "a-new");
-    expect(value?.checkpoint.projectionRevision).toBe(1);
-    expect(value?.slots[0]?.slot).toMatchObject({
-      messages: [{ parts: [{ text: "y".repeat(500) }] }],
-    });
-    await second.commit(scope, "a-huge", patch(1, "x".repeat(2048)));
-    const oversized = await storedRows(factory);
-    expect(oversized.threads).toHaveLength(0);
-    expect(oversized.slots).toHaveLength(0);
-  } finally {
-    clock.mockRestore();
-  }
-});
-
-test("persistent read after reopen makes a thread newer than another instance's write", async () => {
-  const clock = spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-  try {
-    const factory = new IDBFactory();
-    const first = cache(factory, { maxThreads: 2 });
-    await first.commit(scope, "a", patch());
-    await first.commit(scope, "b", patch());
-    first.close();
-    const second = cache(factory, { maxThreads: 2 });
-    expect(await second.read(scope, "a")).toBeDefined();
-    await cache(factory, { maxThreads: 2 }).commit(scope, "c", patch());
-    expect((await storedRows(factory)).threads.map((row) => row.threadId)).toEqual(["a", "c"]);
-  } finally {
-    clock.mockRestore();
-  }
-});
-
-test("two instances preserve write order even when the clock moves backwards", async () => {
-  const clock = spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-  try {
-    const factory = new IDBFactory();
-    const first = cache(factory, { maxThreads: 2 });
-    const second = cache(factory, { maxThreads: 2 });
-    await first.commit(scope, "z", patch());
-    await second.commit(scope, "a", patch());
-    clock.mockReturnValue(1_600_000_000_000);
-    await first.commit(scope, "b", patch());
-    expect((await storedRows(factory)).threads.map((row) => row.threadId)).toEqual(["a", "b"]);
-  } finally {
-    clock.mockRestore();
-  }
-});
-
-for (const legacyRecency of [1_700_000_000_000, Number.MAX_SAFE_INTEGER]) {
-  test(`legacy ties at ${legacyRecency} retain deterministic order and safe persistent touches`, async () => {
-    const clock = spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-    try {
-      const factory = new IDBFactory();
-      const first = cache(factory, { maxThreads: 3 });
-      for (const key of ["a", "b", "c"]) await first.commit(scope, key, patch());
-      first.close();
-      await setStoredRecency(factory, legacyRecency);
-      const second = cache(factory, { maxThreads: 3 });
-      expect(await second.read(scope, "a")).toBeDefined();
-      await second.commit(scope, "d", patch());
-      const rows = await storedRows(factory);
-      expect(rows.threads.map((row) => row.threadId)).toEqual(["a", "c", "d"]);
-      expect(
-        rows.threads.every((row) => Number.isSafeInteger(row.updatedAt) && row.updatedAt >= 0),
-      ).toBe(true);
-      second.close();
-      expect(await cache(factory).read(scope, "a")).toBeDefined();
-    } finally {
-      clock.mockRestore();
     }
-  });
-}
-
-for (const separateValidMaximum of [false, true]) {
-  test(`recency rebasing preserves drafts beside malformed replay rows, separate maximum=${separateValidMaximum}`, async () => {
-    const clock = spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-    try {
-      const factory = new IDBFactory();
-      const limits = { maxThreads: separateValidMaximum ? 3 : 2 };
-      const first = cache(factory, limits);
-      await first.commit(scope, "a-corrupt", patch());
-      if (separateValidMaximum) await first.commit(scope, "b-saturated", patch());
-      await first.saveDraft(scope, "draft:kept", { text: "unsent user draft", skillIds: [] });
-      first.close();
-      const raw = await openRaw(factory);
-      const tx = raw.transaction("threads", "readwrite");
-      const done = new Promise<void>((resolve, reject) => {
-        tx.oncomplete = () => resolve();
-        tx.onabort = () => reject(tx.error);
-      });
-      const request = tx.objectStore("threads").openCursor();
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) return;
-        if (cursor.value.threadId === "a-corrupt") {
-          cursor.update({
-            ...cursor.value,
-            updatedAt: separateValidMaximum ? 1_700_000_000_000 : Number.MAX_SAFE_INTEGER,
-            checkpoint: { invalid: true },
-          });
-        } else {
-          cursor.update({ ...cursor.value, updatedAt: Number.MAX_SAFE_INTEGER });
-        }
-        cursor.continue();
-      };
-      await done;
-      raw.close();
-      const writer = cache(factory, limits);
-      expect(await writer.read(scope, "a-corrupt")).toBeUndefined();
-      await writer.commit(scope, "z-valid", patch(1, "retained"));
-      const persistent = writer.persistent;
-      writer.close();
-      const reopened = cache(factory, limits);
-      expect((await reopened.readDraft(scope, "draft:kept")).text).toBe("unsent user draft");
-      expect(persistent).toBe(true);
-      const value = await reopened.read(scope, "z-valid");
-      expect(value?.checkpoint.projectionRevision).toBe(1);
-      expect(value?.slots[0]?.slot).toMatchObject({
-        messages: [{ parts: [{ text: "retained" }] }],
-      });
-      await reopened.commit(scope, "zz-new", patch());
-      expect((await storedRows(factory)).threads.map((row) => row.threadId)).toEqual(
-        separateValidMaximum ? ["b-saturated", "z-valid", "zz-new"] : ["z-valid", "zz-new"],
-      );
-      expect(await reopened.read(scope, "a-corrupt")).toBeUndefined();
-      expect((await reopened.readDraft(scope, "draft:kept")).text).toBe("unsent user draft");
-    } finally {
-      clock.mockRestore();
-    }
-  });
-}
-
-test("memory hits do not persist touches or scan IndexedDB metadata", async () => {
-  const first = cache();
-  await first.commit(scope, "thread", patch());
-  const transactions = spyOn(IDBDatabase.prototype, "transaction");
-  try {
-    expect(await first.read(scope, "thread")).toBeDefined();
-    expect(transactions).not.toHaveBeenCalled();
-  } finally {
-    transactions.mockRestore();
+    await new Promise((resolve) => (tx.oncomplete = resolve));
+    db.close();
   }
+  async function storedThreads(factory: IDBFactory, store: "threads" | "slots") {
+    const db = await openRaw(factory);
+    const request = db.transaction(store).objectStore(store).getAll();
+    await new Promise((resolve) => (request.onsuccess = resolve));
+    db.close();
+    return request.result
+      .map((row) => {
+        const [scopeKey, threadId] = JSON.parse(store === "threads" ? row.key : row.threadKey);
+        return [JSON.parse(scopeKey)[1], threadId].join(":");
+      })
+      .sort();
+  }
+
+  test("removing a conversation removes the copy of an earlier version", async () => {
+    const factory = new IDBFactory();
+    await seedVersion3(factory);
+    const first = cache(factory);
+    await first.remove(scope, "old");
+    first.close();
+    const kept = ["other:kept", "other:old", "owner:current", "owner:kept"];
+    expect(await storedThreads(factory, "threads")).toEqual(kept);
+    expect(await storedThreads(factory, "slots")).toEqual(kept);
+  });
+
+  test("signing out removes the copies of earlier versions", async () => {
+    const factory = new IDBFactory();
+    await seedVersion3(factory);
+    const first = cache(factory);
+    await first.purge(scope);
+    first.close();
+    expect(await storedThreads(factory, "threads")).toEqual(["other:kept", "other:old"]);
+    expect(await storedThreads(factory, "slots")).toEqual(["other:kept", "other:old"]);
+  });
 });
 
-describe("incremental writes over an undecodable stored checkpoint", () => {
-  const initial = patch();
-  initial.put.unshift({
-    revision: 1,
-    slot: {
-      kind: "ready",
-      slotId: "untouched",
-      turnId: "earlier",
-      position: 0,
-      messages: [{ id: "first", role: "user", parts: [{ type: "text", text: "question" }] }],
-    },
-  });
-  const slotTexts = (value: Awaited<ReturnType<WebNativeCache["read"]>>) =>
-    value?.slots.map(({ revision, slot }) => [
-      slot.slotId,
-      revision,
-      slot.kind === "ready" ? slot.messages[0]?.parts[0] : undefined,
-    ]);
-
-  async function damageCheckpoint(factory: IDBFactory): Promise<void> {
-    const raw = await openRaw(factory);
-    const tx = raw.transaction("threads", "readwrite");
-    const done = new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onabort = () => reject(tx.error);
+describe("failed draft storage", () => {
+  function failDraftWrites(times: number) {
+    const original = IDBObjectStore.prototype.put;
+    let failures = 0;
+    return spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      ...args
+    ) {
+      if (this.name === "drafts" && failures++ < times)
+        throw new DOMException("Quota full", "QuotaExceededError");
+      return original.apply(this, args);
     });
-    const request = tx.objectStore("threads").openCursor();
-    request.onsuccess = () => {
-      const cursor = request.result;
-      if (cursor) cursor.update({ ...cursor.value, checkpoint: { invalid: true } });
-    };
-    await done;
-    raw.close();
-  }
-  async function expectExactBytes(factory: IDBFactory): Promise<void> {
-    const { threads, slots } = await storedRows(factory);
-    const bytes = slots.map((row) => new TextEncoder().encode(JSON.stringify(row.data)).byteLength);
-    expect(slots.map((row) => row.bytes)).toEqual(bytes);
-    expect(threads.map((row) => row.bytes)).toEqual([bytes.reduce((sum, size) => sum + size, 0)]);
   }
 
-  test("asks for a full checkpoint, changes nothing, and then accepts the replacement", async () => {
+  function failDeletes(times: number) {
+    const original = IDBObjectStore.prototype.delete;
+    let failures = 0;
+    return spyOn(IDBObjectStore.prototype, "delete").mockImplementation(function (
+      this: IDBObjectStore,
+      ...args
+    ) {
+      if (failures++ < times) throw new DOMException("Read failed", "UnknownError");
+      return original.apply(this, args);
+    });
+  }
+
+  test("a conversation leaves the device although its first removal fails", async () => {
     const factory = new IDBFactory();
     const first = cache(factory);
-    await first.commit(scope, "thread", initial);
+    await first.commit(scope, "thread", patch());
+    await first.saveDraft(scope, "thread", { text: "Private", skillIds: [] });
+    await first.saveDraft(scope, "other", { text: "Kept", skillIds: [] });
+    const remove = failDeletes(1);
+    await first.remove(scope, "thread");
+    remove.mockRestore();
     first.close();
-    await damageCheckpoint(factory);
-    const before = await storedRows(factory);
-
-    const writer = cache(factory);
-    expect(await writer.read(scope, "thread")).toBeUndefined();
-    expect(await writer.commit(scope, "thread", patch(2, "changed"))).toBe("missing");
-    expect(await storedRows(factory)).toEqual(before);
-
-    const full = { ...patch(2, "changed"), replace: true };
-    full.put.unshift(initial.put[0]!);
-    expect(await writer.commit(scope, "thread", full)).toBeUndefined();
-    await expectExactBytes(factory);
-    expect(await writer.commit(scope, "thread", patch(3, "changed again"))).toBeUndefined();
-    await expectExactBytes(factory);
-    writer.close();
-
-    const reopened = await cache(factory).read(scope, "thread");
-    expect(reopened?.checkpoint).toEqual(patch(3).checkpoint);
-    expect(slotTexts(reopened)).toEqual([
-      ["untouched", 1, { type: "text", text: "question" }],
-      ["latest", 3, { type: "text", text: "changed again" }],
-    ]);
+    expect(await cache(factory).read(scope, "thread")).toBeUndefined();
+    expect(await draftRowKeys(factory)).toEqual(["other"]);
   });
 
-  test("the client caches its full thread again", async () => {
+  test("the user learns that a conversation stays when its removal fails again", async () => {
     const factory = new IDBFactory();
     const first = cache(factory);
-    const client = new NativeClient({
-      scope,
-      cache: first,
-      openSocket: () => new WebSocket("ws://unused.invalid"),
-      bootstrap: async () => bootstrap,
-    });
-    const commits = spyOn(first, "commit");
-    const thread = client.thread("thread");
-    thread.replay({
-      kind: "window",
-      checkpoint: initial.checkpoint,
-      slots: initial.put.map(({ slot }) => slot),
-    });
-    await client.loadCached("thread");
-    await damageCheckpoint(factory);
-    thread.update({
-      checkpoint: patch(2).checkpoint,
-      changes: [
-        {
-          kind: "append-text",
-          turnId: "turn",
-          position: 1,
-          messageId: "msg",
-          partIndex: 0,
-          text: " again",
-        },
-      ],
-    });
-    await client.loadCached("thread");
-    await client.dispose();
-    first.close();
+    await first.saveDraft(scope, "thread", { text: "Private", skillIds: [] });
+    const failing = failDeletes(2);
+    await expect(first.remove(scope, "thread")).rejects.toThrow("could not delete its copy");
+    failing.mockRestore();
+    expect(await draftRowKeys(factory)).toEqual(["thread"]);
+    expect((await first.readDraft(scope, "thread")).text).toBe("Private");
+  });
 
-    expect(commits.mock.calls.map(([, , { replace }]) => replace)).toEqual([true, false, true]);
-    await expectExactBytes(factory);
-    const reopened = await cache(factory).read(scope, "thread");
-    expect(reopened?.checkpoint).toEqual(patch(2).checkpoint);
-    expect(slotTexts(reopened)).toEqual([
-      ["untouched", 1, { type: "text", text: "question" }],
-      ["latest", 2, { type: "text", text: "hello again" }],
-    ]);
+  test("a conversation leaves a browser without storage", async () => {
+    await cache(null).remove(scope, "thread");
+  });
+
+  test.each([
+    ["cleared", (drafts: WebNativeCache) => drafts.saveDraft(scope, "sent", emptyDraft)],
+    ["deleted", (drafts: WebNativeCache) => drafts.deleteDraft(scope, "sent")],
+  ])("a draft that is %s goes, or the user learns that it stays", async (_, drop) => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    await first.saveDraft(scope, "sent", { text: "Sent", skillIds: [] });
+    const failing = failDeletes(4);
+    await expect(drop(first)).rejects.toThrow("could not delete your draft");
+    await expect(drop(first)).rejects.toThrow("could not delete your draft");
+    expect(await draftRowKeys(factory)).toEqual(["sent"]);
+    failing.mockRestore();
+    const failingOnce = failDeletes(1);
+    await drop(first);
+    failingOnce.mockRestore();
+    expect(await draftRowKeys(factory)).toEqual([]);
+  });
+
+  test("the user learns that a draft stays when the database does not open again", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    await first.saveDraft(scope, "sent", { text: "Sent", skillIds: [] });
+    first.close();
+    const open = spyOn(factory, "open").mockImplementation(() => {
+      throw new DOMException("Internal error", "UnknownError");
+    });
+    await expect(first.deleteDraft(scope, "sent")).rejects.toThrow("could not delete your draft");
+    await cache(factory).deleteDraft(scope, "sent");
+    open.mockRestore();
+    expect(await draftRowKeys(factory)).toEqual(["sent"]);
+  });
+
+  test("a draft that was never stored goes without a warning", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    const put = failDraftWrites(2);
+    const saved = first.saveDraft(scope, "sent", { text: "Sent", skillIds: [] });
+    await expect(saved).rejects.toThrow("could not save your draft");
+    put.mockRestore();
+    const failing = failDeletes(2);
+    await first.deleteDraft(scope, "sent");
+    failing.mockRestore();
+    expect(await draftRowKeys(factory)).toEqual([]);
+  });
+
+  test("a draft that does not fit takes the space of cached threads", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    await first.commit(scope, "thread", patch());
+    const put = failDraftWrites(1);
+    await first.saveDraft(scope, "thread", { text: "Unsent", skillIds: [] });
+    put.mockRestore();
+    first.close();
+    const reopened = cache(factory);
+    expect((await reopened.readDraft(scope, "thread")).text).toBe("Unsent");
+    expect(await reopened.read(scope, "thread")).toBeUndefined();
+  });
+
+  test("a draft that cannot be stored is reported once and keeps the stored ones", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    await first.saveDraft(scope, "draft:kept", { text: "Kept", skillIds: [] });
+    const put = failDraftWrites(4);
+    const save = (text: string) => first.saveDraft(scope, "draft:new", { text, skillIds: [] });
+    await expect(save("A")).rejects.toThrow("could not save your draft");
+    await save("AB");
+    put.mockRestore();
+    expect((await first.readDraft(scope, "draft:new")).text).toBe("AB");
+    first.close();
+    expect(await draftRowKeys(factory)).toEqual(["draft:kept"]);
+  });
+
+  test("a draft deleted while its write is retried stays deleted", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    const put = failDraftWrites(1);
+    const saved = first.saveDraft(scope, "draft:sent", { text: "Sent", skillIds: [] });
+    await Promise.all([saved, first.deleteDraft(scope, "draft:sent")]);
+    put.mockRestore();
+    first.close();
+    expect(await draftRowKeys(factory)).toEqual([]);
+  });
+
+  test("a connection that the browser closed is opened again", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    await first.commit(scope, "thread", patch());
+    const transaction = spyOn(IDBDatabase.prototype, "transaction").mockImplementationOnce(() => {
+      throw new DOMException("The connection is closing", "InvalidStateError");
+    });
+    await first.saveDraft(scope, "thread", { text: "Unsent", skillIds: [] });
+    transaction.mockRestore();
+    expect(first.persistent).toBe(true);
+    first.close();
+    const reopened = cache(factory);
+    expect((await reopened.readDraft(scope, "thread")).text).toBe("Unsent");
+    expect(await reopened.read(scope, "thread")).toBeDefined();
+  });
+
+  test("a sign-out that cannot delete its rows deletes the database", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    await first.saveDraft(scope, "thread", { text: "Private", skillIds: [] });
+    const remove = spyOn(IDBObjectStore.prototype, "delete").mockImplementation(() => {
+      throw new DOMException("Read failed", "UnknownError");
+    });
+    await first.purge(scope);
+    remove.mockRestore();
+    expect(await factory.databases()).toEqual([]);
+  });
+
+  test.each([
+    ["fails is reported", "error" as const, "rejects"],
+    ["waits for another tab is not reported", "blocked" as const, "resolves"],
+  ])("a sign-out whose database deletion %s", async (_, event, outcome) => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    await first.saveDraft(scope, "thread", { text: "Private", skillIds: [] });
+    const remove = failDeletes(Infinity);
+    const drop = spyOn(factory, "deleteDatabase").mockImplementation(() => {
+      const request = new IDBOpenDBRequest();
+      queueMicrotask(() => request[`on${event}`]?.(new IDBVersionChangeEvent(event)));
+      return request;
+    });
+    const settled = await first.purge(scope).then(
+      () => "resolves",
+      () => "rejects",
+    );
+    remove.mockRestore();
+    drop.mockRestore();
+    expect(settled).toBe(outcome);
   });
 });

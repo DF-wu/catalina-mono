@@ -1,4 +1,4 @@
-import type { NativeStore } from "../../../src/surface/native/store";
+import type { NativeStore } from "@stanley2058/lilac-native-store/store";
 
 export { MockLanguageModelV4 } from "ai/test";
 

@@ -26,7 +26,6 @@
 | [`safari-ime-draft-loss.md`](./safari-ime-draft-loss.md) | Safari 注音確認後草稿消失：根因、原生重現、交易層回歸測試與驗證限制 |
 | [`native-discord-mirror.md`](./native-discord-mirror.md) | 選用的 Native 對話錄製、Discord 子討論串路由與投遞限制 |
 | [`heartbeat.md`](./heartbeat.md) | 主動追蹤：設定、舊 inbox 遷移、支援的通知目的地、實際投遞驗證與排程限制 |
-| [`native-surface-verification.md`](./native-surface-verification.md) | 舊版獨立 native client 的驗證紀錄（歷史文件）；目前的 console 設定見 `native-surface.md` |
 | [`telegram-surface.md`](./telegram-surface.md) | BotFather、allowlists、群組、forum topics、workflow、對話記憶、驗證與限制 |
 | [`telegram-feature-parity.zh-TW.md`](./telegram-feature-parity.zh-TW.md) | Telegram 與 Discord 的能力對照：router 重寫對齊了什麼、每個剩餘差異的原因與所需改動，以及 Telegram 獨有的優勢 |
 | [`github-reply-permalinks.md`](./github-reply-permalinks.md) | GitHub issue/PR body 與 comment reply permalink contract（已於 upstream PR #35 被接收） |
@@ -61,7 +60,7 @@
 | [`../CHANGELOG.md`](../CHANGELOG.md) | 做過哪些改動、既有功能基線、PR/commit 依據，以及正式文件的入口 |
 | [`repository-maintenance-2026-12-02.md`](./repository-maintenance-2026-12-02.md) | 完整 PR 索引、歷史 report 最終狀態、里程碑與封存 tag，以及已驗證的分支清理紀錄 |
 | [`../AGENTS.md`](../AGENTS.md) | Repo commands、測試規則與 TypeScript conventions |
-| [`../DEVELOPMENT.md#remote-runner`](../DEVELOPMENT.md#remote-runner) | Core SSH tools 使用的原生 Rust runner：建置、工具鏈與一致性測試 |
+| [`../DEVELOPMENT.md#runner`](../DEVELOPMENT.md#runner) | 建置與測試本機及 SSH 工具共用的 Rust 執行器 |
 | [`agents/issue-tracker.md`](./agents/issue-tracker.md) | 以本地 Markdown 追蹤開放與延後工作的方式，以及何時移除 issue 文件 |
 
 > [!NOTE]

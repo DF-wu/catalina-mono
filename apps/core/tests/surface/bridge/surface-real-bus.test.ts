@@ -12,20 +12,27 @@ import type {
   StartOutputOpts,
   SurfaceOutputPart,
   SurfaceOutputStream,
-} from "../../../src/surface/adapter";
-import type { AdapterEvent } from "../../../src/surface/events";
-import type { ContentOpts, MsgRef, SessionRef, SurfaceMessage } from "../../../src/surface/types";
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
+import type {
+  MsgRef,
+  SessionRef,
+  SurfaceMessage,
+} from "@stanley2058/lilac-surface-contracts/types";
 import { bridgeAdapterToBus } from "../../../src/surface/bridge/publish-to-bus";
 import { bridgeBusToAdapter } from "../../../src/surface/bridge/subscribe-from-bus";
-import { projectAuthenticatedRequest } from "../../../src/surface/authenticated-request";
-import { createDiscordRelayPolicy } from "../../../src/surface/discord/discord-runtime-descriptor";
+import { projectAuthenticatedRequest } from "@stanley2058/lilac-surface-contracts/authenticated-request";
+import { createDiscordRelayPolicy } from "@stanley2058/lilac-surface-discord/discord-runtime-descriptor";
 import {
   DiscordRequestDeliveryFailed,
   publishBusRequest,
   type DiscordRequestDeliveryPort,
-} from "../../../src/surface/discord/discord-request-router/publish";
-import { SurfaceAdapterTestBase } from "../../helpers/surface-adapter-test-base";
-import { createRealCoreBusFixture, withBusDeadline as deadline } from "../../helpers/real-core-bus";
+} from "@stanley2058/lilac-surface-discord/discord-request-router/publish";
+import { SurfaceAdapterStub } from "../../../../../packages/surface-contracts/tests/helpers/surface-adapter-stub";
+import {
+  createRealCoreBusFixture,
+  withBusDeadline as deadline,
+} from "../../../../../packages/request-delivery/tests/helpers/real-core-bus";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -81,11 +88,12 @@ function deliveryPort(f: Fixture): DiscordRequestDeliveryPort {
   };
 }
 
-class RecordingAdapter extends SurfaceAdapterTestBase {
+class RecordingAdapter extends SurfaceAdapterStub {
   readonly handlers = new Set<AdapterEventHandler>();
   readonly messages = new Map<string, SurfaceMessage>();
   readonly parts: SurfaceOutputPart[] = [];
   readonly starts: Array<{ session: SessionRef; options?: StartOutputOpts }> = [];
+  beforeOutputStart: (() => Promise<void>) | null = null;
   readonly finished = Promise.withResolvers<void>();
   readonly aborted = Promise.withResolvers<string | undefined>();
   readonly outputStarted = Promise.withResolvers<void>();
@@ -102,15 +110,8 @@ class RecordingAdapter extends SurfaceAdapterTestBase {
       },
     };
   }
-  async connect() {}
-  async disconnect() {}
-  async getSelf() {
-    return { platform: "discord" as const, userId: "bot", userName: "lilac" };
-  }
-  async listSessions() {
-    return Result.ok([]);
-  }
-  async startOutput(session: SessionRef, options?: StartOutputOpts) {
+  override async startOutput(session: SessionRef, options?: StartOutputOpts) {
+    await this.beforeOutputStart?.();
     this.starts.push({ session, options });
     const ref: MsgRef = { platform: "discord", channelId: session.channelId, messageId: "output" };
     let created = false;
@@ -131,7 +132,6 @@ class RecordingAdapter extends SurfaceAdapterTestBase {
         this.aborted.resolve(reason);
         return Result.ok(undefined);
       },
-      getFinalTextMode: () => "full",
     };
     this.outputStarted.resolve();
     return Result.ok(stream);
@@ -144,39 +144,14 @@ class RecordingAdapter extends SurfaceAdapterTestBase {
       },
     });
   }
-  async sendMsg(session: SessionRef, _content: ContentOpts) {
-    return Result.ok({
-      platform: "discord" as const,
-      channelId: session.channelId,
-      messageId: "sent",
-    });
-  }
-  async readMsg(ref: MsgRef) {
+  override async readMsg(ref: MsgRef) {
     return Result.ok(this.messages.get(ref.messageId) ?? null);
   }
-  async listMsg() {
+  override async listMsg() {
     return Result.ok([...this.messages.values()]);
   }
-  async editMsg() {
-    return Result.ok(undefined);
-  }
-  async deleteMsg() {
-    return Result.ok(undefined);
-  }
-  async getReplyContext() {
+  override async getReplyContext() {
     return Result.ok([...this.messages.values()]);
-  }
-  async addReaction() {
-    return Result.ok(undefined);
-  }
-  async removeReaction() {
-    return Result.ok(undefined);
-  }
-  async listReactions() {
-    return Result.ok([]);
-  }
-  async markRead() {
-    return Result.ok(undefined);
   }
 }
 
@@ -185,7 +160,6 @@ async function ingress(f: Fixture, adapter: RecordingAdapter) {
     eventSource: adapter,
     platform: "discord",
     bus: f.bus,
-    subscriptionId: "ingress",
   });
   cleanups.push(() => bridge.stop());
 }
@@ -198,6 +172,9 @@ async function relay(f: Fixture, adapter: RecordingAdapter) {
     platform: "discord",
     policy: createDiscordRelayPolicy(adapter),
     subscriptionId: "relay",
+    reportFatalError: (error) => {
+      throw error;
+    },
   });
   cleanups.push(async () => {
     await bridge.stop();
@@ -397,7 +374,15 @@ describe("surface production contracts over Redis", () => {
       request_client: "discord",
     } as const;
     const outputs = await observe(f, "evt.surface", 1);
+    const attaching = Promise.withResolvers<void>();
+    const outputPublished = Promise.withResolvers<void>();
+    adapter.beforeOutputStart = () => {
+      attaching.resolve();
+      return outputPublished.promise;
+    };
     await relay(f, adapter);
+    (await f.bus.publish(lilacEventTypes.EvtRequestReply, {}, { headers })).unwrap();
+    await deadline(attaching.promise, "relay start");
     const upload = (
       await f.blobs.startUpload({
         source: new TextEncoder().encode("verified output"),
@@ -440,7 +425,7 @@ describe("surface production contracts over Redis", () => {
         { headers },
       )
     ).unwrap();
-    (await f.bus.publish(lilacEventTypes.EvtRequestReply, {}, { headers })).unwrap();
+    outputPublished.resolve();
     await deadline(adapter.finished.promise, "relay completion");
     await outputs.received();
     expect(adapter.parts).toContainEqual(

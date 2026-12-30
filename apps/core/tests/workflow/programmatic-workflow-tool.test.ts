@@ -15,13 +15,12 @@ import {
   type SubscriptionOptions,
 } from "@stanley2058/lilac-event-bus";
 
-import type { RequestContext } from "../../src/tool-server/types";
+import type { RequestContext } from "@stanley2058/lilac-surface-contracts/server-tool";
 import { ProgrammaticWorkflow } from "../../src/tool-server/tools/programmatic-workflow";
-import { writeWorkflowValueArtifact } from "../../src/workflow/workflow-artifact-store";
-import { DurableWorkflowStore } from "../../src/workflow/durable-workflow-store";
-import { workflowStoreValue } from "./workflow-store-test-helpers";
-import { createWorkflowTestBlobStore } from "./workflow-test-blob-store";
-import { migratedWorkflowDb } from "../helpers/migrated-workflow-db";
+import { writeWorkflowValueArtifact } from "@stanley2058/lilac-workflow/workflow-artifact-store";
+import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { createWorkflowTestBlobStore } from "../../../../packages/workflow/tests/workflow-test-blob-store";
+import { migratedWorkflowDb } from "../../../../packages/workflow/tests/helpers/migrated-workflow-db";
 
 const blobStore = await createWorkflowTestBlobStore();
 
@@ -267,9 +266,8 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
         },
       });
 
-      expect(workflowStoreValue(store.listRuns())).toEqual([]);
-      expect(workflowStoreValue(store.listTriggers())).toEqual([]);
-      expect(workflowStoreValue(store.listRevisions())).toEqual([]);
+      expect(store.listRuns().unwrap()).toEqual([]);
+      expect(store.listTriggers().unwrap()).toEqual([]);
     } finally {
       await tool.destroy();
       store.close();
@@ -321,7 +319,7 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
       expect(failed.error.message).toContain("Inspect the durable run and reconcile");
       expect(failed.error.message).toContain("rather than blindly retrying");
       expect(failed.error.message).not.toContain("private progress failure");
-      expect(workflowStoreValue(store.getRun(failed.error.details.runId))).toMatchObject({
+      expect(store.getRun(failed.error.details.runId).unwrap()).toMatchObject({
         runId: failed.error.details.runId,
         state: "queued",
       });
@@ -373,7 +371,7 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
         );
 
         expect(failed.error.message).not.toContain("private bus failure");
-        expect(workflowStoreValue(store.getRun(failed.error.details.runId))).toMatchObject({
+        expect(store.getRun(failed.error.details.runId).unwrap()).toMatchObject({
           runId: failed.error.details.runId,
           state: "queued",
         });
@@ -401,7 +399,6 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
       scope: "project",
       name: "audit-routes",
       args: { directory: "src" },
-      idempotencyKey: "stable-invocation",
     };
     const firstTool = new ProgrammaticWorkflow({
       blobStore,
@@ -432,7 +429,7 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
         await callValue(firstTool, "workflow.run.trigger", input, { context }),
       );
       expect(successfulReplay.runId).toBe(first.runId);
-      expect(workflowStoreValue(store.listRuns())).toHaveLength(1);
+      expect(store.listRuns().unwrap()).toHaveLength(1);
       await firstTool.destroy();
 
       const replayTool = new ProgrammaticWorkflow({
@@ -446,8 +443,8 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
           await replayTool.call("workflow.run.trigger", input, { context }),
         );
         expect(failed.error.details.runId).toBe(first.runId);
-        expect(workflowStoreValue(store.listRuns())).toHaveLength(1);
-        expect(workflowStoreValue(store.getRun(first.runId))).toMatchObject({
+        expect(store.listRuns().unwrap()).toHaveLength(1);
+        expect(store.getRun(first.runId).unwrap()).toMatchObject({
           runId: first.runId,
           progressTarget: { platform: "discord", channelId: "channel-1" },
         });
@@ -456,6 +453,58 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
       }
     } finally {
       await firstTool.destroy();
+      store.close();
+    }
+  });
+
+  it("keeps different triggers from one bash call apart and joins identical ones", async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), "lilac-workflow-shared-tool-call-"));
+    const workspaceRoot = path.join(root, "workspace");
+    const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.sqlite")));
+    await fs.mkdir(workspaceRoot);
+    const context = {
+      requestId: "request-1",
+      cwd: workspaceRoot,
+      safetyMode: "trusted" as const,
+      toolCallId: "bash-call-1",
+    } satisfies RequestContext;
+    const tool = new ProgrammaticWorkflow({ blobStore, dataDir: path.join(root, "data"), store });
+    const definition = { scope: "project", name: "audit-routes" };
+    const trigger = async (args: { directory: string }, from: RequestContext = context) =>
+      invocationSchema.parse(
+        await callValue(tool, "workflow.run.trigger", { ...definition, args }, { context: from }),
+      ).runId;
+    const schedule = (at: string) =>
+      callValue(
+        tool,
+        "workflow.trigger.create",
+        { ...definition, args: { directory: "src" }, schedule: { kind: "timestamp", at } },
+        { context },
+      );
+    await tool.init();
+    try {
+      await callValue(
+        tool,
+        "workflow.definition.save",
+        { ...definition, source: source() },
+        { context },
+      );
+      const src = await trigger({ directory: "src" });
+      expect(await trigger({ directory: "tests" })).not.toBe(src);
+      expect(await trigger({ directory: "src" })).toBe(src);
+      expect(store.listRuns().unwrap()).toHaveLength(2);
+
+      const unidentified = { cwd: workspaceRoot, safetyMode: "trusted" as const };
+      expect(await trigger({ directory: "src" }, unidentified)).not.toBe(
+        await trigger({ directory: "src" }, unidentified),
+      );
+
+      await schedule("2090-01-01T00:00:00Z");
+      await schedule("2090-01-02T00:00:00Z");
+      await schedule("2090-01-01T00:00:00Z");
+      expect(store.listTriggers().unwrap()).toHaveLength(2);
+    } finally {
+      await tool.destroy();
       store.close();
     }
   });
@@ -501,7 +550,7 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
           { context },
         ),
       ).rejects.toBeInstanceOf(Panic);
-      expect(workflowStoreValue(store.listRuns())).toHaveLength(1);
+      expect(store.listRuns().unwrap()).toHaveLength(1);
     } finally {
       await tool.destroy();
       store.close();
@@ -560,7 +609,6 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
             name: "audit-routes",
             args: { directory: "src" },
             progress: { client: "github", sessionId: "octo/repo#1" },
-            idempotencyKey: "cross-target",
           },
           { context },
         ),
@@ -925,7 +973,7 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
           kind: "unavailable",
           code: "workflow_capacity_exceeded",
           message:
-            "Global workflow capacity is full (1/1 active runs). Wait for a workflow to finish or cancel one, then retry with the same idempotency key.",
+            "Global workflow capacity is full (1/1 active runs). Wait for a workflow to finish or cancel one, then retry.",
           retryable: true,
           details: { activeRuns: 1, limit: 1 },
         },

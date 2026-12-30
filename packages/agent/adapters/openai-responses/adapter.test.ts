@@ -3,7 +3,7 @@ import type {
   ResponsesServerEvent,
 } from "openai/resources/responses/responses";
 import { describe, expect, test } from "bun:test";
-import { tool } from "ai";
+import { tool, type ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { AiSdkAgentAdapter } from "../ai-sdk/adapter";
 import { createCodexWebSocketEventNormalizer } from "../codex/compatibility";
@@ -17,6 +17,7 @@ import {
 } from "../../agent-adapter";
 import { AgentExecutor } from "../../agent-executor";
 import { AiSdkPiAgent } from "../../ai-sdk-pi-agent";
+import { textStream } from "../../tests/test-support";
 import { createTransientModelRetryController } from "../../transient-model-retry";
 import { createLogger } from "@stanley2058/lilac-utils/logging";
 import type { AgentExecutionHost } from "../../agent-execution-host";
@@ -30,7 +31,63 @@ import {
   type ResponsesDiagnosticFields,
   type ResponsesDiagnostics,
 } from "./diagnostics";
+import { openAIRequestCodec } from "./input";
 import type { OpenAIResponsesSocket } from "./socket";
+import { createOpenAIResponsesConnectionPool } from "./connection";
+import { createResponsesTransport } from "./transport";
+
+type AgentExecutionEventPayload = AgentExecutionEvent extends infer Event
+  ? Event extends AgentExecutionEvent
+    ? Omit<Event, "attemptId" | "sequence">
+    : never
+  : never;
+
+function unavailable(message: string, replaySafety: "safe" | "reconcile" = "safe") {
+  return new AgentAdapterFailure({ reason: "unavailable", message, replaySafety });
+}
+
+function settledError(run: Promise<void>): Promise<unknown> {
+  return run.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+}
+
+function sseFallback(onPrompt?: (prompt: string) => void) {
+  return new AiSdkAgentAdapter({
+    system: "test",
+    model: new MockLanguageModelV4({
+      doStream: async ({ prompt }) => {
+        onPrompt?.(JSON.stringify(prompt));
+        return textStream("t", "fallback answer");
+      },
+    }),
+  });
+}
+
+function boundaryFallback(
+  payloads: readonly AgentExecutionEventPayload[],
+  overrides: Partial<AgentExecution> = {},
+): AgentAdapter<AgentExecutionHost> {
+  return {
+    createExecution: ({ attemptId }) => ({
+      attemptId,
+      capabilities: { steering: "boundary", followUp: "boundary", interruption: "restart" },
+      events: {
+        async *[Symbol.asyncIterator]() {
+          for (const [sequence, payload] of payloads.entries())
+            yield { ...payload, attemptId, sequence };
+        },
+      },
+      start: () => Result.ok(undefined),
+      submitInput: () => Result.err(unavailable("boundary only")),
+      interrupt: async () => Result.ok(undefined),
+      cancel: async () => Result.ok(undefined),
+      dispose: async () => Result.ok(undefined),
+      ...overrides,
+    }),
+  };
+}
 
 class Mailbox<T> {
   private values: T[] = [];
@@ -154,11 +211,13 @@ function fixture(
     },
   };
   const retained: string[] = [];
+  const checkpoints: (readonly ModelMessage[])[] = [];
   const agent = new AgentExecutor({
     system: "test",
     ...options,
     adapter,
-    recoveryCheckpointHandler(_messages, ids) {
+    recoveryCheckpointHandler(messages, ids) {
+      checkpoints.push(messages);
       retained.push(...ids);
     },
   });
@@ -170,6 +229,7 @@ function fixture(
     socket,
     agent,
     retained,
+    checkpoints,
     observed,
     allEvents,
     getExecution: () => {
@@ -255,13 +315,7 @@ describe("native overload recovery", () => {
               transport: "websocket",
               connect: async () =>
                 failureAt === "connect" && !recover
-                  ? Result.err(
-                      new AgentAdapterFailure({
-                        reason: "unavailable",
-                        replaySafety: "safe",
-                        message: "server_is_overloaded",
-                      }),
-                    )
+                  ? Result.err(unavailable("server_is_overloaded"))
                   : Result.ok(socket),
             });
           },
@@ -300,7 +354,7 @@ describe("native overload recovery", () => {
   }
 
   test.each(["before-step", "transform-messages"] as const)(
-    "does not fall back for overload text in %s failures",
+    "retries overload text in %s failures without falling back",
     async (phase) => {
       let advances = 0;
       const fail = () => {
@@ -326,7 +380,7 @@ describe("native overload recovery", () => {
         },
       });
       await expect(agent.prompt("question")).rejects.toThrow("overloaded preparation dependency");
-      expect(phases).toEqual([phase]);
+      expect(phases).toEqual([phase, phase]);
       expect(advances).toBe(0);
       expect(socket.sent).toHaveLength(0);
     },
@@ -491,10 +545,7 @@ describe("OpenAI Responses native execution", () => {
         },
       );
       if (failureSource === "socket") socket.closeFailure = original;
-      const run = agent.prompt("question").then(
-        () => undefined,
-        (error: unknown) => error,
-      );
+      const run = settledError(agent.prompt("question"));
       if (failureSource !== "execution") {
         await socket.nextSend();
         socket.created("r1");
@@ -540,10 +591,7 @@ describe("OpenAI Responses native execution", () => {
         socket.onClose = () => {
           closed = true;
         };
-        const run = agent.prompt("question").then(
-          () => undefined,
-          (error: unknown) => error,
-        );
+        const run = settledError(agent.prompt("question"));
         await socket.nextSend();
         expect((await getExecution()[control]()).isOk()).toBe(true);
         expect(await run).toBe(failureKind === "panic" ? error : undefined);
@@ -575,31 +623,12 @@ describe("OpenAI Responses native execution", () => {
           message: "fallback failure",
           cause: original,
         });
-        const fallback: AgentAdapter<AgentExecutionHost> = {
-          createExecution({ attemptId }) {
-            return {
-              attemptId,
-              capabilities: { steering: "boundary", followUp: "boundary", interruption: "restart" },
-              events: {
-                async *[Symbol.asyncIterator]() {
-                  yield {
-                    attemptId,
-                    sequence: 0,
-                    type: "terminal" as const,
-                    outcome: fallbackFails
-                      ? { status: "failed" as const, error: failure }
-                      : { status: "completed" as const },
-                  };
-                },
-              },
-              start: () => Result.ok(undefined),
-              submitInput: () => Result.err(failure),
-              interrupt: async () => Result.ok(undefined),
-              cancel: async () => Result.ok(undefined),
-              dispose: async () => Result.ok(undefined),
-            };
+        const fallback = boundaryFallback([
+          {
+            type: "terminal",
+            outcome: fallbackFails ? { status: "failed", error: failure } : { status: "completed" },
           },
-        };
+        ]);
         const { diagnostics, logs } = diagnosticFixture(
           async () => {
             flushStarted.resolve();
@@ -616,20 +645,10 @@ describe("OpenAI Responses native execution", () => {
             diagnostics,
             fallback,
             transport: "auto",
-            connect: async () =>
-              Result.err(
-                new AgentAdapterFailure({
-                  reason: "unavailable",
-                  replaySafety: "safe",
-                  message: "upgrade rejected",
-                }),
-              ),
+            connect: async () => Result.err(unavailable("upgrade rejected")),
           },
         );
-        const run = agent.prompt("question").then(
-          () => undefined,
-          (error: unknown) => error,
-        );
+        const run = settledError(agent.prompt("question"));
         await flushStarted.promise;
         expect(allEvents.some((event) => event.type === "terminal")).toBe(false);
         releaseFlush.resolve();
@@ -646,9 +665,6 @@ describe("OpenAI Responses native execution", () => {
     expect(supportsOpenAINativeSteering(eligible, undefined)).toBe(true);
     for (const model of ["gpt-6-astra-preview", "gpt-6", "gpt-5.4", "openai/gpt-6-astra"])
       expect(supportsOpenAINativeSteering({ ...eligible, model }, undefined)).toBe(false);
-    expect(
-      supportsOpenAINativeSteering({ ...eligible, executionMode: "multi-agent" }, undefined),
-    ).toBe(false);
     for (const openai of [
       { conversation: "c1" },
       { contextManagement: [{ type: "compaction" }] },
@@ -821,6 +837,7 @@ describe("OpenAI Responses native execution", () => {
     const continuation = await socket.nextSend();
     expect(continuation).toMatchObject({
       type: "response.create",
+      model: "gpt-6-astra",
       previous_response_id: "r1",
       input: [
         { type: "function_call_output", call_id: "call1", output: JSON.stringify("saved result") },
@@ -839,10 +856,7 @@ describe("OpenAI Responses native execution", () => {
   for (const accepted of [false, true])
     test(`disconnect ${accepted ? "after acceptance" : "before acknowledgement"} preserves uncertain input`, async () => {
       const { socket, agent, retained, observed } = fixture();
-      const run = agent.prompt("question").then(
-        () => undefined,
-        (error: unknown) => error,
-      );
+      const run = settledError(agent.prompt("question"));
       await socket.nextSend();
       socket.created("r1");
       const id = agent.steer("correction");
@@ -851,15 +865,7 @@ describe("OpenAI Responses native execution", () => {
         socket.accepted("r1");
         await observed("delivery");
       }
-      socket.events.push(
-        Result.err(
-          new AgentAdapterFailure({
-            reason: "unavailable",
-            message: "disconnected",
-            replaySafety: "reconcile",
-          }),
-        ),
-      );
+      socket.events.push(Result.err(unavailable("disconnected", "reconcile")));
       const error = await run;
       expect(error).toBeInstanceOf(AgentAdapterFailure);
       expect(retained).toEqual([]);
@@ -870,58 +876,23 @@ describe("OpenAI Responses native execution", () => {
   for (const transport of ["auto", "websocket"] as const)
     test(`${transport} only permits configured fallback before connection establishment`, async () => {
       let fallbackStarts = 0;
-      const fallback: AgentAdapter<AgentExecutionHost> = {
-        createExecution(context) {
-          return {
-            attemptId: context.attemptId,
-            capabilities: { steering: "boundary", followUp: "boundary", interruption: "restart" },
-            events: {
-              async *[Symbol.asyncIterator]() {
-                yield {
-                  attemptId: context.attemptId,
-                  sequence: 0,
-                  type: "history-commit" as const,
-                  inputIds: [],
-                  messages: [{ role: "assistant" as const, content: "fallback answer" }],
-                };
-                yield {
-                  attemptId: context.attemptId,
-                  sequence: 1,
-                  type: "terminal" as const,
-                  outcome: { status: "completed" as const },
-                };
-              },
-            },
-            start() {
-              fallbackStarts++;
-              return Result.ok(undefined);
-            },
-            submitInput() {
-              return Result.err(
-                new AgentAdapterFailure({
-                  reason: "invalid-state",
-                  message: "boundary only",
-                  replaySafety: "safe",
-                }),
-              );
-            },
-            async interrupt() {
-              return Result.ok(undefined);
-            },
-            async cancel() {
-              return Result.ok(undefined);
-            },
-            async dispose() {
-              return Result.ok(undefined);
-            },
-          };
+      const fallback = boundaryFallback(
+        [
+          {
+            type: "history-commit",
+            inputIds: [],
+            messages: [{ role: "assistant", content: "fallback answer" }],
+          },
+          { type: "terminal", outcome: { status: "completed" } },
+        ],
+        {
+          start() {
+            fallbackStarts++;
+            return Result.ok(undefined);
+          },
         },
-      };
-      const error = new AgentAdapterFailure({
-        reason: "unavailable",
-        message: "upgrade rejected",
-        replaySafety: "safe",
-      });
+      );
+      const error = unavailable("upgrade rejected");
       const { diagnostics, logs } = diagnosticFixture();
       const { agent } = fixture(
         {},
@@ -990,23 +961,187 @@ describe("OpenAI Responses native execution", () => {
       },
     };
     const { socket, agent } = fixture({}, { transport: "auto", fallback });
-    const run = agent.prompt("question").then(
-      () => undefined,
-      (error: unknown) => error,
-    );
+    const run = settledError(agent.prompt("question"));
     await socket.nextSend();
-    socket.events.push(
-      Result.err(
-        new AgentAdapterFailure({
-          reason: "unavailable",
-          message: "lost after send",
-          replaySafety: "reconcile",
-        }),
-      ),
-    );
+    socket.events.push(Result.err(unavailable("lost after send", "reconcile")));
     expect(await run).toBeInstanceOf(AgentAdapterFailure);
     expect(fallbackStarts).toBe(0);
     expect(socket.sent).toHaveLength(1);
+  });
+
+  describe("a run with many responses", () => {
+    async function runSteps(steps: number) {
+      const requests: WeakRef<object>[] = [];
+      const seenSteps: number[] = [];
+      const { agent, socket } = fixture(
+        {
+          tools: { lookup: tool({ inputSchema: z.object({}), execute: () => "found" }) },
+          beforeStep: ({ step }) => {
+            seenSteps.push(step);
+          },
+        },
+        {
+          requestCodec: {
+            ...openAIRequestCodec,
+            request: async (input) =>
+              (await openAIRequestCodec.request(input)).map((request) => {
+                requests.push(new WeakRef(request));
+                return request;
+              }),
+          },
+        },
+      );
+      const run = settledError(agent.prompt("question"));
+      await socket.nextSend();
+      for (let step = 1; step <= steps; step++) {
+        socket.created(`r${step}`);
+        socket.finished(`r${step}`, "", false, [
+          {
+            type: "function_call",
+            id: `f${step}`,
+            call_id: `c${step}`,
+            name: "lookup",
+            arguments: "{}",
+          },
+        ]);
+        await socket.nextSend();
+      }
+      return { socket, run, requests, seenSteps };
+    }
+
+    test("releases the requests of older responses", async () => {
+      const { socket, run, requests, seenSteps } = await runSteps(20);
+      Bun.gc(true);
+      expect(requests.filter((request) => request.deref()).length).toBeLessThan(10);
+      socket.created("last");
+      socket.finished("last", "done");
+      expect(await run).toBeUndefined();
+      expect(seenSteps).toEqual(Array.from({ length: 21 }, (_, index) => index + 1));
+    });
+
+    test("ignores a repeated completion of an older response", async () => {
+      const { socket, run } = await runSteps(3);
+      socket.finished("r1", "again");
+      socket.created("last");
+      socket.finished("last", "done");
+      expect(await run).toBeUndefined();
+    });
+
+    test.each([
+      {
+        event: {
+          type: "response.steer.pending",
+          steer: { id: "s1", previous_response_id: "r1" },
+          required_input: [{ type: "function_call_output", call_id: "c1" }],
+        },
+        message: "Steering notification references an unknown response",
+      },
+      {
+        event: { type: "response.created", response: { id: "r1", status: "in_progress" } },
+        message: "OpenAI repeated a response creation",
+      },
+    ])("fails on a late $event.type of an older response", async ({ event, message }) => {
+      const { socket, run } = await runSteps(3);
+      socket.emit(
+        "response" in event ? { ...event, response: { ...event.response, output: [] } } : event,
+      );
+      expect(await run).toMatchObject({ reason: "protocol", message });
+    });
+  });
+
+  describe("a socket that closes because the request is too large", () => {
+    const tooLarge = () =>
+      Result.err(
+        new AgentAdapterFailure({
+          reason: "unavailable",
+          message: "message too large",
+          replaySafety: "reconcile",
+          messageTooLarge: true,
+        }),
+      );
+    function oversizedFixture(transport: "auto" | "websocket") {
+      const fallbackPrompts: string[] = [];
+      let toolRuns = 0;
+      const fallback = sseFallback((prompt) => fallbackPrompts.push(prompt));
+      const { agent, socket, retained } = fixture(
+        {
+          tools: {
+            measure: tool({
+              inputSchema: z.object({}),
+              execute: () => {
+                toolRuns++;
+                return "measured 42";
+              },
+            }),
+          },
+        },
+        { transport, fallback },
+      );
+      const run = settledError(agent.prompt("question"));
+      const reachContinuation = async () => {
+        await socket.nextSend();
+        socket.created("r1");
+        socket.finished("r1", "", false, [
+          { type: "function_call", id: "f1", call_id: "c1", name: "measure", arguments: "{}" },
+        ]);
+        await socket.nextSend();
+      };
+      return {
+        agent,
+        socket,
+        retained,
+        run,
+        fallbackPrompts,
+        toolRuns: () => toolRuns,
+        reachContinuation,
+      };
+    }
+
+    test("repeats the first request over SSE", async () => {
+      const { agent, socket, run, fallbackPrompts } = oversizedFixture("auto");
+      await socket.nextSend();
+      socket.events.push(tooLarge());
+      expect(await run).toBeUndefined();
+      expect(fallbackPrompts).toHaveLength(1);
+      expect(socket.sent).toHaveLength(1);
+      expect(agent.state.messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+    });
+
+    test("repeats a later request over SSE without running its tools again", async () => {
+      const { agent, socket, retained, run, fallbackPrompts, toolRuns, reachContinuation } =
+        oversizedFixture("auto");
+      await reachContinuation();
+      const id = agent.steer("correction");
+      socket.events.push(tooLarge());
+      expect(await run).toBeUndefined();
+      expect(toolRuns()).toBe(1);
+      expect(socket.sent).toHaveLength(2);
+      expect(fallbackPrompts[0]).toContain("measured 42");
+      expect(fallbackPrompts.at(-1)).toContain("correction");
+      expect(retained).toEqual([id]);
+      expect(agent.state.messages.filter((message) => message.role === "tool")).toHaveLength(1);
+    });
+
+    test.each([
+      { event: { type: "response.created", response: { id: "r2", status: "in_progress" } } },
+      { event: { type: "response.queued", response: { id: "r2", status: "queued" } } },
+    ])("does not repeat a request after $event.type", async ({ event }) => {
+      const { socket, run, fallbackPrompts, reachContinuation } = oversizedFixture("auto");
+      await reachContinuation();
+      socket.emit({ ...event, response: { ...event.response, output: [] } });
+      socket.events.push(tooLarge());
+      expect(await run).toMatchObject({ message: "message too large" });
+      expect(fallbackPrompts).toEqual([]);
+      expect(socket.sent).toHaveLength(2);
+    });
+
+    test("does not repeat a request when only WebSocket is allowed", async () => {
+      const { socket, run, fallbackPrompts } = oversizedFixture("websocket");
+      await socket.nextSend();
+      socket.events.push(tooLarge());
+      expect(await run).toMatchObject({ message: "message too large" });
+      expect(fallbackPrompts).toEqual([]);
+    });
   });
 
   test("accounts response usage once when a completed event is repeated while steering is pending", async () => {
@@ -1121,10 +1256,7 @@ describe("OpenAI Responses native execution", () => {
 
   test("fails an uncorrelated steering acceptance without acknowledging the local input", async () => {
     const { socket, agent, retained } = fixture();
-    const run = agent.prompt("question").then(
-      () => undefined,
-      (error: unknown) => error,
-    );
+    const run = settledError(agent.prompt("question"));
     await socket.nextSend();
     socket.created("r1");
     const id = agent.steer("correction");
@@ -1139,7 +1271,7 @@ describe("OpenAI Responses native execution", () => {
     const started = Promise.withResolvers<void>();
     const aborted = Promise.withResolvers<void>();
     const release = Promise.withResolvers<string>();
-    const { socket, agent, observed } = fixture({
+    const { socket, agent, observed, checkpoints } = fixture({
       tools: {
         slow: tool({
           inputSchema: z.object({}),
@@ -1170,13 +1302,21 @@ describe("OpenAI Responses native execution", () => {
       { type: "function_call", id: "fc1", call_id: "call1", name: "slow", arguments: "{}" },
     ]);
     await started.promise;
+    expect(checkpoints.at(-1)?.at(-1)).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text" }, { type: "tool-call", toolCallId: "call1" }],
+    });
     agent.cancel();
     await aborted.promise;
     expect(completed).toBe(false);
     release.resolve("discarded on cancel");
     await run;
     expect(JSON.stringify(agent.state.messages)).toContain("complete block");
-    expect(JSON.stringify(agent.state.messages)).not.toContain("call1");
+    expect(agent.state.messages.at(-1)).toMatchObject({
+      role: "tool",
+      content: [{ toolCallId: "call1", output: { type: "error-text" } }],
+    });
+    expect(JSON.stringify(agent.state.messages)).not.toContain("discarded on cancel");
     const before = JSON.stringify(agent.state.messages);
     socket.created("stale");
     socket.finished("stale", "late callback");
@@ -1223,29 +1363,68 @@ describe("OpenAI Responses native execution", () => {
     const history = JSON.stringify(agent.state.messages);
     expect(history).toContain("retained result");
     expect(history).toContain("fast-call");
-    expect(history).not.toContain("slow-call");
+    expect(history).not.toContain("discarded");
+    expect(agent.state.messages.at(-1)).toMatchObject({
+      role: "tool",
+      content: [{ toolCallId: "slow-call", output: { type: "error-text" } }],
+    });
   });
 
-  test("ordinary tool continuation reuses its parent with freshly prepared settings", async () => {
-    const { socket, agent } = fixture({
-      tools: { lookup: tool({ inputSchema: z.object({}), execute: () => "answer" }) },
+  test("records the request that a chaining transport sent, including its full retry", async () => {
+    const socket = new SocketFixture();
+    const transport = createResponsesTransport({
+      pool: createOpenAIResponsesConnectionPool({ connect: () => async () => Result.ok(socket) }),
     });
+    const { agent } = fixture(
+      {
+        debug: { captureModelViewMessages: true },
+        tools: { lookup: tool({ inputSchema: z.object({}), execute: () => "answer" }) },
+      },
+      {
+        connect: (signal) =>
+          transport.connect(
+            {
+              baseUrl: "https://example.com/v1",
+              requestUrl: new URL("https://example.com/v1/responses"),
+              websocketUrl: "wss://example.com/v1/responses",
+              headers: {},
+              mode: "websocket",
+            },
+            signal,
+          ),
+      },
+    );
     const run = agent.prompt("question");
-    await socket.nextSend();
+    const first = await socket.nextSend();
+    expect(agent.getLatestModelView()?.wireContext).toMatchObject({
+      usedPreviousResponseId: false,
+      sentItemCount: first.input.length,
+    });
     socket.created("r1");
     socket.finished("r1", "", false, [
       { type: "function_call", id: "fc", call_id: "call", name: "lookup", arguments: "{}" },
     ]);
-    expect(await socket.nextSend()).toMatchObject({
-      type: "response.create",
-      model: "gpt-6-astra",
-      previous_response_id: "r1",
-      input: [{ type: "function_call_output", call_id: "call", output: '"answer"' }],
+    const chained = await socket.nextSend();
+    expect(chained).toMatchObject({ previous_response_id: "r1" });
+    expect(chained.input).toHaveLength(1);
+    expect(agent.getLatestModelView()?.wireContext).toMatchObject({
+      usedPreviousResponseId: true,
+      sentItemCount: 1,
     });
-    socket.created("r2", "r1");
+    socket.emit({
+      type: "error",
+      error: { code: "previous_response_not_found", message: "Previous response was not found" },
+    });
+    const retried = await socket.nextSend();
+    expect(retried.previous_response_id).toBeUndefined();
+    expect(agent.getLatestModelView()?.wireContext).toMatchObject({
+      usedPreviousResponseId: false,
+      sentItemCount: retried.input.length,
+    });
+    socket.created("r2");
     socket.finished("r2", "done");
     await run;
-    expect(agent.state.messages.filter((message) => message.role === "tool")).toHaveLength(1);
+    transport.close();
   });
 
   test("recovers once from a length limit through an explicit continuation", async () => {
@@ -1281,29 +1460,7 @@ describe("OpenAI Responses native execution", () => {
   test("controls accepted during connection establishment survive automatic SSE fallback", async () => {
     const connecting = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const fallback = new AiSdkAgentAdapter({
-      system: "test",
-      model: new MockLanguageModelV4({
-        doStream: async () => ({
-          stream: new ReadableStream({
-            start(controller) {
-              controller.enqueue({ type: "text-start", id: "t" });
-              controller.enqueue({ type: "text-delta", id: "t", delta: "fallback answer" });
-              controller.enqueue({ type: "text-end", id: "t" });
-              controller.enqueue({
-                type: "finish",
-                finishReason: { unified: "stop", raw: "stop" },
-                usage: {
-                  inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
-                  outputTokens: { total: 0, text: 0, reasoning: 0 },
-                },
-              });
-              controller.close();
-            },
-          }),
-        }),
-      }),
-    });
+    const fallback = sseFallback();
     const { agent, socket, retained } = fixture(
       {},
       {
@@ -1312,13 +1469,7 @@ describe("OpenAI Responses native execution", () => {
         connect: async () => {
           connecting.resolve();
           await release.promise;
-          return Result.err(
-            new AgentAdapterFailure({
-              reason: "unavailable",
-              message: "upgrade refused",
-              replaySafety: "safe",
-            }),
-          );
+          return Result.err(unavailable("upgrade refused"));
         },
       },
     );
@@ -1510,55 +1661,19 @@ describe("OpenAI Responses native execution", () => {
   });
 
   test("reports a delegated fallback disposal failure instead of clean retirement", async () => {
-    const failure = new AgentAdapterFailure({
-      reason: "unavailable",
-      message: "fallback cleanup failed",
-      replaySafety: "reconcile",
+    const failure = unavailable("fallback cleanup failed", "reconcile");
+    const fallback = boundaryFallback([{ type: "terminal", outcome: { status: "completed" } }], {
+      dispose: async () => Result.err(failure),
     });
-    const fallback: AgentAdapter<AgentExecutionHost> = {
-      createExecution({ attemptId }) {
-        return {
-          attemptId,
-          capabilities: { steering: "boundary", followUp: "boundary", interruption: "restart" },
-          events: {
-            async *[Symbol.asyncIterator]() {
-              yield {
-                attemptId,
-                sequence: 0,
-                type: "terminal" as const,
-                outcome: { status: "completed" as const },
-              };
-            },
-          },
-          start: () => Result.ok(undefined),
-          submitInput: () => Result.err(failure),
-          interrupt: async () => Result.ok(undefined),
-          cancel: async () => Result.ok(undefined),
-          dispose: async () => Result.err(failure),
-        };
-      },
-    };
     const { agent } = fixture(
       {},
       {
         transport: "auto",
         fallback,
-        connect: async () =>
-          Result.err(
-            new AgentAdapterFailure({
-              reason: "unavailable",
-              message: "upgrade refused",
-              replaySafety: "safe",
-            }),
-          ),
+        connect: async () => Result.err(unavailable("upgrade refused")),
       },
     );
-    expect(
-      await agent.prompt("question").then(
-        () => undefined,
-        (error: unknown) => error,
-      ),
-    ).toBe(failure);
+    expect(await settledError(agent.prompt("question"))).toBe(failure);
   });
 });
 

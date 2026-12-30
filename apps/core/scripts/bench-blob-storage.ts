@@ -44,8 +44,6 @@ export class BlobStorageBenchmarkFailed extends TaggedError("BlobStorageBenchmar
 export class BlobStorageBenchmarkTargetMissed extends TaggedError(
   "BlobStorageBenchmarkTargetMissed",
 )<{
-  readonly targetMs: number;
-  readonly maximumMs: number;
   readonly message: string;
 }> {}
 
@@ -231,24 +229,23 @@ export async function runBlobStorageBenchmark(
     },
     catch: () => benchmarkFailure("Could not create the generated benchmark image"),
   });
-  const setup = prepared.match({ ok: (value) => value, err: () => null });
-  if (setup === null) return prepared.map(() => []);
+  if (prepared.isErr()) return Result.err(prepared.error);
+  const setup = prepared.value;
 
   const loaded = await loadBlobBenchmarkTargetConfig({
     configPath: options.configPath,
     dataDir: options.dataDir,
   });
-  const target = loaded.match({ ok: (value) => value.target, err: () => null });
-  if (target === null) {
+  if (loaded.isErr()) {
     await removeBenchmarkDirectory(setup.directory);
     return Result.err(benchmarkFailure("Blob storage benchmark configuration failed"));
   }
-  const created = await createBlobBenchmarkTargetStore(target);
-  const store = created.match({ ok: (value) => value, err: () => null });
-  if (store === null) {
+  const created = await createBlobBenchmarkTargetStore(loaded.value.target);
+  if (created.isErr()) {
     await removeBenchmarkDirectory(setup.directory);
     return Result.err(benchmarkFailure("Blob storage benchmark store creation failed"));
   }
+  const store = created.value;
 
   const handles: BlobHandleV1[] = [];
   const expectedSha256 = createHash("sha256").update(setup.image).digest("hex");
@@ -261,21 +258,14 @@ export async function runBlobStorageBenchmark(
       expectedSha256,
       handles,
     });
-    const outcome = sample.match<
-      | { readonly kind: "sample"; readonly sample: BlobStorageBenchmarkSample }
-      | { readonly kind: "error"; readonly error: BlobStorageBenchmarkFailed }
-    >({
-      ok: (value) => ({ kind: "sample", sample: value }),
-      err: (error) => ({ kind: "error", error }),
-    });
-    if (outcome.kind === "error") {
-      operationError = outcome.error;
+    if (sample.isErr()) {
+      operationError = sample.error;
       break;
     }
     if (index >= options.warmups) {
-      samples.push(outcome.sample);
+      samples.push(sample.value);
       process.stdout.write(
-        `sample=${samples.length} reservation_ms=${outcome.sample.reservationMs.toFixed(2)} ready_ms=${outcome.sample.readyMs.toFixed(2)} verified_ms=${outcome.sample.verifiedMs.toFixed(2)}\n`,
+        `sample=${samples.length} reservation_ms=${sample.value.reservationMs.toFixed(2)} ready_ms=${sample.value.readyMs.toFixed(2)} verified_ms=${sample.value.verifiedMs.toFixed(2)}\n`,
       );
     }
   }
@@ -298,8 +288,6 @@ export async function runBlobStorageBenchmark(
   if (maximumMs >= options.targetMs) {
     return Result.err(
       new BlobStorageBenchmarkTargetMissed({
-        targetMs: options.targetMs,
-        maximumMs,
         message: `Blob storage benchmark exceeded ${options.targetMs.toFixed(2)} ms`,
       }),
     );
@@ -312,25 +300,16 @@ const HELP_TEXT =
 
 if (import.meta.main) {
   const parsed = parseBlobStorageBenchmarkArgs(process.argv.slice(2));
-  const run = parsed.match({
-    ok: (options) => async () => {
-      if (options === "help") {
-        process.stdout.write(`${HELP_TEXT}\n`);
-        return;
-      }
-      const benchmark = await runBlobStorageBenchmark(options);
-      benchmark.match({
-        ok: () => undefined,
-        err: (error) => () => {
-          process.stderr.write(`${error.message}\n`);
-          process.exitCode = 1;
-        },
-      })?.();
-    },
-    err: (error) => async () => {
-      process.stderr.write(`${error.message}\n`);
+  if (parsed.isErr()) {
+    process.stderr.write(`${parsed.error.message}\n`);
+    process.exitCode = 1;
+  } else if (parsed.value === "help") {
+    process.stdout.write(`${HELP_TEXT}\n`);
+  } else {
+    const benchmark = await runBlobStorageBenchmark(parsed.value);
+    if (benchmark.isErr()) {
+      process.stderr.write(`${benchmark.error.message}\n`);
       process.exitCode = 1;
-    },
-  });
-  await run();
+    }
+  }
 }

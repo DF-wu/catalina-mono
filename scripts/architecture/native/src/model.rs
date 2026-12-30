@@ -39,13 +39,21 @@ pub struct SyntaxPolicy {
 pub struct BlobStoragePolicy {
     pub storage_workspace: String,
     pub storage_package: String,
-    pub core_workspace: String,
+    /// Workspaces that may persist managed bytes. The inline-blob rules cover every other one.
+    pub inline_blob_exempt_workspaces: Vec<String>,
     pub event_schema_modules: Vec<WorkspaceModule>,
     pub adapter_factory_exports: Vec<String>,
     pub adapter_factory_owners: Vec<WorkspaceModule>,
     pub close_owner_modules: Vec<WorkspaceModule>,
     pub materialization_modules: Vec<WorkspaceModule>,
-    pub allowed_core_blob_columns: Vec<String>,
+    pub allowed_blob_columns: Vec<BlobColumn>,
+}
+
+#[derive(Deserialize)]
+pub struct BlobColumn {
+    #[serde(flatten)]
+    pub owner: WorkspaceModule,
+    pub column: String,
 }
 
 #[derive(Deserialize)]
@@ -87,10 +95,6 @@ pub struct Policy {
     pub architecture_rules: Vec<String>,
     pub production_file_exclusions: Vec<String>,
     pub persisted_codec_fixture_cases: Vec<String>,
-    /// Callables in Core whose exception adapters are final, as `(module, export name)`.
-    pub core_signal_identities: Vec<(String, String)>,
-    pub core_reviewed_panic_identities: Vec<(String, String)>,
-    pub core_fatal_signal_identities: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -100,7 +104,8 @@ pub struct Analysis {
     pub package_roots: Vec<PackageRoot>,
     pub event_delivery_api_packages: Vec<String>,
     pub persistence: ActivePersistenceInfrastructure,
-    pub approved_exception_adapters: Vec<ApprovedExceptionAdapter>,
+    /// Callables of every workspace that signal a host failure.
+    pub signal_hosts: Vec<PackageIdentity>,
 }
 
 #[derive(Serialize)]
@@ -120,13 +125,13 @@ pub struct Location {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Finding {
     pub rule: String,
-    pub severity: String,
     pub workspace: String,
     pub message: String,
     pub suggestion: String,
     pub identity: String,
-    pub fingerprint: String,
     pub location: Location,
+    #[serde(skip)]
+    pub span: (u32, u32),
 }
 
 #[derive(Clone, Deserialize)]
@@ -163,6 +168,7 @@ pub struct ExternalSymbolIdentity {
 pub enum CompatibilitySink {
     External(ExternalSymbolIdentity),
     Local(SymbolIdentity),
+    Workspace(PackageIdentity),
 }
 
 impl CompatibilitySink {
@@ -170,6 +176,14 @@ impl CompatibilitySink {
         match self {
             Self::External(identity) => &identity.export_name,
             Self::Local(identity) => &identity.export_name,
+            Self::Workspace(sink) => &sink.identity.export_name,
+        }
+    }
+
+    pub fn local(&self) -> Option<&SymbolIdentity> {
+        match self {
+            Self::External(_) | Self::Workspace(_) => None,
+            Self::Local(identity) => Some(identity),
         }
     }
 }
@@ -181,8 +195,11 @@ pub struct Registration {
 }
 
 #[derive(Deserialize)]
-pub struct SinkRegistration {
+#[serde(rename_all = "camelCase")]
+pub struct StructuredLogger {
     pub sink: CompatibilitySink,
+    #[serde(default)]
+    pub unchecked_modules: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -198,19 +215,6 @@ pub struct ExceptionAdapter {
     pub category: String,
     pub external_api: ExternalSymbolIdentity,
     pub direction: String,
-    pub reason: String,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApprovedExceptionAdapter {
-    pub workspace: String,
-    pub callable: SymbolIdentity,
-    pub category: String,
-    pub external_api: ExternalSymbolIdentity,
-    pub mode: String,
-    pub relationship: String,
-    pub reason: String,
 }
 
 #[derive(Deserialize)]
@@ -230,11 +234,6 @@ pub struct OpenProtocolAdapter {
 }
 
 #[derive(Deserialize)]
-pub struct PanicSite {
-    pub fingerprint: String,
-}
-
-#[derive(Deserialize)]
 pub struct RuleZone {
     pub include: String,
 }
@@ -250,22 +249,9 @@ pub struct EventCodecRegistryRegistration {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ToolCodecRegistryRegistration {
-    pub identity: SymbolIdentity,
-    pub aliases: Vec<SymbolIdentity>,
-    pub canonical_tools: PackageSymbolIdentity,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ResultDecoderRegistration {
     pub identity: SymbolIdentity,
     pub input_parameter: usize,
-}
-
-#[derive(Deserialize)]
-pub struct UnknownFreeModuleRegistration {
-    pub module: String,
 }
 
 #[derive(Deserialize)]
@@ -330,7 +316,7 @@ pub struct EventDeliveryConsumerRegistration {
     pub operations: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageIdentity {
     pub package_name: String,
@@ -342,8 +328,6 @@ pub struct PackageIdentity {
 pub struct ActivePersistenceInfrastructure {
     pub persisted_codecs: Vec<PackageIdentity>,
     pub sqlite_transaction_adapters: Vec<PackageIdentity>,
-    #[serde(default)]
-    pub scan_all_production_modules: bool,
 }
 
 #[derive(Deserialize)]
@@ -359,15 +343,12 @@ pub struct Workspace {
     pub capability_predicates: Vec<Registration>,
     pub exception_adapters: Vec<ExceptionAdapter>,
     pub open_protocol_adapters: Vec<OpenProtocolAdapter>,
-    pub panic_sites: Vec<PanicSite>,
     pub compatibility_outputs: Vec<CompatibilityOutput>,
-    pub structured_loggers: Vec<SinkRegistration>,
+    pub structured_loggers: Vec<StructuredLogger>,
     pub tagged_error_formatters: Vec<CompatibilitySink>,
     pub operational_result_apis: Vec<SymbolIdentity>,
     pub event_codec_registries: Vec<EventCodecRegistryRegistration>,
-    pub tool_codec_registries: Vec<ToolCodecRegistryRegistration>,
     pub result_decoders: Vec<ResultDecoderRegistration>,
-    pub unknown_free_modules: Vec<UnknownFreeModuleRegistration>,
     pub persisted_codecs: Vec<PersistedCodecRegistration>,
     pub persisted_store_consumers: Vec<PersistedStoreConsumerRegistration>,
     pub sqlite_transaction_adapters: Vec<SqliteTransactionAdapterRegistration>,

@@ -4,28 +4,24 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { Panic } from "better-result";
-
 import {
   clearCodexTokensResult,
-  codexTokensCodecCases,
   decodeCodexTokens,
-  exchangeCodeForTokens,
+  exchangeCodeForTokensResult,
   parseCodexOAuthCallback,
   readCodexTokens,
   readCodexTokensResult,
-  refreshAccessToken,
   refreshAccessTokenResult,
   startCodexOAuthLogin,
   writeCodexTokens,
   writeCodexTokensResult,
-  writeSecretFileResult,
-  type CodexSecretFileOperations,
   type CodexOAuthFetch,
   type CodexOAuthTokens,
 } from "../codex-oauth";
+import { codexTokensCodecCases } from "./helpers/codex-oauth-cases";
 import { createLogger } from "../logging";
 import { formatTaggedErrorForLog } from "../tagged-error-log";
+import { closeFault, replacedDirectoryFault } from "./helpers/file-write-fault";
 
 function jwt(claims: Record<string, unknown>): string {
   return `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
@@ -52,37 +48,6 @@ function expectPortReleased(port: number): void {
   void probe.stop(true);
 }
 
-function deferred<T>(): {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-} {
-  let resolve = (_value: T) => {};
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
-
-function secretFileOperations(
-  overrides: Partial<CodexSecretFileOperations> = {},
-): CodexSecretFileOperations {
-  const handle = {
-    writeFile: async () => {},
-    sync: async () => {},
-    close: async () => {},
-  };
-  return {
-    ensureDirectory: async () => {},
-    openTemporaryFile: async () => handle,
-    openDirectory: async () => handle,
-    rename: async () => {},
-    chmod: async () => {},
-    unlink: async () => {},
-    syncDirectory: false,
-    ...overrides,
-  };
-}
-
 describe("Codex OAuth login", () => {
   it("classifies every persisted token codec outcome", () => {
     const current = decodeCodexTokens(codexTokensCodecCases.current.input);
@@ -103,16 +68,17 @@ describe("Codex OAuth login", () => {
     const unsupported = decodeCodexTokens(codexTokensCodecCases["unsupported-version"].input);
     expect(unsupported.status).toBe("error");
     if (unsupported.status === "error") {
-      expect(unsupported.error._tag).toBe("CodexTokensUnsupportedVersion");
+      expect(unsupported.error.message).toContain("use unsupported type 'future'");
     }
 
     const malformed = decodeCodexTokens(codexTokensCodecCases["malformed-serialization"].input);
     expect(malformed.status).toBe("error");
-    if (malformed.status === "error") expect(malformed.error._tag).toBe("CodexTokensMalformed");
+    if (malformed.status === "error")
+      expect(malformed.error.message).toContain("contain malformed JSON");
 
     const corrupt = decodeCodexTokens(codexTokensCodecCases["corrupt-fields"].input);
     expect(corrupt.status).toBe("error");
-    if (corrupt.status === "error") expect(corrupt.error._tag).toBe("CodexTokensCorrupt");
+    if (corrupt.status === "error") expect(corrupt.error.message).toContain("have invalid fields");
 
     const loggedOut = decodeCodexTokens({ serialized: "{}", storagePath: "/tmp/codex.json" });
     expect(loggedOut.status).toBe("ok");
@@ -159,164 +125,51 @@ describe("Codex OAuth login", () => {
   });
 
   it("reports cleanup-only and combined secret write failures with exact causes", async () => {
-    const writeFailure = new Error("write failed");
-    const closeFailure = new Error("close failed");
-    const unlinkFailure = new Error("unlink failed");
-    let unlinkAttempts = 0;
-
-    const cleanupOnly = await writeSecretFileResult(
-      "/secret/codex.json",
-      "{}\n",
-      secretFileOperations({
-        openTemporaryFile: async () => ({
-          writeFile: async () => {},
-          sync: async () => {},
-          close: async () => {
-            throw closeFailure;
-          },
-        }),
-        unlink: async () => {
-          unlinkAttempts += 1;
+    const root = await mkdtemp(path.join(tmpdir(), "codex-oauth-cleanup-"));
+    const directory = path.join(root, "secret");
+    const storagePath = path.join(directory, "codex.json");
+    const tokens: CodexOAuthTokens = {
+      type: "oauth",
+      access: "access",
+      refresh: "refresh",
+      expires: 1,
+    };
+    try {
+      using _close = closeFault();
+      const cleanupOnly = await writeCodexTokensResult(tokens, storagePath);
+      expect(cleanupOnly).toMatchObject({
+        error: {
+          _tag: "CodexTokensCleanupFailed",
+          causes: [expect.objectContaining({ code: "EBADF" })],
         },
-      }),
-    );
-    expect(cleanupOnly.status).toBe("error");
-    if (cleanupOnly.status === "error") {
-      expect(cleanupOnly.error._tag).toBe("CodexTokensCleanupFailed");
-      if (cleanupOnly.error._tag === "CodexTokensCleanupFailed") {
-        expect(cleanupOnly.error.causes).toEqual([closeFailure]);
-      }
-    }
+      });
+      expect(await readdir(directory)).toEqual([]);
 
-    const combined = await writeSecretFileResult(
-      "/secret/codex.json",
-      "{}\n",
-      secretFileOperations({
-        openTemporaryFile: async () => ({
-          writeFile: async () => {
-            throw writeFailure;
-          },
-          sync: async () => {},
-          close: async () => {
-            throw closeFailure;
-          },
-        }),
-        unlink: async () => {
-          unlinkAttempts += 1;
-          throw unlinkFailure;
+      using _replaced = replacedDirectoryFault(directory);
+      const combined = await writeCodexTokensResult(tokens, storagePath);
+      expect(combined).toMatchObject({
+        error: {
+          _tag: "CodexTokensWriteAndCleanupFailed",
+          writeError: { cause: { code: "ENOTDIR" } },
+          cleanupError: { causes: [expect.any(Error)] },
         },
-      }),
-    );
-    expect(combined.status).toBe("error");
-    if (combined.status === "error") {
-      expect(combined.error._tag).toBe("CodexTokensWriteAndCleanupFailed");
-      if (combined.error._tag === "CodexTokensWriteAndCleanupFailed") {
-        expect(combined.error.writeError.cause).toBe(writeFailure);
-        expect(combined.error.cleanupError.causes).toEqual([closeFailure, unlinkFailure]);
-      }
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
-    expect(unlinkAttempts).toBe(2);
   });
 
-  it("attempts every cleanup before rethrowing an exact Panic", async () => {
-    const panic = new Panic({ message: "write invariant" });
-    const cleanupAttempts: string[] = [];
-    let caught: unknown;
-    try {
-      await writeSecretFileResult(
-        "/secret/codex.json",
-        "{}\n",
-        secretFileOperations({
-          openTemporaryFile: async () => ({
-            writeFile: async () => {
-              throw panic;
-            },
-            sync: async () => {},
-            close: async () => {
-              cleanupAttempts.push("close");
-            },
-          }),
-          unlink: async () => {
-            cleanupAttempts.push("unlink");
-          },
-        }),
-      );
-    } catch (cause) {
-      caught = cause;
-    }
-    expect(caught).toBe(panic);
-    expect(cleanupAttempts).toEqual(["close", "unlink"]);
-
-    const cleanupPanic = new Panic({ message: "cleanup invariant" });
-    const laterCleanupAttempts: string[] = [];
-    caught = undefined;
-    try {
-      await writeSecretFileResult(
-        "/secret/codex.json",
-        "{}\n",
-        secretFileOperations({
-          openTemporaryFile: async () => ({
-            writeFile: async () => {},
-            sync: async () => {},
-            close: async () => {
-              throw cleanupPanic;
-            },
-          }),
-          unlink: async () => {
-            laterCleanupAttempts.push("unlink");
-          },
-        }),
-      );
-    } catch (cause) {
-      caught = cause;
-    }
-    expect(caught).toBe(cleanupPanic);
-    expect(laterCleanupAttempts).toEqual(["unlink"]);
-  });
-
-  it("preserves legacy write AggregateError ordering and external rejection identity", async () => {
-    const writeFailure = new Error("write failed");
-    const closeFailure = new Error("close failed");
-    const unlinkFailure = new Error("unlink failed");
-    let caught: unknown;
-    try {
-      await writeCodexTokens(
-        { type: "oauth", access: "access", refresh: "refresh", expires: 1 },
-        "/secret/codex.json",
-        secretFileOperations({
-          openTemporaryFile: async () => ({
-            writeFile: async () => {
-              throw writeFailure;
-            },
-            sync: async () => {},
-            close: async () => {
-              throw closeFailure;
-            },
-          }),
-          unlink: async () => {
-            throw unlinkFailure;
-          },
-        }),
-      );
-    } catch (cause) {
-      caught = cause;
-    }
-    expect(caught).toBeInstanceOf(AggregateError);
-    if (caught instanceof AggregateError) {
-      expect(caught.errors).toEqual([writeFailure, closeFailure, unlinkFailure]);
-    }
-
+  it("keeps the token exchange request failure cause", async () => {
     const requestFailure = new Error("request failed");
-    await expect(
-      exchangeCodeForTokens({
-        code: "code",
-        redirectUri: "http://localhost/callback",
-        pkce: { verifier: "verifier", challenge: "challenge" },
-        fetch: async () => {
-          throw requestFailure;
-        },
-      }),
-    ).rejects.toBe(requestFailure);
+    const exchanged = await exchangeCodeForTokensResult({
+      code: "code",
+      redirectUri: "http://localhost/callback",
+      pkce: { verifier: "verifier", challenge: "challenge" },
+      fetch: async () => {
+        throw requestFailure;
+      },
+    });
+    expect(exchanged.isErr() && exchanged.error.cause).toBe(requestFailure);
   });
 
   it("keeps secrets out of the approved TaggedError log projection", async () => {
@@ -334,27 +187,15 @@ describe("Codex OAuth login", () => {
     const directory = await mkdtemp(path.join(tmpdir(), "codex-oauth-failure-"));
     const storagePath = path.join(directory, "codex.json");
     await mkdir(storagePath);
-    let caught: unknown;
     try {
-      await writeCodexTokens(
-        { type: "oauth", access: "access", refresh: "refresh", expires: 123 },
-        storagePath,
-      );
-    } catch (error) {
-      caught = error;
-    }
-    try {
-      expect(caught).toBeInstanceOf(Error);
-      if (!(caught instanceof Error)) throw new Error("Expected token write to fail");
-      expect(caught.constructor).toBe(Error);
-      expect(caught.message).toContain(storagePath);
-      expect(caught.cause).toBeDefined();
-      expect((await readdir(directory)).filter((file) => file.endsWith(".tmp"))).toEqual([]);
       const result = await writeCodexTokensResult(
         { type: "oauth", access: "access", refresh: "refresh", expires: 123 },
         storagePath,
       );
-      expect(result.status).toBe("error");
+      expect(result).toMatchObject({
+        error: { message: expect.stringContaining(storagePath), cause: expect.anything() },
+      });
+      expect((await readdir(directory)).filter((file) => file.endsWith(".tmp"))).toEqual([]);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -367,7 +208,7 @@ describe("Codex OAuth login", () => {
       await Bun.write(storagePath, "not-json");
       const read = await readCodexTokensResult(storagePath);
       expect(read.status).toBe("error");
-      if (read.status === "error") expect(read.error._tag).toBe("CodexTokensMalformed");
+      if (read.status === "error") expect(read.error._tag).toBe("CodexTokensInvalid");
 
       await Bun.write(
         storagePath,
@@ -486,9 +327,6 @@ describe("Codex OAuth login", () => {
       error: undefined,
       errorDescription: undefined,
     });
-    await expect(
-      login.exchange({ code: "manual", state: "wrong", pkceVerifier: login.pkce.verifier }),
-    ).rejects.toThrow("Invalid state");
     const invalidState = await login.exchangeResult({
       code: "manual",
       state: "wrong",
@@ -496,17 +334,17 @@ describe("Codex OAuth login", () => {
     });
     expect(invalidState.status).toBe("error");
     if (invalidState.status === "error") expect(invalidState.error.issue).toBe("invalid-state");
-    await expect(
-      login.exchange({ code: "manual", pkceVerifier: login.pkce.verifier }),
-    ).rejects.toThrow("Invalid state");
-    await login.exchange({
+    expect(
+      await login.exchangeResult({ code: "manual", pkceVerifier: login.pkce.verifier }),
+    ).toMatchObject({ error: { issue: "invalid-state" } });
+    await login.exchangeResult({
       callbackUrl: `${login.redirectUri}?code=manual&state=${login.state}`,
       pkceVerifier: login.pkce.verifier,
     });
     expect(writes).toHaveLength(1);
   });
 
-  it("preserves a caller token-write rejection through the legacy exchange", async () => {
+  it("reports a caller token-write rejection", async () => {
     const failure = new Error("caller write failed");
     const login = await startCodexOAuthLogin({
       callbackServer: "disabled",
@@ -516,7 +354,10 @@ describe("Codex OAuth login", () => {
       },
     });
 
-    await expect(login.exchange({ code: "code", state: login.state })).rejects.toBe(failure);
+    const exchanged = await login.exchangeResult({ code: "code", state: login.state });
+    expect(exchanged).toMatchObject({
+      error: { issue: "token-write", message: "caller write failed", cause: failure },
+    });
     await login.close();
   });
 
@@ -527,8 +368,8 @@ describe("Codex OAuth login", () => {
   });
 
   it("aborts a deferred exchange and never writes tokens after close", async () => {
-    const response = deferred<Response>();
-    const fetchStarted = deferred<void>();
+    const response = Promise.withResolvers<Response>();
+    const fetchStarted = Promise.withResolvers<void>();
     const writes: CodexOAuthTokens[] = [];
     let signal: AbortSignal | undefined;
     const login = await startCodexOAuthLogin({
@@ -542,7 +383,7 @@ describe("Codex OAuth login", () => {
         writes.push(tokens);
       },
     });
-    const exchange = login.exchange({ code: "code", state: login.state });
+    const exchange = login.exchangeResult({ code: "code", state: login.state });
     await fetchStarted.promise;
 
     const close = login.close();
@@ -555,14 +396,16 @@ describe("Codex OAuth login", () => {
       }),
     );
 
-    await expect(exchange).rejects.toThrow("login closed");
+    expect(await exchange).toMatchObject({
+      error: { message: expect.stringContaining("login closed") },
+    });
     await close;
     expect(writes).toHaveLength(0);
   });
 
   it("waits for an active token write before close resolves", async () => {
-    const writeStarted = deferred<void>();
-    const releaseWrite = deferred<void>();
+    const writeStarted = Promise.withResolvers<void>();
+    const releaseWrite = Promise.withResolvers<void>();
     const writes: CodexOAuthTokens[] = [];
     const login = await startCodexOAuthLogin({
       callbackServer: "disabled",
@@ -573,7 +416,7 @@ describe("Codex OAuth login", () => {
         writes.push(tokens);
       },
     });
-    const exchange = login.exchange({ code: "code", state: login.state });
+    const exchange = login.exchangeResult({ code: "code", state: login.state });
     await writeStarted.promise;
 
     let closeSettled = false;
@@ -585,22 +428,24 @@ describe("Codex OAuth login", () => {
 
     releaseWrite.resolve();
     await close;
-    await expect(exchange).rejects.toThrow("login closed");
+    expect(await exchange).toMatchObject({
+      error: { message: expect.stringContaining("login closed") },
+    });
     expect(writes).toHaveLength(1);
   });
 
   it("allows only one exchange to run and rejects duplicates after completion", async () => {
-    const response = deferred<Response>();
+    const response = Promise.withResolvers<Response>();
     const login = await startCodexOAuthLogin({
       callbackServer: "disabled",
       fetch: async () => response.promise,
       writeTokens: async () => {},
     });
-    const first = login.exchange({ code: "first", state: login.state });
+    const first = login.exchangeResult({ code: "first", state: login.state });
 
-    await expect(login.exchange({ code: "second", state: login.state })).rejects.toThrow(
-      "already in progress",
-    );
+    expect(await login.exchangeResult({ code: "second", state: login.state })).toMatchObject({
+      error: { message: expect.stringContaining("already in progress") },
+    });
     response.resolve(
       Response.json({
         id_token: jwt({}),
@@ -609,24 +454,24 @@ describe("Codex OAuth login", () => {
       }),
     );
     await first;
-    await expect(login.exchange({ code: "third", state: login.state })).rejects.toThrow(
-      "already completed",
-    );
+    expect(await login.exchangeResult({ code: "third", state: login.state })).toMatchObject({
+      error: { message: expect.stringContaining("already completed") },
+    });
     await login.close();
   });
 });
 
 describe("Codex OAuth refresh", () => {
   it("accepts omitted ID and refresh tokens but still requires an access token", async () => {
-    await expect(
-      refreshAccessToken("refresh", async () =>
-        Response.json({ access_token: "new-access", expires_in: 120 }),
-      ),
-    ).resolves.toEqual({ access_token: "new-access", expires_in: 120 });
+    const refreshed = await refreshAccessTokenResult("refresh", async () =>
+      Response.json({ access_token: "new-access", expires_in: 120 }),
+    );
+    expect(refreshed.unwrap()).toEqual({ access_token: "new-access", expires_in: 120 });
 
-    await expect(
-      refreshAccessToken("refresh", async () => Response.json({ expires_in: 120 })),
-    ).rejects.toThrow();
+    const missingAccess = await refreshAccessTokenResult("refresh", async () =>
+      Response.json({ expires_in: 120 }),
+    );
+    expect(missingAccess.isErr() && missingAccess.error._tag).toBe("CodexOAuthResponseInvalid");
   });
 
   it("bounds a refresh even when the fetch implementation ignores abort", async () => {
@@ -680,11 +525,11 @@ describe("OAuth refresh attempts", () => {
       return pending.promise;
     };
     const first = refreshAccessTokenResult("same", send, caller.signal);
-    const second = refreshAccessToken("same", send);
+    const second = refreshAccessTokenResult("same", send);
     caller.abort();
     expect((await first).isErr()).toBe(true);
     pending.resolve(Response.json({ access_token: "new" }));
-    expect(await second).toEqual({ access_token: "new" });
+    expect((await second).unwrap()).toEqual({ access_token: "new" });
     expect(count).toBe(1);
   });
 
@@ -736,12 +581,11 @@ describe("OAuth refresh attempts", () => {
     "does not retry local failures",
     async (error) => {
       let calls = 0;
-      await expect(
-        refreshAccessToken("value", async () => {
-          calls++;
-          throw error;
-        }),
-      ).rejects.toBe(error);
+      const result = await refreshAccessTokenResult("value", async () => {
+        calls++;
+        throw error;
+      });
+      expect(result.isErr() && result.error.cause).toBe(error);
       expect(calls).toBe(1);
     },
   );

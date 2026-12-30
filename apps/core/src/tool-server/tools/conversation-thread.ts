@@ -1,19 +1,24 @@
 import { z } from "zod";
-import type { NativeSearchService } from "../../surface/native/search";
-import { nativeSearchTool, isNativeSearchContext } from "../../surface/native/search-tools";
+import type { NativeSearchService } from "@stanley2058/lilac-surface-native/search";
+import { nativeSearchTool, isNativeSearchContext } from "./native-search-tools";
 import { Panic, Result, type Result as ResultType } from "better-result";
 import {
   serverToolFailure,
   type ServerToolFailure,
   type ServerToolResult,
 } from "@stanley2058/lilac-plugin-runtime";
-import { defineServerTool, type ServerTool, type ServerToolCallOptions } from "../types";
+import {
+  DefinedServerTool,
+  defineServerTool,
+  type ServerTool,
+  type ServerToolCallOptions,
+} from "@stanley2058/lilac-surface-contracts/server-tool";
 
 import type {
   ConversationThreadRunSummarizationResult,
   ConversationThreadToolService,
-} from "../../conversation/thread-service";
-import { preserveToolPanic } from "../../tools/tool-result-adapters";
+} from "@stanley2058/lilac-conversation-memory/thread-service";
+import { preserveToolPanic } from "@stanley2058/lilac-utils/tool-result-adapters";
 
 const searchInputSchema = z.object({
   surface: z
@@ -29,7 +34,13 @@ const searchInputSchema = z.object({
     .enum(["hybrid", "semantic", "lexical"])
     .optional()
     .describe("Search mode. Defaults to hybrid."),
-  limit: z.coerce.number().int().positive().max(50).optional().describe("Max results."),
+  limit: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(50)
+    .optional()
+    .describe("Maximum results to return (default: 5, max: 50)."),
   minScore: z.coerce
     .number()
     .nonnegative()
@@ -59,13 +70,33 @@ const searchInputSchema = z.object({
 });
 
 const readInputSchema = z.object({
-  threadId: z.string().min(1).describe("Conversation thread id."),
-  offset: z.coerce.number().int().nonnegative().optional().describe("Message offset."),
-  limit: z.coerce.number().int().positive().max(200).optional().describe("Max messages."),
+  threadId: z
+    .string()
+    .min(1)
+    .describe(
+      "Conversation thread ID from conversation.thread.search (e.g. native:<threadId> or discord:channel:<channelId>:<messageId>).",
+    ),
+  offset: z.coerce
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .describe("0-based starting message offset (default: 0)."),
+  limit: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(200)
+    .optional()
+    .describe("Maximum messages to return (default: 50, max: 200)."),
 });
 
 const metadataInputSchema = z.object({
-  threadIds: z.array(z.string().min(1)).min(1).max(20).describe("Conversation thread ids."),
+  threadIds: z
+    .array(z.string().min(1))
+    .min(1)
+    .max(20)
+    .describe("1 to 20 conversation thread IDs from conversation.thread.search."),
 });
 
 const runSummarizationInputSchema = z.object({
@@ -157,6 +188,9 @@ function conversationThreadFailure(
       return conversationThreadServerFailure("unavailable", message);
     case "ConversationThreadSummarizationRuntimeError":
     case "ConversationThreadOperationFailed":
+    case "CorruptPersistedFields":
+    case "MalformedSerialization":
+    case "UnsupportedVersion":
       return conversationThreadServerFailure("internal", message);
     default:
       if (/\b(?:abort(?:ed)?|cancelled)\b/.test(normalized)) {
@@ -230,8 +264,8 @@ async function nativeConversationOperation<T>(
   });
 }
 
-export class ConversationThread implements ServerTool {
-  private readonly tool: ServerTool;
+export class ConversationThread extends DefinedServerTool {
+  protected readonly tool: ServerTool;
 
   constructor(
     private readonly params: {
@@ -239,6 +273,7 @@ export class ConversationThread implements ServerTool {
       nativeSearch?: NativeSearchService;
     },
   ) {
+    super();
     this.tool = defineServerTool({
       id: "conversation.thread",
       callables: ({ callable }) => ({
@@ -261,7 +296,7 @@ export class ConversationThread implements ServerTool {
         [CONVERSATION_THREAD_CALLABLE_IDS.metadata]: callable({
           name: "Conversation Thread Metadata",
           description:
-            "Read conversation thread summary metadata by ids without loading transcript messages. A thread that covers several subjects lists each under entries. Supports up to 20 threadIds for candidate comparison.",
+            "Fetch summary metadata (and per-subject entries) for up to 20 conversation thread IDs without loading full transcript messages.",
           inputSchema: metadataInputSchema,
           primaryPositional: { field: "threadIds", variadic: true },
           run: async (input, opts) => {
@@ -277,7 +312,7 @@ export class ConversationThread implements ServerTool {
         [CONVERSATION_THREAD_CALLABLE_IDS.read]: callable({
           name: "Conversation Thread Read",
           description:
-            "Read a conversation thread transcript by id with offset/limit pagination. Output messages use content for message text.",
+            "Read a conversation thread transcript by threadId with offset/limit pagination (message text is in content).",
           inputSchema: readInputSchema,
           primaryPositional: "threadId",
           run: async (input, opts) => {
@@ -292,7 +327,7 @@ export class ConversationThread implements ServerTool {
         }),
         [CONVERSATION_THREAD_CALLABLE_IDS.runSummarization]: callable({
           name: "Conversation Thread Run Summarization",
-          description: "Hidden admin runner for conversation thread refresh and summarization.",
+          description: "Admin runner to refresh and summarize eligible conversation threads.",
           inputSchema: runSummarizationInputSchema,
           hidden: true,
           run: async (input, opts) => {
@@ -309,29 +344,5 @@ export class ConversationThread implements ServerTool {
         }),
       }),
     });
-  }
-
-  get id(): string {
-    return this.tool.id;
-  }
-
-  init(): Promise<void> {
-    return this.tool.init();
-  }
-
-  destroy(): Promise<void> {
-    return this.tool.destroy();
-  }
-
-  list() {
-    return this.tool.list();
-  }
-
-  call(
-    callableId: string,
-    input: Record<string, unknown>,
-    opts?: ServerToolCallOptions,
-  ): Promise<ServerToolResult> {
-    return this.tool.call(callableId, input, opts);
   }
 }

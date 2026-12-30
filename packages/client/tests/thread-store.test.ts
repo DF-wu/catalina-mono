@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { ReadyTurnSlot, ReplayCheckpoint } from "@stanley2058/lilac-client-protocol";
 import { NativeThreadStore } from "../src/thread-store.ts";
 import {
@@ -296,6 +296,196 @@ describe("NativeThreadStore", () => {
     ]);
   });
 
+  test("a page joins a turn that already shows its reactions without the names", () => {
+    const reactions = (names: { userNames?: string[]; overflowCount?: number }) => ({
+      type: "data-reactions" as const,
+      id: "reactions",
+      data: { items: [{ emoji: "+1", count: 6, reacted: true, ...names }] },
+    });
+    const message = { id: "message_0", role: "assistant" as const, metadata: { position: 1 } };
+    const store = new NativeThreadStore();
+    store.replay({
+      kind: "window",
+      checkpoint: checkpoint(),
+      slots: [
+        { ...ready(0), messages: [{ ...message, parts: [reactions({})] }], partsCursor: "p_0_0" },
+      ],
+    });
+    const page = {
+      turnId: "turn_0",
+      historyGeneration: 0,
+      projectionRevision: 1,
+      messages: [
+        { id: "older", role: "assistant" as const, metadata: { position: 0 }, parts: [] },
+        { ...message, parts: [] },
+      ],
+    };
+    const chunk = (part: ReturnType<typeof reactions>) => ({
+      ...page,
+      chunks: [{ messageId: message.id, partIndex: 0, part }],
+    });
+    const changed = reactions({});
+    changed.data.items[0]!.count = 7;
+    expect(store.turnPage("slot_0", "p_0_0", chunk(changed))).toBe("ignored");
+    const named = reactions({ userNames: ["Ann"], overflowCount: 5 });
+    expect(store.turnPage("slot_0", "p_0_0", chunk(named))).toBe("applied");
+    const slot = store.get("slot_0");
+    if (slot?.kind !== "ready") throw new Error("missing slot");
+    expect(slot.partsCursor).toBeUndefined();
+    expect(slot.messages.map(({ id }) => id)).toEqual(["older", "message_0"]);
+  });
+
+  test("a page copies the turn a fixed number of times, and changes neither input", () => {
+    const part = (index: number) => ({ type: "text" as const, text: `part ${index}` });
+    const copiedPerItem = (count: number) => {
+      const store = new NativeThreadStore();
+      const held = {
+        id: "held",
+        role: "assistant" as const,
+        metadata: { position: 0 },
+        parts: [part(0)],
+      };
+      const page = {
+        turnId: "turn_0",
+        historyGeneration: 0,
+        projectionRevision: 1,
+        messages: Array.from({ length: count }, (_, index) => ({
+          id: `added_${index}`,
+          role: "assistant" as const,
+          metadata: { position: index + 1 },
+          parts: [],
+        })),
+        chunks: Array.from({ length: count }, (_, index) => ({
+          messageId: "held",
+          partIndex: index + 1,
+          part: part(index + 1),
+        })),
+      };
+      store.replay({
+        kind: "window",
+        checkpoint: checkpoint(),
+        slots: [{ ...ready(0), messages: [held], partsCursor: "p_0_1" }],
+      });
+      let copied = 0;
+      const iterate = Array.prototype[Symbol.iterator];
+      const spy = spyOn(Array.prototype, Symbol.iterator).mockImplementation(function (
+        this: unknown[],
+      ) {
+        copied += this.length;
+        return iterate.call(this);
+      });
+      const outcome = store.turnPage("slot_0", "p_0_1", page);
+      spy.mockRestore();
+      expect(outcome).toBe("applied");
+      const slot = store.get("slot_0");
+      expect(slot?.kind === "ready" && slot.messages.length).toBe(count + 1);
+      expect(slot?.kind === "ready" && slot.messages[0]?.parts).toEqual(
+        Array.from({ length: count + 1 }, (_, index) => part(index)),
+      );
+      expect(held.parts).toHaveLength(1);
+      expect(page.messages).toHaveLength(count);
+      return copied / count;
+    };
+    expect(copiedPerItem(100)).toBeLessThanOrEqual(copiedPerItem(10));
+  });
+
+  test("a new message joins a turn that is loaded in part, and pages still fill the gap", () => {
+    const store = new NativeThreadStore();
+    const message = (position: number) => ({
+      id: `message_${position}`,
+      role: "assistant" as const,
+      metadata: { createdAt: position, position },
+      parts: [{ type: "text" as const, text: `text ${position}` }],
+    });
+    store.replay({
+      kind: "window",
+      checkpoint: checkpoint(),
+      slots: [{ ...ready(0), messages: [message(0), message(2)], partsCursor: "p_0_0" }],
+    });
+    expect(
+      store.update({
+        checkpoint: checkpoint(2),
+        changes: [
+          {
+            kind: "append-message",
+            turnId: "turn_0",
+            position: 0,
+            message: { ...message(3), metadata: { createdAt: 3 } },
+          },
+        ],
+      }),
+    ).toBe("applied");
+    expect(
+      store.turnPage("slot_0", "p_0_0", {
+        turnId: "turn_0",
+        historyGeneration: 0,
+        projectionRevision: 2,
+        messages: [0, 1, 2, 3].map((position) => ({
+          ...message(position),
+          // The order of the keys differs from the order in the stored messages.
+          metadata: { position, createdAt: position },
+          parts: [],
+        })),
+        chunks: [0, 1, 2, 3].map((position) => ({
+          messageId: `message_${position}`,
+          partIndex: 0,
+          part: message(position).parts[0]!,
+        })),
+      }),
+    ).toBe("applied");
+    const slot = store.get("slot_0");
+    if (slot?.kind !== "ready") throw new Error("The turn is not loaded");
+    expect(slot.messages).toEqual([0, 1, 2, 3].map(message));
+    expect(slot.partsCursor).toBeUndefined();
+  });
+
+  test("a message that goes before another one reloads a turn that is loaded in part", () => {
+    const store = new NativeThreadStore();
+    store.replay({
+      kind: "window",
+      checkpoint: checkpoint(),
+      slots: [{ ...ready(0), partsCursor: "p_0_0" }],
+    });
+    expect(
+      store.update({
+        checkpoint: checkpoint(2),
+        changes: [
+          {
+            kind: "append-message",
+            turnId: "turn_0",
+            position: 0,
+            message: { id: "earlier", role: "assistant", parts: [] },
+            beforeMessageId: "message_0",
+          },
+        ],
+      }),
+    ).toBe("resync");
+  });
+
+  test("a missing text part outside a known unloaded suffix still requests a sync", () => {
+    for (const partsCursor of [undefined, "p_1_1", "p_0_0", "p_0_1_128"]) {
+      const store = new NativeThreadStore();
+      const slot = ready(0);
+      slot.messages[0]!.metadata = { position: 0 };
+      store.replay({ kind: "window", checkpoint: checkpoint(), slots: [{ ...slot, partsCursor }] });
+      expect(
+        store.update({
+          checkpoint: checkpoint(2),
+          changes: [
+            {
+              kind: "append-text",
+              turnId: slot.turnId,
+              position: 0,
+              messageId: "message_0",
+              partIndex: 2,
+              text: "new",
+            },
+          ],
+        }),
+      ).toBe("resync");
+    }
+  });
+
   test("late page cannot overwrite live updated turn", () => {
     const store = new NativeThreadStore();
     store.replay({
@@ -410,7 +600,7 @@ describe("cache and catalog", () => {
 });
 
 test("projection keys discard earlier projection records while scope keys stay stable", () => {
-  expect(JSON.parse(cacheProjectionKey(scope))).toEqual(["install", "owner", 1, 4]);
+  expect(JSON.parse(cacheProjectionKey(scope))).toEqual(["install", "owner", 1, 5]);
   expect(JSON.parse(cacheScopeKey(scope))).toEqual(["install", "owner", 1, 1]);
 });
 test("an invalid fragment publishes a restart cursor", () => {

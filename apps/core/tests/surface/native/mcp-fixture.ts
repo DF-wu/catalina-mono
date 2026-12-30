@@ -1,12 +1,12 @@
 import path from "node:path";
 import { Result } from "better-result";
-import { readMcpConfigFile } from "../../../src/mcp/config-file";
-import type { McpServerDefinition } from "../../../src/mcp/config-types";
-import { McpOAuthControlError } from "../../../src/mcp/oauth-control";
-import { mcpOAuthCallbackResponse } from "../../../src/mcp/oauth-callback";
-import { resolveMcpOAuthCallbackUrl } from "../../../src/mcp/oauth-provider";
-import type { McpServerStatus } from "../../../src/mcp/registry-types";
-import type { NativeRuntimeOptions } from "../../../src/surface/native/runtime";
+import { readMcpConfigFile } from "@stanley2058/lilac-mcp/config-file";
+import type { McpServerDefinition } from "../../../../../packages/mcp/src/config-types";
+import { McpOAuthControlError } from "@stanley2058/lilac-mcp/oauth-control";
+import { mcpOAuthCallbackResponse } from "@stanley2058/lilac-mcp/oauth-callback";
+import { resolveMcpOAuthCallbackUrl } from "@stanley2058/lilac-mcp/oauth-provider";
+import type { McpServerStatus } from "@stanley2058/lilac-mcp/registry-types";
+import type { NativeRuntimeOptions } from "@stanley2058/lilac-surface-native/runtime";
 
 /**
  * Servers whose URL host contains `unreachable` fail; OAuth servers need sign-in, which the fixture

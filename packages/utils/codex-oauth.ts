@@ -1,4 +1,3 @@
-import { chmod, mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 import { Result, TaggedError, type Result as ResultType } from "better-result";
@@ -11,22 +10,14 @@ import {
   shareOAuthRefresh,
   waitForOAuthRefresh,
 } from "./oauth-refresh";
+import { writeFileAtomic, type AtomicFileWriteFailed } from "./atomic-file";
 import { env } from "./env";
 import type { DecodedPersistedValue } from "./persistence";
-import {
-  capturePromiseResult,
-  captureResultOutcome,
-  isPanic,
-  opaqueErrorMessage,
-  settlePromiseResult,
-  settleSyncResult,
-  type CapturedSettlement,
-} from "./runtime-utils";
+import { settlePromiseResult, settleSyncResult } from "./runtime-utils";
 
 export const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 export const CODEX_OAUTH_ISSUER = "https://auth.openai.com";
 export const CODEX_OAUTH_PORT = 1455;
-export const CODEX_OAUTH_REDIRECT_URI = `http://localhost:${CODEX_OAUTH_PORT}/auth/callback`;
 
 const codexOAuthTokensSchema = z
   .object({
@@ -64,42 +55,25 @@ export type RefreshTokenResponse = z.infer<typeof refreshTokenResponseSchema>;
 
 export class CodexTokensReadFailed extends TaggedError("CodexTokensReadFailed")<{
   readonly operation: "inspect" | "read";
-  readonly storagePath: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
 
-export class CodexTokensMalformed extends TaggedError("CodexTokensMalformed")<{
-  readonly storagePath: string;
-  readonly message: string;
-}> {}
-
-export class CodexTokensCorrupt extends TaggedError("CodexTokensCorrupt")<{
-  readonly storagePath: string;
-  readonly issues: readonly string[];
-  readonly message: string;
-}> {}
-
-export class CodexTokensUnsupportedVersion extends TaggedError("CodexTokensUnsupportedVersion")<{
-  readonly storagePath: string;
-  readonly version: string;
+export class CodexTokensInvalid extends TaggedError("CodexTokensInvalid")<{
   readonly message: string;
 }> {}
 
 export class CodexTokensWriteInvalid extends TaggedError("CodexTokensWriteInvalid")<{
-  readonly storagePath: string;
   readonly cause: z.ZodError;
   readonly message: string;
 }> {}
 
 export class CodexTokensWriteFailed extends TaggedError("CodexTokensWriteFailed")<{
-  readonly storagePath: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
 
 export class CodexTokensCleanupFailed extends TaggedError("CodexTokensCleanupFailed")<{
-  readonly storagePath: string;
   readonly causes: readonly unknown[];
   readonly message: string;
 }> {}
@@ -107,7 +81,6 @@ export class CodexTokensCleanupFailed extends TaggedError("CodexTokensCleanupFai
 export class CodexTokensWriteAndCleanupFailed extends TaggedError(
   "CodexTokensWriteAndCleanupFailed",
 )<{
-  readonly storagePath: string;
   readonly writeError: CodexTokensWriteFailed;
   readonly cleanupError: CodexTokensCleanupFailed;
   readonly message: string;
@@ -121,7 +94,6 @@ export class CodexOAuthRequestFailed extends TaggedError("CodexOAuthRequestFaile
 }> {}
 
 export class CodexOAuthResponseInvalid extends TaggedError("CodexOAuthResponseInvalid")<{
-  readonly operation: "exchange" | "refresh";
   readonly cause: unknown;
   readonly message: string;
 }> {}
@@ -147,30 +119,22 @@ export const OAUTH_DUMMY_KEY = "lilac-codex-oauth-dummy-key";
 export function decodeCodexTokens(input: {
   readonly serialized: string | null;
   readonly storagePath: string;
-}): ResultType<
-  DecodedPersistedValue<CodexOAuthTokens | null>,
-  CodexTokensMalformed | CodexTokensCorrupt | CodexTokensUnsupportedVersion
-> {
+}): ResultType<DecodedPersistedValue<CodexOAuthTokens | null>, CodexTokensInvalid> {
   if (input.serialized === null) {
     return Result.ok({ value: null, provenance: "missing-defaulted" });
   }
   const serialized = input.serialized;
 
-  const parsedJson = Result.try({
-    try: () => JSON.parse(serialized) as unknown,
-    catch: (cause) => ({ cause }),
-  });
-  const jsonOutcome = captureResultOutcome(parsedJson);
-  if (!jsonOutcome.ok && isPanic(jsonOutcome.error.cause)) throw jsonOutcome.error.cause;
-  if (!jsonOutcome.ok) {
+  const parsedJson = settleSyncResult(() => JSON.parse(serialized) as unknown);
+  if (parsedJson.kind === "panic") throw parsedJson.panic;
+  if (parsedJson.kind === "failure") {
     return Result.err(
-      new CodexTokensMalformed({
-        storagePath: input.storagePath,
+      new CodexTokensInvalid({
         message: `Codex OAuth tokens at '${input.storagePath}' contain malformed JSON`,
       }),
     );
   }
-  const decoded = jsonOutcome.value;
+  const decoded = parsedJson.value;
 
   const current = codexOAuthTokensSchema.safeParse(decoded);
   if (current.success) {
@@ -189,82 +153,27 @@ export function decodeCodexTokens(input: {
   const typed = codexOAuthTokenTypeSchema.safeParse(decoded);
   if (typed.success && typed.data.type !== "oauth") {
     return Result.err(
-      new CodexTokensUnsupportedVersion({
-        storagePath: input.storagePath,
-        version: typed.data.type,
+      new CodexTokensInvalid({
         message: `Codex OAuth tokens at '${input.storagePath}' use unsupported type '${typed.data.type}'`,
       }),
     );
   }
 
   return Result.err(
-    new CodexTokensCorrupt({
-      storagePath: input.storagePath,
-      issues: current.error.issues.map((issue) => issue.message),
+    new CodexTokensInvalid({
       message: `Codex OAuth tokens at '${input.storagePath}' have invalid fields`,
     }),
   );
 }
 
-const CODEX_TOKEN_FIXTURE_PATH = "/fixture/codex.json";
-const CODEX_TOKEN_FIXTURE_FIELDS = {
-  access: "fixture-access",
-  refresh: "fixture-refresh",
-  expires: 1,
-} as const;
-
-export const codexTokensCodecCases = {
-  current: {
-    input: {
-      serialized: JSON.stringify({ type: "oauth", ...CODEX_TOKEN_FIXTURE_FIELDS }),
-      storagePath: CODEX_TOKEN_FIXTURE_PATH,
-    },
-    outcome: "ok",
-    provenance: "current",
-  },
-  legacy: {
-    input: {
-      serialized: JSON.stringify(CODEX_TOKEN_FIXTURE_FIELDS),
-      storagePath: CODEX_TOKEN_FIXTURE_PATH,
-    },
-    outcome: "ok",
-    provenance: "migrated",
-  },
-  "missing-defaulted": {
-    input: { serialized: null, storagePath: CODEX_TOKEN_FIXTURE_PATH },
-    outcome: "ok",
-    provenance: "missing-defaulted",
-  },
-  "unsupported-version": {
-    input: {
-      serialized: JSON.stringify({ type: "future", ...CODEX_TOKEN_FIXTURE_FIELDS }),
-      storagePath: CODEX_TOKEN_FIXTURE_PATH,
-    },
-    outcome: "error",
-  },
-  "malformed-serialization": {
-    input: { serialized: "{", storagePath: CODEX_TOKEN_FIXTURE_PATH },
-    outcome: "error",
-  },
-  "corrupt-fields": {
-    input: {
-      serialized: JSON.stringify({ type: "oauth", ...CODEX_TOKEN_FIXTURE_FIELDS, expires: "1" }),
-      storagePath: CODEX_TOKEN_FIXTURE_PATH,
-    },
-    outcome: "error",
-  },
-} as const;
-
 function parseJwtClaims(token: string): Record<string, unknown> | undefined {
   const parts = token.split(".");
   if (parts.length !== 3) return undefined;
-  const captured = Result.try({
-    try: () => JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as unknown,
-    catch: (cause) => ({ cause }),
-  });
-  const outcome = captureResultOutcome(captured);
-  if (!outcome.ok && isPanic(outcome.error.cause)) throw outcome.error.cause;
-  return outcome.ok ? jwtClaimsSchema.safeParse(outcome.value).data : undefined;
+  const decoded = settleSyncResult(
+    () => JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as unknown,
+  );
+  if (decoded.kind === "panic") throw decoded.panic;
+  return decoded.kind === "value" ? jwtClaimsSchema.safeParse(decoded.value).data : undefined;
 }
 
 function extractAccountIdFromClaims(claims: Record<string, unknown>): string | undefined {
@@ -308,130 +217,43 @@ export function extractAccountId(tokens: {
   return undefined;
 }
 
-async function ensureSecretDir(storagePath: string): Promise<void> {
-  const directory = path.dirname(storagePath);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") await chmod(directory, 0o700);
-}
-
-type CodexSecretFileHandle = Pick<FileHandle, "close" | "sync" | "writeFile">;
-
-export type CodexSecretFileOperations = {
-  readonly ensureDirectory: (storagePath: string) => Promise<void>;
-  readonly openTemporaryFile: (temporaryPath: string) => Promise<CodexSecretFileHandle>;
-  readonly openDirectory: (directoryPath: string) => Promise<CodexSecretFileHandle>;
-  readonly rename: (temporaryPath: string, storagePath: string) => Promise<void>;
-  readonly chmod: (storagePath: string, mode: number) => Promise<void>;
-  readonly unlink: (temporaryPath: string) => Promise<void>;
-  readonly syncDirectory: boolean;
-};
-
-const CODEX_SECRET_FILE_OPERATIONS: CodexSecretFileOperations = {
-  ensureDirectory: ensureSecretDir,
-  openTemporaryFile: (temporaryPath) => open(temporaryPath, "wx", 0o600),
-  openDirectory: (directoryPath) => open(directoryPath, "r"),
-  rename,
-  chmod,
-  unlink,
-  syncDirectory: process.platform !== "win32",
-};
-
-export async function writeSecretFileResult(
+async function writeSecretFileResult(
   storagePath: string,
   contents: string,
-  operations: CodexSecretFileOperations = CODEX_SECRET_FILE_OPERATIONS,
 ): Promise<
   ResultType<
     void,
     CodexTokensWriteFailed | CodexTokensCleanupFailed | CodexTokensWriteAndCleanupFailed
   >
 > {
-  const directory = path.dirname(storagePath);
-  const temporaryPath = path.join(
-    directory,
-    `.${path.basename(storagePath)}.${crypto.randomUUID()}.tmp`,
-  );
-  let handle: CodexSecretFileHandle | undefined;
-  let directoryHandle: CodexSecretFileHandle | undefined;
-  let needsCleanup = false;
-  let writeFailed = false;
-  let writeCause: unknown;
-  const cleanupCauses: unknown[] = [];
-
-  const written = await settlePromiseResult(async () => {
-    await operations.ensureDirectory(storagePath);
-    handle = await operations.openTemporaryFile(temporaryPath);
-    needsCleanup = true;
-    await handle.writeFile(contents, "utf8");
-    await handle.sync();
+  const written = await writeFileAtomic(storagePath, contents, {
+    mode: 0o600,
+    ignoreUmask: true,
+    privateDirectory: true,
+    syncDirectory: process.platform !== "win32",
   });
-  if (written.kind !== "value") {
-    writeFailed = true;
-    writeCause = written.kind === "panic" ? written.panic : written.restoreCause();
-  }
+  return written.mapError((failure) => secretFileWriteError(storagePath, failure));
+}
 
-  if (handle) {
-    const closed = await settlePromiseResult(() => handle!.close());
-    if (closed.kind !== "value")
-      cleanupCauses.push(closed.kind === "panic" ? closed.panic : closed.restoreCause());
-    handle = undefined;
-  }
-
-  if (!writeFailed && cleanupCauses.length === 0) {
-    const committed = await settlePromiseResult(async () => {
-      if (operations.syncDirectory) directoryHandle = await operations.openDirectory(directory);
-      await operations.rename(temporaryPath, storagePath);
-      needsCleanup = false;
-      if (process.platform !== "win32") await operations.chmod(storagePath, 0o600);
-      await directoryHandle?.sync();
-    });
-    if (committed.kind !== "value") {
-      writeFailed = true;
-      writeCause = committed.kind === "panic" ? committed.panic : committed.restoreCause();
-    }
-  }
-
-  if (directoryHandle) {
-    const closed = await settlePromiseResult(() => directoryHandle!.close());
-    if (closed.kind !== "value")
-      cleanupCauses.push(closed.kind === "panic" ? closed.panic : closed.restoreCause());
-  }
-  if (needsCleanup) {
-    const unlinked = await settlePromiseResult(() => operations.unlink(temporaryPath));
-    if (unlinked.kind !== "value")
-      cleanupCauses.push(unlinked.kind === "panic" ? unlinked.panic : unlinked.restoreCause());
-  }
-
-  if (isPanic(writeCause)) throw writeCause;
-  const cleanupPanic = cleanupCauses.find(isPanic);
-  if (cleanupPanic) throw cleanupPanic;
-
-  const cleanupError =
-    cleanupCauses.length > 0
-      ? new CodexTokensCleanupFailed({
-          storagePath,
-          causes: cleanupCauses,
-          message: `Failed to clean up resources after writing Codex OAuth tokens to '${storagePath}'`,
-        })
-      : undefined;
-  if (writeFailed) {
-    const writeError = new CodexTokensWriteFailed({
-      storagePath,
-      cause: writeCause,
-      message: `Failed to write Codex OAuth tokens to '${storagePath}': ${opaqueErrorMessage(writeCause, "Unknown write failure")}`,
-    });
-    return cleanupError
-      ? Result.err(
-          new CodexTokensWriteAndCleanupFailed({
-            storagePath,
-            writeError,
-            cleanupError,
-            message: `Failed to write Codex OAuth tokens to '${storagePath}' and clean up resources`,
-          }),
-        )
-      : Result.err(writeError);
-  }
-  return cleanupError ? Result.err(cleanupError) : Result.ok(undefined);
+function secretFileWriteError(
+  storagePath: string,
+  { writeError: cause, cleanupErrors }: AtomicFileWriteFailed,
+): CodexTokensWriteFailed | CodexTokensCleanupFailed | CodexTokensWriteAndCleanupFailed {
+  const cleanupError = new CodexTokensCleanupFailed({
+    causes: cleanupErrors,
+    message: `Failed to clean up resources after writing Codex OAuth tokens to '${storagePath}'`,
+  });
+  if (!cause) return cleanupError;
+  const writeError = new CodexTokensWriteFailed({
+    cause,
+    message: `Failed to write Codex OAuth tokens to '${storagePath}': ${cause.message}`,
+  });
+  if (cleanupErrors.length === 0) return writeError;
+  return new CodexTokensWriteAndCleanupFailed({
+    writeError,
+    cleanupError,
+    message: `Failed to write Codex OAuth tokens to '${storagePath}' and clean up resources`,
+  });
 }
 
 export async function readCodexTokensResult(
@@ -439,10 +261,7 @@ export async function readCodexTokensResult(
 ): Promise<
   ResultType<
     DecodedPersistedValue<CodexOAuthTokens | null>,
-    | CodexTokensReadFailed
-    | CodexTokensMalformed
-    | CodexTokensCorrupt
-    | CodexTokensUnsupportedVersion
+    CodexTokensReadFailed | CodexTokensInvalid
   >
 > {
   const file = Bun.file(storagePath);
@@ -452,7 +271,6 @@ export async function readCodexTokensResult(
     return Result.err(
       new CodexTokensReadFailed({
         operation: "inspect",
-        storagePath,
         cause: inspectOutcome.restoreCause(),
         message: `Failed to inspect Codex OAuth tokens at '${storagePath}'`,
       }),
@@ -467,7 +285,6 @@ export async function readCodexTokensResult(
     return Result.err(
       new CodexTokensReadFailed({
         operation: "read",
-        storagePath,
         cause: readOutcome.restoreCause(),
         message: `Failed to read Codex OAuth tokens at '${storagePath}'`,
       }),
@@ -482,26 +299,12 @@ export async function readCodexTokens(
   storagePath: string = STORAGE_PATH,
 ): Promise<CodexOAuthTokens | null> {
   const result = await readCodexTokensResult(storagePath);
-  const resolved = result.match<
-    | { readonly value: CodexOAuthTokens | null }
-    | {
-        readonly error:
-          | CodexTokensReadFailed
-          | CodexTokensMalformed
-          | CodexTokensCorrupt
-          | CodexTokensUnsupportedVersion;
-      }
-  >({
-    ok: (value) => ({ value: value.value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) {
-    if (resolved.error._tag === "CodexTokensReadFailed" && resolved.error.operation === "inspect") {
-      throw resolved.error.cause;
-    }
+  if (result.isErr()) {
+    const error = result.error;
+    if (error._tag === "CodexTokensReadFailed" && error.operation === "inspect") throw error.cause;
     return null;
   }
-  return resolved.value;
+  return result.value.value;
 }
 
 type CodexWriteResult<T = void> = ResultType<
@@ -526,65 +329,44 @@ export async function saveRotatedCodexTokens(
   expected: CodexOAuthTokens,
   next: CodexOAuthTokens,
 ): Promise<CodexWriteResult<CodexOAuthTokens | null>> {
-  using lock = await lockCodexTokenStore();
+  using _lock = await lockCodexTokenStore();
   const latest = await readCodexTokens();
   if (latest?.refresh !== expected.refresh || latest.access !== expected.access)
     return Result.ok(latest);
-  const saved = await writeValidatedCodexTokens(next, STORAGE_PATH, CODEX_SECRET_FILE_OPERATIONS);
+  const saved = await writeValidatedCodexTokens(next, STORAGE_PATH);
   return saved.map(() => next);
 }
 
 export async function writeCodexTokensResult(
   tokens: CodexOAuthTokens,
   storagePath: string = STORAGE_PATH,
-  operations: CodexSecretFileOperations = CODEX_SECRET_FILE_OPERATIONS,
 ): Promise<CodexWriteResult> {
-  using lock = await lockCodexTokenStore();
-  return await writeValidatedCodexTokens(tokens, storagePath, operations);
+  using _lock = await lockCodexTokenStore();
+  return await writeValidatedCodexTokens(tokens, storagePath);
 }
 
 async function writeValidatedCodexTokens(
   tokens: CodexOAuthTokens,
   storagePath: string,
-  operations: CodexSecretFileOperations,
 ): Promise<CodexWriteResult> {
   const validated = codexOAuthTokensSchema.safeParse(tokens);
   if (!validated.success) {
     return Result.err(
       new CodexTokensWriteInvalid({
-        storagePath,
         cause: validated.error,
         message: `Refusing to write invalid Codex OAuth tokens to '${storagePath}'`,
       }),
     );
   }
-  return writeSecretFileResult(
-    storagePath,
-    `${JSON.stringify(validated.data, null, 2)}\n`,
-    operations,
-  );
+  return writeSecretFileResult(storagePath, `${JSON.stringify(validated.data, null, 2)}\n`);
 }
 
 export async function writeCodexTokens(
   tokens: CodexOAuthTokens,
   storagePath: string = STORAGE_PATH,
-  operations: CodexSecretFileOperations = CODEX_SECRET_FILE_OPERATIONS,
 ): Promise<void> {
-  const result = await writeCodexTokensResult(tokens, storagePath, operations);
-  const resolved = result.match<
-    | { readonly value: void }
-    | {
-        readonly error:
-          | CodexTokensWriteInvalid
-          | CodexTokensWriteFailed
-          | CodexTokensCleanupFailed
-          | CodexTokensWriteAndCleanupFailed;
-      }
-  >({
-    ok: (value) => ({ value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw projectLegacyCodexTokenWriteFailure(resolved.error);
+  const result = await writeCodexTokensResult(tokens, storagePath);
+  if (result.isErr()) throw result.error;
 }
 
 export async function clearCodexTokensResult(
@@ -598,7 +380,7 @@ export async function clearCodexTokensResult(
     | CodexTokensWriteAndCleanupFailed
   >
 > {
-  using lock = await lockCodexTokenStore();
+  using _lock = await lockCodexTokenStore();
   const file = Bun.file(storagePath);
   const inspectOutcome = await settlePromiseResult(() => file.exists());
   if (inspectOutcome.kind === "panic") throw inspectOutcome.panic;
@@ -606,7 +388,6 @@ export async function clearCodexTokensResult(
     return Result.err(
       new CodexTokensReadFailed({
         operation: "inspect",
-        storagePath,
         cause: inspectOutcome.restoreCause(),
         message: `Failed to inspect Codex OAuth tokens at '${storagePath}'`,
       }),
@@ -615,38 +396,6 @@ export async function clearCodexTokensResult(
   const exists = inspectOutcome.value;
   if (!exists) return Result.ok(undefined);
   return await writeSecretFileResult(storagePath, "{}\n");
-}
-
-function projectLegacyCodexTokenWriteFailure(
-  error:
-    | CodexTokensWriteInvalid
-    | CodexTokensWriteFailed
-    | CodexTokensCleanupFailed
-    | CodexTokensWriteAndCleanupFailed,
-): unknown {
-  switch (error._tag) {
-    case "CodexTokensWriteInvalid":
-      return error.cause;
-    case "CodexTokensWriteFailed":
-      return new Error(error.message, { cause: error.cause });
-    case "CodexTokensCleanupFailed": {
-      const [firstCause, ...additionalCauses] = error.causes;
-      return additionalCauses.length === 0
-        ? new Error(
-            `Failed to write Codex OAuth tokens to '${error.storagePath}': ${opaqueErrorMessage(firstCause, "Unknown cleanup failure")}`,
-            { cause: firstCause },
-          )
-        : new AggregateError(
-            error.causes,
-            `Failed to write Codex OAuth tokens to '${error.storagePath}' and clean up resources`,
-          );
-    }
-    case "CodexTokensWriteAndCleanupFailed":
-      return new AggregateError(
-        [error.writeError.cause, ...error.cleanupError.causes],
-        error.message,
-      );
-  }
 }
 
 export type PkceCodes = {
@@ -711,7 +460,7 @@ export async function exchangeCodeForTokensResult(options: {
 }): Promise<
   ResultType<AuthorizationCodeTokenResponse, CodexOAuthRequestFailed | CodexOAuthResponseInvalid>
 > {
-  const requested = await capturePromiseResult(() =>
+  const requested = await settlePromiseResult(() =>
     (options.fetch ?? fetch)(`${CODEX_OAUTH_ISSUER}/oauth/token`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -725,19 +474,18 @@ export async function exchangeCodeForTokensResult(options: {
       signal: options.signal,
     }),
   );
-  const requestOutcome = captureResultOutcome(requested);
-  if (!requestOutcome.ok && isPanic(requestOutcome.error)) throw requestOutcome.error;
-  if (!requestOutcome.ok) {
+  if (requested.kind === "panic") throw requested.panic;
+  if (requested.kind === "failure") {
     logOAuthFailure({ provider: "codex" }, "authorization");
     return Result.err(
       new CodexOAuthRequestFailed({
         operation: "exchange",
-        cause: requestOutcome.error,
+        cause: requested.restoreCause(),
         message: "Token exchange request failed",
       }),
     );
   }
-  const response = requestOutcome.value;
+  const response = requested.value;
   if (!response.ok) {
     logOAuthFailure({ provider: "codex" }, "authorization", response.status);
     return Result.err(
@@ -749,48 +497,26 @@ export async function exchangeCodeForTokensResult(options: {
     );
   }
 
-  const decoded = await capturePromiseResult(() => response.json() as Promise<unknown>);
-  const decodedOutcome = captureResultOutcome(decoded);
-  if (!decodedOutcome.ok && isPanic(decodedOutcome.error)) throw decodedOutcome.error;
-  if (!decodedOutcome.ok) {
+  const decoded = await settlePromiseResult(() => response.json() as Promise<unknown>);
+  if (decoded.kind === "panic") throw decoded.panic;
+  if (decoded.kind === "failure") {
     return Result.err(
       new CodexOAuthResponseInvalid({
-        operation: "exchange",
-        cause: decodedOutcome.error,
+        cause: decoded.restoreCause(),
         message: "Token exchange response was not valid JSON",
       }),
     );
   }
-  const payload = decodedOutcome.value;
+  const payload = decoded.value;
   const parsed = authorizationCodeTokenResponseSchema.safeParse(payload);
   return parsed.success
     ? Result.ok(parsed.data)
     : Result.err(
         new CodexOAuthResponseInvalid({
-          operation: "exchange",
           cause: parsed.error,
           message: "Token exchange response has invalid fields",
         }),
       );
-}
-
-export async function exchangeCodeForTokens(options: {
-  code: string;
-  redirectUri: string;
-  pkce: PkceCodes;
-  fetch?: CodexOAuthFetch;
-  signal?: AbortSignal;
-}): Promise<AuthorizationCodeTokenResponse> {
-  const result = await exchangeCodeForTokensResult(options);
-  const resolved = result.match<
-    | { readonly value: AuthorizationCodeTokenResponse }
-    | { readonly error: CodexOAuthRequestFailed | CodexOAuthResponseInvalid }
-  >({
-    ok: (value) => ({ value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw projectLegacyCodexOAuthFailure(resolved.error);
-  return resolved.value;
 }
 
 type RefreshResult = ResultType<
@@ -879,7 +605,6 @@ async function exchangeRefreshToken(
     logOAuthFailure({ provider: "codex" }, "invalid_response");
     return Result.err(
       new CodexOAuthResponseInvalid({
-        operation: "refresh",
         cause: responseStarted.restoreCause(),
         message: "Token refresh response was not valid JSON",
       }),
@@ -891,7 +616,6 @@ async function exchangeRefreshToken(
     logOAuthFailure({ provider: "codex" }, "invalid_response");
     return Result.err(
       new CodexOAuthResponseInvalid({
-        operation: "refresh",
         cause:
           responseOutcome.kind === "failure"
             ? responseOutcome.restoreCause()
@@ -906,39 +630,10 @@ async function exchangeRefreshToken(
     ? Result.ok(parsed.data)
     : Result.err(
         new CodexOAuthResponseInvalid({
-          operation: "refresh",
           cause: parsed.error,
           message: "Token refresh response has invalid fields",
         }),
       );
-}
-
-export async function refreshAccessToken(
-  refreshToken: string,
-  fetchFn: CodexOAuthFetch = fetch,
-  signal?: AbortSignal,
-): Promise<RefreshTokenResponse> {
-  const result = await refreshAccessTokenResult(refreshToken, fetchFn, signal);
-  const resolved = result.match<
-    | { readonly value: RefreshTokenResponse }
-    | { readonly error: CodexOAuthRequestFailed | CodexOAuthResponseInvalid }
-  >({
-    ok: (value) => ({ value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw projectLegacyCodexOAuthFailure(resolved.error);
-  return resolved.value;
-}
-
-function projectLegacyCodexOAuthFailure(
-  error: CodexOAuthRequestFailed | CodexOAuthResponseInvalid,
-): unknown {
-  switch (error._tag) {
-    case "CodexOAuthRequestFailed":
-      return Object.hasOwn(error, "cause") ? error.cause : new Error(error.message);
-    case "CodexOAuthResponseInvalid":
-      return error.cause;
-  }
 }
 
 export type CodexOAuthCallbackPayload = {
@@ -986,14 +681,10 @@ export type CodexOAuthLogin = {
   pkce: PkceCodes;
   storagePath: string;
   result: Promise<CodexOAuthLoginResult>;
-  exchange(input: CodexOAuthCallbackPayload): Promise<CodexOAuthLoginResult>;
-  close(): Promise<void>;
-};
-
-export type CodexOAuthLoginWithResult = CodexOAuthLogin & {
   exchangeResult(
     input: CodexOAuthCallbackPayload,
   ): Promise<ResultType<CodexOAuthLoginResult, CodexOAuthLoginFailed>>;
+  close(): Promise<void>;
 };
 
 export type StartCodexOAuthLoginOptions = {
@@ -1022,7 +713,7 @@ function htmlError(error: string): string {
 
 export async function startCodexOAuthLogin(
   options: StartCodexOAuthLoginOptions = {},
-): Promise<CodexOAuthLoginWithResult> {
+): Promise<CodexOAuthLogin> {
   const pkce = await generatePKCE();
   const state = generateState();
   const callbackServer = options.callbackServer ?? "required";
@@ -1040,19 +731,8 @@ export async function startCodexOAuthLogin(
   const result = resultDeferred.promise;
   // Manual exchange callers are not required to await the automatic callback result.
   void (async () => {
-    const observed = await Result.tryPromise({
-      try: () => result,
-      catch: (cause) => ({ restoreCause: () => cause }),
-    });
-    const outcome = observed.match<
-      { readonly kind: "completed" } | { readonly kind: "failed"; restoreCause: () => unknown }
-    >({
-      ok: () => ({ kind: "completed" }),
-      err: ({ restoreCause }) => ({ kind: "failed", restoreCause }),
-    });
-    if (outcome.kind === "failed" && isPanic(outcome.restoreCause())) {
-      return result;
-    }
+    const observed = await settlePromiseResult(() => result);
+    if (observed.kind === "panic") return result;
   })();
 
   const stopServer = () => {
@@ -1101,24 +781,16 @@ export async function startCodexOAuthLogin(
       fetch: options.fetch,
       signal: exchangeController.signal,
     });
-    const exchangedTokens = tokens.match<
-      AuthorizationCodeTokenResponse | CodexOAuthRequestFailed | CodexOAuthResponseInvalid
-    >({
-      ok: (value) => value,
-      err: (error) => error,
-    });
-    if (
-      CodexOAuthRequestFailed.is(exchangedTokens) ||
-      CodexOAuthResponseInvalid.is(exchangedTokens)
-    ) {
+    if (tokens.isErr()) {
       return Result.err(
         new CodexOAuthLoginFailed({
           issue: "token-exchange",
-          cause: exchangedTokens,
-          message: exchangedTokens.message,
+          cause: tokens.error,
+          message: tokens.error.message,
         }),
       );
     }
+    const exchangedTokens = tokens.value;
     if (closed) {
       return Result.err(
         new CodexOAuthLoginFailed({ issue: "closed", message: "Codex OAuth login closed" }),
@@ -1194,70 +866,40 @@ export async function startCodexOAuthLogin(
     return settlement.kind === "value" ? settlement.value : currentExchange;
   };
 
-  const exchange = async (input: CodexOAuthCallbackPayload): Promise<CodexOAuthLoginResult> => {
-    const exchanged = await exchangeResult(input);
-    const resolved = exchanged.match<
-      { readonly value: CodexOAuthLoginResult } | { readonly error: CodexOAuthLoginFailed }
-    >({
-      ok: (value) => ({ value }),
-      err: (error) => ({ error }),
-    });
-    if ("error" in resolved) throw projectLegacyCodexOAuthLoginFailure(resolved.error);
-    return resolved.value;
-  };
-
   if (callbackServer !== "disabled") {
-    const served = Result.try({
-      try: () =>
-        Bun.serve({
-          hostname: "localhost",
-          port: options.port ?? CODEX_OAUTH_PORT,
-          async fetch(request) {
-            const url = new URL(request.url);
-            if (url.pathname !== "/auth/callback")
-              return new Response("Not found", { status: 404 });
+    const serveOutcome = settleSyncResult(() =>
+      Bun.serve({
+        hostname: "localhost",
+        port: options.port ?? CODEX_OAUTH_PORT,
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname !== "/auth/callback") return new Response("Not found", { status: 404 });
 
-            const callbackState = url.searchParams.get("state");
-            if (callbackState !== state) {
-              const error = new Error("Invalid state - potential CSRF or mismatched start step");
-              return new Response(htmlError(error.message), {
-                status: 400,
-                headers: { "Content-Type": "text/html" },
-              });
-            }
-
-            const exchanged = await exchangeResult({ callbackUrl: request.url });
-            const respond = exchanged.match<() => Response>({
-              ok: () => () =>
-                new Response(HTML_SUCCESS, { headers: { "Content-Type": "text/html" } }),
-              err: (error) => () => {
-                const cause = projectLegacyCodexOAuthLoginFailure(error);
-                if (!activeExchange && !settled) {
-                  settled = true;
-                  stopServer();
-                  resultDeferred.reject(cause);
-                }
-                return new Response(
-                  htmlError(opaqueErrorMessage(cause, "Unknown Codex OAuth callback failure")),
-                  {
-                    status: 400,
-                    headers: { "Content-Type": "text/html" },
-                  },
-                );
-              },
+          const callbackState = url.searchParams.get("state");
+          if (callbackState !== state) {
+            const error = new Error("Invalid state - potential CSRF or mismatched start step");
+            return new Response(htmlError(error.message), {
+              status: 400,
+              headers: { "Content-Type": "text/html" },
             });
-            return respond();
-          },
-        }),
-      catch: (cause) => ({ cause }),
-    });
-    const serveOutcome = served.match<CapturedSettlement<ReturnType<typeof Bun.serve>>>({
-      ok: (value) => ({ kind: "value", value }),
-      err: ({ cause }) =>
-        isPanic(cause)
-          ? { kind: "panic", panic: cause }
-          : { kind: "failure", restoreCause: () => cause },
-    });
+          }
+
+          const exchanged = await exchangeResult({ callbackUrl: request.url });
+          if (exchanged.isErr()) {
+            if (!activeExchange && !settled) {
+              settled = true;
+              stopServer();
+              resultDeferred.reject(exchanged.error);
+            }
+            return new Response(htmlError(exchanged.error.message), {
+              status: 400,
+              headers: { "Content-Type": "text/html" },
+            });
+          }
+          return new Response(HTML_SUCCESS, { headers: { "Content-Type": "text/html" } });
+        },
+      }),
+    );
     if (serveOutcome.kind === "panic") throw serveOutcome.panic;
     if (serveOutcome.kind === "failure" && callbackServer === "required")
       throw serveOutcome.restoreCause();
@@ -1277,7 +919,6 @@ export async function startCodexOAuthLogin(
     storagePath,
     result,
     exchangeResult,
-    exchange,
     close() {
       if (closePromise) return closePromise;
       closed = true;
@@ -1295,28 +936,6 @@ export async function startCodexOAuthLogin(
       return closePromise;
     },
   };
-}
-
-function projectLegacyCodexOAuthLoginFailure(error: CodexOAuthLoginFailed): unknown {
-  switch (error.issue) {
-    case "token-exchange":
-      if (
-        error.cause instanceof CodexOAuthRequestFailed ||
-        error.cause instanceof CodexOAuthResponseInvalid
-      ) {
-        return projectLegacyCodexOAuthFailure(error.cause);
-      }
-      return Object.hasOwn(error, "cause") ? error.cause : new Error(error.message);
-    case "token-write":
-      return Object.hasOwn(error, "cause") ? error.cause : new Error(error.message);
-    case "closed":
-    case "already-completed":
-    case "exchange-in-progress":
-    case "invalid-state":
-    case "provider-error":
-    case "missing-code":
-      return new Error(error.message);
-  }
 }
 
 export function getCodexAuthStoragePath(): string {

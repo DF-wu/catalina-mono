@@ -1,4 +1,4 @@
-import { captureError } from "../shared/error-capture.js";
+import { captureError, OperationAndCleanupFailed } from "@stanley2058/lilac-utils/error-capture";
 import { constants } from "node:fs";
 import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
@@ -7,7 +7,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { errorCode } from "@stanley2058/lilac-utils";
 import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
 
-import { adaptToolResultToHost, preserveToolPanic } from "../tools/tool-result-adapters";
+import {
+  adaptToolResultToHost,
+  preserveToolPanic,
+} from "@stanley2058/lilac-utils/tool-result-adapters";
 
 const CORE_DEAD_LETTER_KEY_BYTES = 32;
 const CORE_DEAD_LETTER_KEY_FILE = "event-dead-letter.key";
@@ -22,30 +25,11 @@ export type CoreDeadLetterKeyOperation =
   | "remove-temporary-key";
 
 export class CoreDeadLetterKeyAccessFailed extends TaggedError("CoreDeadLetterKeyAccessFailed")<{
-  readonly operation: CoreDeadLetterKeyOperation;
-  readonly keyPath: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
 
-export class CoreDeadLetterKeyCleanupFailed extends TaggedError("CoreDeadLetterKeyCleanupFailed")<{
-  readonly keyPath: string;
-  readonly cause: unknown;
-  readonly message: string;
-}> {}
-
-export class CoreDeadLetterKeyAccessAndCleanupFailed extends TaggedError(
-  "CoreDeadLetterKeyAccessAndCleanupFailed",
-)<{
-  readonly access: CoreDeadLetterKeyAccessFailed;
-  readonly cleanup: CoreDeadLetterKeyCleanupFailed;
-  readonly message: string;
-}> {}
-
-export type CoreDeadLetterKeyError =
-  | CoreDeadLetterKeyAccessFailed
-  | CoreDeadLetterKeyCleanupFailed
-  | CoreDeadLetterKeyAccessAndCleanupFailed;
+export type CoreDeadLetterKeyError = CoreDeadLetterKeyAccessFailed | OperationAndCleanupFailed;
 
 export function resolveCoreDeadLetterKeyPath(dataDir: string): string {
   return path.join(dataDir, "secret", CORE_DEAD_LETTER_KEY_FILE);
@@ -123,19 +107,14 @@ export async function loadOrCreateCoreDeadLetterKey(options: {
         operation = "read-key";
         {
           const readKey = await Result.tryPromise({
-            try: async () => {
-              return {
-                status: "return",
-                value: Result.ok(await readCoreDeadLetterKey(keyPath)),
-              } as const;
-            },
+            try: () => readCoreDeadLetterKey(keyPath),
             catch: captureError,
           });
           if (readKey.isErr()) {
             const cause = readKey.error.cause;
             if (errorCode(cause) !== "ENOENT") throw cause;
-          } else if (readKey.value.status === "return") {
-            return readKey.value.value;
+          } else {
+            return Result.ok(readKey.value);
           }
         }
 
@@ -209,24 +188,11 @@ export async function loadOrCreateCoreDeadLetterKey(options: {
 
       if (Panic.is(cause)) preserveToolPanic(cause);
       if (cleanupCause !== undefined && Panic.is(cleanupCause)) preserveToolPanic(cleanupCause);
-      const access = new CoreDeadLetterKeyAccessFailed({
-        operation,
-        keyPath,
-        cause,
-        message: `Core dead-letter key access failed during ${operation}`,
-      });
-      if (cleanupCause === undefined) return Result.err(access);
-      const cleanup = new CoreDeadLetterKeyCleanupFailed({
-        keyPath,
-        cause: cleanupCause,
-        message: "Core dead-letter temporary key cleanup failed",
-      });
+      const message = `Core dead-letter key access failed during ${operation}`;
       return Result.err(
-        new CoreDeadLetterKeyAccessAndCleanupFailed({
-          access,
-          cleanup,
-          message: `${access.message}; cleanup also failed`,
-        }),
+        cleanupCause === undefined
+          ? new CoreDeadLetterKeyAccessFailed({ cause, message })
+          : new OperationAndCleanupFailed({ message: `${message}; cleanup also failed` }),
       );
     }
     return captured.value;

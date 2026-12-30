@@ -1,8 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import type { AdapterPlatform } from "@stanley2058/lilac-event-bus";
 
-import { resolveAuthenticatedOrigin } from "../../src/tool-server/request-message-cache";
-import { isSurfaceRefPlatform, type SurfacePrincipalPlatform } from "../../src/surface/types";
+import { projectAuthenticatedRequest as resolveAuthenticatedOrigin } from "@stanley2058/lilac-surface-contracts/authenticated-request";
+import {
+  isSurfaceRefPlatform,
+  type SurfacePrincipalPlatform,
+} from "@stanley2058/lilac-surface-contracts/types";
 
 /**
  * Widening the TypeScript union was not enough here.

@@ -12,8 +12,13 @@ import {
   type DisplayStreamTarget,
   type ReplayReply,
 } from "@stanley2058/lilac-client-protocol";
-import { createNativeIntegrationFixture, integrationValue } from "./integration-fixture";
-import { seedNativeSubagent } from "./subagent-fixture";
+import {
+  completed,
+  createNativeIntegrationFixture,
+  nativePrompt,
+  waitForStore,
+} from "./integration-fixture";
+import { seedNativeSubagent } from "../../../../../packages/native-store/tests/subagent-fixture";
 
 async function fixture() {
   const f = await createNativeIntegrationFixture();
@@ -22,28 +27,8 @@ async function fixture() {
     commandId: crypto.randomUUID(),
     title: "Agent streams",
   });
-  const receipt = await client.inputs.submit({
-    threadId: thread.id,
-    commandId: crypto.randomUUID(),
-    mode: "prompt",
-    historyGeneration: 0,
-    text: "Research this",
-    attachmentIds: [],
-    skillIds: [],
-  });
-  if (!f.store.getInput(receipt.inputId).unwrap().completedAt) {
-    await new Promise<void>((resolve) => {
-      const stop = f.store.subscribe(() => {
-        if (!f.store.getInput(receipt.inputId).unwrap().completedAt) return;
-        stop();
-        resolve();
-      });
-      if (f.store.getInput(receipt.inputId).unwrap().completedAt) {
-        stop();
-        resolve();
-      }
-    });
-  }
+  const receipt = await client.inputs.submit(nativePrompt(thread.id, "Research this"));
+  await completed(f.store, receipt.inputId);
   const child = seedNativeSubagent(f.store, f.workflows, thread.id);
   const target: DisplayStreamTarget = {
     kind: "subagent",
@@ -60,6 +45,17 @@ async function fixture() {
   });
   if (!publisher) throw new Error("Missing native child publisher");
   return { ...f, client, thread, receipt, child, target, publisher };
+}
+
+function childStreamSettled(f: Awaited<ReturnType<typeof fixture>>) {
+  const stream = f.store.findAgentStream(f.child.run.runId).unwrap()!;
+  return waitForStore(f.store, () => {
+    const reply = f.store.syncAgentStream("owner", f.thread.id, stream.id).unwrap();
+    return (
+      reply.kind === "window" &&
+      reply.slots.some((slot) => slot.kind === "ready" && slot.state === "complete")
+    );
+  });
 }
 
 test("thread and child subscriptions share display projection, deltas, completed history, and replay checkpoints", async () => {
@@ -95,7 +91,7 @@ test("thread and child subscriptions share display projection, deltas, completed
       label: "bash cat report.md",
       detail: "bash cat report.md",
     });
-    integrationValue(await f.publisher.captureBarrier());
+    (await f.publisher.captureBarrier()).unwrap();
     const next = await events.next();
     const nextEvent = threadEventSchema.parse(next.value);
     if (nextEvent.kind !== "replay") throw new Error("Missing stream delta");
@@ -115,28 +111,8 @@ test("thread and child subscriptions share display projection, deltas, completed
     });
     f.publisher.textStart({ partId: "answer", stepId: "step", phase: "final_answer" });
     f.publisher.textDelta("answer", "Verified answer.");
-    integrationValue(await f.publisher.terminal("complete"));
-    const stream = f.store.findAgentStream(f.child.run.runId).unwrap()!;
-    await new Promise<void>((resolve) => {
-      const finished = () => {
-        const reply = f.store.syncAgentStream("owner", f.thread.id, stream.id).unwrap();
-        return (
-          reply.kind === "window" &&
-          reply.slots.some((slot) => slot.kind === "ready" && slot.state === "complete")
-        );
-      };
-      if (finished()) return resolve();
-      const stop = f.store.subscribe(() => {
-        if (finished()) {
-          stop();
-          resolve();
-        }
-      });
-      if (finished()) {
-        stop();
-        resolve();
-      }
-    });
+    (await f.publisher.terminal("complete")).unwrap();
+    await childStreamSettled(f);
     const replay: ReplayReply = await f.client.streams.sync({ target: f.target, checkpoint });
     expect(replay.kind).toBe("delta");
     store.replay(replay);
@@ -247,14 +223,14 @@ test("workflow cancellation settles an observed child even before model output a
       detail: "Stopped",
     });
     expect(changed).toBe(true);
-    integrationValue(
+    (
       await f.bus.publish(lilacEventTypes.EvtWorkflowRunChanged, {
         runId: f.child.run.runId,
         revisionId: f.child.run.revisionId,
         state: "cancelled",
         ts: Date.now(),
-      }),
-    );
+      })
+    ).unwrap();
     expect(await next).toMatchObject({
       value: {
         kind: "replay",
@@ -348,28 +324,8 @@ test("child attachments and HTML previews use the parent resource authority", as
       "preview",
       "Report ready.\n\n```html-preview-file\nchild-report.html\n```\n",
     );
-    integrationValue(await f.publisher.terminal("complete"));
-    const stream = f.store.findAgentStream(f.child.run.runId).unwrap()!;
-    await new Promise<void>((resolve) => {
-      const complete = () => {
-        const reply = f.store.syncAgentStream("owner", f.thread.id, stream.id).unwrap();
-        return (
-          reply.kind === "window" &&
-          reply.slots.some((slot) => slot.kind === "ready" && slot.state === "complete")
-        );
-      };
-      if (complete()) return resolve();
-      const stop = f.store.subscribe(() => {
-        if (complete()) {
-          stop();
-          resolve();
-        }
-      });
-      if (complete()) {
-        stop();
-        resolve();
-      }
-    });
+    (await f.publisher.terminal("complete")).unwrap();
+    await childStreamSettled(f);
     const reply = await f.client.streams.sync({ target: f.target });
     if (reply.kind !== "window") throw new Error("Missing child window");
     const slot = reply.slots.find((slot) => slot.kind === "ready");
@@ -405,29 +361,8 @@ test("rewinding a later parent turn preserves an earlier child's subscription", 
   const controller = new AbortController();
   let events: Awaited<ReturnType<typeof f.client.streams.watch>> | undefined;
   try {
-    const later = await f.client.inputs.submit({
-      threadId: f.thread.id,
-      commandId: crypto.randomUUID(),
-      mode: "prompt",
-      historyGeneration: 0,
-      text: "Later work",
-      attachmentIds: [],
-      skillIds: [],
-    });
-    await new Promise<void>((resolve) => {
-      const finished = () => !!f.store.getInput(later.inputId).unwrap().completedAt;
-      if (finished()) return resolve();
-      const stop = f.store.subscribe(() => {
-        if (finished()) {
-          stop();
-          resolve();
-        }
-      });
-      if (finished()) {
-        stop();
-        resolve();
-      }
-    });
+    const later = await f.client.inputs.submit(nativePrompt(f.thread.id, "Later work"));
+    await completed(f.store, later.inputId);
     events = await f.client.streams.watch({ target: f.target }, { signal: controller.signal });
     await events.next();
     const next = events.next();
@@ -448,7 +383,7 @@ test("rewinding a later parent turn preserves an earlier child's subscription", 
       state: "complete",
       detail: "Still retained",
     });
-    integrationValue(await f.publisher.captureBarrier());
+    (await f.publisher.captureBarrier()).unwrap();
     expect(await next).toMatchObject({ value: { kind: "replay", reply: { kind: "delta" } } });
     f.store.finishMutation(parent.id, parent.historyGeneration + 1).unwrap();
     expect(await f.client.streams.sync({ target: f.target })).toMatchObject({ kind: "window" });
@@ -473,7 +408,7 @@ test("child activity text left out of replay loads through the child stream", as
       output,
       exitCode: 0,
     });
-    integrationValue(await f.publisher.captureBarrier());
+    (await f.publisher.captureBarrier()).unwrap();
     const reply = await f.client.streams.sync({ target: f.target });
     const slot = reply.kind === "window" ? reply.slots.findLast((s) => s.kind === "ready") : null;
     if (slot?.kind !== "ready") throw new Error("Missing child turn");
@@ -499,3 +434,45 @@ test("child activity text left out of replay loads through the child stream", as
     await f.close();
   }
 }, 15000);
+
+test("a restarted run saves the preview page of the answer that it had finished", async () => {
+  const f = await fixture();
+  try {
+    await writeFile(path.join(f.workspaceRoot, "report.html"), "<h1>Report</h1>");
+    const answer = "Report ready.\n\n```html-preview-file\nreport.html\n```\n";
+    f.publisher.textStart({ partId: "answer", stepId: "step", phase: "final_answer" });
+    f.publisher.textDelta("answer", answer);
+    f.publisher.stepEnd("stop");
+    const { barrier, frontier } = f.publisher.captureCheckpoint();
+    (await barrier).unwrap();
+
+    const restarted = f.runtime.createOutput({
+      getSafetyMode: () => "trusted",
+      requestId: f.child.requestId,
+      sessionId: f.child.sessionId,
+      requestClient: "unknown",
+      workflowRunId: f.child.run.runId,
+      prompt: "Research the question",
+      recoveryOutputFrontier: frontier,
+      recoveredTexts: [answer],
+    });
+    (await restarted!.terminal("complete")).unwrap();
+
+    const reply = await f.client.streams.sync({ target: f.target });
+    if (reply.kind !== "window") throw new Error("Missing child window");
+    const message = reply.slots
+      .flatMap((slot) => (slot.kind === "ready" ? slot.messages : []))
+      .find((message) => message.role === "assistant");
+    if (!message) throw new Error("Missing answer");
+    const preview = f.store
+      .readHtmlPreview("owner", {
+        threadId: f.thread.id,
+        messageId: message.id,
+        path: "report.html",
+      })
+      .unwrap();
+    expect(preview.uploadId).toBeDefined();
+  } finally {
+    await f.close();
+  }
+});

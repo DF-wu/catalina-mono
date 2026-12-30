@@ -161,11 +161,21 @@ docker exec --user "$runtime_user" "$container_name" /bin/sh -c \
 mount_owner=$(docker exec "$container_name" /usr/bin/stat --format='%u:%g' /mnt/lilac-image-verification/output)
 [[ $mount_owner == "$expected_uid:$expected_uid" ]] || fail "bind-mount output has the wrong owner"
 docker exec --user "$runtime_user" "$container_name" /usr/local/bin/bun -e \
-  'await import("./apps/core/src/surface/native/runtime.ts")' >/dev/null || \
+  'await import("./packages/surface-native/src/runtime.ts")' >/dev/null || \
   fail "native runtime dependencies are incomplete"
 docker exec --user "$runtime_user" "$container_name" /usr/local/bin/bun -e \
-  'const { parseWorkflowDefinition } = await import("./apps/core/src/workflow/workflow-parser.ts"); if (parseWorkflowDefinition("").status !== "ok") process.exit(1)' >/dev/null || \
+  'const { parseWorkflowDefinition } = await import("./packages/workflow/src/workflow-parser.ts"); if (parseWorkflowDefinition("").status !== "ok") process.exit(1)' >/dev/null || \
   fail "workflow parser did not load"
+
+docker exec --user "$runtime_user" --workdir /app "$container_name" /usr/local/bin/bun -e '
+  const { localRunner, remoteRunnerBinaryPath, REMOTE_RUNNER_TARGETS } = await import("./apps/remote-runner/index.ts");
+  for (const target of REMOTE_RUNNER_TARGETS)
+    if (!(await Bun.file(remoteRunnerBinaryPath(target)).exists())) throw new Error(`no runner for ${target}`);
+  (await localRunner.home()).unwrap();
+  const command = (await localRunner.spawn({ args: ["bash", "-c", "exit 7"], env: {}, inheritEnv: true, killTree: true })).unwrap();
+  if ((await command.exited).exitCode !== 7) throw new Error("the command did not run");
+  command.release();
+' >/dev/null || fail "the runner cannot run commands"
 
 for path in /app /usr/local/bin/bun /usr/local/bin/tools /usr/local/bin/tools-worker \
   /usr/local/bin/tools-build-id /usr/local/bin/tools-build-info.json \
@@ -191,7 +201,7 @@ for path in \
   /app/packages/utils/builtin-skills/customize-lilac/references/core-config.md \
   /app/packages/utils/builtin-skills/customize-lilac/references/data-layout.md \
   /app/packages/utils/builtin-skills/customize-lilac/references/themes.md \
-  /app/apps/core/builtin-themes/kumo/theme.json \
+  /app/packages/surface-native/builtin-themes/kumo/theme.json \
   /app/apps/core/scripts/check-themes.ts \
   /app/packages/utils/config-templates/core-config.example.yaml \
   /app/packages/utils/core-config.ts; do

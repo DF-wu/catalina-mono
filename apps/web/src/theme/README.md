@@ -11,27 +11,11 @@ travel with its foreground. Links use `text-link`, independently of button fill.
 distinct use with a source, fallback, and gallery example. `draft` aliases warning; shadcn names such
 as destructive and ring are aliases too. The default Tailwind color palette is disabled.
 
-## Registering a pair
-
-The adapter accepts already resolved theme objects. For example, in application bootstrap:
-
-```ts
-import light from "./themes/example-light.json";
-import dark from "./themes/example-dark.json";
-import { resolveTheme } from "./resolve-theme";
-import { installThemes } from "./theme";
-
-installThemes({ light: resolveTheme(light, "light"), dark: resolveTheme(dark, "dark") });
-```
-
-Treat registered objects as immutable; replacing a theme requires resolving and installing a new
-object.
-
 ## Installed themes
 
 Lilac is the only bundled theme (`catalog.ts`). Every other theme is installed: Core reads theme
-directories from `apps/core/builtin-themes/` and `DATA_DIR/themes/`, validates them in
-`apps/core/src/surface/native/themes.ts`, and serves them through `appearance.themes`. The wire format
+directories from `packages/surface-native/builtin-themes/` and `DATA_DIR/themes/`, validates them in
+`packages/surface-native/src/themes.ts`, and serves them through `appearance.themes`. The wire format
 is in `packages/client-protocol/src/appearance.ts`: hex colors, sanitized token colors, and bounded
 styles. `ThemeSync` loads the list after connecting and registers the Reload themes action.
 

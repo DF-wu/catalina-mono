@@ -1,11 +1,7 @@
 import { isGeneratedMessage } from "@stanley2058/lilac-agent";
 import type { ModelMessage, UserContent } from "ai";
 
-import { stripSurfaceMetadataLines } from "../surface-metadata";
-
-export function latestUserText(messages: readonly ModelMessage[]): string {
-  return latestUserInput(messages).text;
-}
+import { stripSurfaceMetadataLines } from "@stanley2058/lilac-surface-contracts/surface-metadata";
 
 export type LatestUserInput = {
   text: string;

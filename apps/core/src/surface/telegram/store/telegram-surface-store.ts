@@ -2,8 +2,8 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { configureSqliteConnection } from "../../../shared/sqlite";
-import type { AdapterEvent } from "../../events";
+import { configureSqliteConnection } from "@stanley2058/lilac-utils/sqlite";
+import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
 import {
   parseStoredAdapterEvent,
   parseStoredTelegramRaw,

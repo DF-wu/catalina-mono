@@ -43,11 +43,10 @@ export function nativeWebHttpFailure(error: WebRequestFailed): never {
 }
 
 function httpValue<T>(result: Result<T, WebRequestFailed>): T {
-  const settle = result.match({
-    ok: (value) => () => value,
-    err: (error) => () => nativeWebHttpFailure(error),
-  });
-  return settle();
+  if (result.isErr()) {
+    return nativeWebHttpFailure(result.error);
+  }
+  return result.value;
 }
 
 function responseStatus(response: Response): Result<Response, WebRequestFailed> {
@@ -185,14 +184,12 @@ export async function linkWebSession(token: string | null): Promise<{ created: b
 /** Throws when the server could not decide. */
 export async function establishWebSession(token?: string): Promise<boolean> {
   const result = await exchangeSession(token);
-  const settle = result.match<() => boolean>({
-    ok: () => () => true,
-    err: (error) => () =>
-      error.code === "unauthenticated" || error.code === "forbidden"
-        ? false
-        : nativeWebHttpFailure(error),
-  });
-  return settle();
+  if (result.isErr()) {
+    return result.error.code === "unauthenticated" || result.error.code === "forbidden"
+      ? false
+      : nativeWebHttpFailure(result.error);
+  }
+  return true;
 }
 
 const devicesSchema = z.strictObject({
@@ -364,7 +361,8 @@ const uploadIdPattern = z.regexes.uuid();
 /** Other URLs, such as local previews and demo assets, pass through unchanged. */
 export function displayImageUrl(href: string, size: "thumbnail" | "full" = "thumbnail"): string {
   const id = /\/api\/resources\/([^/?#]+)$/u.exec(href)?.[1];
-  if (!id) return href;
+  // Core serves these external files unresized, so a second URL would only download them again.
+  if (!id || /^x[fo]_/u.test(id)) return href;
   if (size === "thumbnail") return `${href}/display`;
   return uploadIdPattern.test(id) ? `${href}/display?size=full` : href;
 }

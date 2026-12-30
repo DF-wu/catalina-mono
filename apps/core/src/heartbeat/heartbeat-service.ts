@@ -1,8 +1,7 @@
-import { captureError } from "../shared/error-capture.js";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import {
   lilacEventTypes,
   type CmdRequestMessageData,
-  type DeliveryDisposition,
   type EventDeliveryDoneError,
   type EventDeliveryStartFailed,
   type EventDeliveryStopFailed,
@@ -17,7 +16,11 @@ import {
   type CoreConfig,
 } from "@stanley2058/lilac-utils";
 import { Result, TaggedError, type Result as ResultType } from "better-result";
-import { preserveToolPanic } from "../tools/tool-result-adapters";
+import { safeRuntimeErrorText } from "@stanley2058/lilac-utils/runtime-error-format";
+import {
+  adaptToolResultToHost,
+  preserveToolPanic,
+} from "@stanley2058/lilac-utils/tool-result-adapters";
 
 import {
   buildHeartbeatRequestMessages,
@@ -25,10 +28,10 @@ import {
   type HeartbeatWakeReason,
   isHeartbeatSessionId,
   resolveHeartbeatModelOverride,
-} from "./common";
-import { consumerId } from "../shared/event-bus-consumer";
-import { adaptEventPublishResultToHost } from "../shared/event-bus-result";
-import { computeNextCronAtMs } from "../workflow/cron";
+} from "@stanley2058/lilac-surface-contracts/heartbeat-session";
+import { consumerId } from "@stanley2058/lilac-event-bus/event-bus-consumer";
+import { acceptPendingPublication } from "@stanley2058/lilac-event-bus/event-bus-result";
+import { computeNextCronAtMs } from "@stanley2058/lilac-workflow/cron";
 
 type TimerHandle = ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>;
 
@@ -43,23 +46,12 @@ type HeartbeatLifecycleSubscription = {
 };
 
 const DEFAULT_HEARTBEAT_CRON = "*/30 * * * *";
+/** A longer timeout fires at once. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 export class HeartbeatLifecycleEventInvalid extends TaggedError("HeartbeatLifecycleEventInvalid")<{
-  readonly missingHeaders: readonly ("request_id" | "session_id")[];
   readonly message: string;
 }> {}
-
-export class HeartbeatLifecycleDependencyUnavailable extends TaggedError(
-  "HeartbeatLifecycleDependencyUnavailable",
-)<{
-  readonly dependency: string;
-  readonly cause: unknown;
-  readonly message: string;
-}> {}
-
-export type HeartbeatLifecycleDeliveryError =
-  | HeartbeatLifecycleEventInvalid
-  | HeartbeatLifecycleDependencyUnavailable;
 
 class HeartbeatConfigReloadError extends TaggedError("HeartbeatConfigReloadError")<{
   readonly cause: unknown;
@@ -67,13 +59,11 @@ class HeartbeatConfigReloadError extends TaggedError("HeartbeatConfigReloadError
 }> {}
 
 class HeartbeatCronInvalidError extends TaggedError("HeartbeatCronInvalidError")<{
-  readonly cron: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
 
 export class HeartbeatServiceStopFailed extends TaggedError("HeartbeatServiceStopFailed")<{
-  readonly phase: "lifecycle" | "tick";
   readonly cause: unknown;
   readonly message: string;
 }> {}
@@ -108,7 +98,7 @@ async function reloadHeartbeatCoreConfig(): Promise<
     return Result.err(
       new HeartbeatConfigReloadError({
         cause: opaqueErrorCause(caught, "Opaque core-config reload failure"),
-        message: "Core config reload failed",
+        message: safeRuntimeErrorText(caught, "Core config reload failed"),
       }),
     );
   }
@@ -131,38 +121,24 @@ function computeHeartbeatCronAtMs(
     if (isPanic(caught)) preserveToolPanic(caught);
     return Result.err(
       new HeartbeatCronInvalidError({
-        cron,
         cause: opaqueErrorCause(caught, "Opaque heartbeat cron failure"),
-        message: "Heartbeat cron is invalid",
+        message: safeRuntimeErrorText(caught, "Heartbeat cron is invalid"),
       }),
     );
   }
   return captured.value;
 }
 
-export function applyHeartbeatLifecycleDeliveryPolicy(
-  error: HeartbeatLifecycleDeliveryError,
-): DeliveryDisposition {
-  switch (error._tag) {
-    case "HeartbeatLifecycleEventInvalid":
-      return "dead-letter";
-    case "HeartbeatLifecycleDependencyUnavailable":
-      return "park-pending";
-  }
-}
-
 export async function startHeartbeatServiceResult(params: {
   bus: LilacBus;
   subscriptionId: string;
   config?: CoreConfig;
-  dataDir?: string;
   initialExternalState?: {
     activeRequestIds?: readonly string[];
-    lastExternalActivityAt?: number;
-    lastActivityAt?: number;
   };
   now?: () => number;
   timers?: HeartbeatTimers;
+  reportFatalError: (error: Error) => void;
 }): Promise<ResultType<HeartbeatService, HeartbeatServiceStartError>> {
   const logger = createLogger({ module: "heartbeat-service" });
   const now = params.now ?? (() => Date.now());
@@ -177,24 +153,15 @@ export async function startHeartbeatServiceResult(params: {
   } else {
     const loaded = await reloadHeartbeatCoreConfig();
     if (loaded.isErr()) return Result.err(loaded.error);
-    const loadedConfig = loaded.value;
-    if (!loadedConfig) {
-      return Result.err(
-        new HeartbeatConfigReloadError({
-          cause: null,
-          message: "Core config reload returned no configuration",
-        }),
-      );
-    }
-    cfg = loadedConfig;
+    cfg = loaded.value;
   }
   let coreConfigReloadHadError = false;
   let lastCoreConfigReloadError: string | null = null;
 
   const activeExternalRequestIds = new Set(params.initialExternalState?.activeRequestIds ?? []);
   const outstandingHeartbeatRequestIds = new Set<string>();
-  let lastExternalActivityAt = params.initialExternalState?.lastExternalActivityAt ?? 0;
-  let lastActivityAt = params.initialExternalState?.lastActivityAt ?? lastExternalActivityAt;
+  let lastExternalActivityAt = 0;
+  let lastActivityAt = 0;
   let scheduledWakeHandle: TimerHandle | null = null;
   let retryHandle: TimerHandle | null = null;
   let scheduledWakeAtMs: number | null = null;
@@ -205,31 +172,26 @@ export async function startHeartbeatServiceResult(params: {
     if (params.config) return;
 
     const reloaded = await reloadHeartbeatCoreConfig();
-    const reloadError = reloaded.match({
-      err: (error) => error,
-      ok: (value) => {
-        cfg = value;
-        return null;
-      },
-    });
-    if (!reloadError) {
-      if (coreConfigReloadHadError) {
-        logger.info("core-config reload recovered", { path: "core-config.yaml" });
-      }
-      coreConfigReloadHadError = false;
-      lastCoreConfigReloadError = null;
-    } else {
-      const message = reloadError.message;
+    if (reloaded.isErr()) {
+      const { message } = reloaded.error;
       if (!coreConfigReloadHadError || lastCoreConfigReloadError !== message) {
         logger.warn("core-config reload failed; using last known config", {
           path: "core-config.yaml",
+          ...formatTaggedErrorForLog(reloaded.error),
           outcome: "retaining-last-known-config",
         });
       }
 
       coreConfigReloadHadError = true;
       lastCoreConfigReloadError = message;
+      return;
     }
+    cfg = reloaded.value;
+    if (coreConfigReloadHadError) {
+      logger.info("core-config reload recovered", { path: "core-config.yaml" });
+    }
+    coreConfigReloadHadError = false;
+    lastCoreConfigReloadError = null;
   }
 
   function clearRetryTimer(): void {
@@ -276,6 +238,7 @@ export async function startHeartbeatServiceResult(params: {
       timers.clearTimeout(scheduledWakeHandle);
     }
 
+    const delayMs = Math.max(0, nextWakeAtMs - baseNowMs);
     scheduledWakeAtMs = nextWakeAtMs;
     scheduledWakeHandle = timers.setTimeout(
       () => {
@@ -283,9 +246,10 @@ export async function startHeartbeatServiceResult(params: {
         scheduledWakeHandle = null;
         scheduledWakeAtMs = null;
         ensureScheduledWake(callbackNowMs);
-        void tick("interval");
+        const isDue = delayMs <= MAX_TIMER_DELAY_MS || callbackNowMs >= nextWakeAtMs;
+        if (isDue) void tick("interval");
       },
-      Math.max(0, nextWakeAtMs - baseNowMs),
+      Math.min(delayMs, MAX_TIMER_DELAY_MS),
     );
   }
 
@@ -307,7 +271,6 @@ export async function startHeartbeatServiceResult(params: {
       nowMs: now(),
       lastActivityAt: lastActivityAt || undefined,
       heartbeat: cfg.surface.heartbeat,
-      dataDir: params.dataDir,
     });
 
     const data: CmdRequestMessageData = {
@@ -322,14 +285,16 @@ export async function startHeartbeatServiceResult(params: {
     outstandingHeartbeatRequestIds.add(requestId);
     let published = false;
     await (async () => {
-      adaptEventPublishResultToHost(
-        await params.bus.publish(lilacEventTypes.CmdRequestMessage, data, {
-          headers: {
-            request_id: requestId,
-            session_id: HEARTBEAT_SESSION_ID,
-            request_client: "unknown",
-          },
-        }),
+      adaptToolResultToHost(
+        acceptPendingPublication(
+          await params.bus.publish(lilacEventTypes.CmdRequestMessage, data, {
+            headers: {
+              request_id: requestId,
+              session_id: HEARTBEAT_SESSION_ID,
+              request_client: "unknown",
+            },
+          }),
+        ),
       );
       published = true;
     })().finally(() => {
@@ -412,7 +377,7 @@ export async function startHeartbeatServiceResult(params: {
         consumerId: consumerId(`${params.subscriptionId}:lifecycle`),
         batch: { maxWaitMs: 1000 },
       },
-      async (msg): Promise<ResultType<void, HeartbeatLifecycleDeliveryError>> => {
+      async (msg): Promise<ResultType<void, HeartbeatLifecycleEventInvalid>> => {
         if (msg.type !== lilacEventTypes.EvtRequestLifecycleChanged) {
           return Result.ok(undefined);
         }
@@ -425,7 +390,6 @@ export async function startHeartbeatServiceResult(params: {
           if (!sessionId) missingHeaders.push("session_id");
           return Result.err(
             new HeartbeatLifecycleEventInvalid({
-              missingHeaders,
               message: `evt.request.lifecycle.changed missing required headers: ${missingHeaders.join(", ")}`,
             }),
           );
@@ -467,33 +431,35 @@ export async function startHeartbeatServiceResult(params: {
 
         return Result.ok(undefined);
       },
-      applyHeartbeatLifecycleDeliveryPolicy,
+      () => "dead-letter",
     );
   }
 
   const lifecycleStarted = await startHeartbeatLifecycleResult();
   if (lifecycleStarted.isErr()) return Result.err(lifecycleStarted.error);
-  const lifecycleSub: HeartbeatLifecycleSubscription | null = lifecycleStarted.value;
-  if (!lifecycleSub) {
-    return Result.err(
-      new HeartbeatConfigReloadError({
-        cause: null,
-        message: "Heartbeat lifecycle startup returned no subscription",
-      }),
-    );
-  }
-  const activeLifecycleSub = lifecycleSub;
+  const activeLifecycleSub = lifecycleStarted.value;
+  void activeLifecycleSub.done.then((done) => {
+    if (stopped) return;
+    done.match({
+      ok: () => undefined,
+      err: (error) => {
+        logger.error(
+          "Heartbeat lifecycle subscription terminated unexpectedly",
+          formatTaggedErrorForLog(error),
+        );
+        params.reportFatalError(error);
+      },
+    });
+  });
 
   async function stopHeartbeatLifecycleResult(): Promise<
     ResultType<void, EventDeliveryStopFailed | EventDeliveryDoneError>
   > {
     const lifecycleStopped = await activeLifecycleSub.stop();
-    const lifecycleStopError = lifecycleStopped.match({ err: (error) => error, ok: () => null });
-    if (lifecycleStopError) return Result.err(lifecycleStopError);
+    if (lifecycleStopped.isErr()) return Result.err(lifecycleStopped.error);
 
     const lifecycleDone = await activeLifecycleSub.done;
-    const lifecycleDoneError = lifecycleDone.match({ err: (error) => error, ok: () => null });
-    if (lifecycleDoneError) return Result.err(lifecycleDoneError);
+    if (lifecycleDone.isErr()) return Result.err(lifecycleDone.error);
     return Result.ok(undefined);
   }
 
@@ -526,7 +492,6 @@ export async function startHeartbeatServiceResult(params: {
         kind: "result",
         result: Result.err(
           new HeartbeatServiceStopFailed({
-            phase: "lifecycle",
             cause: opaqueErrorCause(
               lifecycleStop.reason,
               "Opaque heartbeat lifecycle stop failure",
@@ -536,17 +501,13 @@ export async function startHeartbeatServiceResult(params: {
         ),
       };
     }
-    const lifecycleStopError = lifecycleStop.value.match({
-      err: (error) => error,
-      ok: () => null,
-    });
-    if (lifecycleStopError) return { kind: "result", result: Result.err(lifecycleStopError) };
+    const captured = lifecycleStop.value;
+    if (captured.isErr()) return { kind: "result", result: Result.err(captured.error) };
     if (tickSettled.status === "rejected") {
       return {
         kind: "result",
         result: Result.err(
           new HeartbeatServiceStopFailed({
-            phase: "tick",
             cause: opaqueErrorCause(tickSettled.reason, "Opaque heartbeat tick failure"),
             message: "Heartbeat tick failed while stopping",
           }),

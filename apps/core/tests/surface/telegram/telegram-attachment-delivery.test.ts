@@ -2,7 +2,10 @@ import { describe, expect, it } from "bun:test";
 
 import { InputFile } from "grammy";
 
-import type { SurfaceAttachment, TelegramSessionRef } from "../../../src/surface/types";
+import type {
+  SurfaceAttachment,
+  TelegramSessionRef,
+} from "@stanley2058/lilac-surface-contracts/types";
 import {
   deliverTelegramAttachments,
   shouldSendAsPhoto,

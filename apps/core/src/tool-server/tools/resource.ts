@@ -13,10 +13,10 @@ import {
   type ResourceAccessError,
   type ResourceMaterializeOptions,
   type ScopedTransientResourceAccess,
-} from "../../resource";
-import type { ToolResultArtifactStore } from "../../artifacts/tool-result-artifact-store";
-import { captureError } from "../../shared/error-capture";
-import { preserveToolPanic } from "../../tools/tool-result-adapters";
+} from "@stanley2058/lilac-transcript/resource";
+import type { ToolResultArtifactStore } from "@stanley2058/lilac-tool-results/core-artifact-store";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
+import { preserveToolPanic } from "@stanley2058/lilac-utils/tool-result-adapters";
 import {
   serverToolFailure,
   type ServerToolFailure,
@@ -28,13 +28,13 @@ import { z } from "zod/v4";
 import {
   formatToolPathForRequestContext,
   resolveToolPathForRequestContextResult,
-} from "../../shared/attachment-utils";
+} from "@stanley2058/lilac-fs/attachment-utils";
 import {
+  DefinedServerTool,
   defineServerTool,
   type RequestContext,
   type ServerTool,
-  type ServerToolCallOptions,
-} from "../types";
+} from "@stanley2058/lilac-surface-contracts/server-tool";
 import { requestInvocationCwd } from "../request-invocation-cwd";
 
 type ResourceMaterializeErrorCode =
@@ -66,17 +66,14 @@ export type ResourceMaterializeOutput = {
   readonly results: readonly ResourceMaterializeItem[];
 };
 
-type ResourceToolLimits = {
-  readonly materializeCallMaxBytes: number;
-  readonly materializeMaxCount: number;
-};
-
 const resourceMaterializeInputSchema = z.object({
   uris: z
     .array(z.string().min(1))
     .min(1)
     .max(RESOURCE_MATERIALIZE_MAX_COUNT)
-    .describe("Resource URIs to materialize in input order"),
+    .describe(
+      `One or more resource:// URIs to materialize in order (max ${RESOURCE_MATERIALIZE_MAX_COUNT} per call; subject to per-call byte limit).`,
+    ),
 });
 
 function resourceToolFailure(
@@ -143,7 +140,6 @@ async function materializeSelectedResource(input: {
   if (!input.transientAccess) {
     return Result.err(
       new ResourceNotFound({
-        uri: input.uri,
         message: "Transient resource is unavailable without a session scope",
       }),
     );
@@ -176,15 +172,9 @@ async function establishTargetDirectory(
         }).mapError((error) =>
           resourceToolFailure("denied", "resource_target_denied", error.message),
         );
-  const targetOutcome = targetResult.match<
-    { readonly targetDirectory: string } | { readonly failure: ServerToolFailure }
-  >({
-    ok: (targetDirectory) => ({ targetDirectory }),
-    err: (failure) => ({ failure }),
-  });
-  if ("failure" in targetOutcome) return Result.err(targetOutcome.failure);
+  if (targetResult.isErr()) return Result.err(targetResult.error);
 
-  const targetDirectory = targetOutcome.targetDirectory;
+  const targetDirectory = targetResult.value;
   const prepared = await Result.tryPromise({
     try: async () => {
       if (ctx.safetyMode === "restricted") {
@@ -197,46 +187,41 @@ async function establishTargetDirectory(
     },
     catch: (cause) => captureError(cause, "Resource target preparation failed"),
   });
-  const preparationFailure = prepared.match<Error | null>({
-    ok: () => null,
-    err: ({ cause }) => cause,
-  });
-  if (preparationFailure === null) return Result.ok(targetDirectory);
-  if (Panic.is(preparationFailure)) preserveToolPanic(preparationFailure);
-  return Result.err(
-    resourceToolFailure(
-      "denied",
-      "resource_target_unavailable",
-      "The request working directory is unavailable for resource materialization",
-    ),
-  );
+  if (prepared.isErr()) {
+    if (Panic.is(prepared.error.cause)) preserveToolPanic(prepared.error.cause);
+    return Result.err(
+      resourceToolFailure(
+        "denied",
+        "resource_target_unavailable",
+        "The request working directory is unavailable for resource materialization",
+      ),
+    );
+  }
+  return Result.ok(targetDirectory);
 }
 
-export class Resource implements ServerTool {
-  id = "resource";
-  private readonly tool: ServerTool;
-  private readonly limits: ResourceToolLimits;
+export class Resource extends DefinedServerTool {
+  protected readonly tool: ServerTool;
+  private readonly materializeCallMaxBytes: number;
 
   constructor(
     private readonly params: {
       access: ResourceAccess;
       accessForContext?: (context: RequestContext | undefined) => ResourceAccess | undefined;
       toolResultArtifacts?: ToolResultArtifactStore;
-      limits?: Partial<ResourceToolLimits>;
+      limits?: { readonly materializeCallMaxBytes?: number };
     },
   ) {
-    this.limits = {
-      materializeCallMaxBytes:
-        params.limits?.materializeCallMaxBytes ?? RESOURCE_MATERIALIZE_CALL_MAX_BYTES,
-      materializeMaxCount: params.limits?.materializeMaxCount ?? RESOURCE_MATERIALIZE_MAX_COUNT,
-    };
+    super();
+    this.materializeCallMaxBytes =
+      params.limits?.materializeCallMaxBytes ?? RESOURCE_MATERIALIZE_CALL_MAX_BYTES;
     this.tool = defineServerTool({
-      id: this.id,
+      id: "resource",
       callables: ({ callable }) => ({
         "resource.materialize": callable({
           name: "Resource Materialize",
           description:
-            "Write retained or transient resources into the invoking tools CLI working directory.",
+            "Write retained (resource://r1_…) or transient (resource://t1_…) resources into the invoking tools CLI working directory (restricted sessions write only under their private /tmp directory). Never overwrites existing files; returns per-URI status in results[].",
           inputSchema: resourceMaterializeInputSchema,
           primaryPositional: {
             field: "uris",
@@ -248,41 +233,11 @@ export class Resource implements ServerTool {
     });
   }
 
-  async init(): Promise<void> {
-    await this.tool.init();
-  }
-
-  async destroy(): Promise<void> {
-    await this.tool.destroy();
-  }
-
-  async list() {
-    return await this.tool.list();
-  }
-
-  async call(
-    callableId: string,
-    input: Record<string, unknown>,
-    opts?: ServerToolCallOptions,
-  ): Promise<ServerToolResult> {
-    return await this.tool.call(callableId, input, opts);
-  }
-
   private async callMaterialize(
     input: z.output<typeof resourceMaterializeInputSchema>,
     ctx: RequestContext | undefined,
     signal: AbortSignal | undefined,
   ): Promise<ServerToolResult<ResourceMaterializeOutput>> {
-    if (input.uris.length > this.limits.materializeMaxCount) {
-      return Result.err(
-        resourceToolFailure(
-          "usage",
-          "invalid_input",
-          `Expected at most ${this.limits.materializeMaxCount} resource URIs`,
-        ),
-      );
-    }
-
     const retainedAccess = this.params.accessForContext
       ? this.params.accessForContext(ctx)
       : this.params.access;
@@ -296,13 +251,7 @@ export class Resource implements ServerTool {
       );
 
     const targetResult = await establishTargetDirectory(ctx);
-    const targetOutcome = targetResult.match<
-      { readonly targetDirectory: string } | { readonly failure: ServerToolFailure }
-    >({
-      ok: (targetDirectory) => ({ targetDirectory }),
-      err: (failure) => ({ failure }),
-    });
-    if ("failure" in targetOutcome) return Result.err(targetOutcome.failure);
+    if (targetResult.isErr()) return Result.err(targetResult.error);
 
     const transientAccess =
       this.params.toolResultArtifacts && ctx?.sessionId
@@ -321,14 +270,14 @@ export class Resource implements ServerTool {
         break;
       }
 
-      const remainingBytes = this.limits.materializeCallMaxBytes - materializedBytes;
+      const remainingBytes = this.materializeCallMaxBytes - materializedBytes;
       if (remainingBytes <= 0) {
         results.push({
           uri,
           status: "error",
           error: {
             code: "batch_limit",
-            message: `Resource materialization call exceeds ${this.limits.materializeCallMaxBytes} bytes`,
+            message: `Resource materialization call exceeds ${this.materializeCallMaxBytes} bytes`,
             retryable: false,
           },
         });
@@ -336,7 +285,7 @@ export class Resource implements ServerTool {
       }
 
       const materializeOptions = {
-        targetDirectory: targetOutcome.targetDirectory,
+        targetDirectory: targetResult.value,
         maxBytes: remainingBytes,
         signal,
       };
@@ -346,16 +295,10 @@ export class Resource implements ServerTool {
         retainedAccess,
         ...(transientAccess ? { transientAccess } : {}),
       });
-      const outcome = materialized.match<
-        { readonly materialized: MaterializedResource } | { readonly failure: ResourceAccessError }
-      >({
-        ok: (value) => ({ materialized: value }),
-        err: (failure) => ({ failure }),
-      });
-      if ("failure" in outcome) {
+      if (materialized.isErr()) {
         const failure = signal?.aborted
           ? cancelledItem(uri)
-          : { uri, status: "error" as const, error: resourceError(outcome.failure) };
+          : { uri, status: "error" as const, error: resourceError(materialized.error) };
         results.push(failure);
         if (signal?.aborted) {
           for (const remainingUri of input.uris.slice(index + 1)) {
@@ -366,11 +309,11 @@ export class Resource implements ServerTool {
         continue;
       }
 
-      materializedBytes += outcome.materialized.bytes;
+      materializedBytes += materialized.value.bytes;
       results.push({
-        ...outcome.materialized,
+        ...materialized.value,
         path: formatToolPathForRequestContext({
-          path: outcome.materialized.path,
+          path: materialized.value.path,
           context: ctx,
         }),
         status: "ok",

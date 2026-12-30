@@ -11,18 +11,18 @@ import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { Result } from "better-result";
 
 import { startBusAgentRunner } from "../../../src/surface/bridge/bus-agent-runner";
-import { getBuiltinSurfaceProtocol } from "../../../src/surface/builtin-surface-protocols";
+import { getBuiltinSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
 import type { BuildLevel1ToolsetParams, CoreToolPluginManager } from "../../../src/plugins";
 import { RequestControlAuthority } from "../../../src/tool-server/request-control-authority";
 import type {
   ResolvedSurfaceProtocol,
   SurfaceProtocolResolver,
-} from "../../../src/surface/runtime-descriptor";
-import type { TrustedSubagentDelegationRegistration } from "../../../src/tools/subagent";
-import type { WorkflowLiveParentBridge } from "../../../src/workflow/workflow-live-parent-bridge";
-import type { WorkflowSubagentDispatcher } from "../../../src/workflow/workflow-subagent-dispatcher";
-import { createInMemoryDeliveryBus } from "../../helpers/in-memory-delivery-bus";
-import { getTestBlobStore } from "../../helpers/blob-store";
+} from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import type { TrustedSubagentDelegationRegistration } from "@stanley2058/lilac-workflow/subagent-delegation";
+import type { WorkflowLiveParentBridge } from "@stanley2058/lilac-workflow/workflow-live-parent-bridge";
+import type { WorkflowSubagentDispatcher } from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
+import { createInMemoryDeliveryBus } from "../../../../../packages/event-bus/tests/helpers/in-memory-delivery-bus";
+import { getTestBlobStore } from "../../../../../packages/blob-storage/tests/helpers/blob-store";
 
 /**
  * Capability issuance used to be gated on `discord | github`, so a Telegram

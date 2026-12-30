@@ -11,12 +11,14 @@ import { tool } from "ai";
 import { Result, type Result as ResultType } from "better-result";
 import { z } from "zod";
 
-import { resolveOffsetTimeMs } from "../discovery/discovery-service";
-import { parseDiscordMessageTarget } from "../surface/discord/discord-relay";
-import { discordToolTargetRouting } from "../surface/discord/discord-tool-targets";
-import { nativeThreadId } from "../surface/native/native-protocol";
-import { subagentMessages, type SubagentReader } from "../surface/native/subagents";
-import type { SurfaceThreadControlResolver } from "../surface/runtime-descriptor";
+import { resolveOffsetTimeMs } from "@stanley2058/lilac-conversation-memory/discovery-service";
+import {
+  discordToolTargetRouting,
+  parseDiscordMessageTarget,
+} from "@stanley2058/lilac-surface-contracts/discord/discord-tool-targets";
+import { nativeThreadId } from "@stanley2058/lilac-surface-contracts/native/native-protocol";
+import { subagentMessages, type SubagentReader } from "@stanley2058/lilac-surface-native/subagents";
+import type { SurfaceThreadControlResolver } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 import {
   boundTimelineText,
   pageTimeline,
@@ -29,13 +31,17 @@ import {
   type ThreadControlCaller,
   type ThreadReadInput,
   type ThreadTimelineItem,
-} from "../surface/thread-control";
-import { formatThreadRef, parseThreadRef, type ThreadRef } from "../surface/thread-ref";
-import type { SurfaceToolTargetRouting } from "../surface/protocol";
-import type { RegisteredSurfacePlatform } from "../surface/types";
-import type { TranscriptStore } from "../transcript/transcript-store";
-import type { DurableWorkflowStore } from "../workflow/durable-workflow-store";
-import type { WorkflowOperation, WorkflowRun } from "../workflow/workflow-domain";
+} from "@stanley2058/lilac-surface-contracts/thread-control";
+import {
+  formatThreadRef,
+  parseThreadRef,
+  type ThreadRef,
+} from "@stanley2058/lilac-surface-contracts/thread-ref";
+import type { SurfaceToolTargetRouting } from "@stanley2058/lilac-surface-contracts/protocol";
+import type { RegisteredSurfacePlatform } from "@stanley2058/lilac-surface-contracts/types";
+import type { TranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
+import type { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import type { WorkflowOperation, WorkflowRun } from "@stanley2058/lilac-workflow/workflow-domain";
 import {
   createAgentTargets,
   denied,
@@ -49,7 +55,7 @@ import {
   type RunIdentity,
   type TargetError,
 } from "./agent-targets";
-import { redactSecrets } from "./bash-safety/format";
+import { redactSecrets } from "@stanley2058/lilac-tool-results/secret-redaction";
 import {
   listDiscordThreads,
   parseTimeCursor,
@@ -60,8 +66,11 @@ import {
   type NativeReader,
   type ThreadRow,
 } from "./context-directory";
-import { truncateDisplayPath, truncateDisplayText } from "./tool-args-display";
-import { adaptToolResultToHost } from "./tool-result-adapters";
+import {
+  truncateDisplayPath,
+  truncateDisplayText,
+} from "@stanley2058/lilac-execution/tool-args-display";
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
 
 const DEFAULT_LIMIT = 20;
 const DEFAULT_MAX_CHARS = 2_000;
@@ -75,8 +84,13 @@ const contextActions = ["search", "read", "list"] as const;
 type ContextAction = (typeof contextActions)[number];
 const CONVERSATION_ACTIONS = ["search", "read"] as const satisfies readonly ContextAction[];
 
-function createContextInputSchema(actions: readonly [ContextAction, ...ContextAction[]]) {
+function createContextInputSchema(
+  actions: readonly [ContextAction, ...ContextAction[]],
+  restricted = false,
+) {
   const ref = z.string().trim().min(1).max(512).optional();
+  const describeIfTrusted = <T extends z.ZodTypeAny>(schema: T, text: string): T =>
+    restricted ? schema : schema.describe(text);
   return z.strictObject({
     action: z.enum(actions),
     query: z
@@ -85,9 +99,7 @@ function createContextInputSchema(actions: readonly [ContextAction, ...ContextAc
       .min(1)
       .max(500)
       .optional()
-      .describe(
-        "search: the few words to find in messages, such as a name or an error. Only messages with every word match.",
-      ),
+      .describe("search: words to match in messages (all required). Pass query, about, or both."),
     about: z
       .string()
       .trim()
@@ -95,70 +107,74 @@ function createContextInputSchema(actions: readonly [ContextAction, ...ContextAc
       .max(500)
       .optional()
       .describe(
-        "search: one sentence on what the conversation you want was about. Name the people, projects, and things meant, since the search does not see this conversation.",
+        "search: one-sentence topic naming people/projects/entities, matched to conversation summaries.",
       ),
-    in: ref.describe("search: only this native thread or Discord channel, as a ref."),
+    in: ref.describe("search: limit to one native:<threadId> or discord:<channelId> ref."),
     since: z
       .string()
       .trim()
       .min(1)
       .max(64)
       .optional()
-      .describe("search: only from this time on; ISO time or a duration ago such as 7d."),
+      .describe("search: ISO time or relative duration (e.g. 7d)."),
     until: z
       .string()
       .trim()
       .min(1)
       .max(64)
       .optional()
-      .describe("search: only up to this time; ISO time or a duration ago."),
-    ref: ref.describe(
-      "read: what to open. Add #<messageId> to open around that message, as search refs do.",
-    ),
+      .describe("search: ISO time or relative duration."),
+    ref: ref.describe("read: target ref (append #<itemId> to anchor; before/after override it)."),
     view: z
       .enum(["messages", "activity"])
       .optional()
-      .describe("read: messages (default) shows text; activity adds tool calls and their output."),
+      .describe(
+        restricted
+          ? "read: 'messages' only in restricted mode."
+          : "read: 'messages' (default) or 'activity' (adds tool calls).",
+      ),
     before: z
       .string()
       .min(1)
       .max(256)
       .optional()
-      .describe("read, list: cursor from a previous result, to page to older items."),
+      .describe(
+        restricted
+          ? "read: `before` from an earlier result, for older items."
+          : "read/list: `before` from an earlier result, for older items.",
+      ),
     after: z
       .string()
       .min(1)
       .max(256)
       .optional()
-      .describe("read: cursor from a previous read, to page to newer items."),
+      .describe("read: `after` from an earlier result, for newer items."),
     textOffset: z
       .number()
       .int()
       .min(0)
       .optional()
-      .describe(
-        "read: return only the item at ref, from this character on. Pass a truncated item's nextTextOffset with ref #<its id>.",
-      ),
+      .describe("read: char offset into item at ref (use nextTextOffset)."),
     client: z
       .enum(["native", "discord"])
       .optional()
       .describe(
-        "search: only this surface, by default both. list with scope user: the surface, by default the one that started this run.",
+        restricted
+          ? "search: surface filter (must match this conversation's surface)."
+          : "search: one surface (default both). list(user): surface (default origin).",
       ),
-    scope: z
-      .enum(["conversation", "user"])
-      .optional()
-      .describe(
-        "list: conversation (default) lists the subagents in this conversation, nested ones included; user lists the user's threads or runs.",
-      ),
-    kind: z
-      .enum(["thread", "subagent", "workflow"])
-      .optional()
-      .describe("list with scope user: thread (default), subagent, or workflow."),
-    state: z
-      .enum(["active", "finished", "all"])
-      .optional()
-      .describe("list of subagents or workflows: active, finished, or all (default)."),
+    scope: describeIfTrusted(
+      z.enum(["conversation", "user"]).optional(),
+      "list: 'conversation' subagents (default) or 'user' threads/runs.",
+    ),
+    kind: describeIfTrusted(
+      z.enum(["thread", "subagent", "workflow"]).optional(),
+      "list(user): default 'thread'.",
+    ),
+    state: describeIfTrusted(
+      z.enum(["active", "finished", "all"]).optional(),
+      "list(subagent/workflow): default 'all'.",
+    ),
     limit: z
       .number()
       .int()
@@ -166,7 +182,7 @@ function createContextInputSchema(actions: readonly [ContextAction, ...ContextAc
       .max(100)
       .optional()
       .describe(
-        `read, list: items returned per page, default ${DEFAULT_LIMIT}. search: results, default ${DEFAULT_SEARCH_LIMIT}, at most ${MAX_SEARCH_LIMIT}.`,
+        `${restricted ? "read" : "read/list"}: default ${DEFAULT_LIMIT}. search: default ${DEFAULT_SEARCH_LIMIT}, max ${MAX_SEARCH_LIMIT}.`,
       ),
     maxCharsPerItem: z
       .number()
@@ -175,7 +191,7 @@ function createContextInputSchema(actions: readonly [ContextAction, ...ContextAc
       .max(20_000)
       .optional()
       .describe(
-        `read: characters kept per item, default ${DEFAULT_MAX_CHARS}. search: characters per snippet, default ${DEFAULT_SNIPPET_CHARS}.`,
+        `read: default ${DEFAULT_MAX_CHARS}. search snippet: default ${DEFAULT_SNIPPET_CHARS}.`,
       ),
   });
 }
@@ -185,8 +201,10 @@ type ContextInput = z.output<ReturnType<typeof createContextInputSchema>>;
 export function formatContextToolArgs(input: unknown): string {
   const decoded = createContextInputSchema(contextActions).safeParse(input);
   if (!decoded.success) return "";
-  const { action, ref, query, scope } = decoded.data;
-  const target = ref ? truncateDisplayPath(ref) : truncateDisplayText(query ?? scope ?? "");
+  const { action, ref, query, about, scope } = decoded.data;
+  const target = ref
+    ? truncateDisplayPath(ref)
+    : truncateDisplayText(query ?? about ?? scope ?? "");
   return ` ${[action, target].filter(Boolean).join(" ")}`;
 }
 
@@ -196,6 +214,8 @@ export type ContextToolOptions = {
   /** "primary" or the calling run's permission profile name. */
   readonly runProfile: string;
   readonly canControl: boolean;
+  /** A heartbeat run, or a subagent of one, which has no user of its own. */
+  readonly heartbeat?: boolean;
   readonly requestContext: Level1ExecutionRequestContext<RegisteredSurfacePlatform>;
   readonly workflows?: DurableWorkflowStore;
   readonly transcripts?: Pick<TranscriptStore, "getRequestTranscript">;
@@ -263,10 +283,12 @@ function searchTime(
 }
 
 function readInput(input: ContextInput, ref: ThreadRef): ResultType<ThreadReadInput, TargetError> {
-  const { itemId } = ref;
   if (input.before && input.after) return invalid("Pass before or after, not both");
-  if (itemId && (input.before || input.after))
-    return invalid("before and after page from a cursor; omit them, or omit # from ref");
+  const cursor = input.before ?? input.after;
+  if (cursor && input.textOffset !== undefined)
+    return invalid("textOffset reads one item; omit before and after");
+  // Agents keep the ref they opened while they page, so a cursor takes over from its item.
+  const itemId = cursor ? undefined : ref.itemId;
   if (input.textOffset !== undefined && !itemId)
     return invalid("textOffset needs a ref that names an item, such as <ref>#<item id>");
   // A run's result is one item outside the run's timeline, so there is no page around it.
@@ -298,7 +320,7 @@ export function createContextTool(options: ContextToolOptions) {
   const actions: readonly [ContextAction, ...ContextAction[]] = restricted
     ? CONVERSATION_ACTIONS
     : contextActions;
-  const inputSchema = createContextInputSchema(actions);
+  const inputSchema = createContextInputSchema(actions, restricted);
 
   async function currentConfig(): Promise<CoreConfig> {
     return (await directory.getConfig?.()) ?? options.config;
@@ -352,27 +374,35 @@ export function createContextTool(options: ContextToolOptions) {
     );
   }
 
-  async function nativeReader(threadId: string): Promise<ThreadReader | null> {
+  async function nativeReader(
+    threadId: string,
+  ): Promise<ResultType<ThreadReader | null, TargetError>> {
     const { native } = directory;
-    const own = await targets.threadAccess("native");
-    if (own && (!native || native.canRead(own.caller.userId, threadId)))
-      return { ...own, activity: true };
-    const port = options.threadControl?.resolve("native");
-    return readsMemory && port ? { port, caller: null, activity: false } : null;
+    return (await targets.threadAccess("native")).map((own) => {
+      if (own && (!native || native.canRead(own.caller.userId, threadId)))
+        return { ...own, activity: true };
+      const port = options.threadControl?.resolve("native");
+      return readsMemory && port ? { port, caller: null, activity: false } : null;
+    });
   }
 
   /** Any run that works for Discord may read the channels Lilac is allowed in. */
-  async function discordReader(): Promise<ThreadReader | null> {
-    const own = await targets.threadAccess("discord");
-    if (own) return { ...own, activity: true };
+  async function discordReader(): Promise<ResultType<ThreadReader | null, TargetError>> {
     const port = options.threadControl?.resolve("discord");
-    if (!port || !(readsMemory || runSurface() === "discord")) return null;
-    return { port, caller: null, activity: false };
+    const shared =
+      port && (readsMemory || runSurface() === "discord")
+        ? { port, caller: null, activity: false }
+        : null;
+    const own = await targets.threadAccess("discord");
+    if (own.isErr()) return shared ? Result.ok(shared) : Result.err(own.error);
+    return Result.ok(own.value ? { ...own.value, activity: true } : shared);
   }
 
   async function readThread(ref: SurfaceThreadRef, read: ThreadReadInput) {
     return Result.gen(async function* () {
-      const reader = ref.kind === "native" ? await nativeReader(ref.id) : await discordReader();
+      const reader = yield* Result.await(
+        ref.kind === "native" ? nativeReader(ref.id) : discordReader(),
+      );
       if (!reader) return denied(`This run cannot read ${formatThreadRef(ref.kind, ref.id)}`);
       const namesActivity = read.item && timelineItemMessageId(read.item.id) !== read.item.id;
       if ((restricted || !reader.activity) && (read.view === "activity" || namesActivity))
@@ -382,11 +412,15 @@ export function createContextTool(options: ContextToolOptions) {
           .read(reader.caller, ref.id, read)
           .then((value) => value.mapError((error) => new TargetDenied({ message: error.message }))),
       );
-      const { threadId, ...page } = result;
+      const { threadId, parentThreadId, ...page } = result;
       if (read.item && page.items.length === 0) return noItem(read.item.id);
       return Result.ok({
         kind: "thread" as const,
         ref: formatThreadRef(ref.kind, threadId),
+        // A restricted run cannot open the parent.
+        ...(parentThreadId && !restricted
+          ? { parentRef: formatThreadRef(ref.kind, parentThreadId) }
+          : {}),
         ...withoutHasMore(page),
       });
     });
@@ -703,9 +737,9 @@ export function createContextTool(options: ContextToolOptions) {
 
   async function listUser(input: ContextInput) {
     return Result.gen(async function* () {
-      const known = yield* requireIdentity();
+      const known = yield* Result.await(listedUser());
       const client = input.client ?? known.platform;
-      const userIds = await targets.userIdsOn(known, client);
+      const userIds = yield* Result.await(targets.userIdsOn(known, client));
       if (userIds.length === 0) return denied(`This run's user has no linked ${client} account`);
       const kind = input.kind ?? "thread";
       if (kind !== "thread")
@@ -715,10 +749,13 @@ export function createContextTool(options: ContextToolOptions) {
     });
   }
 
-  function requireIdentity(): ResultType<RunIdentity, TargetError> {
+  /** A heartbeat run lists for the configured owner, as its `surface.*` calls act for them. */
+  async function listedUser(): Promise<ResultType<RunIdentity, TargetError>> {
     const known = targets.identity();
     if (known) return Result.ok(known);
-    return unavailable("This run has no verified surface user to list for");
+    if (!options.heartbeat) return unavailable("This run has no verified surface user to list for");
+    const { ownerId } = (await currentConfig()).surface.native.auth;
+    return Result.ok({ platform: "native", userId: ownerId });
   }
 
   async function searchScope(ref: string): Promise<ResultType<SurfaceThreadRef, TargetError>> {
@@ -736,7 +773,7 @@ export function createContextTool(options: ContextToolOptions) {
     within: SurfaceThreadRef | null,
   ): Promise<Pick<ContextSearchInput, "topics" | "native" | "discord">> {
     const known = targets.identity();
-    const linked = known ? await targets.userIdsOn(known, "discord") : [];
+    const linked = known ? (await targets.userIdsOn(known, "discord")).unwrapOr([]) : [];
     return {
       // Summaries come only from memory. A restricted run keeps those of its own conversation.
       topics: readsMemory || within !== null,
@@ -752,7 +789,7 @@ export function createContextTool(options: ContextToolOptions) {
 
   async function search(input: ContextInput) {
     return Result.gen(async function* () {
-      if (!input.query) return invalid("search requires query");
+      if (!input.query && !input.about) return invalid("search requires query or about");
       if (input.ref) return invalid("search takes in, not ref, to stay within one thread");
       if (input.client && input.in) return invalid("Pass client or in, not both");
       const since = yield* searchTime("since", input.since);
@@ -765,13 +802,18 @@ export function createContextTool(options: ContextToolOptions) {
       if (restricted && !within) return denied("This run cannot read conversations");
       if (within && input.client && input.client !== within.kind)
         return denied(`This run can search only its own conversation, which is on ${within.kind}`);
+      const sources = await searchSources(within);
+      if (!input.query && !(sources.topics && directory.conversationThreads))
+        return unavailable(
+          "about matches conversation summaries, which this run cannot search; pass query",
+        );
       const items = yield* Result.await(
         searchContext({
           ports: directory,
           config: await currentConfig(),
-          query: input.query,
+          ...(input.query ? { query: input.query } : {}),
           ...(input.about ? { about: input.about } : {}),
-          ...(await searchSources(within)),
+          ...sources,
           ...(within ? { within: { client: within.kind, id: within.id } } : {}),
           ...(input.client ? { client: input.client } : {}),
           ...(since === undefined ? {} : { since }),
@@ -814,16 +856,16 @@ export function createContextTool(options: ContextToolOptions) {
   return tool({
     description: [
       restricted
-        ? "Search and read earlier messages of this conversation. Other conversations are not available to this run."
-        : "Find and read past conversations, subagents, and workflow runs. Reading never changes the target.",
-      `- search: finds the places where something was discussed${restricted ? "" : ", across native and Discord threads, or within one with in"}. Pass about with query: about finds conversations by topic, query finds messages by their words. matchedBy topic matched what a conversation was about; text matched the words of a message or a thread's title. read opens a result's ref at that place. A ref without #, such as a title match, opens at the newest items.`,
-      "- read: opens a ref. Without a #position it shows the newest items. before and after page from there. after also finds items written since.",
+        ? "Read-only search and read of this conversation only."
+        : "Read-only lookup of conversations, subagents, and workflow runs (prefer over discovery.search, conversation.thread.*, surface.*).",
+      "- search: query matches messages (all words) and summaries; about matches summaries only (matchedBy: topic|text). Pass either or both. Open hits with read.",
+      "- read: opens ref at #<itemId> or newest items. To page, or to check for newer items, pass the before or after value from an earlier result; #<itemId> is then ignored.",
       ...(restricted
         ? []
         : [
-            "- list: this conversation's subagents by default, or with scope user the user's threads or runs. controllable marks the subagents orchestrate can message or stop.",
+            "- list: this conversation's subagents by default (controllable marks orchestrate-able ones), or user threads/runs with scope='user'.",
           ]),
-      "Refs: native:<threadId> or discord:<channelId or alias>. Discord reads return only posted messages. wfrun:… is a subagent or workflow run; wfrun:…#result is its result. Append #<item id> to name a place in a thread or run.",
+      "Refs: native:<threadId> or discord:<channelId or alias>. Use discord:<channelId>#<messageId> to anchor a read at a posted message. Discord reads return only posted messages. wfrun:… is a subagent or workflow run; wfrun:…#result is its result. Append #<item id> to name a place in a thread or run.",
     ].join("\n"),
     inputSchema,
     execute: async (input, { toolCallId }) => {

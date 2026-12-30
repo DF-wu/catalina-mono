@@ -1,10 +1,10 @@
 import { realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { normalize, resolve } from "node:path";
+import { basename, dirname, normalize, resolve } from "node:path";
 
 import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
 
-import { hasRecursiveFlag } from "./analyze/rm-flags";
+import { extractPositionals } from "./rules-filesystem";
 import { bashSafetyViolation, type BashSafetyViolation } from "./types";
 
 const REASON_RM_RF =
@@ -15,6 +15,7 @@ const HINT_LITERAL_CHILD_DELETE =
   "Select the intended parent as cwd and remove a literal child path within it.";
 const HINT_ROOT_HOME_DELETE =
   "Target a specific child path inside the selected cwd; root and home cannot be removed.";
+const ROOT_OR_HOME_TARGET_RE = /^(?:\/\*?|(?:~|\$HOME|\$\{HOME\})(?:\/\*?)?)$/u;
 
 export interface AnalyzeRmOptions {
   cwd?: string;
@@ -22,6 +23,7 @@ export interface AnalyzeRmOptions {
   paranoid?: boolean;
   allowTmpdirVar?: boolean;
   tmpdirOverridden?: boolean;
+  remoteHome?: string;
 }
 
 interface RmContext {
@@ -29,20 +31,10 @@ interface RmContext {
   readonly resolvedCwd: string | null;
   readonly paranoid: boolean;
   readonly trustTmpdirVar: boolean;
-  readonly homeDir: string;
+  readonly remoteHome: string | undefined;
 }
 
-type TargetClassification =
-  | { kind: "root_or_home_target" }
-  | { kind: "cwd_self_target" }
-  | { kind: "temp_target" }
-  | { kind: "within_anchored_cwd" }
-  | { kind: "outside_anchored_cwd" }
-  | { kind: "unknown" };
-
 class RmPathResolutionFailed extends TaggedError("RmPathResolutionFailed")<{
-  readonly cwd: string;
-  readonly target: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
@@ -60,26 +52,21 @@ function resolveRmPaths(
     try: () => ({ cwd: realpathSync(cwd), target: realpathSync(resolve(cwd, target)) }),
     catch: (cause) => ({ cause }),
   });
-  const outcome = captured.match<{ readonly value: ResolvedRmPaths } | { readonly cause: unknown }>(
-    {
-      ok: (value) => ({ value }),
-      err: ({ cause }) => ({ cause }),
-    },
-  );
-  if ("value" in outcome) return Result.ok(outcome.value);
-  if (Panic.is(outcome.cause)) throw outcome.cause;
-  return Result.err(
-    new RmPathResolutionFailed({
-      cwd,
-      target,
-      cause: outcome.cause,
-      message: "rm target paths could not be resolved",
-    }),
-  );
+  if (captured.isErr()) {
+    if (Panic.is(captured.error.cause)) throw captured.error.cause;
+    return Result.err(
+      new RmPathResolutionFailed({
+        cause: captured.error.cause,
+        message: "rm target paths could not be resolved",
+      }),
+    );
+  }
+  return Result.ok(captured.value);
 }
 
+/** Expects a command that already has a recursive flag. */
 export function analyzeRm(
-  tokens: string[],
+  tokens: readonly string[],
   options: AnalyzeRmOptions = {},
 ): BashSafetyViolation | null {
   const {
@@ -88,164 +75,72 @@ export function analyzeRm(
     paranoid = false,
     allowTmpdirVar = true,
     tmpdirOverridden = false,
+    remoteHome,
   } = options;
-
-  const anchoredCwd = originalCwd ?? cwd ?? null;
-  const resolvedCwd = cwd ?? null;
-  const trustTmpdirVar = allowTmpdirVar && !tmpdirOverridden;
-
   const ctx: RmContext = {
-    anchoredCwd,
-    resolvedCwd,
+    anchoredCwd: originalCwd ?? cwd ?? null,
+    resolvedCwd: cwd ?? null,
     paranoid,
-    trustTmpdirVar,
-    homeDir: getHomeDirForRmPolicy(),
+    trustTmpdirVar: allowTmpdirVar && !tmpdirOverridden,
+    remoteHome,
   };
 
-  if (!hasRecursiveFlag(tokens)) {
-    return null;
+  for (const target of extractPositionals(tokens)) {
+    const violation = analyzeRmTarget(target, ctx);
+    if (violation) return violation;
   }
-
-  const targets = extractTargets(tokens);
-
-  for (const target of targets) {
-    const classification = classifyTarget(target, ctx);
-    const reason = reasonForClassification(classification, ctx);
-    if (reason) {
-      return reason;
-    }
-  }
-
   return null;
 }
 
-function extractTargets(tokens: readonly string[]): string[] {
-  const targets: string[] = [];
-  let pastDoubleDash = false;
-
-  for (let i = 1; i < tokens.length; i++) {
-    const token = tokens[i];
-    if (!token) continue;
-
-    if (token === "--") {
-      pastDoubleDash = true;
-      continue;
-    }
-
-    if (pastDoubleDash) {
-      targets.push(token);
-      continue;
-    }
-
-    if (!token.startsWith("-")) {
-      targets.push(token);
-    }
-  }
-
-  return targets;
-}
-
-function classifyTarget(target: string, ctx: RmContext): TargetClassification {
-  if (isDangerousRootOrHomeTarget(target)) {
-    return { kind: "root_or_home_target" };
-  }
-
-  const anchoredCwd = ctx.anchoredCwd;
-  if (anchoredCwd) {
-    if (isCwdSelfTarget(target, anchoredCwd, ctx.resolvedCwd)) {
-      return { kind: "cwd_self_target" };
-    }
-  }
-
-  if (isTempTarget(target, ctx.trustTmpdirVar)) {
-    return { kind: "temp_target" };
-  }
-
-  if (!ctx.resolvedCwd && !target.startsWith("/")) {
-    return ["*", ".", "./", "..", "./*", "../*"].includes(target)
-      ? { kind: "cwd_self_target" }
-      : { kind: "unknown" };
-  }
-
-  if (
-    ctx.resolvedCwd &&
-    (!anchoredCwd || !isTargetWithinCwd(target, anchoredCwd, ctx.resolvedCwd)) &&
-    !target.includes("..") &&
-    isTempTarget(resolve(ctx.resolvedCwd, target), ctx.trustTmpdirVar)
-  ) {
-    return { kind: "temp_target" };
-  }
-
-  if (anchoredCwd) {
-    if (isCwdHomeForRmPolicy(anchoredCwd, ctx.homeDir)) {
-      return { kind: "root_or_home_target" };
-    }
-
-    if (ctx.resolvedCwd && isTargetWithinCwd(target, anchoredCwd, ctx.resolvedCwd)) {
-      return { kind: "within_anchored_cwd" };
-    }
-  }
-
-  if (!anchoredCwd && !target.startsWith("/")) {
-    return { kind: "unknown" };
-  }
-
-  return { kind: "outside_anchored_cwd" };
-}
-
-function reasonForClassification(
-  classification: TargetClassification,
-  ctx: RmContext,
+function analyzeRmTarget(
+  target: string,
+  { anchoredCwd, resolvedCwd, paranoid, trustTmpdirVar, remoteHome }: RmContext,
 ): BashSafetyViolation | null {
-  switch (classification.kind) {
-    case "root_or_home_target":
-      return bashSafetyViolation(
-        "delete_root_or_home",
-        REASON_RM_RF_ROOT_HOME,
-        HINT_ROOT_HOME_DELETE,
-      );
-    case "cwd_self_target":
-      return bashSafetyViolation("delete_current_cwd", REASON_RM_RF, HINT_LITERAL_CHILD_DELETE);
-    case "temp_target":
-      return null;
-    case "within_anchored_cwd":
-      if (ctx.paranoid) {
-        return bashSafetyViolation(
-          "paranoid_recursive_delete",
-          `${REASON_RM_RF} (PARANOID_RM enabled)`,
-          HINT_LITERAL_CHILD_DELETE,
-        );
-      }
-      return null;
-    case "outside_anchored_cwd":
-      return bashSafetyViolation("delete_outside_cwd", REASON_RM_RF, HINT_LITERAL_CHILD_DELETE);
-    case "unknown":
-      return null;
+  if (ROOT_OR_HOME_TARGET_RE.test(target.trim())) return rootOrHomeViolation();
+  // A remote command starts in the home directory by default, so only the removal of all of it is blocked.
+  if (remoteHome && resolvedCwd && isEverythingIn(remoteHome, resolve(resolvedCwd, target)))
+    return rootOrHomeViolation();
+  if (anchoredCwd && isCwdSelfTarget(target, anchoredCwd, resolvedCwd)) return cwdSelfViolation();
+  if (isTempTarget(target, trustTmpdirVar)) return null;
+  if (!resolvedCwd && !target.startsWith("/")) {
+    const isCwdOrParent = ["*", ".", "./", "..", "./*", "../*"].includes(target);
+    return isCwdOrParent ? cwdSelfViolation() : null;
   }
+
+  const isWithinCwd =
+    !!anchoredCwd && !!resolvedCwd && isTargetWithinCwd(target, anchoredCwd, resolvedCwd);
+  if (
+    resolvedCwd &&
+    !isWithinCwd &&
+    !target.includes("..") &&
+    isTempTarget(resolve(resolvedCwd, target), trustTmpdirVar)
+  ) {
+    return null;
+  }
+  if (anchoredCwd && isHomeDirectory(anchoredCwd)) return rootOrHomeViolation();
+  if (!isWithinCwd) {
+    return bashSafetyViolation("delete_outside_cwd", REASON_RM_RF, HINT_LITERAL_CHILD_DELETE);
+  }
+  if (!paranoid) return null;
+  return bashSafetyViolation(
+    "paranoid_recursive_delete",
+    `${REASON_RM_RF} (PARANOID_RM enabled)`,
+    HINT_LITERAL_CHILD_DELETE,
+  );
 }
 
-function isDangerousRootOrHomeTarget(path: string): boolean {
-  const normalized = path.trim();
+function rootOrHomeViolation(): BashSafetyViolation {
+  return bashSafetyViolation("delete_root_or_home", REASON_RM_RF_ROOT_HOME, HINT_ROOT_HOME_DELETE);
+}
 
-  if (normalized === "/" || normalized === "/*") {
-    return true;
-  }
+function cwdSelfViolation(): BashSafetyViolation {
+  return bashSafetyViolation("delete_current_cwd", REASON_RM_RF, HINT_LITERAL_CHILD_DELETE);
+}
 
-  if (normalized === "~" || normalized === "~/" || normalized.startsWith("~/")) {
-    if (normalized === "~" || normalized === "~/" || normalized === "~/*") {
-      return true;
-    }
-  }
-
-  if (normalized === "$HOME" || normalized === "$HOME/" || normalized === "$HOME/*") {
-    return true;
-  }
-
-  if (normalized === "${HOME}" || normalized === "${HOME}/" || normalized === "${HOME}/*") {
-    return true;
-  }
-
-  return false;
+/** Whether the path is a glob for all names in the directory, such as `*`, `?*` or `.[!.]*`. */
+export function isEverythingIn(directory: string, path: string): boolean {
+  const glob = basename(path).replace(/\[[!^][^\]]+\]/gu, "?");
+  return dirname(path) === directory && /^\.?\?*\*[*?]*$/u.test(glob);
 }
 
 export function isTempTarget(path: string, allowTmpdirVar: boolean): boolean {
@@ -281,14 +176,8 @@ export function isTempTarget(path: string, allowTmpdirVar: boolean): boolean {
   return false;
 }
 
-function getHomeDirForRmPolicy(): string {
-  return process.env.HOME ?? homedir();
-}
-
-function isCwdHomeForRmPolicy(cwd: string, homeDir: string): boolean {
-  const normalizedCwd = normalize(cwd);
-  const normalizedHome = normalize(homeDir);
-  return normalizedCwd === normalizedHome;
+function isHomeDirectory(directory: string): boolean {
+  return normalize(directory) === normalize(process.env.HOME ?? homedir());
 }
 
 function isCwdSelfTarget(target: string, cwd: string, effectiveCwd: string | null): boolean {
@@ -299,46 +188,18 @@ function isCwdSelfTarget(target: string, cwd: string, effectiveCwd: string | nul
   if (!effectiveCwd) return false;
   const resolvedTarget = resolve(effectiveCwd, target);
   const resolvedPaths = resolveRmPaths(cwd, resolvedTarget);
-  const compare = resolvedPaths.match<() => boolean>({
-    ok: (paths) => () => paths.target === paths.cwd,
-    err: () => () => {
-      // Missing paths cannot be canonicalized, so preserve the lexical fallback.
-      const resolved = resolvedTarget;
-      const normalizedCwd = normalize(cwd);
-      return resolved === normalizedCwd;
-    },
-  });
-  return compare();
+  if (resolvedPaths.isErr()) {
+    // Missing paths cannot be canonicalized, so preserve the lexical fallback.
+    const resolved = resolvedTarget;
+    const normalizedCwd = normalize(cwd);
+    return resolved === normalizedCwd;
+  }
+  return resolvedPaths.value.target === resolvedPaths.value.cwd;
 }
 
-function isTargetWithinCwd(target: string, originalCwd: string, effectiveCwd?: string): boolean {
-  const resolveCwd = effectiveCwd ?? originalCwd;
-
-  if (target.startsWith("~") || target.startsWith("$HOME") || target.startsWith("${HOME}")) {
-    return false;
-  }
-
-  if (target.includes("$") || target.includes("`")) {
-    return false;
-  }
-
-  if (target.startsWith("/")) {
-    const normalizedTarget = normalize(target);
-    const normalizedCwd = `${normalize(originalCwd)}/`;
-    return normalizedTarget.startsWith(normalizedCwd);
-  }
-
-  if (target.startsWith("./") || !target.includes("/")) {
-    const resolved = resolve(resolveCwd, target);
-    const normalizedOriginalCwd = normalize(originalCwd);
-    return resolved.startsWith(`${normalizedOriginalCwd}/`) || resolved === normalizedOriginalCwd;
-  }
-
-  if (target.startsWith("../")) {
-    return false;
-  }
-
-  const resolved = resolve(resolveCwd, target);
-  const normalizedCwd = normalize(originalCwd);
-  return resolved.startsWith(`${normalizedCwd}/`) || resolved === normalizedCwd;
+function isTargetWithinCwd(target: string, originalCwd: string, effectiveCwd: string): boolean {
+  if (/^~|^\.\.\/|[$`]/u.test(target)) return false;
+  const resolved = resolve(effectiveCwd, target);
+  const cwd = normalize(originalCwd);
+  return resolved === cwd || resolved.startsWith(`${cwd}/`);
 }

@@ -10,8 +10,8 @@ Before removing a completed plan, add its outcome, durable-document links, and P
 
 ## Active
 
-- [Native remote runner](remote-runner.md): replace the JS SSH runners with a Rust binary that Core
-  uploads, and make remote commands cancellable.
+- [Stress harness](stress-harness.md): send large data through a real Core and every surface, and report where
+  it loses data, stops, or cannot start again. The first lane has shipped.
 
 Only plans listed under **Active** are repository-wide implementation plans. A task-specific plan is
 authoritative only when the user explicitly approves it for that task.
@@ -21,6 +21,9 @@ authoritative only when the user explicitly approves it for that task.
 These are confirmed non-active residuals only. They are not approved implementation plans or
 promises to implement:
 
+- [Sync #176](../MIGRATIONS.md#upstream-sync-176) follows upstream Redis shutdown. Concurrent stop
+  and close can repeat a cleanup scan. A lost [runner session](../MIGRATIONS.md#commands-and-files-through-one-runner-session)
+  can leave the outcome of a remote write unknown.
 - Conversation-thread search has no top-N reranker beyond its current scoring pipeline.
 - Core compaction-checkpoint persistence retains a stale `responseStartIndex` edge for cancelled or
   failed runs after canonical messages were replaced by compaction.
@@ -43,9 +46,8 @@ From the November 2026 audit:
 - `drainSessionQueue` in the bus agent runner and `start()` in `create-core-runtime.ts` still need
   splitting into phases. So do `Chat`, `Workspace`, the Discord adapter and router, and the transcript
   store.
-- The Named and Primary continuation binding code is duplicated.
-- Workflow artifact cleanup releases ownership before the bytes are deleted. Fixing it needs a stored
-  deletion-intent marker. `deleteWorkflowArtifactIfUnreferenced` has no production callers today.
+- Workflow artifacts are never deleted after they are published. Deleting them needs a stored
+  deletion-intent marker, so that a crash cannot release ownership before the bytes are gone.
 - Native replay reads, subagent transcripts, and the initial discovery snapshot load full records
   instead of pages.
 - Redis subscription groups from builds before the owner registration need manual cleanup.

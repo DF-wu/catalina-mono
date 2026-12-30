@@ -1,4 +1,4 @@
-import { fullImageUrl, localImagePreview } from "../src/attachment-image";
+import { fullImageUrl, localImagePreview, thumbnailImageUrl } from "../src/attachment-image";
 import { RightPanelTabs } from "../src/components/FileViewer";
 import { describe, expect, test } from "bun:test";
 import { defaultPanelTabs } from "../src/panel-store";
@@ -7,7 +7,6 @@ import {
   AttachmentPreviewBody,
   ReadyAttachment,
   attachmentKind,
-  isMarkdownAttachment,
   isWithinContainedImage,
 } from "../src/components/ResourcePreview";
 
@@ -30,6 +29,25 @@ describe("attachment viewer", () => {
     expect(png).toContain(`src="${href}"`);
   });
 
+  test("an image requests a thumbnail only when its caller already shows one", () => {
+    const href = "/api/resources/photo";
+    const sources = (thumbnailSrc?: string) =>
+      [
+        ...renderToStaticMarkup(
+          <AttachmentPreviewBody
+            name="photo.png"
+            mediaType="image/png"
+            href={href}
+            thumbnailSrc={thumbnailSrc}
+            kind="image"
+          />,
+        ).matchAll(/<img[^>]* src="([^"]+)"/gu),
+      ].map((match) => match[1]);
+    expect(sources()).toEqual([href]);
+    expect(sources(thumbnailImageUrl(href, "image/gif"))).toEqual([href]);
+    expect(sources(thumbnailImageUrl(href, "image/png"))).toEqual([`${href}/display`, href]);
+  });
+
   test("external HEIC files with generic metadata keep the attachment reference copy path", () => {
     for (const id of ["xf_file", "xo_file", "xu_file", "r1_file"]) {
       const href = `/api/resources/${id}`;
@@ -46,9 +64,6 @@ describe("attachment viewer", () => {
     expect(attachmentKind("image/png", "notes.pdf")).toBe("image");
   });
   test("Markdown and MDX have raw/rendered controls without executing MDX", () => {
-    for (const name of ["notes.md", "README.MARKDOWN", "demo.mdx"])
-      expect(isMarkdownAttachment(name)).toBe(true);
-    expect(isMarkdownAttachment("notes.md.txt")).toBe(false);
     const html = renderToStaticMarkup(
       <AttachmentPreviewBody
         name="demo.mdx"

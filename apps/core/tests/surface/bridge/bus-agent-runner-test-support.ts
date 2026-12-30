@@ -1,12 +1,14 @@
+import { executeAiSdkModelCall } from "@stanley2058/lilac-agent/adapters/ai-sdk/model-call";
 import { afterAll, beforeAll } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  buildCoreLineageManifestV2 as buildCoreLineageManifestResultV2,
+  buildCoreLineageManifestV2,
   createLilacBus,
   lilacEventTypes,
   outReqTopic,
+  type AdapterPlatform,
   type CoreLineageManifestV2,
   type CorePrimaryLineageV2,
   type EventDeliveryStopFailed,
@@ -20,38 +22,42 @@ import { jsonSchema, tool, type ModelMessage, type ToolSet } from "ai";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { Result, type Result as ResultType } from "better-result";
 import { AiSdkPiAgent } from "@stanley2058/lilac-agent";
+import type {
+  ClaudeNativeAttemptObservation,
+  ClaudeNativeSessionStart,
+  materializeClaudeCodeRunResult,
+  MaterializedClaudeCodeRun,
+} from "@stanley2058/lilac-claude-code-bridge";
 import { createMemoryBlobStore, type BlobStore } from "@stanley2058/lilac-blob-storage";
 import { parseCoreConfigV2ToUniversal, type CoreConfig } from "@stanley2058/lilac-utils";
 import { startBusAgentRunner as startBusAgentRunnerProduction } from "../../../src/surface/bridge/bus-agent-runner";
-import { createCorePrimaryClaudeRuntime as createCorePrimaryClaudeRuntimeResult } from "../../../src/agent/core-primary-continuation";
-import { CustomCommandManager } from "../../../src/custom-commands/manager";
+import { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
+import { inertClaudeControl } from "../../agent/claude-continuation-test-support";
 import { type BuiltLevel1Toolset, type CoreToolPluginManager } from "../../../src/plugins";
 import {
   CORE_SURFACE_PROJECTION_FORMAT_VERSION,
-  computeCorePrimaryClaudeTerminalHead as computeCorePrimaryClaudeTerminalHeadResult,
-  type CoreClaudeAttemptMutationError,
-  type CoreClaudeBindingReadError,
   SqliteTranscriptStore,
-} from "../../../src/transcript/transcript-store";
-import { projectStoredMessagesV1 } from "../../../src/transcript/stored-message-materialization";
-import { hashCanonicalStoredMessagesV2 } from "../../../src/transcript/transcript-persistence-codec";
+} from "@stanley2058/lilac-transcript/transcript-store";
+import { projectStoredMessagesV1 } from "@stanley2058/lilac-transcript/stored-message-materialization";
+import { hashCanonicalStoredMessagesV2 } from "@stanley2058/lilac-transcript/transcript-persistence-codec";
 import {
   type AcceptedRequestDelivery,
   type CoreAcceptedRequestWork,
-} from "../../../src/surface/bridge/request-delivery";
-import { normalizeDiscordRaw } from "../../../src/surface/discord/discord-raw-normalizer";
-import { getBuiltinSurfaceProtocol } from "../../../src/surface/builtin-surface-protocols";
+} from "@stanley2058/lilac-request-delivery";
+import type { JobService } from "@stanley2058/lilac-execution/jobs/job-service";
+import { normalizeDiscordRaw } from "@stanley2058/lilac-discord-store/discord-raw-normalizer";
+import { getBuiltinSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
 import type {
   ResolvedSurfaceProtocol,
   SurfaceProtocolResolver,
-} from "../../../src/surface/runtime-descriptor";
+} from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 import type {
   AdapterEventHandler,
   StartOutputOpts,
   SurfaceOperationResult,
   SurfaceOutputPart,
   SurfaceOutputStream,
-} from "../../../src/surface/adapter";
+} from "@stanley2058/lilac-surface-contracts/adapter";
 import type {
   ContentOpts,
   LimitOpts,
@@ -59,24 +65,15 @@ import type {
   SendOpts,
   SessionRef,
   SurfaceMessage,
-  SurfaceSelf,
   SurfaceSession,
-} from "../../../src/surface/types";
-import { migratedTranscriptDb } from "../../helpers/migrated-native-dbs";
-import { SurfaceAdapterTestBase } from "../../helpers/surface-adapter-test-base";
+} from "@stanley2058/lilac-surface-contracts/types";
+import { migratedTranscriptDb } from "../../../../../packages/transcript/tests/helpers/migrated-transcript-db";
+import { SurfaceAdapterStub } from "../../../../../packages/surface-contracts/tests/helpers/surface-adapter-stub";
 import {
   subscribeForTest,
   type TestRawMessageHandler,
   type TestRawSubscriptionHost,
-} from "../../helpers/result-raw-bus";
-
-export function createCorePrimaryClaudeRuntime(
-  input: Parameters<typeof createCorePrimaryClaudeRuntimeResult>[0],
-) {
-  const created = createCorePrimaryClaudeRuntimeResult(input);
-  if (created.status === "error") throw created.error;
-  return created.value;
-}
+} from "../../../../../packages/event-bus/tests/helpers/result-raw-bus";
 
 export const TEST_SURFACE_PROTOCOL_RESOLVER: SurfaceProtocolResolver = {
   resolve: (platform) => {
@@ -192,84 +189,6 @@ export async function startScriptedRunner({
   };
 }
 
-export function transcriptResultValue<T, E>(result: ResultType<T, E>): T {
-  if (result.status === "error") throw result.error;
-  return result.value;
-}
-
-export function computeCorePrimaryClaudeTerminalHead(
-  input: Parameters<typeof computeCorePrimaryClaudeTerminalHeadResult>[0],
-) {
-  return transcriptResultValue(computeCorePrimaryClaudeTerminalHeadResult(input));
-}
-
-export function attemptMutationValue<T>(result: ResultType<T, CoreClaudeAttemptMutationError>): T {
-  if (result.status === "ok") return result.value;
-  switch (result.error._tag) {
-    case "CoreClaudeBindingCorrupt":
-    case "TranscriptTransactionConflict":
-    case "TranscriptStoreSqliteDriverFailure":
-      throw result.error;
-  }
-}
-
-export function bindingValue<T>(result: ResultType<T, CoreClaudeBindingReadError>): T {
-  if (result.status === "ok") return result.value;
-  switch (result.error._tag) {
-    case "CoreClaudeBindingCorrupt":
-    case "TranscriptStoreSqliteDriverFailure":
-      throw result.error;
-  }
-}
-
-export function getPrimaryBinding(
-  store: SqliteTranscriptStore,
-  input: Parameters<SqliteTranscriptStore["getCorePrimaryClaudeSessionBinding"]>[0],
-) {
-  return bindingValue(store.getCorePrimaryClaudeSessionBinding(input));
-}
-
-export function promotePrimaryBinding(
-  store: SqliteTranscriptStore,
-  input: Parameters<SqliteTranscriptStore["promoteCorePrimaryClaudeSessionBinding"]>[0],
-) {
-  return attemptMutationValue(store.promoteCorePrimaryClaudeSessionBinding(input));
-}
-
-export function buildCoreLineageManifestV2(
-  ...args: Parameters<typeof buildCoreLineageManifestResultV2>
-) {
-  return transcriptResultValue(buildCoreLineageManifestResultV2(...args));
-}
-
-export function getRequestTranscript(
-  store: SqliteTranscriptStore,
-  input: Parameters<SqliteTranscriptStore["getRequestTranscript"]>[0],
-) {
-  return transcriptResultValue(store.getRequestTranscript(input));
-}
-
-export function getCorePrimaryLineageManifest(
-  store: SqliteTranscriptStore,
-  input: Parameters<SqliteTranscriptStore["getCorePrimaryLineageManifest"]>[0],
-) {
-  return transcriptResultValue(store.getCorePrimaryLineageManifest(input));
-}
-
-export function getCoreRequestAtomMetadata(
-  store: SqliteTranscriptStore,
-  input: Parameters<SqliteTranscriptStore["getCoreRequestAtomMetadata"]>[0],
-) {
-  return transcriptResultValue(store.getCoreRequestAtomMetadata(input));
-}
-
-export function getTranscriptBySurfaceMessage(
-  store: SqliteTranscriptStore,
-  input: Parameters<SqliteTranscriptStore["getTranscriptBySurfaceMessage"]>[0],
-) {
-  return transcriptResultValue(store.getTranscriptBySurfaceMessage(input));
-}
-
 export function level1TestTool(execute: () => unknown) {
   return tool({
     inputSchema: jsonSchema<Record<string, never>>({
@@ -286,7 +205,6 @@ export function level1TestToolset(params?: {
   catalogExecute?: () => unknown;
   searchExecute?: () => unknown;
   onCatalogCreate?: () => void;
-  onBatchUpdate?: (activeToolNames: ReadonlySet<string>) => void;
 }): BuiltLevel1Toolset {
   params?.onCatalogCreate?.();
   const catalogTool = level1TestTool(params?.catalogExecute ?? (() => "catalog"));
@@ -514,7 +432,7 @@ export async function panicCommand(dataDir: string): Promise<CustomCommandManage
     "utf8",
   );
   const customCommands = new CustomCommandManager(dataDir);
-  transcriptResultValue(await customCommands.init());
+  (await customCommands.init()).unwrap();
   return customCommands;
 }
 
@@ -539,6 +457,21 @@ export function untilAborted(signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
+/** A job service without jobs or events, except for what `overrides` sets. */
+export function idleJobs(overrides: { [K in keyof JobService]?: unknown } = {}): JobService {
+  return {
+    noteUserInput: () => undefined,
+    subscribe: () => () => undefined,
+    hasPendingEvents: () => false,
+    pendingEvents: async () => [],
+    acknowledgeEvents: () => undefined,
+    hasActiveAwait: () => false,
+    stopAwaitJobs: async () => undefined,
+    onRunSettled: async () => undefined,
+    ...overrides,
+  } as unknown as JobService;
+}
+
 export const originCapability: NonNullable<RunnerParams["issueControlCapability"]> = (input) => ({
   capability: "test-capability",
   principal: input.authenticatedOrigin
@@ -547,6 +480,17 @@ export const originCapability: NonNullable<RunnerParams["issueControlCapability"
   authenticatedOrigin: input.authenticatedOrigin ?? null,
   safetyMode: input.safetyMode,
 });
+
+export function originRaw(
+  platform: AdapterPlatform,
+  userId: string,
+  channelId: string,
+  messageId: string,
+) {
+  return {
+    authenticatedOrigin: { platform, userId, messageRef: { platform, channelId, messageId } },
+  };
+}
 
 export function nativeRaw(requestId: string, requestDeliveryId: string, threadId: string) {
   return {
@@ -573,12 +517,7 @@ export type RunnerTestRawBus = RawBus &
   TestRawSubscriptionHost & {
     redeliverRequest(requestId: string): Promise<void>;
     redeliverRequestEvent(eventId: string): Promise<void>;
-    redeliverRequestEventWithHeaders(
-      eventId: string,
-      headers: Message<unknown>["headers"],
-    ): Promise<void>;
     requestEventIds(requestId: string): readonly string[];
-    suppressNextWorkReplay(): void;
     failNextQueuedLifecycle(): void;
     failCancelledLifecycleAfter(successfulPublications: number): void;
   };
@@ -587,7 +526,7 @@ export function createInMemoryRawBus(
   options: {
     readonly waitForActiveHandlersOnStop?: boolean;
     readonly onWorkDeliveryStarted?: () => void;
-    readonly onPublish?: (eventType: string) => void;
+    readonly onPublish?: (eventType: string, data: unknown) => void;
   } = {},
 ): RunnerTestRawBus {
   const topics = new Map<string, Array<Message<unknown>>>();
@@ -599,11 +538,10 @@ export function createInMemoryRawBus(
   }>();
   let rejectNextQueuedLifecycle = false;
   let cancelledLifecyclePublicationsBeforeFailure: number | null = null;
-  let suppressNextWorkReplay = false;
   const raw: RunnerTestRawBus = {
     subscribe: subscribeForTest,
     publish: async <TData>(msg: Omit<Message<TData>, "id" | "ts">, opts: PublishOptions) => {
-      options.onPublish?.(opts.type);
+      options.onPublish?.(opts.type, msg.data);
       if (
         rejectNextQueuedLifecycle &&
         opts.type === lilacEventTypes.EvtRequestLifecycleChanged &&
@@ -670,9 +608,7 @@ export function createInMemoryRawBus(
       subs.add(entry);
 
       const offset = opts.mode === "tail" ? opts.offset : undefined;
-      if (suppressNextWorkReplay && topic === "cmd.request" && opts.mode === "work") {
-        suppressNextWorkReplay = false;
-      } else if (offset?.type === "begin" || offset?.type === "cursor") {
+      if (offset?.type === "begin" || offset?.type === "cursor") {
         const existing = topics.get(topic) ?? [];
         const replay =
           offset.type === "cursor"
@@ -736,25 +672,10 @@ export function createInMemoryRawBus(
       }
     },
 
-    redeliverRequestEventWithHeaders: async (eventId, headers) => {
-      const messages = topics.get("cmd.request") ?? [];
-      const message = messages.find((candidate) => candidate.id === eventId);
-      if (!message) throw new Error(`Missing request event for redelivery: ${eventId}`);
-      for (const subscription of subs) {
-        if (subscription.topic === "cmd.request" && subscription.opts.mode === "work") {
-          await subscription.handler({ ...message, headers }, message.id);
-        }
-      }
-    },
-
     requestEventIds: (requestId) =>
       (topics.get("cmd.request") ?? [])
         .filter((message) => message.headers?.request_id === requestId)
         .map((message) => message.id),
-
-    suppressNextWorkReplay: () => {
-      suppressNextWorkReplay = true;
-    },
 
     failNextQueuedLifecycle: () => {
       rejectNextQueuedLifecycle = true;
@@ -770,27 +691,13 @@ export function createInMemoryRawBus(
   return raw;
 }
 
-export function deferred<T>() {
-  let resolvePromise: (value: T) => void = () => {
-    throw new Error("deferred promise was not initialized");
-  };
-  let rejectPromise: (reason?: unknown) => void = () => {
-    throw new Error("deferred promise was not initialized");
-  };
-  const promise = new Promise<T>((resolve, reject) => {
-    resolvePromise = resolve;
-    rejectPromise = reject;
-  });
-  return { promise, resolve: resolvePromise, reject: rejectPromise };
-}
-
 export type ProductionPathOutput = {
   readonly messageId: string;
   readonly parts: SurfaceOutputPart[];
   readonly finished: Promise<void>;
 };
 
-export class ProductionPathDiscordAdapter extends SurfaceAdapterTestBase {
+export class ProductionPathDiscordAdapter extends SurfaceAdapterStub {
   readonly messages = new Map<string, SurfaceMessage>();
   readonly outputs: ProductionPathOutput[] = [];
   readonly updatedOutputMessageIds: string[] = [];
@@ -826,25 +733,18 @@ export class ProductionPathDiscordAdapter extends SurfaceAdapterTestBase {
     );
   }
 
-  async connect(): Promise<void> {}
-  async disconnect(): Promise<void> {}
-
-  async getSelf(): Promise<SurfaceSelf> {
-    return { platform: "discord", userId: "bot", userName: "lilac" };
-  }
-
-  async listSessions(): Promise<SurfaceOperationResult<SurfaceSession[]>> {
+  override async listSessions(): Promise<SurfaceOperationResult<SurfaceSession[]>> {
     throw new Error("not used");
   }
 
-  async startOutput(
+  override async startOutput(
     sessionRef: SessionRef,
     opts?: StartOutputOpts,
   ): Promise<SurfaceOperationResult<SurfaceOutputStream>> {
     this.outputSequence += 1;
     const messageId = `output-${this.outputSequence}`;
     const parts: SurfaceOutputPart[] = [];
-    const finished = deferred<void>();
+    const finished = Promise.withResolvers<void>();
     let outputMessage: SurfaceMessage | null = null;
     let visibleText = "";
     const ensureOutputMessage = (): SurfaceMessage => {
@@ -895,11 +795,10 @@ export class ProductionPathDiscordAdapter extends SurfaceAdapterTestBase {
         finished.resolve(undefined);
         return Result.ok(undefined);
       },
-      getFinalTextMode: () => "continuation",
     });
   }
 
-  async sendMsg(
+  override async sendMsg(
     _sessionRef: SessionRef,
     _content: ContentOpts,
     _opts?: SendOpts,
@@ -907,11 +806,11 @@ export class ProductionPathDiscordAdapter extends SurfaceAdapterTestBase {
     throw new Error("not used");
   }
 
-  async readMsg(msgRef: MsgRef): Promise<SurfaceOperationResult<SurfaceMessage | null>> {
+  override async readMsg(msgRef: MsgRef): Promise<SurfaceOperationResult<SurfaceMessage | null>> {
     return Result.ok(this.messages.get(msgRef.messageId) ?? null);
   }
 
-  async listMsg(
+  override async listMsg(
     sessionRef: SessionRef,
     opts?: LimitOpts,
   ): Promise<SurfaceOperationResult<SurfaceMessage[]>> {
@@ -923,16 +822,6 @@ export class ProductionPathDiscordAdapter extends SurfaceAdapterTestBase {
         .toSorted((left, right) => left.ts - right.ts)
         .slice(-(opts?.limit ?? 50)),
     );
-  }
-
-  async editMsg(): Promise<SurfaceOperationResult<void>> {
-    return Result.ok(undefined);
-  }
-  async deleteMsg(): Promise<SurfaceOperationResult<void>> {
-    return Result.ok(undefined);
-  }
-  async getReplyContext(): Promise<SurfaceOperationResult<SurfaceMessage[]>> {
-    return Result.ok([]);
   }
   override async planReplyChain(
     msgRef: MsgRef,
@@ -953,15 +842,6 @@ export class ProductionPathDiscordAdapter extends SurfaceAdapterTestBase {
 
     return Result.ok(refs.reverse());
   }
-  async addReaction(): Promise<SurfaceOperationResult<void>> {
-    return Result.ok(undefined);
-  }
-  async removeReaction(): Promise<SurfaceOperationResult<void>> {
-    return Result.ok(undefined);
-  }
-  async listReactions(): Promise<SurfaceOperationResult<string[]>> {
-    return Result.ok([]);
-  }
 
   async subscribe(handler: AdapterEventHandler): Promise<{ stop(): Promise<void> }> {
     this.handlers.add(handler);
@@ -971,18 +851,14 @@ export class ProductionPathDiscordAdapter extends SurfaceAdapterTestBase {
       },
     };
   }
-
-  async markRead(): Promise<SurfaceOperationResult<void>> {
-    return Result.ok(undefined);
-  }
 }
 
 export async function observeRequestLifecycle(
   bus: ReturnType<typeof createLilacBus>,
   requestId: string,
 ) {
-  const terminal = deferred<"resolved" | "cancelled" | "failed">();
-  const first = deferred<string>();
+  const terminal = Promise.withResolvers<"resolved" | "cancelled" | "failed">();
+  const first = Promise.withResolvers<string>();
   const states: string[] = [];
   const details: Array<string | undefined> = [];
   const subscriptionResult = await bus.subscribeTopic(
@@ -1026,7 +902,7 @@ export async function observeResponseAfterOutputRelay(
   bus: ReturnType<typeof createLilacBus>,
   requestId: string,
 ) {
-  const relayed = deferred<void>();
+  const relayed = Promise.withResolvers<void>();
   let outputSubscription: {
     stop(): Promise<ResultType<void, EventDeliveryStopFailed>>;
   } | null = null;
@@ -1092,9 +968,9 @@ export async function publishRunnerRequest(input: {
     {
       requestDeliveryId,
       queue: input.queue ?? "prompt",
-      messages: transcriptResultValue(
-        projectStoredMessagesV1(input.messages ?? [{ role: "user", content: input.text }]),
-      ),
+      messages: projectStoredMessagesV1(
+        input.messages ?? [{ role: "user", content: input.text }],
+      ).unwrap(),
       ...(input.modelOverride ? { modelOverride: input.modelOverride } : {}),
       ...(input.corePrimaryLineage ? { corePrimaryLineage: input.corePrimaryLineage } : {}),
       ...(input.raw === undefined ? {} : { raw: input.raw }),
@@ -1180,7 +1056,7 @@ export function admitPrimarySurface(
   messageId: string,
   canonicalMessages: readonly (ModelMessage | StoredMessageV1)[],
 ) {
-  const storedMessages = transcriptResultValue(projectStoredMessagesV1(canonicalMessages));
+  const storedMessages = projectStoredMessagesV1(canonicalMessages).unwrap();
   store.admitCoreSurfaceProjection({
     requestClient: "discord",
     surfaceId: `discord:${sessionId}`,
@@ -1190,7 +1066,7 @@ export function admitPrimarySurface(
     canonicalMessages: storedMessages,
     sourceFacts: {
       segmentMessageIds: [messageId],
-      segmentDigest: transcriptResultValue(hashCanonicalStoredMessagesV2(storedMessages)).hash,
+      segmentDigest: hashCanonicalStoredMessagesV2(storedMessages).unwrap().hash,
     },
     ownedBlobs: [],
   });
@@ -1217,12 +1093,16 @@ export function extendPrimaryManifest(input: {
   currentMessageId: string;
   currentMessages: readonly ModelMessage[];
 }): CoreLineageManifestV2 {
-  const transcript = getRequestTranscript(input.store, {
-    requestId: input.completedRequestId,
-  });
-  const metadata = getCoreRequestAtomMetadata(input.store, {
-    requestId: input.completedRequestId,
-  });
+  const transcript = input.store
+    .getRequestTranscript({
+      requestId: input.completedRequestId,
+    })
+    .unwrap();
+  const metadata = input.store
+    .getCoreRequestAtomMetadata({
+      requestId: input.completedRequestId,
+    })
+    .unwrap();
   if (!transcript || !metadata) throw new Error("completed primary request metadata is missing");
   input.store.admitCoreSurfaceProjection({
     requestClient: "discord",
@@ -1279,7 +1159,7 @@ export function extendPrimaryManifest(input: {
       currentSegment,
     ],
     { currentSegmentIndex: input.previous.segments.length + 1 },
-  );
+  ).unwrap();
 }
 
 export function readGeneratedPayload(messages: readonly ModelMessage[]) {
@@ -1301,4 +1181,55 @@ export function useTestBlobStore(): void {
   afterAll(async () => {
     await TEST_BLOB_STORE.close({ deadlineAtMs: Date.now() + 1_000 });
   });
+}
+
+export function claudeRun(input: {
+  options: Parameters<typeof materializeClaudeCodeRunResult>[0];
+  start: Exclude<ClaudeNativeSessionStart, { mode: "ephemeral" }>;
+  runIndex: number;
+  contextTokens: () => number;
+  doStream: ModelScript;
+  beforeObservation?: () => void;
+  beforeFinalize?: () => Promise<void>;
+}): MaterializedClaudeCodeRun {
+  const { options, start } = input;
+  const model = new MockLanguageModelV4({ modelId: options.modelId, doStream: input.doStream });
+  const observation = (): ClaudeNativeAttemptObservation => ({
+    requestedSessionId: start.sessionId,
+    sourceSessionId: start.mode === "fork" ? start.baseSessionId : null,
+    initSessionId: start.sessionId,
+    resultSessionId: start.sessionId,
+    contextTokens: input.contextTokens(),
+    contextMaxTokens: 4_000,
+    requiredObservabilityError: null,
+  });
+  return {
+    agentModel: model,
+    executeCall: executeAiSdkModelCall,
+    continuationModel: model,
+    createUtilityModelResult: () => Result.ok(model),
+    control: inertClaudeControl,
+    nativeSession: {
+      getObservation: observation,
+      waitForObservation: async () => {
+        input.beforeObservation?.();
+        return observation();
+      },
+      finalizeResult: async () => {
+        await input.beforeFinalize?.();
+        return Result.ok({
+          status: "promotable",
+          issues: [],
+          observations: observation(),
+          candidate: {
+            sessionId: start.sessionId,
+            cwd: options.cwd,
+            lastModified: 1_000 + input.runIndex,
+          },
+        });
+      },
+    },
+    dispose: async () => {},
+    disposeResult: async () => Result.ok(),
+  };
 }

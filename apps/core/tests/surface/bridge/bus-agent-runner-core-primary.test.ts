@@ -1,3 +1,4 @@
+import type { ModelScript } from "./bus-agent-runner-test-support";
 import { executeAiSdkModelCall } from "@stanley2058/lilac-agent/adapters/ai-sdk/model-call";
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
@@ -5,6 +6,7 @@ import path from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
+  buildCoreLineageManifestV2,
   createLilacBus,
   lilacEventTypes,
   type CmdRequestMessageData,
@@ -23,50 +25,43 @@ import {
   type ClaudeNativeSessionStart,
   type MaterializedClaudeCodeRun,
 } from "@stanley2058/lilac-claude-code-bridge";
-import { migratedTranscriptDb } from "../../helpers/migrated-native-dbs";
+import { migratedTranscriptDb } from "../../../../../packages/transcript/tests/helpers/migrated-transcript-db";
 import {
   degradeCorePrimaryLineageForMutation,
-  resolveCoreClaudeCompactionSummaryModel,
   mapCorePrimaryCompactionCurrentCanonicalStart,
-} from "../../../src/surface/bridge/bus-agent-runner";
+} from "../../../src/surface/bridge/bus-agent-runner/lineage";
+import { resolveCoreClaudeCompactionSummaryModel } from "../../../src/agent/claude-composition";
 import { resolveCorePrimaryLoadedCatalogIds } from "../../../src/surface/bridge/bus-agent-runner/lineage-tool-authority";
-import { SqliteTranscriptStore } from "../../../src/transcript/transcript-store";
-import { projectStoredMessagesV1 } from "../../../src/transcript/stored-message-materialization";
-import { hashCanonicalStoredMessagesV2 } from "../../../src/transcript/transcript-persistence-codec";
+import {
+  computeCorePrimaryClaudeTerminalHead,
+  SqliteTranscriptStore,
+} from "@stanley2058/lilac-transcript/transcript-store";
+import { projectStoredMessagesV1 } from "@stanley2058/lilac-transcript/stored-message-materialization";
+import { hashCanonicalStoredMessagesV2 } from "@stanley2058/lilac-transcript/transcript-persistence-codec";
 import {
   adaptDiscordRequestRouterStartOutcomeToHost,
   startDiscordRequestRouter,
-} from "../../../src/surface/discord/discord-request-router";
-import { DiscordRequestDeliveryFailed } from "../../../src/surface/discord/discord-request-router/publish";
+} from "@stanley2058/lilac-surface-discord/discord-request-router";
+import { DiscordRequestDeliveryFailed } from "@stanley2058/lilac-surface-discord/discord-request-router/publish";
 import { bridgeAdapterToBus } from "../../../src/surface/bridge/publish-to-bus";
 import { bridgeBusToAdapter } from "../../../src/surface/bridge/subscribe-from-bus";
-import { createDiscordRelayPolicy } from "../../../src/surface/discord/discord-runtime-descriptor";
-import { getTestBlobStore } from "../../helpers/blob-store";
-import { createTestResourceRegistry } from "../../helpers/resource-registry";
-import type { ResourceAccess } from "../../../src/resource/service";
-import type { MsgRef } from "../../../src/surface/types";
+import { createDiscordRelayPolicy } from "@stanley2058/lilac-surface-discord/discord-runtime-descriptor";
+import { getTestBlobStore } from "../../../../../packages/blob-storage/tests/helpers/blob-store";
+import { createTestResourceRegistry } from "../../../../../packages/transcript/tests/helpers/resource-registry";
+import type { ResourceAccess } from "@stanley2058/lilac-transcript/resource/service";
+import type { MsgRef } from "@stanley2058/lilac-surface-contracts/types";
+import { inertClaudeControl } from "../../agent/claude-continuation-test-support";
+import { createCorePrimaryClaudeRuntime } from "../../../src/agent/core-primary-continuation";
 import {
-  type ModelScript,
   startScriptedRunner,
   temporaryTranscriptStore,
-  createCorePrimaryClaudeRuntime,
   startBusAgentRunner,
-  transcriptResultValue,
-  computeCorePrimaryClaudeTerminalHead,
-  attemptMutationValue,
-  getPrimaryBinding,
-  promotePrimaryBinding,
-  buildCoreLineageManifestV2,
-  getRequestTranscript,
-  getCorePrimaryLineageManifest,
-  getTranscriptBySurfaceMessage,
   level1TestToolset,
   level1TextStep,
   level1ToolCallStep,
   level1OfferedToolNames,
   autoInjectPlanForQuery,
   createInMemoryRawBus,
-  deferred,
   ProductionPathDiscordAdapter,
   observeRequestLifecycle,
   observeResponseAfterOutputRelay,
@@ -74,6 +69,7 @@ import {
   corePrimaryTestPluginManager,
   admitPrimarySurface,
   extendPrimaryManifest,
+  claudeRun,
 } from "./bus-agent-runner-test-support";
 import { useTestBlobStore } from "./bus-agent-runner-test-support";
 
@@ -131,7 +127,7 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
     const firstMessages = [{ role: "user", content: "load a tool" }] satisfies ModelMessage[];
     const firstManifest = buildCoreLineageManifestV2([
       admitPrimarySurface(store, sessionId, "input-first", firstMessages),
-    ]);
+    ]).unwrap();
     await completeLineageRequest(harness, {
       requestId: firstRequestId,
       sessionId,
@@ -219,7 +215,7 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
     const forkMessages = [{ role: "user", content: "fork before load" }] satisfies ModelMessage[];
     const forkManifest = buildCoreLineageManifestV2([
       admitPrimarySurface(store, sessionId, "input-fork", forkMessages),
-    ]);
+    ]).unwrap();
     await completeLineageRequest(harness, {
       requestId: forkRequestId,
       sessionId,
@@ -232,7 +228,7 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
     const freshMessages = [{ role: "user", content: "new thread" }] satisfies ModelMessage[];
     const freshManifest = buildCoreLineageManifestV2([
       admitPrimarySurface(store, freshSessionId, "input-fresh", freshMessages),
-    ]);
+    ]).unwrap();
     await completeLineageRequest(harness, {
       requestId: freshRequestId,
       sessionId: freshSessionId,
@@ -250,25 +246,27 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
       ["builtin", "find_tools"],
       ["builtin", "find_tools"],
     ]);
-    expect(getRequestTranscript(store, { requestId: firstRequestId })?.loadedCatalogIds).toEqual([
-      "catalog-id",
-    ]);
-    expect(getRequestTranscript(store, { requestId: secondRequestId })?.loadedCatalogIds).toEqual([
-      "catalog-id",
-    ]);
     expect(
-      getRequestTranscript(store, { requestId: forkAfterRequestId })?.loadedCatalogIds,
+      store.getRequestTranscript({ requestId: firstRequestId }).unwrap()?.loadedCatalogIds,
     ).toEqual(["catalog-id"]);
-    expect(getRequestTranscript(store, { requestId: thirdRequestId })?.loadedCatalogIds).toEqual([
-      "catalog-id",
-    ]);
     expect(
-      getRequestTranscript(store, { requestId: forkFromSecondRequestId })?.loadedCatalogIds,
+      store.getRequestTranscript({ requestId: secondRequestId }).unwrap()?.loadedCatalogIds,
     ).toEqual(["catalog-id"]);
-    expect(getRequestTranscript(store, { requestId: forkRequestId })?.loadedCatalogIds).toEqual([]);
-    expect(getRequestTranscript(store, { requestId: freshRequestId })?.loadedCatalogIds).toEqual(
-      [],
-    );
+    expect(
+      store.getRequestTranscript({ requestId: forkAfterRequestId }).unwrap()?.loadedCatalogIds,
+    ).toEqual(["catalog-id"]);
+    expect(
+      store.getRequestTranscript({ requestId: thirdRequestId }).unwrap()?.loadedCatalogIds,
+    ).toEqual(["catalog-id"]);
+    expect(
+      store.getRequestTranscript({ requestId: forkFromSecondRequestId }).unwrap()?.loadedCatalogIds,
+    ).toEqual(["catalog-id"]);
+    expect(
+      store.getRequestTranscript({ requestId: forkRequestId }).unwrap()?.loadedCatalogIds,
+    ).toEqual([]);
+    expect(
+      store.getRequestTranscript({ requestId: freshRequestId }).unwrap()?.loadedCatalogIds,
+    ).toEqual([]);
   });
 
   it("carries loaded tools through a real compaction checkpoint into its descendant", async () => {
@@ -325,9 +323,9 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
     ) satisfies ModelMessage[];
     const seedLineage = buildCoreLineageManifestV2([
       admitPrimarySurface(store, sessionId, "seed-input", historicalMessages),
-    ]);
-    transcriptResultValue(
-      store.saveRequestTranscript({
+    ]).unwrap();
+    store
+      .saveRequestTranscript({
         requestId: seedRequestId,
         sessionId,
         requestClient: "discord",
@@ -338,8 +336,8 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
         },
         loadedCatalogIds: ["catalog-id"],
         corePrimaryLineage: seedLineage,
-      }),
-    );
+      })
+      .unwrap();
 
     const compactingRequestId = "discord:tool-compaction:compacting";
     const compactingMessages = [
@@ -372,7 +370,7 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
     }
     await compactingLifecycle.stop();
 
-    const checkpoint = getRequestTranscript(store, { requestId: compactingRequestId });
+    const checkpoint = store.getRequestTranscript({ requestId: compactingRequestId }).unwrap();
     expect(checkpoint?.contextMeta).toEqual({ type: "compaction", formatVersion: 1 });
     expect(checkpoint?.loadedCatalogIds).toEqual(["catalog-id"]);
     if (!checkpoint?.transcriptDigest) throw new Error("compaction checkpoint missing");
@@ -407,17 +405,17 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
         canonicalMessages: checkpoint.messages,
       },
       admitPrimarySurface(store, sessionId, "post-compaction-input", descendantMessages),
-    ]);
+    ]).unwrap();
     const descendantRequestId = "discord:tool-compaction:descendant";
     expect(
-      transcriptResultValue(
-        store.validateCorePrimaryLineageReferences({
+      store
+        .validateCorePrimaryLineageReferences({
           manifest: descendantLineage,
           requestClient: "discord",
           sessionId,
           surfaceId: `discord:${sessionId}`,
-        }),
-      ),
+        })
+        .unwrap(),
     ).toBeNull();
     expect(
       resolveCorePrimaryLoadedCatalogIds({ lineage: descendantLineage, transcriptStore: store }),
@@ -472,8 +470,8 @@ describe("startBusAgentRunner reply-chain attachments", () => {
       const resourceId = "r1_00000000000000000000000000000001";
       const uri = `resource://${resourceId}` as const;
       const image = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-      transcriptResultValue(
-        store.registerOrGet({
+      store
+        .registerOrGet({
           candidateResourceId: resourceId,
           origin: {
             version: 1,
@@ -484,8 +482,8 @@ describe("startBusAgentRunner reply-chain attachments", () => {
           },
           declaredMediaType: "image/png",
           createdAt: 1,
-        }),
-      );
+        })
+        .unwrap();
       const manifest = buildCoreLineageManifestV2(
         [
           admitPrimarySurface(store, sessionId, "earlier", [
@@ -502,7 +500,7 @@ describe("startBusAgentRunner reply-chain attachments", () => {
           ]),
         ],
         { currentSegmentIndex: 1 },
-      );
+      ).unwrap();
       const resourceAccess: Pick<ResourceAccess, "describe" | "open"> = {
         describe: () => Result.ok({ uri, detectedMediaType: "image/png" }),
         open: async () => {
@@ -581,7 +579,9 @@ describe("startBusAgentRunner reply-chain attachments", () => {
       expect(prompts).toHaveLength(1);
       expect(prompts[0]).toContain("image/png");
       expect(prompts[0]?.join("\n")).not.toContain("[Conversation handoff]");
-      expect(getCorePrimaryLineageManifest(store, { requestId })?.segments.at(-1)?.atoms).toEqual([
+      expect(
+        store.getCorePrimaryLineageManifest({ requestId }).unwrap()?.segments.at(-1)?.atoms,
+      ).toEqual([
         expect.objectContaining({
           kind: "synthetic",
           source:
@@ -591,89 +591,6 @@ describe("startBusAgentRunner reply-chain attachments", () => {
     },
   );
 });
-
-function claudeRun(input: {
-  options: Parameters<typeof materializeClaudeCodeRunResult>[0];
-  start: Exclude<ClaudeNativeSessionStart, { mode: "ephemeral" }>;
-  runIndex: number;
-  contextTokens: () => number;
-  doStream: ModelScript;
-  beforeObservation?: () => void;
-  beforeFinalize?: () => Promise<void>;
-}): MaterializedClaudeCodeRun {
-  const { options, start } = input;
-  const model = new MockLanguageModelV4({ modelId: options.modelId, doStream: input.doStream });
-  const observation = (): ClaudeNativeAttemptObservation => ({
-    requestedSessionId: start.sessionId,
-    sourceSessionId: start.mode === "fork" ? start.baseSessionId : null,
-    initSessionId: start.sessionId,
-    resultSessionId: start.sessionId,
-    contextTokens: input.contextTokens(),
-    contextMaxTokens: 4_000,
-    requestedModel: options.modelId,
-    initializedModel: options.modelId,
-    requestedReasoning: options.reasoning ?? null,
-    providerWarnings: [],
-    invoked: true,
-    requiredObservabilityError: null,
-    callbackError: null,
-  });
-  const source =
-    start.mode === "fork"
-      ? {
-          sessionId: start.baseSessionId,
-          cwd: options.cwd,
-          lastModified: start.expectedSourceLastModified,
-        }
-      : null;
-  return {
-    agentModel: model,
-    executeCall: executeAiSdkModelCall,
-    continuationModel: model,
-    createUtilityModelResult: () => Result.ok(model),
-    createUtilityModel: () => model,
-    control: {
-      inject: () => false,
-      interrupt: async () => false,
-      async interruptResult() {
-        return Result.ok(await this.interrupt());
-      },
-      clear: () => {},
-      clearResult() {
-        this.clear();
-        return Result.ok();
-      },
-    },
-    nativeSession: {
-      getObservation: observation,
-      waitForObservation: async () => {
-        input.beforeObservation?.();
-        return observation();
-      },
-      recordWarning: () => {},
-      finalize: async () => {
-        await input.beforeFinalize?.();
-        return {
-          status: "promotable",
-          issues: [],
-          observations: observation(),
-          candidate: {
-            sessionId: start.sessionId,
-            cwd: options.cwd,
-            lastModified: 1_000 + input.runIndex,
-          },
-          sourcePreflight: source,
-          sourceFinal: source,
-        };
-      },
-      async finalizeResult() {
-        return Result.ok(await this.finalize());
-      },
-    },
-    dispose: async () => {},
-    disposeResult: async () => Result.ok(),
-  };
-}
 
 describe("startBusAgentRunner Core-primary Claude production path", () => {
   it("promotes an auto-injected heartbeat turn and forks the exact linked reply with suffix-only input", async () => {
@@ -719,7 +636,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
     );
     if (routedSubResult.status === "error") throw routedSubResult.error;
     const routedSub = routedSubResult.value;
-    const outputCreated = deferred<MsgRef>();
+    const outputCreated = Promise.withResolvers<MsgRef>();
     const outputCreatedSubResult = await bus.subscribeTopic(
       "evt.surface",
       { mode: "tail", offset: { type: "now" } },
@@ -764,7 +681,6 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       eventSource: adapter,
       platform: "discord",
       bus,
-      subscriptionId: "production-primary-auto-inject-ingress",
       transcriptStore: store,
     });
     const requestBlobStore = await getTestBlobStore();
@@ -809,6 +725,9 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       platform: "discord",
       policy: createDiscordRelayPolicy(adapter),
       subscriptionId: "production-primary-auto-inject-relay",
+      reportFatalError: (error) => {
+        throw error;
+      },
       transcriptStore: store,
     });
     const runner = await startBusAgentRunner({
@@ -910,9 +829,11 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       throw new Error("first request did not route with complete Stage 6 lineage");
     }
     const firstInputManifest = firstRouted.data.corePrimaryLineage;
-    const persistedFirstManifest = getCorePrimaryLineageManifest(store, {
-      requestId: firstRequestId,
-    });
+    const persistedFirstManifest = store
+      .getCorePrimaryLineageManifest({
+        requestId: firstRequestId,
+      })
+      .unwrap();
     if (!persistedFirstManifest) throw new Error("auto-injected manifest was not persisted");
     expect(persistedFirstManifest.currentCanonicalStart).toBe(
       firstInputManifest.currentCanonicalStart,
@@ -952,20 +873,26 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
     );
     expect(adapter.messages.get(firstOutput.messageId)?.text).toBe("auto-inject response 1");
     expect(
-      getTranscriptBySurfaceMessage(store, {
-        platform: "discord",
-        channelId: sessionId,
-        messageId: firstOutput.messageId,
-      })?.requestId,
+      store
+        .getTranscriptBySurfaceMessage({
+          platform: "discord",
+          channelId: sessionId,
+          messageId: firstOutput.messageId,
+        })
+        .unwrap()?.requestId,
     ).toBe(firstRequestId);
-    const firstBinding = getPrimaryBinding(store, {
-      providerId: "claude-code",
-      requestClient: "discord",
-      lilacSessionId: sessionId,
-    });
-    const firstTranscript = getRequestTranscript(store, {
-      requestId: firstRequestId,
-    });
+    const firstBinding = store
+      .getCorePrimaryClaudeSessionBinding({
+        providerId: "claude-code",
+        requestClient: "discord",
+        lilacSessionId: sessionId,
+      })
+      .unwrap();
+    const firstTranscript = store
+      .getRequestTranscript({
+        requestId: firstRequestId,
+      })
+      .unwrap();
     if (!firstBinding || !firstTranscript?.transcriptDigest || !firstTranscript.providerState) {
       throw new Error("auto-injected first turn did not promote");
     }
@@ -976,7 +903,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
         transcriptDigest: firstTranscript.transcriptDigest,
         responseMessageCount: firstTranscript.messages.length,
         providerState: firstTranscript.providerState,
-      }),
+      }).unwrap(),
     );
 
     const secondRequestId = `discord:${sessionId}:input-2`;
@@ -1047,11 +974,13 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
     expect(JSON.stringify(modelPrompts[1])).not.toContain("detail-0");
     expect(JSON.stringify(modelPrompts[1])).not.toContain("related-thread");
     expect(
-      getPrimaryBinding(store, {
-        providerId: "claude-code",
-        requestClient: "discord",
-        lilacSessionId: sessionId,
-      })?.revision,
+      store
+        .getCorePrimaryClaudeSessionBinding({
+          providerId: "claude-code",
+          requestClient: "discord",
+          lilacSessionId: sessionId,
+        })
+        .unwrap()?.revision,
     ).toBe(2);
 
     await Promise.all([
@@ -1090,8 +1019,8 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
     const sessionId = "primary-claude-session";
     const starts: ClaudeNativeSessionStart[] = [];
     const modelPrompts: ModelMessage[][][] = [];
-    const finalizationStarted = [deferred<void>(), deferred<void>()];
-    const releaseFinalization = [deferred<void>(), deferred<void>()];
+    const finalizationStarted = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const releaseFinalization = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     const switchedModels: Array<string | undefined> = [];
     const materialize = async (
       options: Parameters<typeof materializeClaudeCodeRunResult>[0],
@@ -1152,7 +1081,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
     const firstMessages = [{ role: "user", content: "first current" }] satisfies ModelMessage[];
     const firstManifest = buildCoreLineageManifestV2([
       admitPrimarySurface(store, sessionId, "input-1", firstMessages),
-    ]);
+    ]).unwrap();
     const firstLifecycle = await observeRequestLifecycle(bus, firstRequestId);
     await publishRunnerRequest({
       bus,
@@ -1164,15 +1093,19 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
     });
     await expect(firstLifecycle.terminal).resolves.toBe("resolved");
     await runner.waitForIdle();
-    const firstBinding = getPrimaryBinding(store, {
-      providerId: "claude-code",
-      requestClient: "discord",
-      lilacSessionId: sessionId,
-    });
+    const firstBinding = store
+      .getCorePrimaryClaudeSessionBinding({
+        providerId: "claude-code",
+        requestClient: "discord",
+        lilacSessionId: sessionId,
+      })
+      .unwrap();
     if (!firstBinding) throw new Error("first binding was not promoted");
-    const firstTranscript = getRequestTranscript(store, {
-      requestId: firstRequestId,
-    });
+    const firstTranscript = store
+      .getRequestTranscript({
+        requestId: firstRequestId,
+      })
+      .unwrap();
     if (!firstTranscript?.transcriptDigest) throw new Error("first transcript digest is missing");
     const firstHead = computeCorePrimaryClaudeTerminalHead({
       manifest: firstManifest,
@@ -1183,7 +1116,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
         lastFamily: "claude-code",
         containsCrossFamilyTurns: false,
       },
-    });
+    }).unwrap();
     expect(starts[0]).toMatchObject({
       mode: "fresh",
       sessionId: firstBinding.claudeSessionId,
@@ -1218,15 +1151,19 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       terminal: "resolved",
       details: [undefined, undefined],
     });
-    const secondBinding = getPrimaryBinding(store, {
-      providerId: "claude-code",
-      requestClient: "discord",
-      lilacSessionId: sessionId,
-    });
+    const secondBinding = store
+      .getCorePrimaryClaudeSessionBinding({
+        providerId: "claude-code",
+        requestClient: "discord",
+        lilacSessionId: sessionId,
+      })
+      .unwrap();
     if (!secondBinding) throw new Error("second binding was not promoted");
-    const secondTranscript = getRequestTranscript(store, {
-      requestId: secondRequestId,
-    });
+    const secondTranscript = store
+      .getRequestTranscript({
+        requestId: secondRequestId,
+      })
+      .unwrap();
     if (!secondTranscript?.transcriptDigest) throw new Error("second transcript digest is missing");
     const secondHead = computeCorePrimaryClaudeTerminalHead({
       manifest: secondManifest,
@@ -1237,7 +1174,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
         lastFamily: "claude-code",
         containsCrossFamilyTurns: false,
       },
-    });
+    }).unwrap();
     expect(starts[1]).toMatchObject({
       mode: "fork",
       baseSessionId: firstBinding.claudeSessionId,
@@ -1250,11 +1187,11 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       "Continue after the completed tool call.",
     );
     expect(
-      JSON.stringify(getRequestTranscript(store, { requestId: secondRequestId })?.messages),
+      JSON.stringify(store.getRequestTranscript({ requestId: secondRequestId }).unwrap()?.messages),
     ).toContain("native-tool");
     expect(secondBinding.canonicalMessageCount).toBe(
       secondManifest.segments.at(-1)!.canonicalEnd +
-        getRequestTranscript(store, { requestId: secondRequestId })!.messages.length,
+        store.getRequestTranscript({ requestId: secondRequestId }).unwrap()!.messages.length,
     );
     expect(secondBinding).toMatchObject(secondHead);
     expect(secondBinding.nativeContextTokens).toBeGreaterThan(firstBinding.nativeContextTokens);
@@ -1313,11 +1250,13 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       state: "cancelled",
     });
     expect(
-      getPrimaryBinding(store, {
-        providerId: "claude-code",
-        requestClient: "discord",
-        lilacSessionId: sessionId,
-      }),
+      store
+        .getCorePrimaryClaudeSessionBinding({
+          providerId: "claude-code",
+          requestClient: "discord",
+          lilacSessionId: sessionId,
+        })
+        .unwrap(),
     ).toEqual(secondBinding);
 
     const raceRequestId = "discord:primary-claude-session:input-race";
@@ -1349,8 +1288,8 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
 
     const competitorRequestId = "primary-competitor";
     const competitorSessionId = crypto.randomUUID();
-    attemptMutationValue(
-      store.reserveCorePrimaryClaudeSessionAttempt({
+    store
+      .reserveCorePrimaryClaudeSessionAttempt({
         providerId: "claude-code",
         requestClient: "discord",
         lilacSessionId: sessionId,
@@ -1361,8 +1300,8 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
         candidateSessionId: competitorSessionId,
         sourceSessionId: secondBinding.claudeSessionId,
         expectedBindingRevision: secondBinding.revision,
-      }),
-    );
+      })
+      .unwrap();
     store.saveRequestTranscript({
       requestId: competitorRequestId,
       sessionId,
@@ -1370,9 +1309,11 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       messages: [{ role: "assistant", content: "competitor response" }],
       corePrimaryLineage: raceManifest,
     });
-    const competitorTranscript = getRequestTranscript(store, {
-      requestId: competitorRequestId,
-    });
+    const competitorTranscript = store
+      .getRequestTranscript({
+        requestId: competitorRequestId,
+      })
+      .unwrap();
     if (!competitorTranscript?.transcriptDigest)
       throw new Error("competitor transcript is missing");
     const competitorHead = computeCorePrimaryClaudeTerminalHead({
@@ -1384,7 +1325,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
         lastFamily: "claude-code",
         containsCrossFamilyTurns: false,
       },
-    });
+    }).unwrap();
     store.publishCorePrimaryClaudeSuccess({
       providerId: "claude-code",
       requestClient: "discord",
@@ -1408,22 +1349,26 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       lastReasoning: "provider-default",
     });
     expect(
-      promotePrimaryBinding(store, {
-        providerId: "claude-code",
-        requestClient: "discord",
-        lilacSessionId: sessionId,
-        requestId: competitorRequestId,
-        attemptIndex: 0,
-      }),
+      store
+        .promoteCorePrimaryClaudeSessionBinding({
+          providerId: "claude-code",
+          requestClient: "discord",
+          lilacSessionId: sessionId,
+          requestId: competitorRequestId,
+          attemptIndex: 0,
+        })
+        .unwrap(),
     ).toBe(true);
     releaseFinalization[1]!.resolve(undefined);
     await expect(raceLifecycle.terminal).resolves.toBe("resolved");
     expect(
-      getPrimaryBinding(store, {
-        providerId: "claude-code",
-        requestClient: "discord",
-        lilacSessionId: sessionId,
-      }),
+      store
+        .getCorePrimaryClaudeSessionBinding({
+          providerId: "claude-code",
+          requestClient: "discord",
+          lilacSessionId: sessionId,
+        })
+        .unwrap(),
     ).toMatchObject({
       claudeSessionId: competitorSessionId,
       atomCount: competitorHead.atomCount,
@@ -1515,26 +1460,338 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
         admitPrimarySurface(store, sessionId, "input", [
           { role: "user", content: "fail without fallback" },
         ]),
-      ]),
+      ]).unwrap(),
     });
 
     await expect(lifecycle.terminal).resolves.toBe("failed");
     expect(materializations).toBe(1);
     expect(switchedModels).toEqual([]);
     expect(
-      getPrimaryBinding(store, {
-        providerId: "claude-code",
-        requestClient: "discord",
-        lilacSessionId: sessionId,
-      }),
+      store
+        .getCorePrimaryClaudeSessionBinding({
+          providerId: "claude-code",
+          requestClient: "discord",
+          lilacSessionId: sessionId,
+        })
+        .unwrap(),
     ).toBeNull();
   });
 });
 
+describe("Core-primary lineage that loses its checkpoint during the run", () => {
+  it.each([
+    { outcome: "resolved" as const, finalText: "The finished answer" },
+    { outcome: "failed" as const, finalText: "Error: provider unavailable" },
+  ])("saves the transcript of a run that $outcome", async ({ outcome, finalText }) => {
+    await using transcripts = await temporaryTranscriptStore();
+    const { store } = transcripts;
+    const sessionId = "deleted-checkpoint-channel";
+    const seed = [{ role: "user", content: "seed" }] satisfies ModelMessage[];
+    store
+      .saveRequestTranscript({
+        requestId: "discord:seed",
+        sessionId,
+        requestClient: "discord",
+        messages: [...seed, { role: "assistant", content: "seed response" }],
+        providerState: { lastFamily: "ai-sdk", containsCrossFamilyTurns: false },
+        contextMeta: { type: "compaction", formatVersion: 1 },
+        corePrimaryLineage: buildCoreLineageManifestV2([
+          admitPrimarySurface(store, sessionId, "seed-input", seed),
+        ]).unwrap(),
+      })
+      .unwrap();
+    const reply = { platform: "discord", channelId: sessionId, messageId: "seed-output" } as const;
+    store.linkSurfaceMessagesToRequest({
+      requestId: "discord:seed",
+      created: [reply],
+      last: reply,
+    });
+    const checkpoint = store.getRequestTranscript({ requestId: "discord:seed" }).unwrap();
+    if (!checkpoint?.transcriptDigest) throw new Error("compaction checkpoint missing");
+    const lineage = buildCoreLineageManifestV2([
+      {
+        atoms: [
+          {
+            kind: "checkpoint",
+            requestId: "discord:seed",
+            transcriptDigest: checkpoint.transcriptDigest,
+          },
+        ],
+        canonicalMessages: checkpoint.messages,
+      },
+      admitPrimarySurface(store, sessionId, "next-input", [{ role: "user", content: "continue" }]),
+    ]).unwrap();
+
+    const bus = createLilacBus(createInMemoryRawBus());
+    await using harness = await startScriptedRunner({
+      bus,
+      transcriptStore: store,
+      doStream: async () => {
+        store.unlinkSurfaceMessage(reply).unwrap();
+        if (outcome === "failed") throw new Error("provider unavailable");
+        return level1TextStep(finalText);
+      },
+    });
+    const lifecycle = await harness.observe("discord:next");
+    await harness.publish({
+      requestId: "discord:next",
+      sessionId,
+      requestClient: "discord",
+      text: "continue",
+      messages: lineage.segments.flatMap((segment) => segment.canonicalMessages),
+      corePrimaryLineage: lineage,
+    });
+
+    expect(await lifecycle.terminal).toBe(outcome);
+    expect(store.getRequestTranscript({ requestId: "discord:seed" }).unwrap()).toBeNull();
+    expect(store.getRequestTranscript({ requestId: "discord:next" }).unwrap()?.finalText).toBe(
+      finalText,
+    );
+  });
+});
+
+describe("Core-primary input that arrives during a run", () => {
+  const LONG_REQUEST = `Compare the two designs. ${"requirement ".repeat(60)}end-of-request`;
+  const LONG_RESULT = `${"finding ".repeat(60)}end-of-result`;
+  const MIDRUN_INPUT = "also check the price";
+
+  /** A runner whose first model call waits for `releaseFirstCall` and then calls a tool. */
+  async function startGatedRun(
+    store: SqliteTranscriptStore,
+    sessionId: string,
+    params: { claude?: boolean; jobs?: Parameters<typeof startScriptedRunner>[0]["jobs"] } = {},
+  ) {
+    const pluginManager = corePrimaryTestPluginManager();
+    pluginManager.buildLevel1ToolsetResult = async () =>
+      Result.ok(level1TestToolset({ builtinExecute: () => LONG_RESULT }));
+    const firstCallStarted = Promise.withResolvers<void>();
+    const releaseFirstCall = Promise.withResolvers<void>();
+    const prompts: string[] = [];
+    const doStream: ModelScript = async ({ prompt }) => {
+      prompts.push(JSON.stringify(prompt));
+      if (prompts.length > 1) return level1TextStep(`answer ${prompts.length}`);
+      firstCallStarted.resolve(undefined);
+      await releaseFirstCall.promise;
+      return level1ToolCallStep([{ toolCallId: "lookup", toolName: "builtin" }]);
+    };
+    const claudeStarts: Exclude<ClaudeNativeSessionStart, { mode: "ephemeral" }>[] = [];
+    const config = parseCoreConfigV2ToUniversal({});
+    if (params.claude) {
+      config.models.main = { model: "claude-code/sonnet", fallback: [] };
+      config.agent.retry = { enabled: false, maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0 };
+    }
+    const harness = await startScriptedRunner({
+      config,
+      pluginManager,
+      transcriptStore: store,
+      ...(params.jobs ? { jobs: params.jobs } : {}),
+      ...(params.claude
+        ? {
+            materializeClaudeCodeRun: async (options) => {
+              const start = options.nativeSession;
+              if (!start || start.mode === "ephemeral") {
+                throw new Error("expected persistent Claude start");
+              }
+              claudeStarts.push(start);
+              return claudeRun({
+                options,
+                start,
+                runIndex: claudeStarts.length - 1,
+                contextTokens: () => 100,
+                doStream,
+              });
+            },
+          }
+        : { doStream }),
+    });
+    const input = (messageId: string, text: string) =>
+      admitPrimarySurface(store, sessionId, messageId, [{ role: "user", content: text }]);
+    const manifest = buildCoreLineageManifestV2([input("input-first", LONG_REQUEST)]).unwrap();
+    const requestId = `discord:${sessionId}:first`;
+    const lifecycle = await harness.observe(requestId);
+    const publish = (
+      queue: "prompt" | "steer" | "followUp",
+      text: string,
+      lineage: CoreLineageManifestV2,
+    ) =>
+      harness.publish({
+        requestId,
+        sessionId,
+        requestClient: "discord",
+        queue,
+        text,
+        corePrimaryLineage: lineage,
+      });
+    return {
+      harness,
+      claudeStarts,
+      prompts,
+      firstCallStarted: firstCallStarted.promise,
+      start: () => publish("prompt", LONG_REQUEST, manifest),
+      sendMidRun: (queue: "steer" | "followUp") =>
+        publish(
+          queue,
+          MIDRUN_INPUT,
+          buildCoreLineageManifestV2([input("input-midrun", MIDRUN_INPUT)]).unwrap(),
+        ),
+      finish: async () => {
+        releaseFirstCall.resolve(undefined);
+        await expect(lifecycle.terminal).resolves.toBe("resolved");
+      },
+      askNext: async () => {
+        await completeLineageRequest(harness, {
+          requestId: `discord:${sessionId}:next`,
+          sessionId,
+          text: "next request",
+          corePrimaryLineage: extendPrimaryManifest({
+            store,
+            sessionId,
+            previous: manifest,
+            completedRequestId: requestId,
+            outputMessageId: "output-first",
+            currentMessageId: "input-next",
+            currentMessages: [{ role: "user", content: "next request" }],
+          }),
+        });
+        return prompts.at(-1)!;
+      },
+      [Symbol.asyncDispose]: async () => {
+        releaseFirstCall.resolve(undefined);
+        await harness.close();
+      },
+    };
+  }
+
+  function expectFullHistory(prompt: string) {
+    expect(prompt).toContain(LONG_REQUEST);
+    expect(prompt).toContain(LONG_RESULT);
+  }
+
+  it.each(["steer", "followUp"] as const)(
+    "keeps the run's full history after a %s, and hands it to the next request",
+    async (queue) => {
+      await using transcripts = await temporaryTranscriptStore();
+      await using run = await startGatedRun(transcripts.store, `midrun-${queue}`);
+      await run.start();
+      await run.firstCallStarted;
+      await run.sendMidRun(queue);
+      await run.finish();
+
+      expect(run.prompts.at(-1)).toContain(MIDRUN_INPUT);
+      expectFullHistory(run.prompts.at(-1)!);
+
+      const nextPrompt = await run.askNext();
+      expect(nextPrompt).toContain("next request");
+      expect(nextPrompt).toContain(MIDRUN_INPUT);
+      expectFullHistory(nextPrompt);
+    },
+  );
+
+  it.each(["steer", "followUp"] as const)(
+    "keeps the Claude session after a %s, and continues it in the next request",
+    async (queue) => {
+      await using transcripts = await temporaryTranscriptStore();
+      await using run = await startGatedRun(transcripts.store, `midrun-claude-${queue}`, {
+        claude: true,
+      });
+      await run.start();
+      await run.firstCallStarted;
+      await run.sendMidRun(queue);
+      await run.finish();
+
+      expect(run.claudeStarts).toMatchObject([{ mode: "fresh" }]);
+      const sent = run.prompts.join("\n");
+      // Claude Code keeps its own tool results, so only the text crosses to it.
+      expect(sent).toContain(LONG_REQUEST);
+      expect(sent).toContain(MIDRUN_INPUT);
+      expect(sent).not.toContain("[Conversation handoff]");
+
+      const nextPrompt = await run.askNext();
+      expect(run.claudeStarts[1]).toMatchObject({
+        mode: "fork",
+        baseSessionId: run.claudeStarts[0]!.sessionId,
+      });
+      expect(nextPrompt).toContain("next request");
+      expect(nextPrompt).not.toContain("[Conversation handoff]");
+    },
+  );
+
+  it("keeps the earlier conversation when queued messages of one request run together", async () => {
+    await using transcripts = await temporaryTranscriptStore();
+    const { store } = transcripts;
+    const sessionId = "midrun-coalesced";
+    await using run = await startGatedRun(store, sessionId);
+    await run.start();
+    await run.firstCallStarted;
+    const input = (messageId: string, text: string) =>
+      admitPrimarySurface(store, sessionId, messageId, [{ role: "user", content: text }]);
+    const earlier = `An earlier message. ${"detail ".repeat(60)}end-of-earlier`;
+    const requestId = `discord:${sessionId}:queued`;
+    const queued = [
+      buildCoreLineageManifestV2([input("earlier", earlier), input("queued-1", "one")]).unwrap(),
+      buildCoreLineageManifestV2([input("queued-2", "two")]).unwrap(),
+    ];
+    for (const corePrimaryLineage of queued) {
+      await run.harness.publish({
+        requestId,
+        sessionId,
+        requestClient: "discord",
+        text: "queued",
+        messages: corePrimaryLineage.segments.flatMap((segment) => segment.canonicalMessages),
+        corePrimaryLineage,
+      });
+    }
+    await run.finish();
+    await run.harness.runner.waitForIdle();
+
+    expect(run.prompts).toHaveLength(3);
+    expect(run.prompts[2]).toContain(earlier);
+    expect(run.prompts[2]).toContain("two");
+    expect(store.getCorePrimaryLineageManifest({ requestId }).unwrap()).toMatchObject({
+      currentCanonicalStart: 1,
+      segments: [
+        { atoms: [{ messageId: "earlier" }] },
+        { atoms: [{ messageId: "queued-1" }] },
+        { atoms: [{ messageId: "queued-2" }] },
+      ],
+    });
+  });
+
+  it.each(["before the first turn", "during the run"])(
+    "keeps the full history when a job ends %s",
+    async (moment) => {
+      await using transcripts = await temporaryTranscriptStore();
+      let pending = moment === "before the first turn";
+      const jobs = {
+        subscribe: () => () => undefined,
+        noteUserInput: () => undefined,
+        hasPendingEvents: () => pending,
+        pendingEvents: async () => [{ job: { jobId: "job-1", status: "exited", exitCode: 0 } }],
+        acknowledgeEvents: (jobIds: readonly string[]) => {
+          if (jobIds.length > 0) pending = false;
+        },
+        hasActiveAwait: () => false,
+        stopAwaitJobs: async () => undefined,
+        onRunSettled: async () => undefined,
+      } as unknown as NonNullable<Parameters<typeof startScriptedRunner>[0]["jobs"]>;
+      await using run = await startGatedRun(transcripts.store, "midrun-job", { jobs });
+      await run.start();
+      await run.firstCallStarted;
+      if (moment === "during the run") pending = true;
+      await run.finish();
+
+      expect(run.prompts.at(-1)).toContain("job-1");
+      expectFullHistory(run.prompts.at(-1)!);
+      const nextPrompt = await run.askNext();
+      expect(nextPrompt).toContain("job-1");
+      expectFullHistory(nextPrompt);
+    },
+  );
+});
+
 describe("Core-primary local compaction replacement", () => {
-  it("falls back from an owned utility-model failure without calling the throwing adapter", () => {
+  it("falls back from an owned utility-model failure", () => {
     const fallbackModel = new MockLanguageModelV4({ modelId: "fallback" });
-    let compatibilityCalls = 0;
     const reported: ClaudeCodeRunExternalFailure[] = [];
     const failure = new ClaudeCodeRunExternalFailure({
       operation: "Claude utility model construction",
@@ -1543,10 +1800,6 @@ describe("Core-primary local compaction replacement", () => {
     });
     const run = {
       createUtilityModelResult: () => Result.err(failure),
-      createUtilityModel: () => {
-        compatibilityCalls += 1;
-        throw failure;
-      },
     };
 
     const model = resolveCoreClaudeCompactionSummaryModel({
@@ -1557,7 +1810,6 @@ describe("Core-primary local compaction replacement", () => {
 
     expect(model).toBe(fallbackModel);
     expect(reported).toEqual([failure]);
-    expect(compatibilityCalls).toBe(0);
   });
 
   it.each([0, 2])(
@@ -1610,30 +1862,26 @@ describe("Core-primary local compaction replacement", () => {
           ],
         },
       ] satisfies ModelMessage[];
-      const oldPrefixStored = transcriptResultValue(projectStoredMessagesV1(oldPrefix));
-      const retainedHistoricalStored = transcriptResultValue(
-        projectStoredMessagesV1(retainedHistorical),
-      );
-      const currentStored = transcriptResultValue(
-        projectStoredMessagesV1([
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "current question" },
-              {
-                type: "blob",
-                blob: {
-                  version: 1,
-                  objectId: `b1_${"11".repeat(16)}`,
-                  sha256: "22".repeat(32),
-                  byteLength: 3,
-                },
-                mediaType: "image/png",
+      const oldPrefixStored = projectStoredMessagesV1(oldPrefix).unwrap();
+      const retainedHistoricalStored = projectStoredMessagesV1(retainedHistorical).unwrap();
+      const currentStored = projectStoredMessagesV1([
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "current question" },
+            {
+              type: "blob",
+              blob: {
+                version: 1,
+                objectId: `b1_${"11".repeat(16)}`,
+                sha256: "22".repeat(32),
+                byteLength: 3,
               },
-            ],
-          },
-        ]),
-      );
+              mediaType: "image/png",
+            },
+          ],
+        },
+      ]).unwrap();
       const originalMessages = [...oldPrefix, ...retainedHistorical, ...current];
       let lineage: CorePrimaryLineageV2 = buildCoreLineageManifestV2(
         [
@@ -1642,8 +1890,7 @@ describe("Core-primary local compaction replacement", () => {
               {
                 kind: "synthetic",
                 source: "old-prefix",
-                messageDigest: transcriptResultValue(hashCanonicalStoredMessagesV2(oldPrefixStored))
-                  .hash,
+                messageDigest: hashCanonicalStoredMessagesV2(oldPrefixStored).unwrap().hash,
               },
             ],
             canonicalMessages: oldPrefixStored,
@@ -1653,9 +1900,8 @@ describe("Core-primary local compaction replacement", () => {
               {
                 kind: "synthetic",
                 source: "retained-history",
-                messageDigest: transcriptResultValue(
-                  hashCanonicalStoredMessagesV2(retainedHistoricalStored),
-                ).hash,
+                messageDigest:
+                  hashCanonicalStoredMessagesV2(retainedHistoricalStored).unwrap().hash,
               },
             ],
             canonicalMessages: retainedHistoricalStored,
@@ -1665,15 +1911,14 @@ describe("Core-primary local compaction replacement", () => {
               {
                 kind: "synthetic",
                 source: "current-media",
-                messageDigest: transcriptResultValue(hashCanonicalStoredMessagesV2(currentStored))
-                  .hash,
+                messageDigest: hashCanonicalStoredMessagesV2(currentStored).unwrap().hash,
               },
             ],
             canonicalMessages: currentStored,
           },
         ],
         { currentSegmentIndex },
-      );
+      ).unwrap();
       const mainPayloads: ModelMessage[][] = [];
       const mainModel = new MockLanguageModelV4({
         modelId: "sonnet",
@@ -1695,13 +1940,7 @@ describe("Core-primary local compaction replacement", () => {
         resultSessionId: null,
         contextTokens: null,
         contextMaxTokens: null,
-        requestedModel: "sonnet",
-        initializedModel: null,
-        requestedReasoning: null,
-        providerWarnings: [],
-        invoked: false,
         requiredObservabilityError: null,
-        callbackError: null,
       };
       const runtime = createCorePrimaryClaudeRuntime({
         store,
@@ -1720,45 +1959,27 @@ describe("Core-primary local compaction replacement", () => {
             executeCall: executeAiSdkModelCall,
             continuationModel: mainModel,
             createUtilityModelResult: () => Result.ok(summaryModel),
-            createUtilityModel: () => summaryModel,
-            control: {
-              inject: () => false,
-              interrupt: async () => false,
-              async interruptResult() {
-                return Result.ok(await this.interrupt());
-              },
-              clear: () => {},
-              clearResult() {
-                this.clear();
-                return Result.ok();
-              },
-            },
+            control: inertClaudeControl,
             nativeSession: {
               getObservation: () => ({
                 ...observation,
                 requestedSessionId: start.mode === "ephemeral" ? null : start.sessionId,
                 initSessionId: start.mode === "ephemeral" ? null : start.sessionId,
                 resultSessionId: start.mode === "ephemeral" ? null : start.sessionId,
-                invoked: true,
               }),
               waitForObservation: async () => observation,
-              recordWarning: () => {},
-              finalize: async () => ({
-                status: "unpromotable" as const,
-                issues: [
-                  {
-                    code: "candidate-missing" as const,
-                    message: "not finalized in this test",
-                  },
-                ],
-                observations: observation,
-                candidate: null,
-                sourcePreflight: null,
-                sourceFinal: null,
-              }),
-              async finalizeResult() {
-                return Result.ok(await this.finalize());
-              },
+              finalizeResult: async () =>
+                Result.ok({
+                  status: "unpromotable" as const,
+                  issues: [
+                    {
+                      code: "candidate-missing" as const,
+                      message: "not finalized in this test",
+                    },
+                  ],
+                  observations: observation,
+                  candidate: null,
+                }),
             },
             dispose: async () => {
               if (start.mode !== "ephemeral") disposedSessionIds.push(start.sessionId);
@@ -1769,7 +1990,7 @@ describe("Core-primary local compaction replacement", () => {
             },
           };
         },
-      });
+      }).unwrap();
       await runtime.prepareModelCall({
         canonicalMessages: originalMessages,
         fullBudgetView: originalMessages,
@@ -1799,10 +2020,9 @@ describe("Core-primary local compaction replacement", () => {
         | undefined;
       const detach = await attachAutoCompaction(agent, {
         model: "claude-code/sonnet",
-        modelCapability: new ModelCapability({ fetch: globalThis.fetch }),
+        modelCapability: new ModelCapability(),
         summaryModel,
         resolveContextLimit: async () => ({ context: 2_000, output: 200 }),
-        resolveSummaryContextLimit: () => 2_000,
         inputEstimateFloor: () => (replacement === undefined ? 2_000 : null),
         thresholdInputSource: "transcript-estimate",
         keepRecentTurns: 2,

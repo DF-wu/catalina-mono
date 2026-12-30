@@ -1,15 +1,19 @@
 import { Result } from "better-result";
 import { z } from "zod";
-import type { NativeSearchService } from "../../surface/native/search";
-import { nativeSearchToolAsync, isNativeSearchContext } from "../../surface/native/search-tools";
-import { serverToolFailure, type ServerToolResult } from "@stanley2058/lilac-plugin-runtime";
-import { defineServerTool, type ServerTool, type ServerToolCallOptions } from "../types";
+import type { NativeSearchService } from "@stanley2058/lilac-surface-native/search";
+import { nativeSearchToolAsync, isNativeSearchContext } from "./native-search-tools";
+import { serverToolFailure } from "@stanley2058/lilac-plugin-runtime";
+import {
+  DefinedServerTool,
+  defineServerTool,
+  type ServerTool,
+} from "@stanley2058/lilac-surface-contracts/server-tool";
 
 import {
   DISCOVERY_LIMIT_MAX,
   DISCOVERY_SURROUNDING_MAX,
   type DiscoveryService,
-} from "../../discovery/discovery-service";
+} from "@stanley2058/lilac-conversation-memory/discovery-service";
 
 const discoverySourceSchema = z.enum(["conversation", "prompt", "heartbeat"]);
 
@@ -49,15 +53,15 @@ const discoverySearchInputSchema = z.object({
   orderBy: z
     .enum(["relevance", "time"])
     .optional()
-    .describe("Sort groups by lexical+recency relevance or by time."),
+    .describe("Sort groups by 'relevance' (default, lexical+recency) or 'time'."),
   direction: z
     .enum(["asc", "desc"])
     .optional()
-    .describe("Sort direction for the chosen order mode."),
+    .describe("Sort direction for the chosen order mode: 'desc' (default) or 'asc'."),
   groupBy: z
     .enum(["origin", "source", "none"])
     .optional()
-    .describe("Group results by session/file origin, by source, or not at all."),
+    .describe("Group results by 'origin' (default, session/file), 'source', or 'none'."),
   surrounding: z.coerce
     .number()
     .int()
@@ -92,8 +96,8 @@ const discoverySearchInputSchema = z.object({
     .describe("Include raw ranking/debug fields like score, bm25, recencyBoost, and ts."),
 });
 
-export class Discovery implements ServerTool {
-  private readonly tool: ServerTool;
+export class Discovery extends DefinedServerTool {
+  protected readonly tool: ServerTool;
 
   constructor(
     private readonly params: {
@@ -101,13 +105,14 @@ export class Discovery implements ServerTool {
       nativeSearch?: NativeSearchService;
     },
   ) {
+    super();
     this.tool = defineServerTool({
       id: "discovery",
       callables: ({ callable }) => ({
         "discovery.search": callable({
           name: "Discovery Search",
           description:
-            "Search unified agent memory across conversations, prompts, and heartbeat files. Output is { meta, groups }, where groups[].entries[][] contains matched message/file entries plus surrounding context windows.",
+            "BM25 full-text search across conversations, prompt files, and heartbeat files; returns {meta, groups} with surrounding context windows. Prefer the Level 1 context tool for normal conversation lookup; use this for exact phrase searches across prompt/heartbeat files or scripted retrieval. Restricted sessions search only their own conversation.",
           inputSchema: discoverySearchInputSchema,
           primaryPositional: "query",
           run: async (input, opts) => {
@@ -159,29 +164,5 @@ export class Discovery implements ServerTool {
         }),
       }),
     });
-  }
-
-  get id(): string {
-    return this.tool.id;
-  }
-
-  init(): Promise<void> {
-    return this.tool.init();
-  }
-
-  destroy(): Promise<void> {
-    return this.tool.destroy();
-  }
-
-  list() {
-    return this.tool.list();
-  }
-
-  call(
-    callableId: string,
-    input: Record<string, unknown>,
-    opts?: ServerToolCallOptions,
-  ): Promise<ServerToolResult> {
-    return this.tool.call(callableId, input, opts);
   }
 }

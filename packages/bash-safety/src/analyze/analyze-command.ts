@@ -7,7 +7,6 @@ import { analyzeScript } from "./ast-walker";
 import { dangerousReasonInText } from "./dangerous-text";
 
 class BashCommandParseFailed extends TaggedError("BashCommandParseFailed")<{
-  readonly command: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
@@ -17,19 +16,16 @@ function parseBashCommand(command: string): ResultType<ScriptNode, BashCommandPa
     try: () => parse(command),
     catch: (cause) => ({ cause }),
   });
-  const outcome = captured.match<{ readonly value: ScriptNode } | { readonly cause: unknown }>({
-    ok: (value) => ({ value }),
-    err: ({ cause }) => ({ cause }),
-  });
-  if ("value" in outcome) return Result.ok(outcome.value);
-  if (Panic.is(outcome.cause)) throw outcome.cause;
-  return Result.err(
-    new BashCommandParseFailed({
-      command,
-      cause: outcome.cause,
-      message: "Bash command could not be parsed",
-    }),
-  );
+  if (captured.isErr()) {
+    if (Panic.is(captured.error.cause)) throw captured.error.cause;
+    return Result.err(
+      new BashCommandParseFailed({
+        cause: captured.error.cause,
+        message: "Bash command could not be parsed",
+      }),
+    );
+  }
+  return Result.ok(captured.value);
 }
 
 export function analyzeCommandInternal(
@@ -51,23 +47,20 @@ function analyzeCommandAtCwd(
   }
 
   const parsed = parseBashCommand(command);
-  const continueAnalysis = parsed.match<() => AnalyzeResult | null>({
-    ok: (script) => () =>
-      analyzeScript(
-        script,
-        {
-          depth,
-          options,
-          originalCwd: options.cwd,
-          analyzeNestedCommand: (nestedCommand, nestedDepth, nestedCwd) =>
-            analyzeCommandAtCwd(nestedCommand, nestedDepth, options, nestedCwd),
-        },
-        { cwd: effectiveCwd },
-      ),
-    err: () => () => {
-      const violation = dangerousReasonInText(command, options);
-      return violation ? { ...violation, segment: command } : null;
+  if (parsed.isErr()) {
+    const violation = dangerousReasonInText(command, options);
+    return violation ? { ...violation, segment: command } : null;
+  }
+  return analyzeScript(
+    parsed.value,
+    {
+      depth,
+      options,
+      originalCwd: options.cwd,
+      analyzeNestedCommand: (nestedCommand, nestedDepth, nestedCwd) =>
+        analyzeCommandAtCwd(nestedCommand, nestedDepth, options, nestedCwd),
     },
-  });
-  return continueAnalysis();
+    { cwd: effectiveCwd },
+    null,
+  );
 }

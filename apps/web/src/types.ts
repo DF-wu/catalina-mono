@@ -1,12 +1,12 @@
 import type { ModelReasoning } from "@stanley2058/lilac-client-protocol";
 import type { WebNativeCache } from "./cache";
+import type { SendCache } from "./stored-send";
 import type { ReactNode } from "react";
 import type { NativeClient, CacheScope } from "@stanley2058/lilac-client";
 import type {
   BootstrapReply,
   DisplayCatalog,
   NativeThread,
-  NativeRpcOutputs,
 } from "@stanley2058/lilac-client-protocol";
 
 export type AppProps = {
@@ -35,7 +35,8 @@ export type AppProps = {
         | "beginWithdrawal"
         | "finishWithdrawal"
       >
-    >;
+    > &
+    SendCache;
 };
 export type UploadReference = {
   key: string;
@@ -83,4 +84,3 @@ export type ChatCommon = Pick<AppProps, "client" | "scope" | "resourceUrl" | "up
   catalog?: DisplayCatalog;
   onError: (message: string) => void;
 };
-export type QueueEntry = NativeRpcOutputs["runs"]["queue"]["items"][number];

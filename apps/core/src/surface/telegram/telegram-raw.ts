@@ -2,8 +2,12 @@ import { z } from "zod";
 
 import type { Message, MessageEntity } from "grammy/types";
 
-import type { SurfaceMessage } from "../types";
-import { formatTelegramSessionId, telegramMsgRef, telegramSessionRef } from "./telegram-ids";
+import type { SurfaceMessage } from "@stanley2058/lilac-surface-contracts/types";
+import {
+  formatTelegramSessionId,
+  telegramMsgRef,
+  telegramSessionRef,
+} from "@stanley2058/lilac-surface-contracts/telegram/telegram-ids";
 import { telegramUserName } from "./telegram-guards";
 
 /**

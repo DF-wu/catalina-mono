@@ -2,10 +2,13 @@
 
 Read this before changing deployed binaries or stored-data formats. Configuration-file conversions are
 in [Core configuration upgrades](docs/core-config-migrations.md); native setup is in
-[Native surface](docs/native-surface.md).
+[Native surface](docs/native-surface.md). After a release that changes a stored data contract,
+[run the upgrade scenario](DEVELOPMENT.md#end-to-end-agent-scenarios) from that Catalina tag.
 
-This file covers upgrades from release `build-36f8bfddc577-46383573740-1` (2026-11-30) or later. For an
-older installation, first follow that release's copy, then the entries below:
+This file covers upgrades from release `build-36f8bfddc577-46383573740-1` (2026-11-30) or later. An older
+installation must run that release first; see
+[Upgrades from before 2026-11-30](#upgrades-from-before-2026-11-30-breaking). Follow that release's copy of
+this file, then the entries below:
 
 ```sh
 git show build-36f8bfddc577-46383573740-1:MIGRATIONS.md
@@ -29,6 +32,66 @@ See the [verified offline procedure, support boundary and rollback instructions]
 Restore matching pre-upgrade databases and blob storage together when rolling back or recovering
 from a partially applied migration. Starting an older binary alone does not undo the cutover.
 
+## Automatic subagent steer recovery
+
+This change needs no schema migration. For an automatic workflow child steer, UUIDv7 in the
+existing delivery ID marks a producer that records a missed steer under
+`subagent:auto-steer:<delivery UUID>` in `workflow_invocation_receipts`. The receipt commits
+with the follow-up and stays with its run, including after completion, failure or cancellation.
+A follow-up can commit before the original child finishes publishing its answer. Recovery checks
+that receipt first, even if the child has no terminal receipt yet. A notification failure cannot
+undo the commit. If the target was interrupted first, Core cancels the steer even when it was
+still awaiting acceptance at shutdown. Core checks the target again in the transaction that
+creates the follow-up. External tool effects remain outside this guarantee.
+
+Ordinary delegations keep Catalina's existing receipt key, derived from the project, parent
+session, child session and child request ID. A retry of the same registration reuses its run.
+A new tool call gets a fresh child request ID. No caller-supplied key is required.
+
+Older binaries can accept the UUID without honoring this convention. Mixing versions can repeat
+or misroute the instruction. Legacy v4 and v8 automatic steers keep their old behavior because
+they may already have an unkeyed follow-up. Do not infer delivery identity from matching text.
+
+**Before rollback**, stop new sends and let the current Core drain pending steers and finish
+their child runs. Resolve any unavailable storage or capacity first. A transient failure before
+commit leaves the delivery accepted for the next startup of the current version. Stop Core and
+use a read-only connection to a consistent copy of `request-delivery.db` in the data directory.
+This conservative check counts all outstanding v7 deliveries.
+
+```sql
+SELECT count(*) FROM request_delivery_records
+WHERE state IN ('prepared', 'accepted')
+  AND substr(request_delivery_id, 15, 1) = '7';
+```
+
+If the count is nonzero, keep the older binary stopped. Resume the current version to finish
+recovery and repeat the check. Preserve the workflow database, delivery database and blob storage
+together. Do not clear receipts or edit delivery IDs to drain the queue.
+
+## Upstream sync 176
+
+- Review heartbeat prompts. Heartbeats can use `ssh.hosts` and `ssh.probe` on configured hosts.
+  The probe runs a fixed diagnostic script and may upload and start `lilac-remote` on a supported
+  host. Heartbeats have no general-purpose SSH command or upload callable.
+- Heartbeats and their subagents can list the configured Native owner's threads and runs
+  without a verified surface user. Review [heartbeat permissions](docs/heartbeat.md).
+- File matching follows the runner's leading-dot rules. A negated class such as `[!.]*` can match
+  `.env`, including inside a brace group. Use explicit deny paths for files that must stay private.
+- Let jobs finish before switching versions. Check the result on the host before retrying a write
+  after a lost connection. Review the [runner requirements and rollback steps](#commands-and-files-through-one-runner-session)
+  for local and SSH operations. The shell fallback is gone.
+- Concurrent Redis subscription stop and bus close can scan ephemeral delivery state more than
+  once. The upstream regression checks that the consumer group is destroyed once.
+- A provider retry can omit rejected media or the oldest attachments when a request is too large.
+  Original attachments remain in the conversation. Check which inputs the model saw before relying
+  on an answer about an attachment.
+- Deploy Core and Web together. Allow active runs and queued inputs to settle before switching
+  versions. Native checks durable delivery state on admission and repairs transcript links on
+  startup and during delivery. Web uses upstream cache ordering and history pagination.
+- Update custom instructions for the [retired search tools](#retired-search-tools-and-tools-loaded-on-demand).
+  The client compatibility fixtures share identical schemas through aliases. They still represent
+  the previous Catalina release and require no client data conversion.
+
 ## Plan the cutover
 
 1. Identify the installed build, config version, and database schema versions. Configuration,
@@ -38,9 +101,10 @@ from a partially applied migration. Starting an older binary alone does not undo
 3. Back up Core databases, managed blob storage, and required Redis state as one consistent set.
    Use a coordinated shutdown or consistent SQLite backup; copying a live database without its WAL
    can lose accepted work. Preserve configuration and credential files privately.
-4. If transcript storage predates schema 6 or workflow storage predates schema 26, run the
-   [offline blob migration](#core-unified-blob-storage-clean-break) before starting current Core. Later
-   schema migrations run at startup.
+4. If the installation is older than release `build-36f8bfddc577-46383573740-1`, start that release once
+   with the data before you start current Core. If transcript storage also predates schema 6 or workflow
+   storage predates schema 26, run the [offline blob migration](#core-unified-blob-storage-clean-break)
+   before that. Later schema migrations run at startup.
 5. Apply configuration and caller conversions. Upgrade Core, tools, web, TUI, shared clients, and the
    optional computer gateway together, even when the protocol number is unchanged, because their strict
    codecs reject unknown fields. Reload old browser tabs.
@@ -57,7 +121,7 @@ reject newer checkpoints, events, and records even when the schema version match
 | Store | Current version | Older builds |
 | --- | --- | --- |
 | Workflow database | 29 | Reject it |
-| `agent-transcripts.db` | 15 | Reject it |
+| `agent-transcripts.db` | 15 | Reject it, unless they support schema 15 |
 | `native-surface.db` | 8 | Builds limited to schema 7 or earlier reject it |
 | Agent-run journal in `request-delivery.db` | 2 | Recreate the journal and restart active runs from their accepted messages |
 | Computer-use gateway SQLite | 1 | Have no gateway store |
@@ -67,6 +131,183 @@ Recovery is at least once. A restart can repeat model calls, tool calls, externa
 output.
 
 ## Changes
+
+### Upgrades from before 2026-11-30 (breaking)
+
+Core no longer contains the upgrades that release `build-36f8bfddc577-46383573740-1` and later releases have
+already run. Data that this release or a later one has opened needs no action. For older data:
+
+1. Back up as in [Plan the cutover](#plan-the-cutover), then follow that release's `MIGRATIONS.md`.
+2. Start that release once with the existing data and Redis instance. Wait until Core is healthy.
+3. If Core logs that workflow consumer-group retirement failed because an older group exists, stop every
+   older Core before retrying with `LILAC_CONFIRM_SINGLE_VERSION_WORKFLOW_WAIT_RESOLVER=1`. Current Core
+   ignores this variable.
+4. Stop the bridge release, then start current Core.
+
+For Compose, work in the existing deployment directory. Keep its project name, environment file and
+override files, so `./data` and the project's Redis volume still point to the installation you backed up.
+Keep Redis running. Save this temporary override as `bridge.yaml`:
+
+```yaml
+services:
+  lilac:
+    image: ghcr.io/stanley2058/lilac-mono:build-36f8bfddc577-46383573740-1
+```
+
+These commands assume the default project name and a single deployment file. Include your usual
+`-p`, `--env-file` and extra `-f` options if applicable, with `-f bridge.yaml` last. Before starting Core,
+check the resolved image, data mount and Redis connection locally with `docker compose config` using
+the same options. Its output can include credentials.
+
+```sh
+docker compose -f compose.yaml -f bridge.yaml pull lilac
+docker compose -f compose.yaml -f bridge.yaml run --rm --no-deps --service-ports lilac
+```
+
+Only for the retry in step 3, insert `-e LILAC_CONFIRM_SINGLE_VERSION_WORKFLOW_WAIT_RESOLVER=1` before
+the final `lilac` in the run command. Omit the bridge override when starting current Core.
+
+| Store | Oldest supported version | If the data is older |
+| --- | --- | --- |
+| `agent-transcripts.db` | Schema 15 | Core does not start |
+| Workflow database | Schema 26 | Core does not start |
+| `native-surface.db` | Every version | Core upgrades it at startup, as before |
+| Agent-run journal in `request-delivery.db` | Schema 2 | Core does not start |
+| Questions in `request-delivery.db` | `platform` accepts `native`, and `mode` exists | Core does not start |
+| `background-jobs.db` | `platform` accepts `github` and `unknown` | Core does not start |
+| `discord-search.db` | `attachments_hash`, and the attachment cache columns `blob_ref_version` to `blob_cached_at`, exist | Core does not start |
+| Conversation-memory index | `conversation_index_v3` marker with `discord_rebuild_pending` | Core rebuilds it, as before |
+| Redis `evt.adapter` stream | No `workflow-waits` consumer group | Core does not trim the stream past that group |
+
+When Core refuses a file, it keeps the data in it. The message names the file and that release. For a workflow
+database below schema 26, it names the offline blob migration instead. Do not delete the file to get past the
+message.
+
+Core still recognizes `subagent_result` in stored run checkpoints. It skips results the model already saw
+and closes an unfinished tool call before delivering a late completion as a generated message.
+
+Core no longer deletes the message cache tables it used in `discord-surface.db` until February 2026.
+
+### Shorter transcript retention
+
+`agent.transcriptRetention.maxAge` now defaults to `30d` instead of `180d`, and it also applies to native
+threads. Core deletes the transcripts of a native thread when its newest one reaches that age. In a DM, which
+rarely goes idle, Core deletes the transcript of each turn when it reaches that age. The thread keeps its
+messages, and a later run sees the messages of a deleted turn without its tool calls. Core deletes the old
+transcripts at its first start, and those of an active DM about a minute later. This cannot be undone. To keep
+transcripts longer, set `maxAge` before the upgrade. A version 1 configuration has no such setting, so convert it
+to version 2 or 3 first. After a rollback, an older Core refuses the next message in a native thread whose
+transcripts are deleted.
+
+At its first start, Core also rewrites `agent-transcripts.db` once with `VACUUM`, so that it can return free
+space to the disk in small steps. This needs free disk space of up to twice the size of the file. If it fails,
+Core logs a warning, continues, and tries again at the next start. Core also adds indexes to this file, so that
+it can delete many transcripts quickly. The schema version does not change, so older builds with the same version
+can open the file.
+
+### SQLite write-ahead log
+
+At its first start, Core switches the native, transcript, workflow, Discord, conversation, and discovery
+databases to write-ahead logging, as `request-delivery.db` and `background-jobs.db` already use. Schema
+versions do not change, and older builds can open the files. Next to each open database there is now a
+`-wal` and a `-shm` file. A backup script that copies only the `.db` file of a running Core misses recent
+commits, so stop Core first or use SQLite's own backup.
+
+### Interrupted tool calls
+
+A stored run checkpoint can now end in a tool call without a result, so that a restarted Core can tell the
+model that the call had started. An older build sends such a call to the provider as it is, and the provider
+refuses it. Before a rollback, let active runs finish.
+
+### Delivery keys in tool calls
+
+`orchestrate` no longer takes `commandId`, and `workflow.run.trigger` and `workflow.trigger.create` no longer
+take `idempotencyKey`. Calls that still send them fail, so remove `--idempotency-key` and the JSON field from
+saved scripts. Core now treats only an identical trigger from the same tool call as a repeat. A script that
+relied on a fixed key starts another run or schedule each time, so check `workflow.run.list` or
+`workflow.trigger.list` before you run it again.
+
+Core no longer uses the `discord_relay_results` table in the Discord database. It leaves an existing table in
+place, and an older build creates a missing one.
+
+### Finished answers
+
+A stored run checkpoint can now have `finishedReply`, the text of a complete reply and the index of its
+first message. A restarted Core sends that reply as it is. It asks the model again only for what came after
+the reply, such as a queued message or a job that has ended. Checkpoints without the field resume as before.
+An older build rejects a checkpoint that has it and restarts the run from its accepted message. Before a
+rollback, let active runs finish.
+
+### Published text
+
+A stored run checkpoint can now have `publishedText`, the reply text of the run at that point.
+A restarted Core sets the reply back to that text before it continues. Checkpoints without the field
+resume as before. An older build rejects a checkpoint that has it and restarts the run from its accepted
+message. Before a rollback, let active runs finish.
+
+### Discord delivery IDs
+
+The delivery ID of a Discord message now comes from the message, and was random before. An event that Core
+handled but did not acknowledge before an upgrade or a rollback can start a second request for its message.
+
+### Text that looks like a data URL
+
+Core now accepts a `cmd.request` message in which a text starts with `data:` and has a comma. It refuses
+inline data only in the `raw` field. An older Core refuses such a message, so after a rollback a thread with
+such a text in its history gets no answer. If a native message of that thread still waits, the older Core
+does not start. Before a rollback, let waiting messages and active runs finish.
+
+### Larger native requests
+
+A native RPC request can now have up to 16 MiB instead of 2 MiB, so that the web app can save each text file
+that it can edit. An older Core refuses a larger request, also from a newer web client.
+
+### Drafts in the browser
+
+The browser now keeps drafts whose model or command ID has characters such as `/`, `.`, or `:`, for example
+`openai/gpt-5.1` or `custom:review`, or up to 512 characters. It also keeps up to 512 drafts of each user,
+and no longer 24. After a rollback, the older web bundle shows a draft with such an ID as empty, and replaces
+it when the user writes another one there. It also trims the drafts that it can read to the newest 24.
+
+### Unconfirmed messages in the browser
+
+The browser now stores each message until Core confirms it, in the same store as the drafts, so that a reload
+does not lose it. The database version does not change. An older web bundle, in an open tab or after a rollback,
+does not show these messages, leaves them in the browser, and deletes them at a sign-out. A browser without
+IndexedDB or Web Locks keeps these messages in memory only, so a reload loses them there.
+
+### Cached threads in the browser
+
+Projection 5 gives versioned thread rows their own keys. An older Catalina tab can replace a
+projection 4 checkpoint without overwriting newer offline turns. Open each conversation online
+once to refill its cache after upgrading. Drafts and pending withdrawals keep their account keys.
+Messages and drafts stay. After a rollback, or in an open tab with the older web bundle, a sign-out deletes only
+the threads that the older bundle stored. The newer copies stay in the browser until a sign-out with the newer
+bundle.
+
+### Workflow agents across an upgrade
+
+A workflow now sends the prompt of an agent under the same delivery ID when Core sends it again, and its cancel
+names the attempt that it stops. The database schema does not change. If an older Core sent an agent's prompt just
+before the upgrade, the agent can get it once more. A cancel that the older Core sent and that is still on its way
+can also stop an agent that was resumed since. Both are possible after a rollback too. To avoid them, let active
+workflow agents finish before an upgrade or a rollback.
+
+### Replies that a workflow waits for
+
+The workflow database now records for each incoming message whether a workflow wait took it or the router got
+it, and keeps that record for 7 days in `workflow_adapter_event_suppressions`. The schema version stays 29.
+Empty run and operation IDs mean that the router got the message. An older Core reads each record as "a
+workflow took it", so after a rollback it ignores such a message if the bus delivers it again. To avoid that,
+restore the databases from before the upgrade.
+
+### Which run posted a message
+
+`surface_message_to_request` in `agent-transcripts.db` has a new column, `output_start`. It tells which run of a
+request posted a message, so that a reply event that arrives late cannot replace the answer of a later run. Core
+adds the column at startup. The schema version stays 15, so older builds that support schema 15 can still open the
+file. Links that an older build writes have no value there, so Core treats their messages as those of the first
+run, as before.
 
 ### Tool server, login and review hardening
 
@@ -85,9 +326,20 @@ output.
   self-hosted Firecrawl must block private addresses itself. A configured
   default mode of `browser` becomes `auto` for them. Trusted requests are unchanged.
 
+### Tool server inputs and outputs
+
+- These inputs now accept only `true` or `false`: `silent` of `surface.messages.send`, `includeRaw` of
+  `surface.messages.list` and `surface.messages.read`, `includeAttachments` of `surface.messages.list`,
+  `includeSource` of `workflow.definition.get` and `workflow.run.get`, and `includeResultArtifact` of
+  `workflow.run.get`. Core used to convert any other value, so that the text `"false"` meant true. Change
+  scripts that send `1`, `"yes"`, or `"true"` in JSON, or use flags such as `--silent=1`. Bare flags,
+  `--silent=true`, and `--silent=false` work as before.
+- `onboarding.git_identity` with `mode=test` no longer returns `repoDir`, because it now deletes the test
+  repository after the commit.
+
 ### Installed web themes
 
-Core now serves web color themes and styles from `apps/core/builtin-themes/` and
+Core now serves web color themes and styles from `packages/surface-native/builtin-themes/` and
 `DATA_DIR/themes/` through the new `appearance.themes` procedure, so deploy Core and web together.
 A newer web client on an older Core shows only the bundled Lilac theme. Saved theme selections keep
 their ids (`catppuccin`, `github`, `kumo`, `geist`); an id Core does not serve renders as Lilac. The
@@ -157,6 +409,58 @@ aliases for the old arguments, and stored transcripts keep the old calls as hist
 - The telemetry proxy Worker drops the `context` tool name and its argument keys until it is
   redeployed.
 
+### Retired search tools and tools loaded on demand
+
+The Level 1 `glob` and `fuzzy_search` tools are gone. Agents list files with `rg --files` or `fd` in
+Bash. `orchestrate`, `read_video`, and `model_catalog` stay available, but agents load them through
+`find_tools`, which lists them. With the `claude-code` provider, Claude Code's own `ToolSearch` finds and
+loads them instead.
+
+- `tools.fsBackend` is still accepted and has no effect. `grep` always uses ripgrep.
+- A custom subagent profile that lists `glob` or `fuzzy_search` still loads and ignores those names. If
+  the profile has no Bash, it can no longer list files by name.
+- Existing conversations start with the three deferred tools unloaded, even if they called one before.
+  A tool loaded with `find_tools` stays loaded in later turns of that conversation.
+- An OpenAI `allowedTools` option with `mode: required` that names only deferred tools can't be satisfied
+  on the first request. Remove such options before upgrading.
+- The SSH remote runner no longer accepts the `glob`, `walk`, and `fuzzy_candidates` operations. Core
+  deploys the matching runner.
+- `$DATA_DIR/.cache/fff` is no longer used and can be deleted.
+- A customized `TOOLS.md` in the data directory is not rewritten. Update any text that names the
+  retired tools.
+- Stored loaded-tool lists can contain IDs with the new source `builtin`. Older builds ignore them.
+
+### Commands and files through one runner session
+
+Core runs Bash, jobs, and file tools through the `lilac-remote` runner, also on its own host. The Docker
+image includes it. A checkout needs `bun run build:remote-runner` before Core can run commands or read files.
+
+- A background job can end with the new stored stop reason `connection_lost`. The jobs database schema is
+  unchanged, and old rows stay readable. An older build rejects rows with the new value, so restore the jobs
+  database from before the upgrade [to roll back](#roll-back).
+- A job on an SSH host stores no process ID.
+- The bash tool can return the new error code `connection_lost`.
+- Commands on an SSH host get the host's own environment, the non-secret `LILAC_*` values, and the requested
+  secret files that the command names.
+- SSH hosts other than Linux and macOS on x86_64 or aarch64 can no longer run commands. They had a shell
+  fallback before.
+- The per-call `rpc` protocol is gone. Core uploads the new runner on first use. When it first connects to
+  a host, it deletes the runner versions in `${XDG_CACHE_HOME:-~/.cache}/lilac/remote-runner` that no session
+  started from for 30 days.
+
+### Secret requests in web
+
+Agents on the native surface can load `request_secret`, which asks for passwords, keys, tokens, or a
+whole login. The values stay out of the conversation, but anyone who can read the thread sees what was
+asked for. Core writes each value to its own file in `$DATA_DIR/requested-secrets/`. A file expires after
+2 hours unused, or 24 hours after creation, and Core deletes it on its next cleanup. Files stay on disk
+while Core is stopped. Anything that copies the data directory can include these files.
+
+- The native protocol gains the `secrets.answer` call and the `data-secret-request` message part. Deploy
+  Core, web, and TUI together, and reload web tabs that were open during the upgrade.
+- The database schema version is unchanged, but older builds reject turns that hold the new part. Restore
+  a pre-upgrade native database to roll back.
+
 ### Discord threads inherit the channel allowlist
 
 A channel in `surface.discord.allowedChannelIds` now also admits its threads and forum posts for
@@ -223,7 +527,7 @@ are no longer used; run the container-local operator console and remove obsolete
 Native terminal events, saved turns, and live turn-state changes may include a reply's token usage.
 Existing turns remain readable without backfill. Older Core versions reject turns and unprocessed
 events that include the added field. Update Core and native clients together. Replay cache projection
-4 stores the optional usage object under a new browser cache key. The client fetches a fresh replay
+4 introduced the optional usage object. [Projection 5](#cached-threads-in-the-browser) keeps it. The client fetches a fresh replay
 window after upgrade. Drafts and other account-scoped preferences keep their existing keys. Web stores
 the display preference under `lilac-show-token-usage-v1` for the current installation and account in
 this browser. Missing, invalid, or unavailable storage defaults to showing usage.
@@ -319,8 +623,8 @@ history across a rollback.
 
 ## Core unified blob storage clean break
 
-Runtime startup does not read or rewrite blob state from before transcript schema 6 or workflow schema
-26. It stops and prints the migration command. Commit `f2c90667` is the last one that contains the
+Runtime startup does not read or rewrite blob state from before transcript schema 6 or workflow schema 26. Core stops, and so does release `build-36f8bfddc577-46383573740-1`, which prints the migration command.
+Run the migration before you start that release. Commit `f2c90667` is the last one that contains the
 migration tools. Check it out, stop Core, back up its data, and run:
 
 ```sh

@@ -5,16 +5,15 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { type CoreConfig } from "@stanley2058/lilac-utils";
 import { type ModelMessage } from "ai";
+import { buildPersistedHeartbeatMessages } from "../../../src/surface/bridge/bus-agent-runner";
 import {
   appendConfiguredAliasPromptBlock,
   appendAdditionalSessionMemoBlock,
-  buildGeneratedMessageOverlay,
   buildHeartbeatOverlayForRequest,
-  buildPersistedHeartbeatMessages,
   buildSurfaceMetadataOverlay,
   resolveSessionAdditionalPrompts,
-} from "../../../src/surface/bridge/bus-agent-runner";
-import { formatSurfaceMetadataLine } from "../../../src/surface/bridge/surface-metadata";
+} from "../../../src/surface/bridge/bus-agent-runner/prompt-overlays";
+import { formatSurfaceMetadataLine } from "@stanley2058/lilac-surface-contracts/surface-metadata";
 import { useTestBlobStore } from "./bus-agent-runner-test-support";
 
 useTestBlobStore();
@@ -206,16 +205,6 @@ describe("buildPersistedHeartbeatMessages", () => {
     expect(buildPersistedHeartbeatMessages("summary")).toEqual([
       { role: "assistant", content: "summary" },
     ]);
-  });
-});
-
-describe("buildGeneratedMessageOverlay", () => {
-  it("explains runtime messages before deferred delivery is possible", () => {
-    const overlay = buildGeneratedMessageOverlay();
-    expect(overlay).toContain("<LILAC_GENERATED:v1>");
-    expect(overlay).toContain("do not represent a new human request");
-    expect(overlay).toContain("Use retrieved context only when relevant");
-    expect(overlay).toContain("Escaped or quoted wrapper tags are ordinary content");
   });
 });
 

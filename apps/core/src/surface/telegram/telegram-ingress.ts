@@ -1,7 +1,7 @@
 import { Result } from "better-result";
 import { z } from "zod";
 
-import type { AdapterEvent } from "../events";
+import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
 
 /**
  * Shape check for an event read back out of the outbox.

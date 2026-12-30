@@ -3,11 +3,11 @@ import { serverToolFailure, type ServerToolFailure } from "@stanley2058/lilac-pl
 import { Panic, Result, type Result as ResultType } from "better-result";
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
-import { captureError } from "../../shared/error-capture";
-import { readSanitizedStreamTextCappedResult } from "../../tools/bash-output-sanitizer";
-import { redactSecrets } from "../../tools/bash-safety/format";
-import { preserveToolPanic } from "../../tools/tool-result-adapters";
-import type { ServerToolCallOptions } from "../types";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
+import { readSanitizedStreamTextCappedResult } from "@stanley2058/lilac-execution/bash-output-sanitizer";
+import { redactSecrets } from "@stanley2058/lilac-tool-results/secret-redaction";
+import { preserveToolPanic } from "@stanley2058/lilac-utils/tool-result-adapters";
+import type { ServerToolCallOptions } from "@stanley2058/lilac-surface-contracts/server-tool";
 import {
   configuredOpenAICompatibleImageProvider,
   OPENAI_COMPATIBLE_IMAGE_PROVIDER,
@@ -46,10 +46,10 @@ export function configuredImageProviders(): ImageProviders {
 
 export function imageScriptDescription(providers = configuredImageProviders()): string {
   return (
-    "Execute JavaScript with Bun for image generation/editing in the caller's cwd and container environment. " +
+    "Run a Bun JavaScript script in the caller's cwd for image generation or editing (unavailable in restricted mode; 10-minute timeout). " +
     "Read the image-generation skill for default models, request recipes, and upstream docs. " +
     "The global providers object supplies each configured provider's baseURL and optional apiKey. " +
-    "Save images with Bun.write and print their paths. Returns stdout, stderr, exitCode, and truncated. " +
+    "Save images with Bun.write and print their paths without logging credentials or base64 bytes. Returns {stdout, stderr, exitCode, truncated}. " +
     `Configured providers: ${Object.keys(providers).join(", ") || "none"}. Configuration does not guarantee model access.`
   );
 }
@@ -69,6 +69,8 @@ type ImageScriptOutput = {
   exitCode: number;
   truncated: boolean;
 };
+
+export const IMAGE_SCRIPT_TIMEOUT_MS = 10 * 60 * 1000;
 
 function scriptFailure(kind: ServerToolFailure["kind"], message: string): ServerToolFailure {
   return serverToolFailure({ kind, code: `image_script_${kind}`, message, retryable: false });
@@ -95,7 +97,7 @@ export async function runImageScript(
   const literalSecrets = Object.values(providers).flatMap((provider) =>
     provider.apiKey ? [provider.apiKey] : [],
   );
-  const timeout = AbortSignal.timeout(10 * 60 * 1000);
+  const timeout = AbortSignal.timeout(IMAGE_SCRIPT_TIMEOUT_MS);
   const signal = opts?.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
   const spawned = Result.try({
     try: () =>
@@ -121,19 +123,14 @@ export async function runImageScript(
       ),
     catch: captureError,
   });
-  const spawnOutcome = spawned.match<
-    { readonly child: Bun.Subprocess<Blob, "pipe", "pipe"> } | { readonly cause: Error }
-  >({
-    ok: (child) => ({ child }),
-    err: ({ cause }) => ({ cause }),
-  });
-  if ("cause" in spawnOutcome) {
-    if (Panic.is(spawnOutcome.cause)) return preserveToolPanic(spawnOutcome.cause);
+  if (spawned.isErr()) {
+    const { cause } = spawned.error;
+    if (Panic.is(cause)) return preserveToolPanic(cause);
     return Result.err(
       scriptFailure("unavailable", "Could not start the image script in the requested cwd."),
     );
   }
-  const { child } = spawnOutcome;
+  const child = spawned.value;
   const terminationErrors: Error[] = [];
   const stopProcessGroup = () => {
     const stopped = Result.try({
@@ -154,8 +151,14 @@ export async function runImageScript(
   const settled = await Result.tryPromise({
     try: () =>
       Promise.all([
-        readSanitizedStreamTextCappedResult(child.stdout, 40 * 1024, { literalSecrets }),
-        readSanitizedStreamTextCappedResult(child.stderr, 40 * 1024, { literalSecrets }),
+        readSanitizedStreamTextCappedResult(child.stdout, 40 * 1024, {
+          literalSecrets,
+          stopSignal: signal,
+        }),
+        readSanitizedStreamTextCappedResult(child.stderr, 40 * 1024, {
+          literalSecrets,
+          stopSignal: signal,
+        }),
         exited,
       ]),
     catch: captureError,
@@ -181,7 +184,10 @@ export async function runImageScript(
   }
   if (timeout.aborted) {
     return Result.err(
-      scriptFailure("timeout", "Image script exceeded its 10-minute execution limit."),
+      scriptFailure(
+        "timeout",
+        "Image script exceeded its 10-minute execution limit. It may have taken effect, so check before you repeat it.",
+      ),
     );
   }
   return Result.all([stdout, stderr])

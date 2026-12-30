@@ -1,7 +1,7 @@
 import type { ReplayCheckpoint, TurnSlot } from "@stanley2058/lilac-client-protocol";
 
 // The shared decoder owns the effective projection version. Callers keep their existing scope shape.
-export const CACHE_PROJECTION_VERSION = 4;
+export const CACHE_PROJECTION_VERSION = 5;
 
 export type CacheScope = {
   installationId: string;
@@ -22,8 +22,8 @@ export type CachePatch = {
 };
 
 /**
- * `missing` means the cache held no readable checkpoint for an incremental patch, such as after
- * eviction, and dropped it. The caller commits the thread's full state as a replace so it caches again.
+ * `missing` means the cache held no checkpoint for an incremental patch, such as after eviction, and
+ * dropped it. The caller commits the thread's full state as a replace so it caches again.
  */
 export type CacheCommitOutcome = "missing" | void;
 
@@ -60,6 +60,10 @@ export class MemoryNativeCache implements NativeCache {
     string,
     Map<string, { checkpoint: ReplayCheckpoint; slots: Map<string, CachedSlot> }>
   >();
+
+  has(scope: CacheScope, threadId: string): boolean {
+    return this.scopes.get(cacheProjectionKey(scope))?.has(threadId) ?? false;
+  }
 
   async read(scope: CacheScope, threadId: string): Promise<ThreadCheckpoint | undefined> {
     const value = this.scopes.get(cacheProjectionKey(scope))?.get(threadId);

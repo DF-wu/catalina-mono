@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 
-import { resolveOpenAIWebSearchModel } from "../../src/tool-server/tools/web-search/openai-web-search-model";
+import { resolveOpenAIWebSearchModel } from "@stanley2058/lilac-web-tools/web-search/openai-web-search-model";
 
 const environment = {
   openai: { apiKey: "openai-key", baseUrl: "https://api.openai.com/v1" },

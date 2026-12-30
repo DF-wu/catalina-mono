@@ -1,13 +1,11 @@
 import { describe, expect, it } from "bun:test";
 
 import {
-  toBusEvtAdapterMessageCreated,
+  toBusEvtAdapterMessage,
   toBusEvtAdapterMessageDeleted,
-  toBusEvtAdapterMessageUpdated,
-  toBusEvtAdapterReactionAdded,
-  toBusEvtAdapterReactionRemoved,
+  toBusEvtAdapterReaction,
 } from "../../../src/surface/bridge/adapter-event-projection";
-import type { SessionRef, SurfaceMessage } from "../../../src/surface/types";
+import type { SessionRef, SurfaceMessage } from "@stanley2058/lilac-surface-contracts/types";
 
 /**
  * These mappers are shared by every adapter — `bridgeAdapterToBus` calls them
@@ -40,7 +38,7 @@ const SESSIONS: SessionRef[] = [
 describe("adapter bus mappers carry the originating platform", () => {
   for (const session of SESSIONS) {
     it(`message.created keeps ${session.platform}`, () => {
-      const data = toBusEvtAdapterMessageCreated({
+      const data = toBusEvtAdapterMessage({
         type: "adapter.message.created",
         platform: session.platform,
         ts: 1,
@@ -52,7 +50,7 @@ describe("adapter bus mappers carry the originating platform", () => {
     });
 
     it(`message.updated keeps ${session.platform}`, () => {
-      const data = toBusEvtAdapterMessageUpdated({
+      const data = toBusEvtAdapterMessage({
         type: "adapter.message.updated",
         platform: session.platform,
         ts: 1,
@@ -73,7 +71,7 @@ describe("adapter bus mappers carry the originating platform", () => {
     });
 
     it(`reaction.added keeps ${session.platform}`, () => {
-      const data = toBusEvtAdapterReactionAdded({
+      const data = toBusEvtAdapterReaction({
         type: "adapter.reaction.added",
         platform: session.platform,
         messageRef: { platform: session.platform, channelId: session.channelId, messageId: "10" },
@@ -85,7 +83,7 @@ describe("adapter bus mappers carry the originating platform", () => {
     });
 
     it(`reaction.removed keeps ${session.platform}`, () => {
-      const data = toBusEvtAdapterReactionRemoved({
+      const data = toBusEvtAdapterReaction({
         type: "adapter.reaction.removed",
         platform: session.platform,
         messageRef: { platform: session.platform, channelId: session.channelId, messageId: "10" },
@@ -98,7 +96,7 @@ describe("adapter bus mappers carry the originating platform", () => {
   }
 
   it("preserves the raw envelope, which the router keys off the platform to read", () => {
-    const data = toBusEvtAdapterMessageCreated({
+    const data = toBusEvtAdapterMessage({
       type: "adapter.message.created",
       platform: "telegram",
       ts: 1,

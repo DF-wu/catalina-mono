@@ -9,8 +9,8 @@ import {
   parseCustomCommandToken,
 } from "@stanley2058/lilac-utils";
 
-import { CustomCommandManager } from "../../src/custom-commands/manager";
-import { assignMenuAliases } from "../../src/custom-commands/menu-aliases";
+import { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
+import { assignMenuAliases } from "@stanley2058/lilac-utils/menu-aliases";
 
 /**
  * The command menu has to advertise something Telegram will accept

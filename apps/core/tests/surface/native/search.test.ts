@@ -1,11 +1,15 @@
 import { beforeEach, afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { NativeStore } from "../../../src/surface/native/store";
-import { NativeSearchStore } from "../../../src/surface/native/store-search";
-import { NativeSearchService } from "../../../src/surface/native/search";
-import { nativeSearchTool } from "../../../src/surface/native/search-tools";
+import { NativeStore } from "@stanley2058/lilac-native-store/store";
+import {
+  NativeSearchStore,
+  type NativeSearchHitRow,
+  type NativeSearchInput,
+} from "@stanley2058/lilac-native-store/store-search";
+import { NativeSearchService } from "@stanley2058/lilac-surface-native/search";
+import { nativeSearchTool } from "../../../src/tool-server/tools/native-search-tools";
 import { Discovery } from "../../../src/tool-server/tools/discovery";
-import type { DiscoveryService } from "../../../src/discovery/discovery-service";
+import type { DiscoveryService } from "@stanley2058/lilac-conversation-memory/discovery-service";
 
 let db: Database;
 let store: NativeStore;
@@ -45,17 +49,26 @@ function thread(userId: string, title: string, text: string) {
   return { id: created.id, turnId: input.turnId! };
 }
 
+function readAround(
+  reader: NativeSearchStore,
+  userId: string,
+  hit: NativeSearchHitRow,
+  surrounding = 1,
+) {
+  const { threadId, turnId, messageId, ordinal } = hit;
+  return reader.readThread(userId, threadId, { turnId, messageId, ordinal, surrounding });
+}
+
 describe("native search authority", () => {
   test("filters thread content before limit, pagination, and snippets", () => {
     thread("alice", "secret", "Private needle secret");
     const allowed = thread("bob", "visible", "Visible needle");
-    const result = search.query("bob", { query: "needle", limit: 1 }).unwrap();
-    expect(result.items).toHaveLength(1);
-    expect(result.items[0]!.threadId).toBe(allowed.id);
-    expect(result.nextCursor).toBeUndefined();
-    expect(search.query("owner", { query: "needle" }).unwrap().items).toHaveLength(2);
+    const result = search.userMessages("bob", { query: "needle", limit: 1 }).unwrap();
+    expect(result).toHaveLength(1);
+    expect(result[0]!.threadId).toBe(allowed.id);
+    expect(search.userMessages("owner", { query: "needle", limit: 10 }).unwrap()).toHaveLength(2);
   });
-  test("global search pages preserve message order when timestamps tie", () => {
+  test("global search results preserve message order when timestamps tie", () => {
     const visible = thread("alice", "visible", "First Needle");
     thread("bob", "private", "Private needle");
     store
@@ -69,14 +82,8 @@ describe("native search authority", () => {
       })
       .unwrap();
 
-    const first = search.query("alice", { query: "needle", limit: 1 }).unwrap();
-    expect(first.items.map((item) => item.excerpt)).toEqual(["Second\nNeedle"]);
-    expect(first.nextCursor).toBe("1");
-    const next = search
-      .query("alice", { query: "needle", limit: 1, cursor: first.nextCursor })
-      .unwrap();
-    expect(next.items.map((item) => item.excerpt)).toEqual(["First Needle"]);
-    expect(next.nextCursor).toBeUndefined();
+    const hits = search.userMessages("alice", { query: "needle", limit: 2 }).unwrap();
+    expect(hits.map((item) => item.text)).toEqual(["Second\nNeedle", "First Needle"]);
   });
 
   test("search rows carry the matched message and its turn position", () => {
@@ -97,7 +104,7 @@ describe("native search authority", () => {
     expect(messages.searchMessages("alice", { query: "needle", limit: 10 }).unwrap()).toEqual([
       expect.objectContaining(location),
     ]);
-    // A malformed visible turn sends the query through the legacy projection.
+    // A malformed visible turn is left out, and the search still finds the rest.
     db.query("INSERT INTO native_records VALUES ('turn', 'turn_bad', ?, 2, 1002, 1, ?)").run(
       created.id,
       JSON.stringify({
@@ -108,6 +115,61 @@ describe("native search authority", () => {
     expect(messages.searchMessages("alice", { query: "needle", limit: 10 }).unwrap()).toEqual([
       expect.objectContaining(location),
     ]);
+    db.query("UPDATE native_records SET data_json = '{malformed' WHERE id = 'turn_bad'").run();
+    expect(messages.searchMessages("alice", { query: "needle", limit: 10 }).unwrap()).toEqual([
+      expect.objectContaining(location),
+    ]);
+  });
+  test("phraseFirst puts older phrase matches ahead of newer scattered ones on every page", () => {
+    const created = thread("alice", "You know", "unrelated");
+    const append = (id: string, createdAt: number, text: string) =>
+      store
+        .appendMessage(created.id, 0, created.turnId, {
+          id,
+          role: "assistant",
+          metadata: { createdAt },
+          parts: [{ type: "text", text }],
+        })
+        .unwrap();
+    append("phrase_old", 1001, "as You Know already");
+    append("phrase_new", 1002, "you know it");
+    append("scattered_old", 1003, "know what you want");
+    append("scattered_new", 1004, "your unknown");
+    const texts = (input: Partial<NativeSearchInput>) =>
+      messages
+        .searchMessages("alice", { query: "you  know", limit: 10, ...input })
+        .unwrap()
+        .map((row) => row.text);
+    const byDate = [
+      "your unknown",
+      "know what you want",
+      "you know it",
+      "as You Know already",
+      "unrelated",
+    ];
+    // The title also has the phrase, which must not lift the messages that do not.
+    const byPhrase = [
+      "you know it",
+      "as You Know already",
+      "your unknown",
+      "know what you want",
+      "unrelated",
+    ];
+    expect(texts({})).toEqual(byDate);
+    expect(texts({ phraseFirst: true })).toEqual(byPhrase);
+    expect(texts({ phraseFirst: true, limit: 2, offset: 1 })).toEqual(byPhrase.slice(1, 3));
+    expect(texts({ phraseFirst: true, perThread: 1 })).toEqual(["you know it"]);
+
+    // A malformed visible turn is left out, and the search still finds the rest.
+    db.query("INSERT INTO native_records VALUES ('turn', 'turn_bad', ?, 2, 1002, 1, ?)").run(
+      created.id,
+      JSON.stringify({
+        version: 1,
+        value: { turnId: "turn_bad", messages: [{ id: "m_bad", role: "user", parts: [1] }] },
+      }),
+    );
+    expect(texts({ limit: 4 })).toEqual(byDate.slice(0, 4));
+    expect(texts({ phraseFirst: true, limit: 2, offset: 1 })).toEqual(byPhrase.slice(1, 3));
   });
   test("a per-thread cap leaves room for other threads and keeps text matches", () => {
     const quiet = thread("alice", "quiet", "older needle");
@@ -174,7 +236,7 @@ describe("native search authority", () => {
     expect(search.userMessages("alice", { query: "needle", limit: 10 }).unwrap()).toHaveLength(1);
     expect(search.canRead("alice", theirs.id)).toBe(false);
 
-    // A malformed turn sends the query through the projection that reads stored JSON directly.
+    // A malformed turn is left out, whoever can read its thread.
     db.query("INSERT INTO native_records VALUES ('turn', 'turn_bad', ?, 2, 1002, 1, ?)").run(
       mine.id,
       JSON.stringify({
@@ -188,10 +250,11 @@ describe("native search authority", () => {
   test("share removal revokes content, metadata, and reads immediately", () => {
     const hidden = thread("alice", "secret", "needle");
     store.shareThread("owner", { threadId: hidden.id, userId: "bob", grant: "read" }).unwrap();
-    expect(messages.readThread("bob", hidden.id).unwrap().total).toBe(1);
+    const [hit] = messages.searchMessages("bob", { query: "needle", limit: 10 }).unwrap();
+    expect(readAround(messages, "bob", hit!).unwrap()).toHaveLength(1);
     store.shareThread("owner", { threadId: hidden.id, userId: "bob", grant: null }).unwrap();
-    expect(messages.readThread("bob", hidden.id).isErr()).toBe(true);
-    expect(search.query("bob", { query: "needle" }).unwrap().items).toEqual([]);
+    expect(readAround(messages, "bob", hit!).isErr()).toBe(true);
+    expect(search.userMessages("bob", { query: "needle", limit: 10 }).unwrap()).toEqual([]);
   });
   test("agent data principal remains starter when owner edits", () => {
     const origin = thread("alice", "origin", "hello");
@@ -202,20 +265,20 @@ describe("native search authority", () => {
       requestInitiatorSessionId: origin.id,
     };
     const result = nativeSearchTool(search, context, (service, userId) =>
-      service.query(userId, { query: "ownerneedle" }),
+      service.userMessages(userId, { query: "ownerneedle", limit: 10 }),
     ).unwrap();
-    expect(result.items).toEqual([]);
+    expect(result).toEqual([]);
     expect(
       nativeSearchTool(search, { ...context, serverOwnedRequest: false }, (service, userId) =>
-        service.query(userId, { query: "hello" }),
+        service.userMessages(userId, { query: "hello", limit: 10 }),
       ).isErr(),
     ).toBe(true);
   });
   test("search uses current turn projection and excludes removed turns", () => {
     const origin = thread("alice", "origin", "needle");
-    expect(messages.readThread("alice", origin.id).unwrap().total).toBe(1);
+    expect(search.userMessages("alice", { query: "needle", limit: 10 }).unwrap()).toHaveLength(1);
     db.query("DELETE FROM native_records WHERE kind='turn' AND thread_id=?").run(origin.id);
-    expect(search.query("alice", { query: "needle" }).unwrap().items).toEqual([]);
+    expect(search.userMessages("alice", { query: "needle", limit: 10 }).unwrap()).toEqual([]);
   });
   test("reading thread context only decodes turns in the requested thread", () => {
     const origin = thread("alice", "origin", "needle");
@@ -231,17 +294,14 @@ describe("native search authority", () => {
       unrelated.turnId,
     ]);
 
-    const first = messages.readThread("alice", origin.id, { limit: 1 }).unwrap();
-    const second = messages.readThread("alice", origin.id, { offset: 1, limit: 1 }).unwrap();
-    expect(first.messages.map(({ text, ordinal }) => ({ text, ordinal }))).toEqual([
+    const hits = messages
+      .searchMessages("alice", { threadId: origin.id, query: "needle", limit: 1 })
+      .unwrap();
+    const window = readAround(messages, "alice", hits[0]!).unwrap();
+    expect(window.map(({ text, ordinal }) => ({ text, ordinal }))).toEqual([
       { text: "needle", ordinal: 0 },
+      { text: "context without the search term", ordinal: 1 },
     ]);
-    expect(second.messages.map(({ messageId, ordinal }) => ({ messageId, ordinal }))).toEqual([
-      { messageId: "context", ordinal: 1 },
-    ]);
-    expect(second.total).toBe(2);
-    expect(second.startMessageId).toBe(first.messages[0]!.messageId);
-    expect(second.endMessageId).toBe("context");
   });
   test("thread-scoped search keeps ordinals from the full thread before filtering", () => {
     const origin = thread("alice", "origin", "context");
@@ -307,18 +367,12 @@ describe("native search authority", () => {
     const first = thread("alice", "Billing Ops", "First invoice approved");
     for (let i = 1; i <= 4; i++) {
       store
-        .appendMessage(
-          first.id,
-          0,
-          first.turnId,
-          {
-            id: `msg_billing_${i}`,
-            role: "assistant",
-            metadata: { createdAt: 1000 + i },
-            parts: [{ type: "text", text: `Followup note ${i} with deploy_marker_${i}` }],
-          },
-          `evt_billing_${i}`,
-        )
+        .appendMessage(first.id, 0, first.turnId, {
+          id: `msg_billing_${i}`,
+          role: "assistant",
+          metadata: { createdAt: 1000 + i },
+          parts: [{ type: "text", text: `Followup note ${i} with deploy_marker_${i}` }],
+        })
         .unwrap();
     }
     thread("alice", "Other Thread", "go check db");
@@ -338,11 +392,9 @@ describe("native search authority", () => {
     const shortTerms = messages.searchMessages("alice", { query: "go db", limit: 10 }).unwrap();
     expect(shortTerms.map((row) => row.text)).toEqual(["go check db"]);
 
-    const page = messages.readThread("alice", first.id, { offset: 2, limit: 2 }).unwrap();
-    expect(page.total).toBe(5);
-    expect(page.messages.map((row) => row.ordinal)).toEqual([2, 3]);
-    expect(page.startMessageId).toBe(titleOnly.at(-1)?.messageId ?? null);
-    expect(page.endMessageId).toBe(titleOnly[0]?.messageId ?? null);
+    const middle = titleOnly.find((row) => row.ordinal === 2)!;
+    const window = readAround(messages, "alice", middle).unwrap();
+    expect(window.map((row) => row.ordinal)).toEqual([1, 2, 3]);
 
     const disc = search.discovery("alice", { query: "deploy_marker_2", surrounding: 1 }).unwrap();
     expect(disc.groups).toHaveLength(1);
@@ -374,6 +426,70 @@ describe("native search authority", () => {
     expect(
       messages.searchMessages("alice", { query: "treasury", limit: 10 }).unwrap(),
     ).toHaveLength(5);
+  });
+
+  test("finds the text of a running answer, and indexes its turn only when a search needs it", () => {
+    const running = thread("alice", "Running", "question");
+    store
+      .appendMessage(running.id, 0, running.turnId, {
+        id: "msg_answer",
+        role: "assistant",
+        parts: [{ type: "text", text: "first_words" }],
+      })
+      .unwrap();
+    const found = (query: string) =>
+      messages
+        .searchMessages("alice", { query, limit: 10 })
+        .unwrap()
+        .map((row) => row.text);
+    const write = (before: string, after: string) =>
+      db
+        .query(
+          "UPDATE native_records SET data_json = replace(data_json, ?, ?) WHERE kind = 'turn' AND thread_id = ?",
+        )
+        .run(before, after, running.id);
+    const indexed = () =>
+      db
+        .query("SELECT text FROM temp.native_search_messages WHERE message_id = 'msg_answer'")
+        .all();
+    expect(found("first_words")).toEqual(["first_words"]);
+
+    write("first_words", "second_words");
+    write("second_words", "third_words");
+    expect(indexed()).toEqual([{ text: "first_words" }]);
+
+    expect(found("third_words")).toEqual(["third_words"]);
+    expect(found("first_words")).toEqual([]);
+    expect(indexed()).toEqual([{ text: "third_words" }]);
+    const [question] = messages.searchMessages("alice", { query: "question", limit: 1 }).unwrap();
+    write("third_words", "fourth_words");
+    expect(
+      readAround(messages, "alice", question!)
+        .unwrap()
+        .map((row) => row.text),
+    ).toEqual(["question", "fourth_words"]);
+  });
+
+  test("lets an answer go on after a search", () => {
+    const running = thread("alice", "Running", "question");
+    const append = (word: string) =>
+      store
+        .appendMessage(running.id, 0, running.turnId, {
+          id: `msg_${word}`,
+          role: "assistant",
+          parts: [{ type: "text", text: word }],
+        })
+        .unwrap();
+    const found = (query: string) =>
+      messages
+        .searchMessages("alice", { query, limit: 10 })
+        .unwrap()
+        .map((row) => row.text);
+    expect(found("question")).toEqual(["question"]);
+
+    append("second_piece");
+    append("third_piece");
+    expect(found("_piece").sort()).toEqual(["second_piece", "third_piece"]);
   });
 
   test("preserves SQLite title case folding, rollback recovery, and malformed-thread isolation", () => {
@@ -468,7 +584,7 @@ describe("native search authority", () => {
     );
     const coldSearch = new NativeSearchStore({ db, store });
     db.run("DROP TABLE IF EXISTS temp.native_search_meta");
-    expect(coldSearch.readThread("alice", unicodeThread.id).unwrap().messages).toHaveLength(1);
+    expect(readAround(coldSearch, "alice", unicodeHits[0]!).unwrap()).toHaveLength(1);
     expect(
       coldSearch.searchMessages("alice", { query: "unrelated", limit: 10 }).unwrap(),
     ).toHaveLength(1);

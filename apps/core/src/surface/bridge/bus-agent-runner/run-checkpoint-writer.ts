@@ -1,28 +1,29 @@
 import type { ModelMessage } from "ai";
 import { Panic, Result } from "better-result";
 import type { AgentInputQueueId } from "@stanley2058/lilac-agent";
-import type { NativeOutputFrontier, StoredMessageV1 } from "@stanley2058/lilac-event-bus";
+import type { NativeOutputFrontier } from "@stanley2058/lilac-event-bus";
 import type { createLogger } from "@stanley2058/lilac-utils";
 
 import {
   McpImageCheckpointRegistry,
   materializeMcpImageCheckpoint,
-} from "../../../mcp/image-checkpoint";
-import { captureError } from "../../../shared/error-capture";
-import type { StoredMessageIdentityProjectionV1 } from "../../../transcript/stored-message-materialization";
+} from "@stanley2058/lilac-request-delivery/image-checkpoint";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
+import type { StoredMessageIdentityProjectionV1 } from "@stanley2058/lilac-transcript/stored-message-materialization";
 import {
   AgentRunCheckpointOwnershipRollbackFailed,
   AgentRunCheckpointPreparationFailed,
   persistBlobBackedAgentRunCheckpoint,
-} from "../agent-run-checkpoint-persistence";
+} from "@stanley2058/lilac-request-delivery/agent-run-checkpoint-persistence";
 import {
   AgentRunJournalConflict,
   type AgentRunCheckpointV1,
   type AgentRunJournalHandle,
-} from "../agent-run-journal";
-import { formatBridgeTaggedErrorForLog } from "../bridge-log";
+  type FinishedReply,
+} from "@stanley2058/lilac-request-delivery/agent-run-journal";
+import { formatBridgeTaggedErrorForLog } from "@stanley2058/lilac-surface-contracts/bridge-log";
 import type { startBusAgentRunner } from "../bus-agent-runner";
-import type { RequestDeliveryTerminalOutcome } from "../request-delivery";
+import type { RequestDeliveryTerminalOutcome } from "@stanley2058/lilac-request-delivery";
 import { projectBusAgentRunnerError } from "./errors";
 import { checkpointCorePrimaryLineage } from "./lineage";
 import { settlesBefore, type Enqueued, type SessionQueue } from "./session-queue";
@@ -79,14 +80,13 @@ export function createRunCheckpointWriter(context: {
     const journal = activeAgentRunJournal;
     if (!journal) return false;
     const reset = journal.resetRun(input.requestDeliveryId);
-    const resetError = reset.match({ ok: () => null, err: (error) => error });
-    if (!resetError) {
-      releaseRunCheckpointBlobs(input);
-      return true;
+    if (reset.isErr()) {
+      logJournalReset({ ...input, error: reset.error });
+      activeAgentRunJournal = null;
+      return false;
     }
-    logJournalReset({ ...input, error: resetError });
-    activeAgentRunJournal = null;
-    return false;
+    releaseRunCheckpointBlobs(input);
+    return true;
   };
 
   const openRunJournal = (input: {
@@ -97,24 +97,19 @@ export function createRunCheckpointWriter(context: {
     const journal = activeAgentRunJournal;
     if (!journal) return null;
     const opened = journal.openRun(input);
-    const decision = opened.match<
-      | { readonly kind: "opened"; readonly handle: AgentRunJournalHandle }
-      | { readonly kind: "reset"; readonly error: Error }
-    >({
-      ok: (handle) => ({ kind: "opened", handle }),
-      err: (error) => ({ kind: "reset", error }),
-    });
-    if (decision.kind === "opened") return decision.handle;
-    logJournalReset({ ...input, error: decision.error });
-    if (!resetRunJournal(input)) return null;
-    return journal.openRun(input).match({
-      ok: (handle) => handle,
-      err: (error) => {
-        logJournalReset({ ...input, error });
-        activeAgentRunJournal = null;
-        return null;
-      },
-    });
+    if (opened.isErr()) {
+      logJournalReset({ ...input, error: opened.error });
+      if (!resetRunJournal(input)) return null;
+      return journal.openRun(input).match({
+        ok: (handle) => handle,
+        err: (error) => {
+          logJournalReset({ ...input, error });
+          activeAgentRunJournal = null;
+          return null;
+        },
+      });
+    }
+    return opened.value;
   };
 
   const persistRunCheckpoint = async (
@@ -122,8 +117,10 @@ export function createRunCheckpointWriter(context: {
     messages: readonly ModelMessage[],
     canonicalInputIds: readonly AgentInputQueueId[],
     identityProjection: StoredMessageIdentityProjectionV1,
+    publishedText: string,
     nativeOutputFrontier?: NativeOutputFrontier,
     anthropicThinkingRepaired?: boolean,
+    finishedReply?: FinishedReply,
   ): Promise<"written" | "kept-previous"> => {
     const journal = activeAgentRunJournal;
     const requestDeliveryId = run.requestDeliveryId;
@@ -163,6 +160,8 @@ export function createRunCheckpointWriter(context: {
         : {}),
       loadedCatalogIds: run.toolAuthority.snapshot(),
       anthropicThinkingRepaired,
+      finishedReply,
+      publishedText,
       questionResultIds: run.questionContinuation.checkpoint(messages),
       ...(run.currentTurnUserId ? { currentTurnUserId: run.currentTurnUserId } : {}),
       retainedRequestDeliveries: [...run.retainedRequestDeliveries]
@@ -174,44 +173,26 @@ export function createRunCheckpointWriter(context: {
           outcome,
         })),
     });
-    const decision = persisted.match<
-      | {
-          readonly kind: "written";
-          readonly handle: AgentRunJournalHandle;
-          readonly messages: readonly StoredMessageV1[];
-          readonly advanced: boolean;
-          readonly cleanupError?: Error;
-        }
-      | { readonly kind: "kept-previous"; readonly error: Error }
-    >({
-      ok: ({ handle: nextHandle, messages: storedMessages, advanced, cleanupError }) => ({
-        kind: "written",
-        handle: nextHandle,
-        messages: storedMessages,
-        advanced,
-        ...(cleanupError ? { cleanupError } : {}),
-      }),
-      err: (error) => ({ kind: "kept-previous", error }),
-    });
-    if (decision.kind === "kept-previous") {
+    if (persisted.isErr()) {
+      const checkpointError = persisted.error;
       logger.warn(
         "agent run checkpoint kept previous",
-        formatBridgeTaggedErrorForLog(decision.error, {
+        formatBridgeTaggedErrorForLog(checkpointError, {
           requestDeliveryId,
           requestId: run.requestId,
           sessionId: run.sessionId,
-          ...(AgentRunCheckpointPreparationFailed.is(decision.error)
-            ? { stage: decision.error.stage }
+          ...(AgentRunCheckpointPreparationFailed.is(checkpointError)
+            ? { stage: checkpointError.stage }
             : {}),
         }),
       );
-      const journalError = AgentRunCheckpointOwnershipRollbackFailed.is(decision.error)
-        ? decision.error.journalError
-        : decision.error;
-      if (AgentRunCheckpointOwnershipRollbackFailed.is(decision.error)) {
+      const journalError = AgentRunCheckpointOwnershipRollbackFailed.is(checkpointError)
+        ? checkpointError.journalError
+        : checkpointError;
+      if (AgentRunCheckpointOwnershipRollbackFailed.is(checkpointError)) {
         logger.warn(
           "agent run checkpoint blob reference cleanup deferred",
-          formatBridgeTaggedErrorForLog(decision.error.cleanupError, {
+          formatBridgeTaggedErrorForLog(checkpointError.cleanupError, {
             requestDeliveryId,
             requestId: run.requestId,
             sessionId: run.sessionId,
@@ -225,22 +206,23 @@ export function createRunCheckpointWriter(context: {
       return "kept-previous";
     }
     const priorCommittedCheckpointMessages = run.checkpointWriter.lastCommittedStoredMessages;
-    run.journalHandle = decision.handle;
-    if (decision.advanced) {
+    const checkpoint = persisted.value;
+    run.journalHandle = checkpoint.handle;
+    if (checkpoint.advanced) {
       run.checkpointWriter.retainedPredecessorStoredMessages = priorCommittedCheckpointMessages;
     }
     run.checkpointWriter.lastCommittedAnthropicThinkingRepaired =
       anthropicThinkingRepaired === true;
     run.checkpointWriter.lastCommittedProviderMessages = messages;
-    run.checkpointWriter.lastCommittedStoredMessages = decision.messages;
+    run.checkpointWriter.lastCommittedStoredMessages = checkpoint.messages;
     for (const inputId of canonicalInputIds) {
       run.retainedRequestDeliveryByInputId.delete(inputId);
     }
     run.checkpointedRetainedRequestDeliveryIds = nextCheckpointedRetainedRequestDeliveryIds;
-    if (decision.cleanupError) {
+    if (checkpoint.cleanupError) {
       logger.warn(
         "agent run checkpoint blob reference cleanup deferred",
-        formatBridgeTaggedErrorForLog(decision.cleanupError, {
+        formatBridgeTaggedErrorForLog(checkpoint.cleanupError, {
           requestDeliveryId,
           requestId: run.requestId,
           sessionId: run.sessionId,
@@ -264,7 +246,8 @@ export function createRunCheckpointWriter(context: {
     ) {
       return;
     }
-    if (run.nativeOutput?.hasPendingText()) {
+    // Until the model reads them, a checkpoint would record these controls as applied.
+    if (run.unreadRecoveredControls.length > 0 || run.nativeOutput?.hasPendingText()) {
       for (const inputId of canonicalInputIds) run.checkpointWriter.retryInputIds.add(inputId);
       return;
     }
@@ -279,6 +262,8 @@ export function createRunCheckpointWriter(context: {
       nativeOutputBarrier,
       nativeOutputFrontier: nativeCheckpoint?.frontier,
       anthropicThinkingRepaired: run.anthropicThinkingRepaired,
+      finishedReply: messages.at(-1)?.role === "assistant" ? run.finishedReply : undefined,
+      publishedText: run.partialText,
     };
     startRunCheckpointWriter(run);
   };
@@ -303,22 +288,18 @@ export function createRunCheckpointWriter(context: {
       try: () => drainRunCheckpointWriter(run),
       catch: captureError,
     });
-    const failure = completed.match({
-      ok: () => null,
-      err: ({ cause }) => ({ cause }),
-    });
     const inFlightInputIds = run.checkpointWriter.inFlightInputIds;
     run.checkpointWriter.inFlightInputIds = null;
     run.checkpointWriter.operation = null;
-    if (failure) {
+    if (completed.isErr()) {
       for (const inputId of inFlightInputIds ?? []) {
         run.checkpointWriter.retryInputIds.add(inputId);
       }
-      if (Panic.is(failure.cause)) {
-        reportFatalPanic(failure.cause);
+      if (Panic.is(completed.error.cause)) {
+        reportFatalPanic(completed.error.cause);
       } else {
         const error = projectBusAgentRunnerError(
-          failure.cause,
+          completed.error.cause,
           "Agent run checkpoint background write failed",
         );
         logger.error("agent run checkpoint background write failed", {
@@ -361,8 +342,10 @@ export function createRunCheckpointWriter(context: {
         pending.messages,
         [...canonicalInputIds],
         pending.identityProjection,
+        pending.publishedText,
         pending.nativeOutputFrontier,
         pending.anthropicThinkingRepaired,
+        pending.finishedReply,
       );
       run.checkpointWriter.inFlightInputIds = null;
       if (outcome === "kept-previous") {
@@ -415,20 +398,10 @@ export function createRunCheckpointWriter(context: {
     const currentHandle = input.entry.journalHandle;
     if (!currentHandle) return null;
     const promoted = journal.promotePreviousCheckpoint(currentHandle, input.checkpoint);
-    const decision = promoted.match<
-      | {
-          readonly kind: "restored";
-          readonly handle: AgentRunJournalHandle;
-        }
-      | { readonly kind: "failed"; readonly error: Error }
-    >({
-      ok: (handle) => ({ kind: "restored", handle }),
-      err: (error) => ({ kind: "failed", error }),
-    });
-    if (decision.kind === "failed") {
+    if (promoted.isErr()) {
       logger.warn(
         "agent run previous checkpoint restore failed",
-        formatBridgeTaggedErrorForLog(decision.error, owner),
+        formatBridgeTaggedErrorForLog(promoted.error, owner),
       );
       return null;
     }
@@ -444,7 +417,7 @@ export function createRunCheckpointWriter(context: {
         formatBridgeTaggedErrorForLog(cleanupError, owner),
       );
     }
-    return decision.handle;
+    return promoted.value;
   };
 
   const materializePreviousRunCheckpoint = async (input: {
@@ -469,17 +442,10 @@ export function createRunCheckpointWriter(context: {
       blobStore: params.blobStore,
       identityProjection: input.identityProjection,
     });
-    const decision = materialized.match<
-      | { readonly kind: "messages"; readonly messages: ModelMessage[] }
-      | { readonly kind: "unavailable"; readonly error: Error }
-    >({
-      ok: (messages) => ({ kind: "messages", messages }),
-      err: (error) => ({ kind: "unavailable", error }),
-    });
-    if (decision.kind === "unavailable") {
+    if (materialized.isErr()) {
       logger.warn(
         "agent run previous checkpoint blob unavailable",
-        formatBridgeTaggedErrorForLog(decision.error, {
+        formatBridgeTaggedErrorForLog(materialized.error, {
           requestDeliveryId: input.entry.requestDeliveryId,
           requestId: input.entry.requestId,
           sessionId: input.entry.sessionId,
@@ -492,7 +458,7 @@ export function createRunCheckpointWriter(context: {
       checkpoint,
     });
     return handle
-      ? { kind: "restored", checkpoint, messages: decision.messages, handle }
+      ? { kind: "restored", checkpoint, messages: materialized.value, handle }
       : { kind: "unavailable" };
   };
 
@@ -511,6 +477,8 @@ export function createRunCheckpointWriter(context: {
     input.recovery.checkpointMessages = input.messages;
     input.recovery.nativeOutputFrontier = input.checkpoint.nativeOutput;
     input.recovery.anthropicThinkingRepaired = input.checkpoint.anthropicThinkingRepaired;
+    input.recovery.finishedReply = input.checkpoint.finishedReply;
+    input.recovery.partialText = input.checkpoint.publishedText;
     input.entry.questionResultIds = input.checkpoint.questionResultIds;
     input.entry.storedRecoveryCheckpoint = [...input.checkpoint.messages];
     input.entry.recoveryMcpImages = input.checkpoint.mcpImages;

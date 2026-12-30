@@ -7,9 +7,9 @@ import {
 import type { Logger } from "@stanley2058/simple-module-logger";
 import { Result, TaggedError, type Result as ResultType } from "better-result";
 
-import type { TelegramMsgRef } from "../types";
-import { formatBridgeTaggedErrorForLog } from "../bridge/bridge-log";
-import type { SessionMode } from "../discord/discord-request-router/common";
+import type { TelegramMsgRef } from "@stanley2058/lilac-surface-contracts/types";
+import { formatBridgeTaggedErrorForLog } from "@stanley2058/lilac-surface-contracts/bridge-log";
+import type { SessionMode } from "@stanley2058/lilac-surface-discord/discord-request-router/common";
 import type {
   ComposedTelegramRequest,
   TelegramCustomCommandMetadata,

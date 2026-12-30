@@ -14,10 +14,10 @@ import {
   lazy,
   Suspense,
   useMemo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useContext,
-  useCallback,
   useRef,
   useState,
   useSyncExternalStore,
@@ -63,7 +63,7 @@ import {
 } from "../pasted-file";
 import { isMacKeyboard } from "../keybindings";
 import { IconButton, VirtualList, attempt } from "./ui";
-import type { ComposerEditorHandle } from "./composer-editor";
+import type { ComposerEditorHandle, ComposerEditorProps } from "./composer-editor";
 import { ComposerDictation, RecordingSignal } from "./ComposerDictation";
 import { cleanupTranscript, createDictation, isRecordingPhase } from "../voice-dictation";
 import {
@@ -96,7 +96,7 @@ import { MessageIdentityContext } from "./message-identity";
 import { inputDeliveryOptions } from "../input-mode";
 
 export type ComposerProps = Partial<Pick<ChatCommon, "client" | "scope" | "catalog">> & {
-  text: string;
+  draft: ComposerEditorProps["draft"];
   documentKey?: string;
   dictationDisabled?: boolean;
   replacement?: ComposerReplacement;
@@ -144,7 +144,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const client = props.client ?? workspace?.client;
   const scope = props.scope ?? workspace?.scope;
   const { agent } = useContext(MessageIdentityContext);
-  const { text, onText, attachments, active, disabled, catalog } = props;
+  const { draft, onText, attachments, active, disabled, catalog } = props;
+  const { text } = draft;
   const placeholder =
     props.placeholder ??
     (active
@@ -159,10 +160,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const setCommandId = props.onCommand;
   const skillIds = props.skillIds;
   const setSkills = props.onSkills;
-  const skills = useMemo(
-    () => catalog?.skills.filter((skill) => skillIds.includes(skill.id)) ?? [],
-    [skillIds, catalog],
-  );
+  const skills = catalog?.skills.filter((skill) => skillIds.includes(skill.id)) ?? [];
   const [editorValue, setEditorValue] = useState<{
     text: string;
     plainText: string;
@@ -172,8 +170,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   }>();
   const plainText = editorValue?.plainText ?? "";
   // Text the editor emits reaches `text` a tick later for query-backed drafts. Waiting for it would
-  // disable Send on every keystroke, so validation reads the editor's text instead. External text
-  // changes reach the editor in a layout effect, before paint.
+  // disable Send on every keystroke, so validate the text of the currently installed document.
   const editorReady = !!editorValue && editorValue.documentKey === props.documentKey;
   const currentText = editorReady ? editorValue.text : text;
   const withdrawnInput = currentText === text ? props.withdrawnInput : undefined;
@@ -240,10 +237,13 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const match = /(?:^|\s)([$/])([^$/\n]*)$/.exec(prefix);
   const trigger = match?.[1] === "$" ? "$" : "/";
   const query = match?.[2] ?? "";
+  const trimmed = plainText.trim();
   const matching =
-    catalog?.commands.filter(
-      (entry) => plainText.trim() === `/${entry.name}` || plainText.startsWith(`/${entry.name} `),
-    ) ?? [];
+    catalog && trimmed.startsWith("/")
+      ? catalog.commands.filter(
+          (entry) => trimmed === `/${entry.name}` || plainText.startsWith(`/${entry.name} `),
+        )
+      : [];
   const unambiguous = matching.length === 1 ? matching[0] : undefined;
   const typedCommand = commandId ? matching.find((entry) => entry.id === commandId) : unambiguous;
   const command =
@@ -335,7 +335,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     !!props.submitting ||
     !!props.loadingDraft ||
     !editorReady;
-  function submit(followup = false) {
+  const submit = useEventCallback((followup?: boolean) => {
     if (disabled || props.offline || !editorReady || props.submitting) return;
     if (dictating) {
       toast.add({ title: "Finish voice input before sending.", type: "error" });
@@ -432,7 +432,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     setSkills([]);
     setCommandId(undefined);
     setMenuHidden(true);
-  }
+  });
 
   function keydown(event: KeyboardEvent) {
     pasteAsText.current = isPasteAsTextShortcut(event, isMacKeyboard());
@@ -743,7 +743,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                 autoFocus={props.autoFocus}
                 typeToFocus={props.typeToFocus}
                 ref={input}
-                text={text}
+                draft={draft}
                 attachments={attachments}
                 skills={skills}
                 onRemoveAttachment={props.onRemoveAttachment}
@@ -776,7 +776,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             aria-label="Attach files"
             multiple
             disabled={disabled || props.attachmentDisabled}
-            className="sr-only absolute w-px h-px overflow-hidden [clip:rect(0,_0,_0,_0)] whitespace-nowrap"
+            className="sr-only"
             tabIndex={-1}
             onChange={(event) => {
               props.onAttach([...(event.target.files ?? [])]);

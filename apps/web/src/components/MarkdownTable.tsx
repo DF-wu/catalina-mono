@@ -2,7 +2,9 @@ import { createContext, useContext, useRef, type ComponentProps } from "react";
 import type { ExtraProps } from "react-markdown";
 import { Copy } from "lucide-react";
 import { sourceAttributes } from "../markdown-source";
+import type { TableSource } from "../markdown-table-source";
 import { tableCsv, tableRows } from "../table-copy";
+import { CodeBlock } from "./CodeBlock";
 import { IconButton, attempt } from "./ui";
 import {
   DropdownMenu,
@@ -12,17 +14,15 @@ import {
 } from "./ui/dropdown-menu";
 import { toast } from "./ui/toast";
 
-export const MarkdownTableContext = createContext<ReadonlyMap<string, string>>(new Map());
+export const MarkdownTableContext = createContext<ReadonlyMap<string, TableSource>>(new Map());
 
 export function MarkdownTable({ children, node }: ComponentProps<"table"> & ExtraProps) {
   const sources = useContext(MarkdownTableContext);
   const table = useRef<HTMLTableElement>(null);
+  const source = sources.get(`${node?.position?.start.offset}:${node?.position?.end.offset}`);
   const copy = (format: "Markdown" | "CSV") => {
     if (!table.current) return;
-    const value =
-      format === "Markdown"
-        ? sources.get(`${node?.position?.start.offset}:${node?.position?.end.offset}`)
-        : tableCsv(tableRows(table.current));
+    const value = format === "Markdown" ? source?.markdown : tableCsv(tableRows(table.current));
     if (value === undefined) return;
     void attempt(
       async () => {
@@ -32,6 +32,12 @@ export function MarkdownTable({ children, node }: ComponentProps<"table"> & Extr
       () => toast.add({ title: "Could not copy table", type: "error" }),
     );
   };
+  if (source?.large)
+    return (
+      <div {...sourceAttributes(node)}>
+        <CodeBlock source={source.markdown} language="markdown" />
+      </div>
+    );
   return (
     <div className="group/table my-3" data-ui="markdown-table">
       <div className="markdown-table">

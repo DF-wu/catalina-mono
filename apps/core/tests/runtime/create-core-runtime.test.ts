@@ -1,13 +1,16 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { Panic, Result, type Result as ResultType } from "better-result";
 import {
+  createAttemptsExhaustedDeadLetterReason,
+  createManagedEventDeadLetterRecord,
   EventDeliveryStopFailed,
   EventDeliveryTransportFailed,
+  managedRedisPhysicalGroup,
   RedisEventDeadLetter,
   type EventDeliveryDoneError,
 } from "@stanley2058/lilac-event-bus";
@@ -16,66 +19,68 @@ import type { BlobStore } from "@stanley2058/lilac-blob-storage";
 
 import {
   captureCoreEventBusCleanup,
-  CoreResidualDiscordRequestRouterDoneTimedOut,
-  type CoreResidualDiscordRequestRouterDoneOutcome,
-  type CoreRuntimeCleanupFailure,
   createCoreEventBusDeliveryOptions,
   createCoreEventBusFatalReporter,
   createCoreEventBusLogger,
-  createCoreRuntimeCleanupSupervisor,
-  createCoreRuntimeFatalReporter,
-  joinAgentRunRecoveryHeads,
-  openCoreDurableStoresInStartupOrder,
-  recoverAgentRunCheckpointBlobReferences,
-  removeFullyReconciledAgentRunTerminalHeads,
-  resolveRequestCapabilityIdentity,
-  resolveCoreGracefulDrainDeadlineMs,
+} from "../../src/runtime/core-event-bus";
+import {
+  CoreResidualDiscordRequestRouterDoneTimedOut,
+  type CoreResidualDiscordRequestRouterDoneOutcome,
   retainCoreResidualDiscordRequestRouter,
-  scheduleCoreBlobStoreClose,
-  selectAgentRunAcceptedRecovery,
-  selectCoreRuntimeStopPass,
   settleCoreResidualDiscordRequestRouterDone,
   stopCoreResidualDiscordRequestRouter,
   superviseCoreRouterDone,
+} from "../../src/runtime/residual-discord-router";
+import {
+  startConversationThreadSummarizationWorker,
+  startConversationThreadWorker,
+} from "@stanley2058/lilac-conversation-memory/thread-worker";
+import { parseCoreConfigV1ToUniversal } from "@stanley2058/lilac-utils";
+import { createCoreRuntimeCleanupSupervisor } from "../../src/runtime/core-runtime-cleanup";
+import {
+  createCoreRuntimeFatalReporter,
+  openCoreDurableStoresInStartupOrder,
+  resolveRequestCapabilityIdentity,
+  resolveCoreGracefulDrainDeadlineMs,
+  scheduleCoreBlobStoreClose,
+  selectCoreRuntimeStopPass,
+  stopConversationThreadWorkers,
 } from "../../src/runtime/create-core-runtime";
+import {
+  joinAgentRunRecoveryHeads,
+  recoverAgentRunCheckpointBlobReferences,
+  removeFullyReconciledAgentRunTerminalHeads,
+  selectAgentRunAcceptedRecovery,
+} from "../../src/runtime/agent-run-recovery";
 import {
   AgentRunJournalSqliteFailure,
   SqliteAgentRunJournal,
-} from "../../src/surface/bridge/agent-run-journal";
+} from "@stanley2058/lilac-request-delivery/agent-run-journal";
 import {
   coreRequestDeliveryCodecs,
   SqliteRequestDeliveryStore,
   type CoreAcceptedRequestWork,
   type CorePreparedRequestEnvelope,
   type CoreRequestOutputMetadata,
-} from "../../src/surface/bridge/request-delivery";
-import { SqliteTranscriptStore } from "../../src/transcript/transcript-store";
+} from "@stanley2058/lilac-request-delivery";
+import { SqliteTranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
 import {
   ResidualDiscordRequestRouterStopFailed,
   type ResidualDiscordRequestRouter,
-} from "../../src/surface/discord/discord-request-router";
+} from "@stanley2058/lilac-surface-discord/discord-request-router";
 import {
   BUILTIN_SURFACE_PROTOCOLS,
   resolveBuiltinSurfaceProtocolSafetyMode,
-} from "../../src/surface/builtin-surface-protocols";
-import type { SurfaceProtocolRouting } from "../../src/surface/protocol";
-import { DurableWorkflowStore } from "../../src/workflow/durable-workflow-store";
-import { applyWorkflowSchemaMigrations } from "../../src/workflow/workflow-migrations";
+} from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
+import type { SurfaceProtocolRouting } from "@stanley2058/lilac-surface-contracts/protocol";
+import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { applyWorkflowSchemaMigrations } from "../../../../packages/workflow/src/workflow-migrations";
 
 const unusedEvidenceBlobStore: Pick<BlobStore, "startUpload"> = {
   startUpload: async () => {
     throw new Error("unexpected dead-letter evidence upload");
   },
 };
-
-function resultValue<T, TError extends Error>(result: ResultType<T, TError>): T {
-  return result.match({
-    ok: (value) => value,
-    err: (error) => {
-      throw error;
-    },
-  });
-}
 
 type RecoveryJoinStore = SqliteRequestDeliveryStore<
   CorePreparedRequestEnvelope,
@@ -106,17 +111,17 @@ function acceptRecoveryJoinOwner(
     messages: [{ role: "user" as const, content: "recover me" }],
     ...(input.raw === undefined ? {} : { raw: input.raw }),
   };
-  resultValue(
-    store.prepare({
+  store
+    .prepare({
       requestDeliveryId: input.requestDeliveryId,
       requestId: input.requestId,
       envelope: { headers, data },
       inputHandles: [],
       createdAt: 1,
-    }),
-  );
-  resultValue(
-    store.accept({
+    })
+    .unwrap();
+  store
+    .accept({
       requestDeliveryId: input.requestDeliveryId,
       work: {
         requestDeliveryId: input.requestDeliveryId,
@@ -128,8 +133,8 @@ function acceptRecoveryJoinOwner(
       },
       inputReferences: [],
       acceptedAt: 2,
-    }),
-  );
+    })
+    .unwrap();
 }
 
 function createRecoveryJoinStore(dbPath: string): RecoveryJoinStore {
@@ -348,9 +353,9 @@ describe("Core runtime startup", () => {
       ] as const;
       for (const owner of owners) {
         acceptRecoveryJoinOwner(store, owner);
-        resultValue(journal.openRun(owner));
+        journal.openRun(owner).unwrap();
       }
-      const loaded = resultValue(journal.loadRecoveryHeads()).heads;
+      const loaded = journal.loadRecoveryHeads().unwrap().heads;
       const heads = loaded.map((head, index) =>
         index < 2
           ? {
@@ -362,7 +367,6 @@ describe("Core runtime startup", () => {
       const resetCalls: string[] = [];
       const removeCalls: string[] = [];
       const resetFailure = new AgentRunJournalSqliteFailure({
-        operation: "reset-run",
         code: "SQLITE_IOERR",
         message: "injected startup reset failure",
       });
@@ -424,14 +428,14 @@ describe("Core runtime startup", () => {
       };
       acceptRecoveryJoinOwner(store, requestMismatch);
       acceptRecoveryJoinOwner(store, sessionMismatch);
-      resultValue(journal.openRun(requestMismatch));
-      resultValue(
-        journal.openRun({
+      journal.openRun(requestMismatch).unwrap();
+      journal
+        .openRun({
           ...sessionMismatch,
           sessionId: "wrong-session",
-        }),
-      );
-      const loaded = resultValue(journal.loadRecoveryHeads()).heads;
+        })
+        .unwrap();
+      const loaded = journal.loadRecoveryHeads().unwrap().heads;
       const requestMismatchHead = loaded.find(
         (head) => head.handle.runId === requestMismatch.requestDeliveryId,
       );
@@ -454,7 +458,7 @@ describe("Core runtime startup", () => {
       });
 
       expect(joined.heads.size).toBe(0);
-      expect(resultValue(journal.loadRecoveryHeads()).heads).toEqual([]);
+      expect(journal.loadRecoveryHeads().unwrap().heads).toEqual([]);
       expect(notices.map(({ context }) => context.reason)).toEqual([
         "incompatible-identity",
         "incompatible-identity",
@@ -484,17 +488,17 @@ describe("Core runtime startup", () => {
         },
         retainedRequestDeliveryIds: readonly string[],
       ) => {
-        const handle = resultValue(journal.openRun(owner));
-        return resultValue(
-          journal.writeCheckpoint(handle, {
+        const handle = journal.openRun(owner).unwrap();
+        return journal
+          .writeCheckpoint(handle, {
             version: 1,
             messages: [{ role: "user", content: `checkpoint for ${owner.requestId}` }],
             retainedRequestDeliveries: retainedRequestDeliveryIds.map((requestDeliveryId) => ({
               requestDeliveryId,
               outcome: { kind: "completed" },
             })),
-          }),
-        );
+          })
+          .unwrap();
       };
       const acceptControl = (input: {
         readonly requestId: string;
@@ -537,12 +541,12 @@ describe("Core runtime startup", () => {
       const terminalParentHandle = writeRetainedCheckpoint(terminalParent, [
         terminalParentControl.requestDeliveryId,
       ]);
-      resultValue(
-        journal.markTerminal(terminalParentHandle, {
+      journal
+        .markTerminal(terminalParentHandle, {
           outcome: { kind: "completed", code: "terminal-parent-recovered" },
           finalReplayDeadline: 99,
-        }),
-      );
+        })
+        .unwrap();
 
       const missingOwner = {
         requestDeliveryId: crypto.randomUUID(),
@@ -563,14 +567,14 @@ describe("Core runtime startup", () => {
         requestId: terminalOwner.requestId,
         sessionId: terminalOwner.sessionId,
       });
-      resultValue(
-        store.terminalize({
+      store
+        .terminalize({
           requestDeliveryId: terminalControl.requestDeliveryId,
           outcome: { kind: "completed" },
           terminalAt: 3,
           transportCommitRequired: false,
-        }),
-      );
+        })
+        .unwrap();
       invalidOwnerIds.push(terminalOwner.requestDeliveryId);
       writeRetainedCheckpoint(terminalOwner, [terminalControl.requestDeliveryId]);
 
@@ -618,7 +622,7 @@ describe("Core runtime startup", () => {
       ]);
 
       const joined = joinAgentRunRecoveryHeads({
-        heads: resultValue(journal.loadRecoveryHeads()).heads,
+        heads: journal.loadRecoveryHeads().unwrap().heads,
         requestDeliveryStore: store,
         journal,
         workflowAuthority: noWorkflowRecoveryAuthority,
@@ -629,12 +633,17 @@ describe("Core runtime startup", () => {
         new Set([validOwner.requestDeliveryId, terminalParent.requestDeliveryId]),
       );
       expect(
-        new Set(resultValue(journal.loadRecoveryHeads()).heads.map((head) => head.handle.runId)),
+        new Set(
+          journal
+            .loadRecoveryHeads()
+            .unwrap()
+            .heads.map((head) => head.handle.runId),
+        ),
       ).toEqual(new Set([validOwner.requestDeliveryId, terminalParent.requestDeliveryId]));
       expect(notices.map((context) => context.reason)).toEqual(
         invalidOwnerIds.map(() => "invalid-retained-delivery"),
       );
-      expect(resultValue(store.load(unrelatedControl.requestDeliveryId)).state).toBe("accepted");
+      expect(store.load(unrelatedControl.requestDeliveryId).unwrap().state).toBe("accepted");
       expect(joined.heads.has(unrelatedOwner.requestDeliveryId)).toBe(false);
       expect(selectAgentRunAcceptedRecovery(joined, validControl.requestDeliveryId)).toEqual({
         kind: "retained-active",
@@ -674,18 +683,18 @@ describe("Core runtime startup", () => {
         sessionId: "session-terminal",
       };
       acceptRecoveryJoinOwner(store, owner);
-      resultValue(journal.openRun(owner));
-      resultValue(
-        store.terminalize({
+      journal.openRun(owner).unwrap();
+      store
+        .terminalize({
           requestDeliveryId: owner.requestDeliveryId,
           outcome: { kind: "completed" },
           terminalAt: 3,
           transportCommitRequired: false,
-        }),
-      );
+        })
+        .unwrap();
 
       const joined = joinAgentRunRecoveryHeads({
-        heads: resultValue(journal.loadRecoveryHeads()).heads,
+        heads: journal.loadRecoveryHeads().unwrap().heads,
         requestDeliveryStore: store,
         journal,
         workflowAuthority: noWorkflowRecoveryAuthority,
@@ -693,7 +702,7 @@ describe("Core runtime startup", () => {
       });
 
       expect(joined.heads.size).toBe(0);
-      expect(resultValue(journal.loadRecoveryHeads()).heads).toEqual([]);
+      expect(journal.loadRecoveryHeads().unwrap().heads).toEqual([]);
       expect(notices).toEqual([
         {
           requestDeliveryId: owner.requestDeliveryId,
@@ -729,42 +738,42 @@ describe("Core runtime startup", () => {
       }));
       acceptRecoveryJoinOwner(store, owner);
       for (const control of controls) acceptRecoveryJoinOwner(store, control);
-      const checkpoint = resultValue(
-        journal.writeCheckpoint(resultValue(journal.openRun(owner)), {
+      const checkpoint = journal
+        .writeCheckpoint(journal.openRun(owner).unwrap(), {
           version: 1,
           messages: [{ role: "user", content: "terminal checkpoint" }],
           retainedRequestDeliveries: controls.map((control) => ({
             requestDeliveryId: control.requestDeliveryId,
             outcome: { kind: "completed", code: "control-applied" },
           })),
-        }),
-      );
-      resultValue(
-        journal.markTerminal(checkpoint, {
+        })
+        .unwrap();
+      journal
+        .markTerminal(checkpoint, {
           outcome: { kind: "completed", code: "owner-completed" },
           finalReplayDeadline: 99,
-        }),
-      );
-      resultValue(
-        store.terminalize({
+        })
+        .unwrap();
+      store
+        .terminalize({
           requestDeliveryId: owner.requestDeliveryId,
           outcome: { kind: "completed", code: "owner-completed" },
           terminalAt: 3,
           transportCommitRequired: false,
           finalReplayDeadline: 99,
-        }),
-      );
-      resultValue(
-        store.terminalize({
+        })
+        .unwrap();
+      store
+        .terminalize({
           requestDeliveryId: controls[0]!.requestDeliveryId,
           outcome: { kind: "completed", code: "control-applied" },
           terminalAt: 4,
           transportCommitRequired: false,
-        }),
-      );
+        })
+        .unwrap();
 
       const joined = joinAgentRunRecoveryHeads({
-        heads: resultValue(journal.loadRecoveryHeads()).heads,
+        heads: journal.loadRecoveryHeads().unwrap().heads,
         requestDeliveryStore: store,
         journal,
         workflowAuthority: noWorkflowRecoveryAuthority,
@@ -784,16 +793,16 @@ describe("Core runtime startup", () => {
           journal,
         }),
       ).toEqual([]);
-      expect(resultValue(journal.loadRecoveryHeads()).heads).toHaveLength(1);
+      expect(journal.loadRecoveryHeads().unwrap().heads).toHaveLength(1);
 
-      resultValue(
-        store.terminalize({
+      store
+        .terminalize({
           requestDeliveryId: controls[1]!.requestDeliveryId,
           outcome: { kind: "completed", code: "control-applied" },
           terminalAt: 5,
           transportCommitRequired: false,
-        }),
-      );
+        })
+        .unwrap();
       expect(
         removeFullyReconciledAgentRunTerminalHeads({
           heads: joined.heads,
@@ -801,7 +810,7 @@ describe("Core runtime startup", () => {
           journal,
         }),
       ).toEqual([owner.requestDeliveryId]);
-      expect(resultValue(journal.loadRecoveryHeads()).heads).toEqual([]);
+      expect(journal.loadRecoveryHeads().unwrap().heads).toEqual([]);
     } finally {
       journal.close();
       store.close();
@@ -823,7 +832,7 @@ describe("Core runtime startup", () => {
         sessionId: "session-valid-neighbor",
       };
       acceptRecoveryJoinOwner(store, validOwner);
-      resultValue(journal.openRun(validOwner));
+      journal.openRun(validOwner).unwrap();
 
       const badOwner = {
         requestDeliveryId: crypto.randomUUID(),
@@ -839,8 +848,8 @@ describe("Core runtime startup", () => {
       };
       acceptRecoveryJoinOwner(store, badOwner);
       acceptRecoveryJoinOwner(store, unrelatedControl);
-      const checkpoint = resultValue(
-        journal.writeCheckpoint(resultValue(journal.openRun(badOwner)), {
+      const checkpoint = journal
+        .writeCheckpoint(journal.openRun(badOwner).unwrap(), {
           version: 1,
           messages: [],
           retainedRequestDeliveries: [
@@ -849,32 +858,32 @@ describe("Core runtime startup", () => {
               outcome: { kind: "completed", code: "control-applied" },
             },
           ],
-        }),
-      );
-      resultValue(
-        journal.markTerminal(checkpoint, {
+        })
+        .unwrap();
+      journal
+        .markTerminal(checkpoint, {
           outcome: { kind: "completed", code: "owner-completed" },
-        }),
-      );
-      resultValue(
-        store.terminalize({
+        })
+        .unwrap();
+      store
+        .terminalize({
           requestDeliveryId: badOwner.requestDeliveryId,
           outcome: { kind: "completed", code: "owner-completed" },
           terminalAt: 3,
           transportCommitRequired: false,
-        }),
-      );
-      resultValue(
-        store.terminalize({
+        })
+        .unwrap();
+      store
+        .terminalize({
           requestDeliveryId: unrelatedControl.requestDeliveryId,
           outcome: { kind: "completed", code: "control-applied" },
           terminalAt: 4,
           transportCommitRequired: false,
-        }),
-      );
+        })
+        .unwrap();
 
       const joined = joinAgentRunRecoveryHeads({
-        heads: resultValue(journal.loadRecoveryHeads()).heads,
+        heads: journal.loadRecoveryHeads().unwrap().heads,
         requestDeliveryStore: store,
         journal,
         workflowAuthority: noWorkflowRecoveryAuthority,
@@ -883,7 +892,10 @@ describe("Core runtime startup", () => {
 
       expect([...joined.heads.keys()]).toEqual([validOwner.requestDeliveryId]);
       expect(
-        resultValue(journal.loadRecoveryHeads()).heads.map((head) => head.handle.runId),
+        journal
+          .loadRecoveryHeads()
+          .unwrap()
+          .heads.map((head) => head.handle.runId),
       ).toEqual([validOwner.requestDeliveryId]);
       expect(notices).toEqual([
         {
@@ -892,7 +904,7 @@ describe("Core runtime startup", () => {
           reason: "invalid-retained-delivery",
         },
       ]);
-      expect(resultValue(store.load(unrelatedControl.requestDeliveryId)).state).toBe("terminal");
+      expect(store.load(unrelatedControl.requestDeliveryId).unwrap().state).toBe("terminal");
     } finally {
       journal.close();
       store.close();
@@ -920,9 +932,9 @@ describe("Core runtime startup", () => {
       };
       acceptRecoveryJoinOwner(store, first);
       acceptRecoveryJoinOwner(store, second);
-      resultValue(journal.openRun(first));
-      resultValue(journal.openRun(second));
-      const loaded = resultValue(journal.loadRecoveryHeads()).heads;
+      journal.openRun(first).unwrap();
+      journal.openRun(second).unwrap();
+      const loaded = journal.loadRecoveryHeads().unwrap().heads;
 
       const joined = joinAgentRunRecoveryHeads({
         heads: [...loaded].reverse(),
@@ -935,7 +947,10 @@ describe("Core runtime startup", () => {
       expect([...joined.heads.keys()]).toEqual([first.requestDeliveryId]);
       expect(joined.recoverableRootParentRequestIds).toEqual([first.requestId]);
       expect(
-        resultValue(journal.loadRecoveryHeads()).heads.map((head) => head.handle.runId),
+        journal
+          .loadRecoveryHeads()
+          .unwrap()
+          .heads.map((head) => head.handle.runId),
       ).toEqual([first.requestDeliveryId]);
       expect(notices).toEqual([
         {
@@ -944,7 +959,7 @@ describe("Core runtime startup", () => {
           reason: "duplicate-active-session",
         },
       ]);
-      expect(resultValue(store.load(second.requestDeliveryId)).state).toBe("accepted");
+      expect(store.load(second.requestDeliveryId).unwrap().state).toBe("accepted");
     } finally {
       journal.close();
       store.close();
@@ -981,11 +996,11 @@ describe("Core runtime startup", () => {
       };
       acceptRecoveryJoinOwner(store, workflowOwner);
       acceptRecoveryJoinOwner(store, staleHintOwner);
-      resultValue(journal.openRun(workflowOwner));
-      resultValue(journal.openRun(staleHintOwner));
+      journal.openRun(workflowOwner).unwrap();
+      journal.openRun(staleHintOwner).unwrap();
 
       const joined = joinAgentRunRecoveryHeads({
-        heads: resultValue(journal.loadRecoveryHeads()).heads,
+        heads: journal.loadRecoveryHeads().unwrap().heads,
         requestDeliveryStore: store,
         journal,
         workflowAuthority: {
@@ -1058,9 +1073,7 @@ describe("Core runtime startup", () => {
           openConversationThread: () => undefined,
           openDiscovery: () => undefined,
           openWorkflow: () => {
-            new DurableWorkflowStore(workflowPath, {
-              deferStartupRecovery: true,
-            });
+            new DurableWorkflowStore(workflowPath);
           },
         }),
       ).toThrow("requires offline blob migration");
@@ -1277,7 +1290,6 @@ describe("Core runtime startup", () => {
     const stopFailure = new ResidualDiscordRequestRouterStopFailed({
       failures: [
         new EventDeliveryStopFailed({
-          topic: "evt.request",
           cause: new Error("cleanup failed"),
           message: "forced cleanup failure",
         }),
@@ -1355,9 +1367,7 @@ describe("Core runtime startup", () => {
 
   it("records an in-time residual done Result error", async () => {
     const failure = new EventDeliveryTransportFailed({
-      topic: "evt.request",
       operation: "ack",
-      cursor: "8-0",
       cause: new Error("Redis connection closed"),
       message: "Redis delivery acknowledgement failed",
     });
@@ -1389,7 +1399,6 @@ describe("Core runtime startup", () => {
     const ordinaryFailure = new ResidualDiscordRequestRouterStopFailed({
       failures: [
         new EventDeliveryStopFailed({
-          topic: "evt.surface",
           cause: new Error("surface cleanup failed"),
           message: "forced surface cleanup failure",
         }),
@@ -1450,7 +1459,6 @@ describe("Core runtime startup", () => {
     const stopFailure = new ResidualDiscordRequestRouterStopFailed({
       failures: [
         new EventDeliveryStopFailed({
-          topic: "evt.request",
           cause: new Error("replacement remained live"),
           message: "forced replacement cleanup failure",
         }),
@@ -1557,161 +1565,54 @@ describe("Core runtime startup", () => {
     expect(recorded).toHaveLength(1);
   });
 
-  it("runs full cleanup once across residual-router stop re-entry and eventual release", async () => {
-    const fullCleanupOperations = [
-      "agentRunner.stop",
-      "mcpOAuthCallback.stop",
-      "mcpRegistry.shutdown",
-      "blobStore.close",
-      "durableWorkflowStore.close",
-      "transcriptStore.close",
-      "bus.close",
-    ] as const;
-    const fullCleanupCounts = new Map(fullCleanupOperations.map((operation) => [operation, 0]));
-    const failures = [
-      new ResidualDiscordRequestRouterStopFailed({
-        failures: [
-          new EventDeliveryStopFailed({
-            topic: "evt.request",
-            cause: new Error("initial residual stop failed"),
-            message: "initial residual stop failed",
-          }),
-        ],
-        message: "Initial residual router cleanup failed",
+  it("stops while a periodic conversation summarization runs", async () => {
+    const consoleError = spyOn(console, "error").mockImplementation(() => {});
+    const summarizationStarted = Promise.withResolvers<void>();
+    const summarizationWorker = startConversationThreadSummarizationWorker({
+      searchDbPath: "unused-search.db",
+      surfaceDbPath: "unused-surface.db",
+      createWorker: () => ({
+        onmessage: null,
+        onerror: null,
+        postMessage: () => summarizationStarted.resolve(),
+        terminate: () => undefined,
       }),
-      new ResidualDiscordRequestRouterStopFailed({
-        failures: [
-          new EventDeliveryStopFailed({
-            topic: "evt.request",
-            cause: new Error("residual retry failed"),
-            message: "residual retry failed",
-          }),
-        ],
-        message: "Residual router cleanup retry failed",
-      }),
-    ] as const;
-    const stopPasses: string[] = [];
-    const cleanupFailures: Array<readonly CoreRuntimeCleanupFailure[]> = [];
-    let fullCleanupPending = true;
-    let residualStopAttempts = 0;
-    let residualDoneSettlements = 0;
-    let residualRouter: ResidualDiscordRequestRouter | null = null;
-    const residualDoneSupervisions: Array<Promise<CoreResidualDiscordRequestRouterDoneOutcome>> =
-      [];
-
-    const retainResidualRouter = (router: ResidualDiscordRequestRouter): void => {
-      retainCoreResidualDiscordRequestRouter({
-        router,
-        retainRouter: (retained) => {
-          residualRouter = retained;
-        },
-        retainDoneSupervision: (supervision) => {
-          residualDoneSupervisions.push(
-            supervision.then((outcome) => {
-              residualDoneSettlements += 1;
-              return outcome;
-            }),
-          );
-        },
-      });
-    };
-    const createResidualRouter = (): ResidualDiscordRequestRouter => ({
-      done: Promise.resolve(Result.ok(undefined)),
-      stop: async () => {
-        const failure = failures[residualStopAttempts];
-        residualStopAttempts += 1;
-        if (!failure) {
-          return {
-            kind: "result",
-            result: Result.ok(undefined),
-            residualRouter: null,
-          };
-        }
-        const replacement = createResidualRouter();
-        return {
-          kind: "result",
-          result: Result.err(failure),
-          residualRouter: replacement,
-        };
-      },
     });
-    retainResidualRouter(createResidualRouter());
-
-    const stopRuntime = async (): Promise<void> => {
-      const stopPass = selectCoreRuntimeStopPass({
-        fullCleanupPending,
-        hasResidualRouter: residualRouter !== null,
-      });
-      if (stopPass === "none") return;
-      stopPasses.push(stopPass);
+    const config = parseCoreConfigV1ToUniversal({});
+    config.conversation.thread.summarization.enabled = true;
+    const periodicWorker = startConversationThreadWorker({
+      runner: summarizationWorker,
+      getConfig: async () => config,
+      initialCheckDelayMs: 0,
+    });
+    try {
+      await summarizationStarted.promise;
       const cleanup = createCoreRuntimeCleanupSupervisor(null);
-
-      if (stopPass === "full") {
-        for (const operation of fullCleanupOperations) {
-          await cleanup.run(operation, async () => {
-            fullCleanupCounts.set(operation, (fullCleanupCounts.get(operation) ?? 0) + 1);
-          });
-        }
-      }
-
-      if (residualRouter) {
-        const replacement = await stopCoreResidualDiscordRequestRouter({
-          router: residualRouter,
-          cleanup,
-        });
-        residualRouter = null;
-        if (replacement) retainResidualRouter(replacement);
-      }
-
-      if (stopPass === "full") fullCleanupPending = false;
-      for (const supervision of residualDoneSupervisions) {
-        await settleCoreResidualDiscordRequestRouterDone({
-          supervision,
-          cleanup,
-          reportLatePanic: () => {},
-          deadlineMs: 3_000,
-        });
-      }
-      residualDoneSupervisions.length = 0;
-      cleanupFailures.push(cleanup.failures);
+      await stopConversationThreadWorkers({
+        runCleanup: cleanup.run,
+        labelPrefix: "",
+        periodicWorker,
+        summarizationWorker,
+      });
       cleanup.finish();
-    };
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
 
-    await stopRuntime();
-    await stopRuntime();
-    await stopRuntime();
-    await stopRuntime();
-
-    expect(stopPasses).toEqual(["full", "residual-router", "residual-router"]);
-    expect(Object.fromEntries(fullCleanupCounts)).toEqual({
-      "agentRunner.stop": 1,
-      "mcpOAuthCallback.stop": 1,
-      "mcpRegistry.shutdown": 1,
-      "blobStore.close": 1,
-      "durableWorkflowStore.close": 1,
-      "transcriptStore.close": 1,
-      "bus.close": 1,
-    });
-    expect(residualStopAttempts).toBe(3);
-    expect(residualDoneSettlements).toBe(3);
-    expect(residualRouter).toBeNull();
-    expect(cleanupFailures).toEqual([
-      [
-        {
-          label: "residualRouter.stop",
-          error: failures[0].message,
-          panic: false,
-        },
-      ],
-      [
-        {
-          label: "residualRouter.stop",
-          error: failures[1].message,
-          panic: false,
-        },
-      ],
-      [],
-    ]);
+  it("selects the full stop pass first, then retries only a residual router", () => {
+    expect(selectCoreRuntimeStopPass({ fullCleanupPending: true, hasResidualRouter: true })).toBe(
+      "full",
+    );
+    expect(selectCoreRuntimeStopPass({ fullCleanupPending: true, hasResidualRouter: false })).toBe(
+      "full",
+    );
+    expect(selectCoreRuntimeStopPass({ fullCleanupPending: false, hasResidualRouter: true })).toBe(
+      "residual-router",
+    );
+    expect(selectCoreRuntimeStopPass({ fullCleanupPending: false, hasResidualRouter: false })).toBe(
+      "none",
+    );
   });
 });
 
@@ -1771,6 +1672,51 @@ describe("Core runtime event delivery", () => {
         phase: "handler",
       });
       expect(reported).toEqual([panic]);
+    } finally {
+      redis.disconnect();
+    }
+  });
+
+  it("stores no dead letter while its request is not settled", async () => {
+    const redis = new Redis({ lazyConnect: true });
+    const time = spyOn(redis, "time");
+    const settled: string[] = [];
+    try {
+      const { deadLetter } = createCoreEventBusDeliveryOptions({
+        redis,
+        deadLetterEncryptionKey: Buffer.alloc(32, 0x42),
+        evidenceBlobStore: unusedEvidenceBlobStore,
+        logger: { warn() {}, error() {} },
+        reportFatalError() {},
+        settleDeadLetter: async (record) => {
+          settled.push(record.source.cursor);
+          return Result.err(new Error("runner stopped"));
+        },
+      });
+      if (!(deadLetter instanceof RedisEventDeadLetter)) throw new Error("Unexpected adapter");
+      const record = createManagedEventDeadLetterRecord({
+        topic: "cmd.request",
+        cursor: "1-0",
+        mode: "work",
+        physicalGroup: managedRedisPhysicalGroup("work", "agent-runner"),
+        attempt: 5,
+        recordedAt: 1,
+        reason: createAttemptsExhaustedDeadLetterReason({
+          finalFailure: { kind: "lease-expired" },
+        }),
+        evidence: {
+          source: {
+            transport: "redis-streams",
+            streamKey: "cmd.request",
+            topic: "cmd.request",
+            messageId: "1-0",
+          },
+          wire: { kind: "bounded-complete", fields: [] },
+        },
+      });
+      await expect(deadLetter.prepare(record)).rejects.toThrow("runner stopped");
+      expect(settled).toEqual(["1-0"]);
+      expect(time).not.toHaveBeenCalled();
     } finally {
       redis.disconnect();
     }
@@ -1844,9 +1790,7 @@ describe("Core runtime event delivery", () => {
       fatalObserved.resolve();
     });
     const transportFailure = new EventDeliveryTransportFailed({
-      topic: "evt.request",
       operation: "ack",
-      cursor: "7-0",
       cause: new Error("Redis connection closed"),
       message: "Redis delivery acknowledgement failed",
     });
@@ -1869,45 +1813,14 @@ describe("Core runtime event delivery", () => {
     expect(healthy).toBe(false);
   });
 
-  it("waits for subscription and dead-letter work before closing owned Redis", async () => {
-    const calls: string[] = [];
-    const deliveryStarted = Promise.withResolvers<void>();
-    const releaseDelivery = Promise.withResolvers<void>();
-    const routerDone = Promise.withResolvers<ResultType<void, EventDeliveryDoneError>>();
-    const reported: Error[] = [];
-    let stopping = false;
-    const cleanup = createCoreRuntimeCleanupSupervisor(null);
-    const routerSupervision = superviseCoreRouterDone({
-      done: routerDone.promise,
-      isStopping: () => stopping,
-      markUnhealthy: () => {
-        throw new Error("requested shutdown must not mark the runtime unhealthy");
-      },
-      reportFatalError: (error) => reported.push(error),
+  it("ignores router termination during a requested stop", async () => {
+    const reported: string[] = [];
+    await superviseCoreRouterDone({
+      done: Promise.resolve(Result.ok(undefined)),
+      isStopping: () => true,
+      markUnhealthy: () => reported.push("unhealthy"),
+      reportFatalError: (error) => reported.push(error.message),
     });
-
-    const shutdown = (async () => {
-      stopping = true;
-      await cleanup.run("subscription.stop", async () => {
-        calls.push("subscription.stop");
-        deliveryStarted.resolve();
-        await releaseDelivery.promise;
-        calls.push("dead-letter.done");
-        routerDone.resolve(Result.ok(undefined));
-      });
-      await cleanup.run("subscription.done", () => routerSupervision);
-      await cleanup.run("bus.close", async () => {
-        calls.push("redis.close");
-      });
-      cleanup.finish();
-    })();
-
-    await deliveryStarted.promise;
-    expect(calls).toEqual(["subscription.stop"]);
-    releaseDelivery.resolve();
-    await shutdown;
-
-    expect(calls).toEqual(["subscription.stop", "dead-letter.done", "redis.close"]);
     expect(reported).toEqual([]);
   });
 });

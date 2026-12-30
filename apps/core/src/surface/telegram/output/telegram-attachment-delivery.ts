@@ -2,19 +2,21 @@ import { Result } from "better-result";
 import { InputFile } from "grammy";
 import type { Bot } from "grammy";
 
-import type { MsgRef, SurfaceAttachment } from "../../types";
-import { captureError } from "../../../shared/error-capture";
+import type { MsgRef, SurfaceAttachment } from "@stanley2058/lilac-surface-contracts/types";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import {
   SurfaceOperationPartiallyCompleted,
-  type SurfaceFinalTextMode,
   type SurfaceOperationResult,
   type SurfaceOutputPart,
   type SurfaceOutputPartDisposition,
   type SurfaceOutputResult,
   type SurfaceOutputStream,
-} from "../../adapter";
-import { parseTelegramSessionId, telegramMsgRef } from "../telegram-ids";
-import type { TelegramSessionRef } from "../../types";
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import {
+  parseTelegramSessionId,
+  telegramMsgRef,
+} from "@stanley2058/lilac-surface-contracts/telegram/telegram-ids";
+import type { TelegramSessionRef } from "@stanley2058/lilac-surface-contracts/types";
 import { projectTelegramError, type TelegramErrorProjection } from "../telegram-error-projection";
 import type { TelegramSurplusDeletionFailure } from "./telegram-output-stream";
 
@@ -25,7 +27,7 @@ import type { TelegramSurplusDeletionFailure } from "./telegram-output-stream";
  */
 export type TelegramDeliverableStream = SurfaceOutputStream & {
   // Required here, unlike on SurfaceOutputStream where it is optional.
-  getFinalTextMode(): SurfaceFinalTextMode;
+  getFinalTextMode(): "full";
   getDeliveredMessages(): { messageId: number; text: string }[];
   takePendingAttachments(): SurfaceAttachment[];
   getSurplusDeletionFailures(): TelegramSurplusDeletionFailure[];
@@ -308,7 +310,7 @@ export class TelegramOutputStreamWithAttachments implements SurfaceOutputStream 
     return this.stream.abort(reason);
   }
 
-  getFinalTextMode(): SurfaceFinalTextMode {
+  getFinalTextMode(): "full" {
     return this.stream.getFinalTextMode();
   }
 }

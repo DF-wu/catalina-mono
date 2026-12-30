@@ -61,7 +61,8 @@ export type DiscordCall = {
 
 type Socket = ServerWebSocket<{ id: number }>;
 
-const snowflake = () => SnowflakeUtil.generate().toString();
+const snowflake = (ageMs = 0) =>
+  SnowflakeUtil.generate({ timestamp: Date.now() - ageMs }).toString();
 
 function user(id: string, username: string, bot = false): APIUser {
   return {
@@ -155,6 +156,7 @@ export class FakeDiscord {
   /** A scenario should end with this empty. */
   readonly unhandled: string[] = [];
   readonly messages = new Map<string, APIMessage>();
+  private readonly nonces = new Map<string, string>();
   readonly deleted = new Set<string>();
 
   private server: ReturnType<typeof Bun.serve<{ id: number }>> | undefined;
@@ -243,6 +245,9 @@ export class FakeDiscord {
     content: string;
     mentionBot?: boolean;
     replyTo?: string;
+    files?: { name: string; url: string; size: number }[];
+    /** Backdates the message id, from which Core measures how long the user has waited. */
+    ageMs?: number;
   }): APIMessage {
     const channelId = input.channelId;
     const referenced = input.replyTo ? this.messages.get(input.replyTo) : undefined;
@@ -256,6 +261,7 @@ export class FakeDiscord {
       author: this.human,
       content,
       mentions,
+      ageMs: input.ageMs,
       ...(referenced
         ? {
             message_reference: {
@@ -269,6 +275,13 @@ export class FakeDiscord {
           }
         : {}),
     });
+    message.attachments = (input.files ?? []).map(({ name, url, size }) => ({
+      id: snowflake(),
+      filename: name,
+      size,
+      url,
+      proxy_url: url,
+    }));
     this.dispatch(GatewayDispatchEvents.MessageCreate, this.gatewayMessage(message));
     return message;
   }
@@ -454,8 +467,9 @@ export class FakeDiscord {
     referenced_message?: APIMessage | null;
     type?: MessageType;
     flags?: number;
+    ageMs?: number;
   }): APIMessage {
-    const id = snowflake();
+    const id = snowflake(input.ageMs);
     const message: APIMessage = {
       id,
       channel_id: input.channelId,
@@ -660,6 +674,9 @@ export class FakeDiscord {
         { message: "Invalid Form Body", code: 50035, errors: { violation: call.violation } },
         { status: 400 },
       );
+    const once = body.enforce_nonce ? `${channelId}:${body.nonce}` : undefined;
+    const earlier = once ? this.messages.get(this.nonces.get(once) ?? "") : undefined;
+    if (earlier) return Response.json(earlier);
     const referencedId = body.message_reference?.message_id;
     const referenced = referencedId ? this.messages.get(referencedId) : undefined;
     if (referencedId && !referenced && body.message_reference?.fail_if_not_exists !== false)
@@ -695,6 +712,7 @@ export class FakeDiscord {
           }
         : {}),
     });
+    if (once) this.nonces.set(once, message.id);
     this.dispatch(GatewayDispatchEvents.MessageCreate, this.gatewayMessage(message));
     return Response.json(message);
   }

@@ -1,4 +1,4 @@
-import type { SurfaceRuntimeHealthPort } from "../runtime-descriptor";
+import type { SurfaceRuntimeHealthPort } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 import type { TelegramAdapterHealthSnapshot } from "./telegram-adapter";
 
 export type TelegramRuntimeHealthProvider = {

@@ -1,6 +1,12 @@
-import type { NativeAttachmentOutput } from "../tool-server/tools/attachment";
-import type { SurfaceAdapter, SurfaceOperationResult } from "../surface/adapter";
-import type { RequestContext } from "../tool-server/types";
+import type {
+  NativeAttachmentOutput,
+  NativeSecretRequestPort,
+} from "@stanley2058/lilac-surface-native/tool-port";
+import type {
+  SurfaceAdapter,
+  SurfaceOperationResult,
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import type { RequestContext } from "@stanley2058/lilac-surface-contracts/server-tool";
 import type { LilacBus } from "@stanley2058/lilac-event-bus";
 import type { CoreConfig } from "@stanley2058/lilac-utils";
 import type { BlobStore } from "@stanley2058/lilac-blob-storage";
@@ -13,23 +19,23 @@ import type {
 import type {
   SurfaceAdapterResolver,
   SurfaceThreadControlResolver,
-} from "../surface/runtime-descriptor";
-import type { SubagentReader } from "../surface/native/subagents";
-import type { NativeSearchService } from "../surface/native/search";
-import type { DiscoveryService } from "../discovery/discovery-service";
-import type { ConversationThreadToolService } from "../conversation/thread-service";
-import type { TranscriptStore } from "../transcript/transcript-store";
-import type { ToolResultArtifactStore } from "../artifacts/tool-result-artifact-store";
-import type { DurableWorkflowStore } from "../workflow/durable-workflow-store";
-import type { WorkflowProgressCardService } from "../workflow/workflow-progress-projector";
-import type { McpRegistryApi } from "../mcp/registry-types";
-import type { McpOAuthProviderService } from "../mcp/oauth-provider";
-import type { McpOAuthCallbackControl } from "../mcp/oauth-callback";
-import type { RegisteredSurfacePlatform } from "../surface/types";
+} from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import type { SubagentReader } from "@stanley2058/lilac-surface-native/subagents";
+import type { NativeSearchService } from "@stanley2058/lilac-surface-native/search";
+import type { DiscoveryService } from "@stanley2058/lilac-conversation-memory/discovery-service";
+import type { ConversationThreadToolService } from "@stanley2058/lilac-conversation-memory/thread-service";
+import type { TranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
+import type { ToolResultArtifactStore } from "@stanley2058/lilac-tool-results/core-artifact-store";
+import type { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import type { WorkflowProgressCardService } from "@stanley2058/lilac-workflow/workflow-progress-projector";
+import type { McpRegistryApi } from "@stanley2058/lilac-mcp/registry-types";
+import type { McpOAuthProviderService } from "@stanley2058/lilac-mcp/oauth-provider";
+import type { McpOAuthCallbackControl } from "@stanley2058/lilac-mcp/oauth-callback";
+import type { RegisteredSurfacePlatform } from "@stanley2058/lilac-surface-contracts/types";
 import type { AttachmentOutputLifecycle } from "../tools/attachment-output-lifecycle";
-import type { ResourceAccess } from "../resource";
-import type { JobService } from "../jobs/job-service";
-import type { QuestionService } from "../question/question-service";
+import type { ResourceAccess } from "@stanley2058/lilac-transcript/resource";
+import type { JobService } from "@stanley2058/lilac-execution/jobs/job-service";
+import type { QuestionService } from "@stanley2058/lilac-request-delivery/question-service";
 
 export type CoreToolPluginRuntime = {
   dataDir?: string;
@@ -37,11 +43,11 @@ export type CoreToolPluginRuntime = {
   blobStore?: BlobStore;
   attachmentOutputLifecycle?: AttachmentOutputLifecycle;
   nativeAttachmentOutput?: NativeAttachmentOutput;
+  requestNativeSecret?: NativeSecretRequestPort;
   resourceAccess?: ResourceAccess;
   resourceAccessForContext?: (context: RequestContext | undefined) => ResourceAccess | undefined;
   surfaceAdapterResolver?: SurfaceAdapterResolver;
   threadControl?: SurfaceThreadControlResolver;
-  requestDeliveryKnown?: (requestDeliveryId: string) => boolean;
   /** Available once the agent runner has started. */
   subagentSnapshots?: () => SubagentReader | undefined;
   nativeAdapterForContext?: (context: RequestContext) => SurfaceOperationResult<SurfaceAdapter>;
@@ -64,6 +70,7 @@ export type CoreToolPluginRuntime = {
 
 const BOUNDED_BUILTIN_OUTPUT = Symbol("bounded-builtin-output");
 const AGGREGATE_OUTPUT_BUDGET_EXEMPT = Symbol("aggregate-output-budget-exempt");
+const DEFERRED_TOOL_SUMMARY = Symbol("deferred-tool-summary");
 
 export type CoreLevel1ToolSpec = Level1ToolSpec<
   CoreToolPluginRuntime,
@@ -71,6 +78,7 @@ export type CoreLevel1ToolSpec = Level1ToolSpec<
 > & {
   [BOUNDED_BUILTIN_OUTPUT]?: true;
   [AGGREGATE_OUTPUT_BUDGET_EXEMPT]?: true;
+  [DEFERRED_TOOL_SUMMARY]?: string;
 };
 
 export function markBoundedBuiltinOutput<Spec extends CoreLevel1ToolSpec>(spec: Spec): Spec {
@@ -87,6 +95,15 @@ export function markAggregateOutputBudgetExempt<Spec extends CoreLevel1ToolSpec>
 
 export function isAggregateOutputBudgetExempt(spec: CoreLevel1ToolSpec): boolean {
   return spec[AGGREGATE_OUTPUT_BUDGET_EXEMPT] === true;
+}
+
+/** `find_tools` lists the tool with this one-line summary until the agent loads its definition. */
+export function markDeferred<Spec extends CoreLevel1ToolSpec>(summary: string, spec: Spec): Spec {
+  return { ...spec, [DEFERRED_TOOL_SUMMARY]: summary };
+}
+
+export function deferredToolSummary(spec: CoreLevel1ToolSpec): string | undefined {
+  return spec[DEFERRED_TOOL_SUMMARY];
 }
 
 export type CoreToolPlugin = LilacToolPlugin<

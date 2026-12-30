@@ -1,0 +1,712 @@
+import { createHash } from "node:crypto";
+import { Result, type Result as ResultType } from "better-result";
+
+import {
+  SurfaceQuestionAnswerHandlingFailed,
+  type SurfaceQuestionActivity,
+  type SurfaceQuestionAnswer,
+  type SurfaceQuestionAnswerDisposition,
+  type SurfaceQuestionInteractionUpdater,
+  type SurfaceQuestionAnswerSubscription,
+  type SurfaceQuestionPort,
+  type SurfaceQuestionPrompt,
+  type SurfaceQuestionSummary,
+} from "@stanley2058/lilac-surface-contracts/question";
+import type { SurfaceQuestionResolver } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import type { SurfaceOperationError } from "@stanley2058/lilac-surface-contracts/adapter";
+import { isAdapterPlatform } from "@stanley2058/lilac-event-bus/is-adapter-platform";
+import {
+  QuestionCancelled,
+  QuestionInterrupted,
+  QuestionPresentationFailed,
+  QuestionStoreFailed,
+  QuestionTimedOut,
+  QuestionUnavailable,
+  type QuestionActionToken,
+  type QuestionAnswers,
+  type QuestionCall,
+  type QuestionHandle,
+  type QuestionPlatform,
+  type QuestionRequest,
+  type QuestionServiceError,
+} from "@stanley2058/lilac-surface-contracts/question-domain";
+import { SqliteQuestionStore, type QuestionStoreError } from "./question-store";
+
+type QuestionServiceLogger = {
+  warn(message: string, context: Readonly<Record<string, unknown>>): void;
+};
+
+type PendingQuestion = {
+  mode: "sync" | "deferred";
+  readonly requestId: string;
+  readonly completion: Promise<ResultType<QuestionAnswers, QuestionServiceError>>;
+  readonly resolve: (result: ResultType<QuestionAnswers, QuestionServiceError>) => void;
+  readonly onActivity?: () => void;
+  timeout: ReturnType<typeof setTimeout> | null;
+  interactionOperation: Promise<void> | null;
+  terminalOperation: Promise<void> | null;
+};
+
+export const QUESTION_INACTIVITY_TIMEOUT_MS = 10 * 60 * 1_000;
+
+type IssuedPrompt = {
+  readonly prompt: SurfaceQuestionPrompt;
+  readonly tokens: readonly QuestionActionToken[];
+};
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function issuePrompt(call: QuestionCall): IssuedPrompt {
+  const question = call.input.questions[call.currentIndex]!;
+  const options = question.options.map((option, index) => {
+    const token = crypto.randomUUID();
+    return {
+      view: {
+        index: index + 1,
+        label: option.label,
+        description: option.description,
+        token,
+      },
+      stored: {
+        tokenSha256: sha256(token),
+        questionIndex: call.currentIndex,
+        kind: "option" as const,
+        optionIndex: index + 1,
+      },
+    };
+  });
+  const customToken = crypto.randomUUID();
+  return {
+    prompt: {
+      ordinal: call.currentIndex + 1,
+      total: call.input.questions.length,
+      header: question.header,
+      question: question.question,
+      options: options.map((option) => option.view),
+      customToken,
+    },
+    tokens: [
+      ...options.map((option) => option.stored),
+      {
+        tokenSha256: sha256(customToken),
+        questionIndex: call.currentIndex,
+        kind: "custom",
+        optionIndex: null,
+      },
+    ],
+  };
+}
+
+function presentationFailure(
+  operation: "present" | "update",
+  cause: SurfaceOperationError,
+): QuestionPresentationFailed {
+  return new QuestionPresentationFailed({
+    operation,
+    cause,
+    message: `Question ${operation} failed: ${cause.message}`,
+  });
+}
+
+function answerHandlingFailure(error: {
+  readonly message: string;
+}): SurfaceQuestionAnswerHandlingFailed {
+  return new SurfaceQuestionAnswerHandlingFailed({ message: error.message });
+}
+
+function questionSummary(call: QuestionCall): SurfaceQuestionSummary {
+  return {
+    answers: call.answers.map((answer) => {
+      const question = call.input.questions.find((candidate) => candidate.id === answer.questionId);
+      const selectedAnswer = answer.answer;
+      if (selectedAnswer.kind !== "option") {
+        return {
+          header: question?.header ?? answer.questionId,
+          answer: { kind: "custom" as const },
+        };
+      }
+      const option = question?.options.find(
+        (candidate) => candidate.id === selectedAnswer.optionId,
+      );
+      return {
+        header: question?.header ?? answer.questionId,
+        answer: {
+          kind: "option" as const,
+          label: option?.label ?? selectedAnswer.optionId,
+        },
+      };
+    }),
+  };
+}
+
+export class QuestionService {
+  readonly #deferredFailures = new Map<string, QuestionServiceError>();
+  readonly #listeners = new Set<(requestId: string) => void>();
+  readonly #waiters = new Map<string, PendingQuestion>();
+  readonly #subscriptions: SurfaceQuestionAnswerSubscription[] = [];
+  readonly #startupInterrupted: QuestionCall[] = [];
+
+  constructor(
+    private readonly input: {
+      readonly store: SqliteQuestionStore;
+      readonly surfaces: SurfaceQuestionResolver;
+      readonly logger: QuestionServiceLogger;
+    },
+  ) {}
+
+  supports(platform: string): boolean {
+    return isAdapterPlatform(platform) && this.input.surfaces.resolve(platform) !== null;
+  }
+
+  async start(): Promise<ResultType<void, QuestionStoreError>> {
+    for (const resolved of this.input.surfaces.entries()) {
+      const subscription = await resolved.question.subscribeAnswers(
+        async (answer, updateInteraction) =>
+          await this.handleAnswer(
+            answer as SurfaceQuestionAnswer<QuestionPlatform>,
+            updateInteraction,
+          ),
+        async (activity) =>
+          await this.handleActivity(activity as SurfaceQuestionActivity<QuestionPlatform>),
+        async (activity) =>
+          await this.handleDismiss(activity as SurfaceQuestionActivity<QuestionPlatform>),
+      );
+      this.#subscriptions.push(subscription);
+    }
+
+    const interrupted = this.input.store.interruptPending();
+    if (interrupted.isErr()) return Result.err(interrupted.error);
+
+    for (const error of interrupted.value.unreadable) {
+      this.input.logger.warn("Skipped an unreadable question call at startup", {
+        questionCallId: error.questionCallId,
+        errorTag: error._tag,
+        errorMessage: error.message,
+      });
+    }
+    this.#startupInterrupted.push(...interrupted.value.calls);
+    return Result.ok(undefined);
+  }
+
+  async finishStartupRecovery(): Promise<void> {
+    for (const call of this.#startupInterrupted.splice(0)) {
+      if (!call.messageId) continue;
+      const surface = this.input.surfaces.resolve(call.platform);
+      if (!surface) continue;
+      const finished = await (surface.question as SurfaceQuestionPort<QuestionPlatform>).finish({
+        messageRef: {
+          platform: call.platform,
+          channelId: call.sessionId,
+          messageId: call.messageId,
+        },
+        state: "interrupted",
+      });
+      finished.match({
+        ok: () => undefined,
+        err: (error) =>
+          this.input.logger.warn("Question startup cleanup failed", {
+            questionCallId: call.questionCallId,
+            errorTag: error._tag,
+            errorMessage: error.message,
+          }),
+      });
+    }
+  }
+
+  async stop(): Promise<void> {
+    for (const subscription of this.#subscriptions.splice(0)) await subscription.stop();
+    for (const [questionCallId, waiter] of this.#waiters) {
+      this.clearQuestionTimeout(questionCallId);
+      if (waiter.terminalOperation) {
+        await waiter.terminalOperation;
+        continue;
+      }
+      const operation = this.queueTerminalOperation(questionCallId, waiter, () =>
+        this.interruptPendingQuestion(questionCallId, waiter.resolve),
+      );
+      await operation;
+    }
+    this.#waiters.clear();
+    this.#deferredFailures.clear();
+  }
+
+  subscribe(listener: (requestId: string) => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  listDeferred(requestId: string) {
+    const failure = this.#deferredFailures.get(requestId);
+    if (failure) return Result.err(failure);
+    return this.input.store.listDeferred(requestId);
+  }
+
+  async cancelRequest(requestId: string): Promise<void> {
+    for (const [id, pending] of this.#waiters) {
+      if (pending.requestId !== requestId) continue;
+      await this.queueTerminalOperation(id, pending, () =>
+        this.cancelPendingQuestion(id, pending.resolve),
+      );
+    }
+    this.#deferredFailures.delete(requestId);
+  }
+
+  async ask(input: QuestionRequest): Promise<ResultType<QuestionAnswers, QuestionServiceError>> {
+    const started = await this.begin({ ...input, mode: "sync" });
+    if (started.isErr()) return Result.err(started.error);
+    return await started.value.completion;
+  }
+
+  async begin(input: QuestionRequest): Promise<ResultType<QuestionHandle, QuestionServiceError>> {
+    if (input.signal?.aborted) {
+      return Result.err(new QuestionCancelled({ message: "Question cancelled" }));
+    }
+    const resolved = this.input.surfaces.resolve(input.platform ?? "discord");
+    if (!resolved) {
+      return Result.err(
+        new QuestionUnavailable({
+          message: "The active surface does not support questions",
+        }),
+      );
+    }
+    if (resolved.question.begin) return resolved.question.begin(input);
+    const existing = this.input.store.getByIdentity(input.requestDeliveryId, input.toolCallId);
+    if (existing.isErr()) return Result.err(existing.error);
+    const call = existing.value;
+    if (call) {
+      if (!call.messageId)
+        return Result.err(
+          new QuestionInterrupted({ message: "The previous question was not presented" }),
+        );
+      const pending = this.#waiters.get(call.questionCallId);
+      const completion =
+        pending?.completion ??
+        Promise.resolve(
+          call.state === "answered"
+            ? Result.ok(call.answers)
+            : Result.err(
+                new QuestionInterrupted({ message: "The previous question call did not complete" }),
+              ),
+        );
+      return Result.ok({ mode: call.mode, questionCallId: call.questionCallId, completion });
+    }
+
+    const questionCallId = crypto.randomUUID();
+    const initialCall: QuestionCall = {
+      questionCallId,
+      requestDeliveryId: input.requestDeliveryId,
+      requestId: input.requestId,
+      toolCallId: input.toolCallId,
+      platform: input.platform ?? "discord",
+      mode: input.mode ?? "deferred",
+      sessionId: input.sessionId,
+      userId: input.userId,
+      input: input.questions,
+      currentIndex: 0,
+      answers: [],
+      messageId: null,
+      state: "pending",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    const issued = issuePrompt(initialCall);
+    const created = this.input.store.create({
+      questionCallId,
+      requestDeliveryId: input.requestDeliveryId,
+      requestId: input.requestId,
+      toolCallId: input.toolCallId,
+      sessionId: input.sessionId,
+      userId: input.userId,
+      questionInput: input.questions,
+      platform: input.platform ?? "discord",
+      mode: input.mode ?? "deferred",
+      tokens: issued.tokens,
+    });
+    if (created.isErr()) return Result.err(created.error);
+
+    const port = resolved.question as SurfaceQuestionPort<QuestionPlatform>;
+    const presented = await port.present({
+      sessionRef: { platform: input.platform ?? "discord", channelId: input.sessionId },
+      requestId: input.requestId,
+      questionCallId,
+      userId: input.userId,
+      mode: input.mode ?? "deferred",
+      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+      prompt: issued.prompt,
+    });
+    if (presented.isErr()) {
+      this.input.store.transitionPending(questionCallId, "cancelled");
+      return Result.err(presentationFailure("present", presented.error));
+    }
+    const { messageId } = presented.value;
+    const bound = this.input.store.bindMessage(questionCallId, messageId);
+    if (bound.isErr()) {
+      this.input.store.transitionPending(questionCallId, "cancelled");
+      await port.finish({
+        messageRef: {
+          platform: input.platform ?? "discord",
+          channelId: input.sessionId,
+          messageId,
+        },
+        state: "cancelled",
+      });
+      return Result.err(bound.error);
+    }
+    const completion = this.waitForAnswer(
+      questionCallId,
+      input.requestId,
+      input.mode ?? "deferred",
+      input.signal,
+      input.onActivity,
+    );
+    return Result.ok({ mode: input.mode ?? "deferred", questionCallId, completion });
+  }
+
+  private waitForAnswer(
+    questionCallId: string,
+    requestId: string,
+    mode: "sync" | "deferred",
+    signal?: AbortSignal,
+    onActivity?: () => void,
+  ): Promise<ResultType<QuestionAnswers, QuestionServiceError>> {
+    const completion = Promise.withResolvers<ResultType<QuestionAnswers, QuestionServiceError>>();
+    const settle = (result: ResultType<QuestionAnswers, QuestionServiceError>) => {
+      signal?.removeEventListener("abort", abort);
+      this.clearQuestionTimeout(questionCallId);
+      this.#waiters.delete(questionCallId);
+      result.match({
+        ok: () => undefined,
+        err: (error) => {
+          if (
+            mode === "sync" ||
+            error._tag === "QuestionCancelled" ||
+            error._tag === "QuestionTimedOut" ||
+            error._tag === "QuestionInterrupted"
+          )
+            return;
+          this.#deferredFailures.set(requestId, error);
+        },
+      });
+      completion.resolve(result);
+      for (const listener of this.#listeners) listener(requestId);
+    };
+    const abort = () => {
+      const waiter = this.#waiters.get(questionCallId);
+      if (!waiter || waiter.terminalOperation) return;
+      this.clearQuestionTimeout(questionCallId);
+      const operation = this.queueTerminalOperation(questionCallId, waiter, () =>
+        this.cancelPendingQuestion(questionCallId, settle),
+      );
+      void operation;
+    };
+    this.#waiters.set(questionCallId, {
+      requestId,
+      mode,
+      completion: completion.promise,
+      resolve: settle,
+      ...(onActivity ? { onActivity } : {}),
+      timeout: null,
+      interactionOperation: null,
+      terminalOperation: null,
+    });
+    this.resetQuestionTimeout(questionCallId);
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    const stored = this.input.store.getById(questionCallId);
+    stored.match({
+      ok: (call) => {
+        if (call?.state === "answered") settle(Result.ok(call.answers));
+      },
+      err: (error) => settle(Result.err(error)),
+    });
+    return completion.promise;
+  }
+
+  private clearQuestionTimeout(questionCallId: string): void {
+    const waiter = this.#waiters.get(questionCallId);
+    if (!waiter?.timeout) return;
+    clearTimeout(waiter.timeout);
+    waiter.timeout = null;
+  }
+
+  private resetQuestionTimeout(questionCallId: string): void {
+    const waiter = this.#waiters.get(questionCallId);
+    if (!waiter || waiter.mode === "deferred") return;
+    this.clearQuestionTimeout(questionCallId);
+    const timeout = setTimeout(() => {
+      const current = this.#waiters.get(questionCallId);
+      if (current?.timeout !== timeout) return;
+      current.timeout = null;
+      const operation = this.queueTerminalOperation(questionCallId, current, () =>
+        this.expirePendingQuestion(questionCallId, current.resolve),
+      );
+      void operation;
+    }, QUESTION_INACTIVITY_TIMEOUT_MS);
+    waiter.timeout = timeout;
+  }
+
+  private queueTerminalOperation(
+    questionCallId: string,
+    waiter: PendingQuestion,
+    terminalize: () => Promise<void>,
+  ): Promise<void> {
+    if (waiter.terminalOperation) return waiter.terminalOperation;
+    const interactionOperation = waiter.interactionOperation;
+    const operation = (async () => {
+      if (interactionOperation) await interactionOperation;
+      if (this.#waiters.get(questionCallId) !== waiter) return;
+      await terminalize();
+    })();
+    waiter.terminalOperation = operation;
+    return operation;
+  }
+
+  private async runQuestionInteraction<T>(
+    questionCallId: string,
+    interact: () => Promise<T>,
+  ): Promise<T> {
+    const waiter = this.#waiters.get(questionCallId);
+    if (!waiter) return await interact();
+    const completed = Promise.withResolvers<void>();
+    waiter.interactionOperation = completed.promise;
+    return await interact().finally(() => {
+      completed.resolve();
+      const current = this.#waiters.get(questionCallId);
+      if (current?.interactionOperation === completed.promise) {
+        current.interactionOperation = null;
+      }
+    });
+  }
+
+  private async expirePendingQuestion(
+    questionCallId: string,
+    settle: (result: ResultType<QuestionAnswers, QuestionServiceError>) => void,
+  ): Promise<void> {
+    const transitionError = await this.transitionAndFinishQuestion(
+      questionCallId,
+      "expired",
+      "expired",
+    );
+    if (transitionError) {
+      settle(Result.err(transitionError));
+      return;
+    }
+    settle(
+      Result.err(
+        new QuestionTimedOut({
+          message: "Question timed out after 10 minutes without an answer",
+        }),
+      ),
+    );
+  }
+
+  private async cancelPendingQuestion(
+    questionCallId: string,
+    settle: (result: ResultType<QuestionAnswers, QuestionServiceError>) => void,
+  ): Promise<void> {
+    const transitionError = await this.transitionAndFinishQuestion(
+      questionCallId,
+      "cancelled",
+      "cancelled",
+    );
+    if (transitionError) {
+      settle(Result.err(transitionError));
+      return;
+    }
+    settle(Result.err(new QuestionCancelled({ message: "Question cancelled" })));
+  }
+
+  private async interruptPendingQuestion(
+    questionCallId: string,
+    settle: (result: ResultType<QuestionAnswers, QuestionServiceError>) => void,
+  ): Promise<void> {
+    const transitionError = await this.transitionAndFinishQuestion(
+      questionCallId,
+      "interrupted",
+      "interrupted",
+    );
+    if (transitionError) {
+      settle(Result.err(transitionError));
+      return;
+    }
+    settle(
+      Result.err(
+        new QuestionInterrupted({
+          message: "Question interrupted by shutdown",
+        }),
+      ),
+    );
+  }
+
+  private async transitionAndFinishQuestion(
+    questionCallId: string,
+    storeState: "cancelled" | "interrupted" | "expired",
+    surfaceState: "cancelled" | "expired" | "interrupted",
+  ): Promise<QuestionStoreFailed | null> {
+    const transitioned = this.input.store.transitionPending(questionCallId, storeState);
+    if (transitioned.isErr()) return transitioned.error;
+    await this.finishCall(questionCallId, surfaceState);
+    return null;
+  }
+
+  private async handleAnswer(
+    answer: SurfaceQuestionAnswer<QuestionPlatform>,
+    updateInteraction: SurfaceQuestionInteractionUpdater,
+  ): Promise<
+    ResultType<
+      "accepted" | "not-found" | "stale" | "unauthorized",
+      SurfaceQuestionAnswerHandlingFailed
+    >
+  > {
+    const applied = this.input.store.applyAnswer({
+      tokenSha256: sha256(answer.token),
+      platform: answer.platform,
+      channelId: answer.channelId,
+      messageId: answer.messageRef.messageId,
+      userId: answer.principal.userId,
+      answer: answer.answer,
+    });
+    if (applied.isErr()) return Result.err(answerHandlingFailure(applied.error));
+    if (applied.value.disposition !== "accepted") return Result.ok(applied.value.disposition);
+
+    const { call } = applied.value;
+    return await this.runQuestionInteraction(call.questionCallId, () =>
+      this.finishAcceptedAnswer(call, updateInteraction),
+    );
+  }
+
+  private async finishAcceptedAnswer(
+    call: QuestionCall,
+    updateInteraction: SurfaceQuestionInteractionUpdater,
+  ): Promise<ResultType<SurfaceQuestionAnswerDisposition, SurfaceQuestionAnswerHandlingFailed>> {
+    this.#waiters.get(call.questionCallId)?.onActivity?.();
+    if (call.state === "answered") {
+      this.clearQuestionTimeout(call.questionCallId);
+      const finished = await updateInteraction({
+        state: "answered",
+        summary: questionSummary(call),
+      });
+      finished.match({
+        ok: () => undefined,
+        err: (error) =>
+          this.input.logger.warn("Question presentation cleanup failed", {
+            questionCallId: call.questionCallId,
+            errorTag: error._tag,
+            errorMessage: error.message,
+          }),
+      });
+      this.#waiters.get(call.questionCallId)?.resolve(Result.ok(call.answers));
+      return Result.ok("accepted");
+    }
+    this.resetQuestionTimeout(call.questionCallId);
+    const issued = issuePrompt(call);
+    const replaced = this.input.store.replaceTokens(call.questionCallId, issued.tokens);
+    if (replaced.isErr()) {
+      return await this.cancelAcceptedAnswer(call, replaced.error, replaced.error);
+    }
+    const updated = await updateInteraction({
+      state: "pending",
+      prompt: issued.prompt,
+    });
+    if (updated.isErr()) {
+      return await this.cancelAcceptedAnswer(
+        call,
+        presentationFailure("update", updated.error),
+        updated.error,
+      );
+    }
+    return Result.ok("accepted");
+  }
+
+  private async cancelAcceptedAnswer(
+    call: QuestionCall,
+    waiterError: QuestionServiceError,
+    failure: { readonly message: string },
+  ): Promise<ResultType<never, SurfaceQuestionAnswerHandlingFailed>> {
+    this.input.store.transitionPending(call.questionCallId, "cancelled");
+    await this.finishCall(call.questionCallId, "cancelled");
+    this.#waiters.get(call.questionCallId)?.resolve(Result.err(waiterError));
+    return Result.err(answerHandlingFailure(failure));
+  }
+
+  private async handleDismiss(
+    activity: SurfaceQuestionActivity<QuestionPlatform>,
+  ): Promise<ResultType<SurfaceQuestionAnswerDisposition, SurfaceQuestionAnswerHandlingFailed>> {
+    const validated = this.input.store.validateActivity({
+      tokenSha256: sha256(activity.token),
+      platform: activity.platform,
+      channelId: activity.channelId,
+      messageId: activity.messageRef.messageId,
+      userId: activity.principal.userId,
+    });
+    if (validated.isErr()) return Result.err(answerHandlingFailure(validated.error));
+    const { value } = validated;
+    if (value.disposition !== "accepted") return Result.ok(value.disposition);
+    const waiter = this.#waiters.get(value.questionCallId);
+    if (!waiter) return Result.ok("stale");
+    await this.queueTerminalOperation(value.questionCallId, waiter, () =>
+      this.cancelPendingQuestion(value.questionCallId, waiter.resolve),
+    );
+    const settled = await waiter.completion;
+    return settled.match<
+      ResultType<SurfaceQuestionAnswerDisposition, SurfaceQuestionAnswerHandlingFailed>
+    >({
+      ok: () => Result.ok("stale"),
+      err: (error) => {
+        if (error._tag === "QuestionCancelled") return Result.ok("accepted");
+        if (error._tag === "QuestionTimedOut" || error._tag === "QuestionInterrupted")
+          return Result.ok("stale");
+        return Result.err(answerHandlingFailure(error));
+      },
+    });
+  }
+
+  private async handleActivity(
+    activity: SurfaceQuestionActivity<QuestionPlatform>,
+  ): Promise<ResultType<SurfaceQuestionAnswerDisposition, SurfaceQuestionAnswerHandlingFailed>> {
+    const validated = this.input.store.validateActivity({
+      tokenSha256: sha256(activity.token),
+      platform: activity.platform,
+      channelId: activity.channelId,
+      messageId: activity.messageRef.messageId,
+      userId: activity.principal.userId,
+    });
+    if (validated.isErr()) return Result.err(answerHandlingFailure(validated.error));
+    if (validated.value.disposition === "accepted") {
+      this.#waiters.get(validated.value.questionCallId)?.onActivity?.();
+      this.resetQuestionTimeout(validated.value.questionCallId);
+    }
+    return Result.ok(validated.value.disposition);
+  }
+
+  private async finishCall(
+    questionCallId: string,
+    state: "cancelled" | "expired" | "interrupted",
+  ): Promise<void> {
+    const call = this.input.store.getById(questionCallId).unwrapOr(null);
+    if (!call) return;
+    if (!call.messageId) return;
+    const resolved = this.input.surfaces.resolve(call.platform);
+    if (!resolved) return;
+    const messageRef = {
+      platform: call.platform,
+      channelId: call.sessionId,
+      messageId: call.messageId,
+    };
+    const port = resolved.question as SurfaceQuestionPort<QuestionPlatform>;
+    const finished = await port.finish({ messageRef, state });
+    finished.match({
+      ok: () => undefined,
+      err: (error) =>
+        this.input.logger.warn("Question presentation cleanup failed", {
+          questionCallId,
+          errorTag: error._tag,
+          errorMessage: error.message,
+        }),
+    });
+  }
+}

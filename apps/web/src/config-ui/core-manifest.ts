@@ -52,16 +52,7 @@ function slot(prefix: "models.main" | "models.fast"): FieldEntry<P>[] {
   ];
 }
 
-const KNOWN_TOOLS = [
-  "*",
-  "bash",
-  "read",
-  "glob",
-  "grep",
-  "fuzzy_search",
-  "edit_file",
-  "write_file",
-];
+const KNOWN_TOOLS = ["*", "bash", "read", "grep", "edit_file", "write_file"];
 const KNOWN_CALLABLES = [
   "*",
   "fetch",
@@ -129,7 +120,10 @@ export const coreManifest: Manifest<P> = {
       "Fork configuration remains editable in YAML.",
 
     "models.def.*.agentCanSelect": "Ignored in version 3.",
+    "surface.discord.attachmentCache.ttl":
+      "Ignored; attachments are managed resources without a cache lifetime.",
     "tools.batch.maxCalls": "Ignored; the batch tool is retired.",
+    "tools.fsBackend": "Ignored; the fuzzy_search tool is retired.",
   },
   pages: [
     {
@@ -371,8 +365,15 @@ export const coreManifest: Manifest<P> = {
             {
               path: "surface.discord.outputMode",
               label: "Streaming",
-              help: "Controls how replies stream to Discord. Inline updates the final embed in place; Preview streams in a temporary message, posts the final reply, then deletes the preview.",
+              help: "Controls how replies stream to Discord. Inline updates the final embed in place; Preview streams longer runs in a temporary silent message, posts the final reply, then deletes the preview.",
               options: { '"inline"': "Inline", '"preview"': "Preview" },
+            },
+            {
+              path: "surface.discord.outputPreviewDelay",
+              label: "Preview delay",
+              help: "Seconds after your message before the preview appears. Runs that finish sooner post only the final reply, so you get one notification.\n\nRuns with commentary can show their preview earlier. Use `0` to show it at once.",
+              widget: "previewDelay",
+              visibleWhen: IS_PREVIEW,
             },
             {
               path: "surface.discord.outputPreviewModeFinalStyle",
@@ -400,11 +401,6 @@ export const coreManifest: Manifest<P> = {
               path: "surface.discord.workingIndicators",
               label: "Working phrases",
               help: "Status phrases rotated in Discord while a request runs. Overrides the global working phrases for Discord only.",
-            },
-            {
-              path: "surface.discord.attachmentCache.ttl",
-              label: "Attachment cache lifetime",
-              help: "How long newly cached Discord attachments stay before expiring. Use no limit to keep them without expiry; `mo` equals 30 days.",
             },
           ],
         },
@@ -913,12 +909,12 @@ export const coreManifest: Manifest<P> = {
             {
               path: "agent.transcriptRetention.maxAge",
               label: "Keep for",
-              help: "Deletes completed request transcripts older than this duration. Applies independently of Keep at most; `mo` equals 30 days, and no limit turns off age pruning.",
+              help: "Deletes run transcripts older than this, dropping tool-call history while keeping messages. Web threads expire after their last run; DM turns expire individually.",
             },
             {
               path: "agent.transcriptRetention.maxRequests",
               label: "Keep at most",
-              help: "Maximum completed request transcripts to keep. Applies independently of Keep for; use no limit to remove the count cap.",
+              help: "Maximum run transcripts to keep before pruning the oldest. Transcripts still used by a conversation aren't counted or deleted.",
             },
           ],
         },
@@ -1079,12 +1075,6 @@ export const coreManifest: Manifest<P> = {
         {
           title: "Files",
           entries: [
-            {
-              path: "tools.fsBackend",
-              label: "Search backend",
-              help: "Search engine powering file search tools: `fff` or `ripgrep`.",
-              options: { '"fff"': "fff", '"node-rg"': "ripgrep" },
-            },
             {
               path: "tools.editFile.hashline",
               label: "Hashline edits",

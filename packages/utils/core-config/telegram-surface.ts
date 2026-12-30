@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { parseFriendlyByteSize } from "../friendly-units";
+import { preprocessByteSize } from "../friendly-units";
 import { cloneDefaultWorkingIndicators } from "../working-indicators";
 
 /**
@@ -106,7 +106,7 @@ export function cloneDefaultTelegramSurface(): TelegramSurfaceConfig {
   };
 }
 
-const byteSizeSchema = z.preprocess(parseFriendlyByteSize, z.number().int().positive());
+const byteSizeSchema = z.preprocess(preprocessByteSize, z.number().int().positive());
 
 const telegramMarkdownTableRenderSchema = z
   .object({

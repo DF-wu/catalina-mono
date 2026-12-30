@@ -68,7 +68,6 @@ describe("buildTranscriptShapeSnapshot", () => {
       messages,
       target: {
         provider: "anthropic",
-        profileFamily: "anthropic",
         routed: false,
       },
       provenance: {
@@ -186,6 +185,25 @@ describe("buildTranscriptShapeSnapshot", () => {
     }
   });
 
+  it.each([
+    ["anthropic", { signature: "" }, ["missing_anthropic_signature:msg=1"]],
+    ["anthropic", { signature: "signed" }, []],
+    ["openai", { signature: "" }, []],
+  ])("reports an empty reasoning signature for %s with %j", (provider, anthropic, anomalies) => {
+    const snapshot = buildTranscriptShapeSnapshot({
+      messages: [
+        { role: "user", content: "hi" },
+        {
+          role: "assistant",
+          content: [{ type: "reasoning", text: "thinking", providerOptions: { anthropic } }],
+        },
+      ],
+      target: { provider, transport: "sse", routed: false },
+      hashExternalName: (_d, raw) => raw.slice(0, 8),
+    });
+    expect(snapshot.anomalies).toEqual(anomalies);
+  });
+
   it("handles empty transcripts and truncates oversized first segments at balanced token boundaries", () => {
     const emptySnapshot = buildTranscriptShapeSnapshot({
       messages: [],
@@ -207,5 +225,26 @@ describe("buildTranscriptShapeSnapshot", () => {
     expect(oversizedSnapshot.roleTrace.length).toBeLessThanOrEqual(2_000);
     expect(oversizedSnapshot.roleTrace.endsWith(")...")).toBe(true);
     expect(oversizedSnapshot.roleTrace.startsWith("a(tc_1,")).toBe(true);
+  });
+
+  it("reports Anthropic reasoning that has no signature and no redacted data", () => {
+    const reasoning = (providerOptions?: Record<string, Record<string, string>>): ModelMessage => ({
+      role: "assistant",
+      content: [{ type: "reasoning", text: "", providerOptions }],
+    });
+    const snapshot = buildTranscriptShapeSnapshot({
+      messages: [
+        reasoning(),
+        reasoning({ anthropic: { signature: "" } }),
+        reasoning({ anthropic: { signature: "signed" } }),
+        reasoning({ anthropic: { redactedData: "opaque" } }),
+      ],
+      target: { provider: "anthropic" },
+      hashExternalName: (_, raw) => raw,
+    });
+
+    expect(
+      snapshot.anomalies.filter((anomaly) => anomaly.startsWith("missing_anthropic_signature")),
+    ).toEqual(["missing_anthropic_signature:msg=0", "missing_anthropic_signature:msg=1"]);
   });
 });

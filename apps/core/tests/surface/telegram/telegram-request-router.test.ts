@@ -21,7 +21,7 @@ import {
   type Message,
 } from "@stanley2058/lilac-event-bus";
 
-import { CustomCommandManager } from "../../../src/custom-commands/manager";
+import { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
 import type {
   RouterGateDecision,
   RouterGateInput,
@@ -34,8 +34,8 @@ import type {
   SurfaceAdapter,
   SurfaceOperationResult,
   SurfaceOutputStream,
-} from "../../../src/surface/adapter";
-import { SurfaceOperationUnsupported } from "../../../src/surface/adapter";
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import { SurfaceOperationUnsupported } from "@stanley2058/lilac-surface-contracts/adapter";
 import type {
   LimitOpts,
   MsgRef,
@@ -43,10 +43,10 @@ import type {
   SurfaceMessage,
   SurfaceSelf,
   SurfaceSession,
-} from "../../../src/surface/types";
-import { createInMemoryDeliveryBus } from "../../helpers/in-memory-delivery-bus";
-import { getTestBlobStore } from "../../helpers/blob-store";
-import { SurfaceAdapterTestBase } from "../../helpers/surface-adapter-test-base";
+} from "@stanley2058/lilac-surface-contracts/types";
+import { createInMemoryDeliveryBus } from "../../../../../packages/event-bus/tests/helpers/in-memory-delivery-bus";
+import { getTestBlobStore } from "../../../../../packages/blob-storage/tests/helpers/blob-store";
+import { SurfaceAdapterTestBase } from "../../../../../packages/surface-contracts/tests/helpers/surface-adapter-test-base";
 
 const CHAT = "1001";
 const DISCORD_BOT_NAME = "lilac";
@@ -1273,7 +1273,6 @@ describe("the Telegram request router when a subscription refuses to stop", () =
           return Result.err(
             new EventDeliveryStopFailed({
               cause: new Error("forced stop failure"),
-              topic,
               message: "Forced stop failure",
             }),
           );
@@ -1358,7 +1357,6 @@ describe("the Telegram request router when startup rollback cannot stop a subscr
       if (topic === "evt.adapter") {
         return Result.err(
           new EventDeliveryStartFailed({
-            topic,
             cause: new Error("forced start failure"),
             message: "Forced start failure",
           }),
@@ -1374,7 +1372,6 @@ describe("the Telegram request router when startup rollback cannot stop a subscr
           return Result.err(
             new EventDeliveryStopFailed({
               cause: new Error("forced stop failure"),
-              topic,
               message: "Forced stop failure",
             }),
           );
@@ -1397,7 +1394,7 @@ describe("the Telegram request router when startup rollback cannot stop a subscr
     expect(error).toBeInstanceOf(TelegramRequestRouterStartFailed);
     const failure = error as TelegramRequestRouterStartFailed;
     expect(failure.cause._tag).toBe("EventDeliveryStartFailed");
-    expect(failure.rollbackFailures.map((f) => f.topic)).toEqual(["evt.surface"]);
+    expect(failure.rollbackFailures.map((f) => f.message)).toEqual(["Forced stop failure"]);
     expect(failure.residual).toHaveLength(1);
     // Every started subscription got its stop attempt, not just the first.
     expect([...stoppedTopics].sort()).toEqual(["evt.request", "evt.surface"]);

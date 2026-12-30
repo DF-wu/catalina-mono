@@ -2,16 +2,22 @@ import { describe, expect, it } from "bun:test";
 import { parseCoreConfigV1ToUniversal } from "@stanley2058/lilac-utils";
 import { Panic, Result } from "better-result";
 
-import type { SurfaceAdapter } from "../../../src/surface/adapter";
 import {
-  discordRelayNonce,
   type DiscordRelayPort,
   type DiscordRouterView,
-} from "../../../src/surface/discord/discord-relay";
-import type { ThreadSendResult } from "../../../src/surface/thread-control";
-import type { TranscriptStore } from "../../../src/transcript/transcript-store";
-import { createDiscordThreadControl } from "../../../src/surface/discord/discord-thread-control";
-import type { LimitOpts, MsgRef, SessionRef, SurfaceMessage } from "../../../src/surface/types";
+} from "@stanley2058/lilac-discord-store/discord-relay";
+import type { TranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
+import { createDiscordThreadControl } from "../../../../../packages/surface-discord/src/discord-thread-control";
+import { composeDiscordThreadSegments } from "../../../../../packages/surface-discord/src/request-composition";
+import { projectThreadTimeline } from "@stanley2058/lilac-surface-contracts/thread-control";
+import { subagentMessages } from "@stanley2058/lilac-surface-native/subagents";
+import type {
+  LimitOpts,
+  MsgRef,
+  SessionRef,
+  SurfaceMessage,
+} from "@stanley2058/lilac-surface-contracts/types";
+import { SurfaceAdapterStub } from "../../../../../packages/surface-contracts/tests/helpers/surface-adapter-stub";
 
 const CHANNEL_ID = "111111111111111111";
 const OTHER_CHANNEL_ID = "222222222222222222";
@@ -34,57 +40,33 @@ function fakeAdapter(
   replyChains: Readonly<Record<string, readonly string[]>> = {},
 ) {
   const listed: { sessionRef: SessionRef; opts?: LimitOpts }[] = [];
-  const adapter = {
-    connect: async () => undefined,
-    disconnect: async () => undefined,
-    getSelf: async () => ({ platform: "discord" as const, userId: "bot", userName: "lilac" }),
-    listSessions: async () => Result.ok([]),
-    listSessionParticipants: async () =>
-      Result.ok({ source: "guild_members" as const, participants: [] }),
-    startOutput: async () => {
-      throw new Error("unused");
-    },
-    startTyping: async () => Result.ok({ stop: async () => Result.ok(undefined) }),
-    prepareSendMsg: async () => Result.ok(undefined),
-    sendMsg: async () => {
-      throw new Error("unused");
-    },
-    readMsg: async (msgRef: MsgRef) =>
-      Result.ok(messages.find((entry) => entry.ref.messageId === msgRef.messageId) ?? null),
-    listMsg: async (sessionRef: SessionRef, opts?: LimitOpts) => {
+  class ThreadAdapter extends SurfaceAdapterStub {
+    override async readMsg(msgRef: MsgRef) {
+      return Result.ok(messages.find((entry) => entry.ref.messageId === msgRef.messageId) ?? null);
+    }
+    override async listMsg(sessionRef: SessionRef, opts?: LimitOpts) {
       listed.push({ sessionRef, ...(opts ? { opts } : {}) });
       return Result.ok([...messages]);
-    },
-    editMsg: async () => Result.ok(undefined),
-    deleteMsg: async () => Result.ok(undefined),
-    getReplyContext: async () => Result.ok([]),
-    planReplyChain: async (msgRef: MsgRef) =>
-      Result.ok(
+    }
+    override async planReplyChain(msgRef: MsgRef) {
+      return Result.ok(
         (replyChains[msgRef.messageId] ?? [msgRef.messageId]).map((messageId) => ({
           ...msgRef,
           messageId,
         })),
-      ),
-    planMergeBlockEndingAt: async (msgRef: MsgRef) => Result.ok([msgRef]),
-    addReaction: async () => Result.ok(undefined),
-    removeReaction: async () => Result.ok(undefined),
-    listReactions: async () => Result.ok([]),
-    listReactionDetails: async () => Result.ok([]),
-    markRead: async () => Result.ok(undefined),
-  } satisfies SurfaceAdapter;
-  return { adapter, listed };
+      );
+    }
+    override async planMergeBlockEndingAt(msgRef: MsgRef) {
+      return Result.ok([msgRef]);
+    }
+  }
+  return { adapter: new ThreadAdapter(), listed };
 }
 
 function fakeRelay() {
   const sent: Parameters<DiscordRelayPort["sendRelayMessage"]>[0][] = [];
   const cancelled: Parameters<DiscordRelayPort["cancelRequest"]>[0][] = [];
-  const results = new Map<string, ThreadSendResult>();
   const relay: DiscordRelayPort = {
-    findRelayResult: (nonce) => results.get(nonce) ?? null,
-    recordRelayResult: (nonce, result) => {
-      if (!results.has(nonce)) results.set(nonce, result);
-      return results.get(nonce) ?? result;
-    },
     cancelRequest: async (input) => {
       cancelled.push(input);
     },
@@ -116,6 +98,7 @@ function control(
     port: createDiscordThreadControl({
       adapter,
       getConfig: async () => config,
+      projectDisplayMessages: subagentMessages,
       ...(options.relay ? { relay: options.relay } : {}),
       ...(options.router ? { router: options.router } : {}),
       transcriptStore: () => options.transcriptStore,
@@ -125,8 +108,6 @@ function control(
     listed,
   };
 }
-
-const SCOPE = { userId: "owner", threadId: "web", channelId: CHANNEL_ID };
 
 const NATIVE_CALLER = {
   userId: "discord-user",
@@ -293,6 +274,134 @@ describe("Discord thread control", () => {
     });
   });
 
+  describe("a thread opened on a message", () => {
+    const THREAD_ID = "333333333333333333";
+    const PLACEHOLDER_ID = "333333333333333334";
+    const REPLY_ID = "333333333333333335";
+    const session = {
+      platform: "discord" as const,
+      channelId: THREAD_ID,
+      guildId: "guild",
+      parentChannelId: CHANNEL_ID,
+    };
+    const opening = message(THREAD_ID, {
+      userId: "user-1",
+      userName: "stanley",
+      text: "Deploy fails",
+      ts: 10,
+    });
+
+    function threadMessage(messageId: string, text: string, raw?: unknown): SurfaceMessage {
+      return {
+        ref: { platform: "discord", channelId: THREAD_ID, messageId },
+        session,
+        userId: "user-1",
+        text,
+        ts: 20,
+        ...(raw ? { raw } : {}),
+      };
+    }
+
+    const reply = threadMessage(REPLY_ID, "Any idea?");
+    const placeholder = threadMessage(PLACEHOLDER_ID, "", {
+      reference: { messageId: THREAD_ID, channelId: CHANNEL_ID, guildId: "guild", type: 0 },
+      discord: { type: 21, typeName: "ThreadStarterMessage", isChat: false, system: true },
+    });
+
+    function threadPort(input: {
+      readonly parent: SurfaceMessage | null;
+      readonly allowedChannelId?: string;
+    }) {
+      class ThreadAdapter extends SurfaceAdapterStub {
+        override async listSessions() {
+          return Result.ok([]);
+        }
+        async fetchChannelScope() {
+          return { guildId: "guild", parentChannelId: CHANNEL_ID, name: "Deploy fails" };
+        }
+        override async readMsg(ref: MsgRef) {
+          if (ref.channelId === CHANNEL_ID) return Result.ok(input.parent);
+          return Result.ok(ref.messageId === PLACEHOLDER_ID ? placeholder : reply);
+        }
+        override async planReplyChain(ref: MsgRef) {
+          return Result.ok([ref]);
+        }
+        override async planMergeBlockEndingAt(ref: MsgRef) {
+          return Result.ok([ref]);
+        }
+        override async listMsg(_sessionRef: SessionRef, opts?: LimitOpts) {
+          if (opts?.afterMessageId === REPLY_ID) return Result.ok([]);
+          return Result.ok([reply, placeholder]);
+        }
+      }
+      const config = parseCoreConfigV1ToUniversal({
+        surface: {
+          discord: {
+            botName: "lilac",
+            allowedChannelIds: [input.allowedChannelId ?? CHANNEL_ID],
+          },
+        },
+        entity: { sessions: { discord: { deploys: THREAD_ID } } },
+      });
+      return createDiscordThreadControl({
+        adapter: new ThreadAdapter(),
+        getConfig: async () => config,
+        projectDisplayMessages: subagentMessages,
+      });
+    }
+
+    it("shows the opening message, the thread's name and its parent channel", async () => {
+      const port = threadPort({ parent: opening });
+      expect((await port.read(null, THREAD_ID, READ)).unwrap()).toMatchObject({
+        threadId: THREAD_ID,
+        parentThreadId: CHANNEL_ID,
+        title: "Deploy fails",
+        items: [
+          { id: PLACEHOLDER_ID, text: "Deploy fails", author: "stanley" },
+          { id: REPLY_ID, text: "Any idea?" },
+        ],
+      });
+      const named = { title: "Deploy fails", parentThreadId: CHANNEL_ID };
+      const newer = await port.read(null, THREAD_ID, { ...READ, after: REPLY_ID });
+      expect(newer.unwrap()).toMatchObject({ ...named, items: [] });
+      const replyThread = `discord:${THREAD_ID}:${REPLY_ID}`;
+      const messageRead = await port.read(null, replyThread, READ);
+      expect(messageRead.isErr() && messageRead.error._tag).toBe("SurfaceInvalidInput");
+      const item = await port.read(null, THREAD_ID, {
+        ...READ,
+        item: { id: PLACEHOLDER_ID, textOffset: 7 },
+      });
+      expect(item.unwrap()).toMatchObject({
+        ...named,
+        items: [{ id: PLACEHOLDER_ID, text: "fails" }],
+      });
+    });
+
+    it("names the files of an opening message that has no text", async () => {
+      const parent = {
+        ...opening,
+        text: "",
+        raw: { attachments: [{ url: "https://cdn.example/crash.png", filename: "crash.png" }] },
+      };
+      const read = await threadPort({ parent }).read(null, THREAD_ID, READ);
+      expect(read.unwrap().items[0]).toMatchObject({
+        id: PLACEHOLDER_ID,
+        text: "[attachments: crash.png]",
+        author: "stanley",
+      });
+    });
+
+    it("leaves the opening message out when it is gone or its channel is not allowed", async () => {
+      for (const port of [
+        threadPort({ parent: null }),
+        threadPort({ parent: opening, allowedChannelId: THREAD_ID }),
+      ])
+        expect((await port.read(null, THREAD_ID, READ)).unwrap().items).toMatchObject([
+          { id: REPLY_ID },
+        ]);
+    });
+  });
+
   it("opens a channel around a message, even a deleted one", async () => {
     const { port, listed } = control([]);
     await port.read(null, "#ops", { ...READ, limit: 5, around: "100" });
@@ -354,7 +463,6 @@ describe("Discord thread control", () => {
     const result = await port.send(NATIVE_CALLER, `discord:${CHANNEL_ID}:800`, {
       text: "use the retry path",
       mode: "steer",
-      commandId: "cmd-1",
     });
 
     expect(result.unwrap()).toEqual({
@@ -371,7 +479,7 @@ describe("Discord thread control", () => {
         text: "<@bot>\n-# ↪ Sent from Lilac web for <@discord-user>\nuse the retry path",
         replyToMessageId: "800",
         origin: {
-          nonce: discordRelayNonce("cmd-1", SCOPE),
+          nonce: expect.any(String),
           platform: "native",
           threadId: "web",
           userId: "owner",
@@ -380,11 +488,6 @@ describe("Discord thread control", () => {
         },
       },
     ]);
-    expect(discordRelayNonce("cmd-1", SCOPE).length).toBeLessThanOrEqual(25);
-    expect(discordRelayNonce("cmd-1", SCOPE)).not.toBe(discordRelayNonce("cmd-2", SCOPE));
-    expect(discordRelayNonce("cmd-1", SCOPE)).not.toBe(
-      discordRelayNonce("cmd-1", { ...SCOPE, threadId: "other-thread" }),
-    );
   });
 
   it("steers the session's running request through its latest output, whatever the target", async () => {
@@ -419,71 +522,17 @@ describe("Discord thread control", () => {
     ]);
   });
 
-  it("replays a keyed send's first result after the channel changed", async () => {
+  it("sends each message under its own nonce, within Discord's limit", async () => {
     const { relay, sent } = fakeRelay();
-    let running = true;
-    const { port } = control([], {
-      relay,
-      router: {
-        activeRequest: () =>
-          running ? { requestId: "discord:111:5", outputMessageIds: ["800"] } : undefined,
-        relayAdmission: () =>
-          running
-            ? { kind: "joins", requestId: "discord:111:5" }
-            : { kind: "starts", queued: false },
-      },
-    });
-    const send = { text: "change course", mode: "steer" as const, commandId: "cmd-9" };
+    const { port } = control([], { relay });
+    const send = { text: "change course", mode: "auto" as const };
 
-    const first = await port.send(NATIVE_CALLER, `discord:${CHANNEL_ID}:404`, send);
-    running = false;
-    const retry = await port.send(NATIVE_CALLER, `discord:${CHANNEL_ID}:404`, send);
+    await port.send(NATIVE_CALLER, CHANNEL_ID, send);
+    await port.send(NATIVE_CALLER, CHANNEL_ID, send);
 
-    expect(retry.unwrap()).toEqual(first.unwrap());
-    expect(first.unwrap()).toMatchObject({ disposition: "steered", runId: "discord:111:5" });
-    expect(sent).toHaveLength(1);
-
-    const otherCommand = await port.send(NATIVE_CALLER, CHANNEL_ID, {
-      ...send,
-      commandId: "cmd-10",
-    });
-    const otherThread = await port.send(
-      { ...NATIVE_CALLER, sourceThreadId: "native:other" },
-      CHANNEL_ID,
-      send,
-    );
-    expect(otherCommand.unwrap()).toMatchObject({ disposition: "started" });
-    expect(otherThread.unwrap()).toMatchObject({ disposition: "started" });
     const nonces = sent.map((input) => input.origin.nonce);
-    expect(new Set(nonces).size).toBe(3);
+    expect(new Set(nonces).size).toBe(2);
     expect(Math.max(...nonces.map((nonce) => nonce.length))).toBeLessThanOrEqual(25);
-  });
-
-  it("returns the first stored result to overlapping keyed sends", async () => {
-    const { relay } = fakeRelay();
-    let running = true;
-    const { port } = control([], {
-      relay: {
-        ...relay,
-        // Both calls miss the replay lookup, as when they overlap.
-        findRelayResult: () => null,
-      },
-      router: {
-        activeRequest: () =>
-          running ? { requestId: "discord:111:5", outputMessageIds: ["800"] } : undefined,
-        relayAdmission: () =>
-          running
-            ? { kind: "joins", requestId: "discord:111:5" }
-            : { kind: "starts", queued: false },
-      },
-    });
-    const send = { text: "change course", mode: "steer" as const, commandId: "cmd-10" };
-
-    const first = await port.send(NATIVE_CALLER, CHANNEL_ID, send);
-    running = false;
-    const overlapping = await port.send(NATIVE_CALLER, CHANNEL_ID, send);
-
-    expect(overlapping.unwrap()).toEqual(first.unwrap());
   });
 
   it("steers a running request that has no output yet with a plain mention", async () => {
@@ -689,20 +738,69 @@ describe("Discord thread control", () => {
     expect(transcriptReads).toBe(0);
   });
 
-  it("rejects queue mode, callers without a native source, and oversized relays", async () => {
+  it("reads a message once that joined the request it replied to", async () => {
+    const transcriptStore = (joined: string) =>
+      ({
+        getTranscriptBySurfaceMessage: (ref: { messageId: string }) =>
+          Result.ok(
+            ref.messageId === "2"
+              ? {
+                  requestId: "discord:111:1",
+                  requestClient: "discord",
+                  sessionId: CHANNEL_ID,
+                  updatedTs: 40,
+                  messages: [
+                    { role: "assistant", content: "Working." },
+                    { role: "user", content: joined },
+                    { role: "assistant", content: "Done." },
+                  ],
+                }
+              : null,
+          ),
+      }) as unknown as TranscriptStore;
+    const readWith = async (joined: string) => {
+      const { port, adapter } = control(
+        [
+          message("1", { userId: "user-1", text: "list files", ts: 10 }),
+          message("2", { userId: "bot", text: "Done.", ts: 20 }),
+          message("3", { userId: "user-1", text: "hidden ones too", ts: 30 }),
+        ],
+        { transcriptStore: transcriptStore(joined), replyChains: { "3": ["1", "2", "3"] } },
+      );
+      const read = await port.read(CALLER, `discord:${CHANNEL_ID}:3`, {
+        ...READ,
+        limit: 10,
+        maxCharsPerItem: 4000,
+      });
+      expect(read.isErr() && read.error._tag).toBe("SurfaceInvalidInput");
+      const segments = await composeDiscordThreadSegments(adapter, {
+        target: { platform: "discord", channelId: CHANNEL_ID, messageId: "3" },
+        botUserId: "bot",
+        botName: "lilac",
+        botMentionNames: ["lilac"],
+        transcriptStore: transcriptStore(joined),
+      });
+      const messages = segments.unwrap().flatMap((segment) => subagentMessages(segment.messages));
+      return projectThreadTimeline(messages, "messages", 4000).map(({ text }) => text);
+    };
+
+    const separate = await readWith("something else");
+    const input = separate.find((text) => text.endsWith("hidden ones too"))!;
+    expect(input).toContain('"message_id":"3"');
+    const joined = await readWith(input);
+    expect(joined.filter((text) => text === input)).toHaveLength(1);
+    expect(joined.at(-1)).toBe("Done.");
+  });
+
+  it("rejects queue mode and callers without a native source", async () => {
     const { relay, sent } = fakeRelay();
     const { port } = control([], { relay });
 
     const queued = await port.send(NATIVE_CALLER, CHANNEL_ID, { text: "later", mode: "queue" });
     const sameSurface = await port.send(CALLER, CHANNEL_ID, { text: "hi", mode: "auto" });
-    const oversized = await port.send(NATIVE_CALLER, CHANNEL_ID, {
-      text: "x".repeat(2000),
-      mode: "auto",
-    });
 
     expect(queued.isErr() && queued.error._tag).toBe("SurfaceInvalidInput");
     expect(sameSurface.isErr() && sameSurface.error._tag).toBe("SurfacePermissionDenied");
-    expect(oversized.isErr() && oversized.error._tag).toBe("SurfaceInvalidInput");
     expect(sent).toEqual([]);
   });
 

@@ -50,7 +50,43 @@ local function valid_state_identity(key, id, delivery_id)
     and redis.call("HGET", key, "delivery_id") == delivery_id
 end
 
+-- A retry and a parked entry have no lease. A command that is repeated or arrives late finds them so.
+local function lease_released(key, id, delivery_id)
+  local state = redis.call("HGET", key, "state")
+  return (state == "retry-scheduled" or state == "parked-manual") and valid_state_identity(key, id, delivery_id)
+end
+
+local function id_parts(id)
+  local dash = string.find(id, "-", 1, true)
+  return tonumber(string.sub(id, 1, dash - 1)), tonumber(string.sub(id, dash + 1))
+end
+
+local function was_delivered(stream, group, id)
+  for _, fields in ipairs(redis.call("XINFO", "GROUPS", stream)) do
+    local info = {}
+    for index = 1, #fields, 2 do info[fields[index]] = fields[index + 1] end
+    if info["name"] == group then
+      local last_time, last_sequence = id_parts(info["last-delivered-id"])
+      local time, sequence = id_parts(id)
+      return time < last_time or (time == last_time and sequence <= last_sequence)
+    end
+  end
+  return false
+end
+
 local function claim_source(stream, group, consumer, id)
   local claimed = redis.call("XCLAIM", stream, group, consumer, 0, id)
   return #claimed == 1 and claimed[1][1] == id
+end
+
+local function oldest_open(stream, group, state_prefix)
+  local start = "-"
+  while true do
+    local page = redis.call("XPENDING", stream, group, start, "+", 64)
+    for _, entry in ipairs(page) do
+      if redis.call("HGET", state_prefix .. entry[1], "state") ~= "parked-manual" then return entry[1] end
+    end
+    if #page < 64 then return nil end
+    start = "(" .. page[#page][1]
+  end
 end

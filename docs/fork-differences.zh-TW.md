@@ -25,9 +25,48 @@ Core 啟動時必須載入上游的 [Rust 工作流程解析器](../DEVELOPMENT.
 [Catalina #174](https://github.com/DF-wu/catalina-mono/pull/174) 同步至 Lilac `a2bf4331`
 （[Lilac #42](https://github.com/stanley2058/lilac-mono/pull/42)），上游已收錄
 [#170](https://github.com/DF-wu/catalina-mono/pull/170) 與 [#172](https://github.com/DF-wu/catalina-mono/pull/172)
-的分頁 Native 對話紀錄連結修復。共用的 runtime、store、surface store 與 manifest 程式碼與上游一致。
-Catalina 保留 Send Now 關閉與 steer 重試、Discord 鏡像顯示提交，以及額外的 store 與執行階段回歸測試，
-並補入上游的掃描中途刪除與異常回合略過測試。
+的分頁 Native 對話紀錄連結修復。當時共用的 runtime、store、surface store 與 manifest 程式碼與上游一致。
+
+## 上游同步 176
+
+[Catalina #176](https://github.com/DF-wu/catalina-mono/pull/176) 以 Lilac
+[`0f1f084e`](https://github.com/stanley2058/lilac-mono/commit/0f1f084efb0476f4aa864b575e783a41a03fc797)
+為準。最初的快照為 `112bfdff`，本次納入 `5cd03cfb` 之後的 44 個提交。
+保留 Catalina 的前版相容性基準、[#177](https://github.com/DF-wu/catalina-mono/pull/177) 的授權聲明、
+映像識別與 [#179](https://github.com/DF-wu/catalina-mono/pull/179) 的審查快照規則。
+
+- Heartbeat 可列出已設定的 SSH 主機並執行固定的診斷腳本。探測時可能上傳並啟動 `lilac-remote`。
+  允許清單不含 `ssh.exec` 與 `ssh.upload`。移除 `glob` 與 `fuzzy_search` 後改用 Bash 尋找檔案。
+- 本機與 SSH 指令、檔案操作在每台主機共用一個 Lilac runner 工作階段，移除 shell 備援。
+  Catalina 在 Rust runner 保留位元組讀取上限，映像測試則以設定的帳號執行指令。
+  啟動時若缺少 runner，須有本次識別碼才會重試一次。指令結束碼 127 不會重複執行指令。
+  [升級注意事項](../MIGRATIONS.md#commands-and-files-through-one-runner-session)
+- Redis 沿用上游的關閉流程。同時停止訂閱及關閉匯流排時，群組只銷毀一次。
+- Context 可只用主題搜尋。Discord 討論串可顯示允許頻道中的開頭訊息，仍拒絕以單則訊息讀取內部對話紀錄。
+  Heartbeat 和其子代理即使沒有已驗證的使用者，仍可列出設定中 Native 擁有者的討論串與子代理執行紀錄。
+- Rust 沿用上游的檔名比對規則，`[!.]*` 可比對到 `.env`，包括大括號內的模式。
+  Catalina 在 [runner 測試](../apps/remote-runner/src/files/glob_match.rs) 保留回歸案例。
+- 媒體重試、歷史壓縮與 HTTP 413 復原沿用上游。重試時可能略過附件，原始附件保留在對話中。
+- Native 沿用上游的[佇列復原機制](https://github.com/stanley2058/lilac-mono/commit/6792d7454be03b1def901a545826da8bd03a6614)，
+  啟動與投遞時核對紀錄連結。保留收據及附件讀取失敗測試、Send Now 順序、復原草稿、回覆用量、
+  回滾資訊和 Discord 錄製。Web 整合上游閱讀位置與分頁修正，並保留[觸控提問導覽](./native-surface.md#conversation-behavior)。
+- 內容完全相同的 schema 共用檔案。展開後與 Catalina 前版逐位元組相同。[升級注意事項](../MIGRATIONS.md#upstream-sync-176)
+
+## Subagent 自動引導訊息
+
+新的自動引導訊息若錯過工作流程的子代理執行，Core 會用已受理的投遞識別碼建立或找回同一次
+後續執行。重新啟動時，即使目標還在傳送最後的回覆，Core 也會先檢查後續執行的呼叫收據。
+若尚未建立後續執行，仍在執行的子代理會收到原本的引導訊息，已中斷的子代理則維持取消狀態。
+即使訊息在中斷後才送達，或在重新啟動後才再次投遞，也適用這項規則。Core 在提交新的後續執行前會再次檢查目標狀態。
+若派送暫時失敗，訊息會保持已受理狀態，待下次啟動時重試。即使內容相同，每次傳送仍有獨立的識別碼。
+
+只有新版的自動引導訊息使用 UUIDv7。舊版投遞（v4 或 v8）可能已啟動後續執行卻沒有收據，
+因此沿用原本的復原方式。強制引導的行為不變。
+
+同一筆子代理委派紀錄即使同時派送或重試，也只會傳回原本的執行紀錄。
+即使在同一個工作階段委派相同的任務，每次新委派仍會取得獨立的子請求識別碼。
+兩種情況都沿用既有的工作流程呼叫收據，收據與執行紀錄一同保留，執行結束後仍有效。
+[回滾](../MIGRATIONS.md#automatic-subagent-steer-recovery) · [重新啟動測試](../apps/core/tests/workflow/workflow-subagent-replay.test.ts)
 
 ## 路線圖摘要
 
@@ -59,31 +98,25 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 在無法懸停的裝置上，Native Web 將結案、取消結案和捨棄草稿移到顯示對話標題的操作選單。
 同步[對話側欄](./native-surface.md#conversation-behavior)時，請保留觸控拖曳排序，以及在觸控和桌面上復原結案時回到原本位置的功能。
 
-在固定版本快照之後，[Catalina #170](https://github.com/DF-wu/catalina-mono/pull/170) 與
-[#172](https://github.com/DF-wu/catalina-mono/pull/172) 導入分頁 Native 對話紀錄連結修復、單回合串流解碼、
-歸屬與傳送群組 ID 驗證、健康傳送與回覆的索引查詢，以及跨請求 checkpoint 保護。
-這些實作現已透過 [Lilac #42](https://github.com/stanley2058/lilac-mono/pull/42) 與
-[Catalina #174](https://github.com/DF-wu/catalina-mono/pull/174) 與上游共用。
-同步上游時，請在上游覆蓋範圍之外保留額外的 [store 測試](../apps/core/src/surface/native/store-review.test.ts)
-（索引查詢走訪次數、傳送群組 ID 不符）與[執行階段測試](../apps/core/tests/surface/native/integration.test.ts)
-（多討論串選擇性清理、確認關閉後不再存取 store 的停止測試、預算暫停後於下一輪補上游標後方遲到的回覆）。
+[Catalina #174](https://github.com/DF-wu/catalina-mono/pull/174) 的分頁修復已由上游取代。
+[Native runtime](../packages/surface-native/src/runtime.ts) 在啟動時連結延後傳送的訊息，並在投遞與輸出變更時核對個別請求。
 [復原方式與成本](./native-surface.md#persistence-and-rollback)
 
 | 領域 | 固定版本間的行為差異 | 依據或維護檢查 |
 | --- | --- | --- |
 | Native checkpoint 回滾 | 從 SQLite 與客戶端 replay 移除失序且應捨棄的文字，重新排列片段索引，保留存續訊息的表情反應和替換文字。同步已追蹤的 Discord 副本，並在長度預算內補上回滾後露出的文字。截斷時以 Unicode 碼位為界。 | 更新共用文字合併或 replay 時，保留復原與鏡像回歸測試。[復原](./native-surface.md#persistence-and-rollback) · [降版](../MIGRATIONS.md#native-output-recovery-frontier) · [Catalina #163](https://github.com/DF-wu/catalina-mono/pull/163) |
-| Native 快取 | IndexedDB 在寫入交易內決定清除順序，處理跨分頁與時間相同的情形。 | 快取儲存變更時確認排序。[快取](../apps/web/src/cache.ts) · [測試](../apps/web/tests/cache.test.ts) |
+| Native 快取 | [第 5 版投影](../MIGRATIONS.md#cached-threads-in-the-browser) 將對話快取與舊版 Catalina 分頁的寫入分開。草稿、獨立附件與撤回收據沿用原本的鍵。 | [快取](../apps/web/src/cache.ts) · [測試](../apps/web/tests/cache.test.ts) |
 | Native Web 載入驗證資訊 | Root 訂閱客戶端時，若客戶端已上線，Catalina 會直接載入驗證資訊。即使上線事件早於訂閱，帳號控制仍可載入。後續收到上線事件也會觸發載入。 | 一併確認掛載時已上線與重新連線兩條路徑。[Web 進入點](../apps/web/src/main.tsx) · [驗證資訊載入](../apps/web/src/auth-info.ts) |
 | Surface relay 切換回覆目標 | 在 commentary 階段切換輸出串流時，Catalina 會記住後續最終回答可能以階段分隔符開頭。Reducer 會追蹤此分隔符，並在新串流的最終回答中去除。 | 同步 relay 變更時，一併驗證 commentary、切換回覆目標與最終輸出。[Bus relay](../apps/core/src/surface/bridge/subscribe-from-bus.ts) · [Relay reducer](../apps/core/src/surface/bridge/relay-output-reducer.ts) |
-| 媒體輸入 | Provider 拒絕輸入時，Catalina 省略上游的移除附件重試，保留原始輸入並繼續套用事前的模型相容過濾。Native 摘要也從二進位附件的檔名辨識 HEIF，Discord 摘要則會轉換 HEIF。 | 將 provider 錯誤及摘要載入與兩邊共用的 HEIF 預覽、下載及回覆鏈圖像 replay 分開檢查。[Runner](../apps/core/src/surface/bridge/bus-agent-runner.ts) · [HEIF 指南](./native-surface.md#heif-attachments) |
-| Agent 與相容 provider | 保護當前輸入免於軟性 compaction。沒有較早的歷史時略過軟性 compaction。遇到 `other` 等非標準停止原因，仍執行已解析的本機工具呼叫。相容的 Chat Completions 在整批平行工具結果後，把圖像呈現為使用者的視覺輸入。 | 保留溢位復原、解析器檢查及原始歷史。驗證具名與舊式端點的工具圖像順序。[Compaction](../packages/agent/auto-compaction.ts) · [Adapter](../packages/agent/adapters/ai-sdk/adapter.ts) · [圖像呈現](../packages/utils/openai-compatible-tool-images.ts) |
-| 來源 session 權限與 Orchestrate 路由 | 有範圍限制的工具採用請求發起者的 session。Orchestrate 的 `client` 可用於讀取 thread、列出該使用者的項目及搜尋。傳送與中斷 thread 使用該 run 自己的 surface。Native run 有已連結的 Discord 帳號時，可讀取、列出及搜尋 Discord 內容。Discord 讀取只回傳頻道內已發送的訊息，並拒絕以單則訊息為目標的 transcript 讀取。Catalina 省略 Lilac 讓 Discord agent 經 relay 讀取 Native 的路徑。 | 整合上游時，逐項確認操作的呼叫端與允許的 surface。[工具權限](../apps/core/src/tool-server/request-control-authority.ts) · [Discord 讀取](../apps/core/src/surface/discord/discord-thread-control.ts) · [Orchestrate](../apps/core/src/tools/orchestrate.ts) |
-| 投遞與重試 | 重試 subagent 呼叫時找回已受理的子 run 識別碼。有 key 的傳送可去重，符合資格但太晚送出的自動 steer 會轉成後續訊息。Redis 訂閱清理會合併同時發生的操作，失敗後可重試。 | 整合 runtime 時保留重試識別碼和清理行為。[Subagent 回歸測試](../apps/core/tests/workflow/workflow-subagent-convergence.test.ts) · [Redis 回歸測試](../packages/event-bus/tests/redis-streams-bus.test.ts) |
-| GitHub 發布與替換 | Issue 與 review 提示詞說明系統會自動發布最終回覆，並要求自行發布或成功執行 `gh pr review` 後回傳 `NO_REPLY`。替換提示詞持久化後，尚未完成的中斷仍可在重送時重試。 | 發布指引取決於模型是否遵循。保留未完成中斷的重送測試。[Webhook](../apps/core/src/github/webhook/github-webhook-server.ts) · [持久投遞測試](../apps/core/tests/github/github-webhook-durable-delivery.test.ts) |
-| Native HTML 預覽 | 共用的單檔預覽在 Catalina 有本機擷取檢查，並使用產生該檔案的 session 暫存路徑。Visualize helper 解碼本機路徑的跳脫字元，並拒絕 `<base href>`。 | 同步預覽功能時比對檔案存取與資產內嵌。[預覽擷取](../apps/core/src/surface/native/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
-| SSH 與檔案系統 | SSH ControlMaster 持有串流時限制輸出排空與清理時間，區分 runner 消失和指令的結束狀態，驗證遠端工作目錄，並對齊遠端與本機的 glob 行為。另有位元組讀取上限修正。 | 同步維護 Rust runner 與 host 測試。[SSH 執行](../apps/core/src/ssh/ssh-exec.ts) · [遠端 glob](../apps/remote-runner/src/glob.rs) · [本機位元組讀取](../packages/fs/src/node-host.ts) |
-| 建置與相容性工具 | 若前一版提供 workflow 解析器建置指令，[升級測試](../DEVELOPMENT.md#end-to-end-agent-scenarios) 即使使用快取也會執行該版指令。遠端 runner 的 macOS 交叉建置在 Cargo 快取中重用穩定的 Zig linker 路徑。前一版協定的 schema 匯出會先暫存檔案，再取代基準。 | 更新發行工具時確認快取重用與匯出失敗的行為。[Runner 建置](../scripts/build-remote-runner.ts) · [Schema 匯出程式](../apps/core/scripts/generate-client-protocol-compat.ts) |
-| Core 診斷與錯誤處理 | Worker 探針在記憶體事件加入各 isolate heap 計數，定期取樣包含 RSS 與峰值。Catalina 有自己的啟動 Result 邊界，並在 Bash 輸出清理期間保留延後拋出的 Panic。 | 沿用上游 watchdog 重啟策略，更新 runtime 時確認 worker 回應及錯誤保留。[記憶體診斷](./docker-deployment.md#core-memory-diagnostics) · [啟動](../apps/core/src/runtime/start-core-runtime.ts) · [輸出清理](../apps/core/src/tools/bash-output-sanitizer.ts) |
+| 媒體輸入 | Native 摘要從二進位附件的檔名辨識 HEIF，Discord 摘要會轉換 HEIF。 | [HEIF 指南](./native-surface.md#heif-attachments) |
+| Agent 與相容 provider | 遇到 `other` 等非標準停止原因仍執行已解析的本機工具呼叫，並記錄 provider 回報的用量。 | [Adapter](../packages/agent/adapters/ai-sdk/adapter.ts) |
+| 來源 session 權限與 Orchestrate 路由 | 有範圍限制的工具採用請求發起者的 session。使用 `context` 讀取、列出及搜尋對話。傳送與中斷 thread 使用該 run 自己的 surface。Native run 有已連結的 Discord 帳號時，可讀取、列出及搜尋 Discord 內容。Discord 讀取只回傳頻道內已發送的訊息，並拒絕以單則訊息為目標的 transcript 讀取。Catalina 省略 Lilac 讓 Discord agent 經 relay 讀取 Native 的路徑。 | 整合上游時，逐項確認操作的呼叫端與允許的 surface。[工具權限](../apps/core/src/tool-server/request-control-authority.ts) · [Discord 讀取](../packages/surface-discord/src/discord-thread-control.ts) · [Orchestrate](../apps/core/src/tools/orchestrate.ts) |
+| 投遞與重試 | Native Send Now 共用投遞流程。目標執行結束後，未送出的訊息會回到原本的排隊位置。後續回合須等候執行器處理完前面的引導訊息。目前的 subagent 行為請參閱[自動引導訊息](#subagent-自動引導訊息)。 | [Send Now](./native-surface.md#send-now) · [投遞](../packages/request-delivery/src/coordinator.ts) |
+| GitHub 發布與替換 | Issue 與 review 提示詞說明系統會自動發布最終回覆，並要求自行發布或成功執行 `gh pr review` 後回傳 `NO_REPLY`。替換提示詞持久化後，尚未完成的中斷仍可在重送時重試。 | 發布指引取決於模型是否遵循。保留未完成中斷的重送測試。[Webhook](../packages/surface-github/src/webhook/github-webhook-server.ts) · [持久投遞測試](../packages/surface-github/tests/github-webhook-durable-delivery.test.ts) |
+| Native HTML 預覽 | 共用的單檔預覽在 Catalina 有本機擷取檢查，並使用產生該檔案的 session 暫存路徑。Visualize helper 解碼本機路徑的跳脫字元，並拒絕 `<base href>`。 | 同步預覽功能時比對檔案存取與資產內嵌。[預覽擷取](../packages/surface-native/src/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
+| SSH 與檔案系統 | Catalina 保留位元組讀取上限修正。SSH 執行與工作目錄沿用上游。 | [SSH 執行](../packages/execution/src/ssh/ssh-exec.ts) · [Runner 位元組讀取](../apps/remote-runner/src/files/read.rs) |
+| 建置與相容性工具 | [升級測試](../DEVELOPMENT.md#end-to-end-agent-scenarios) 即使使用快取也會重新建置所選 Catalina 前版的原生相依元件。遠端 runner 的 macOS 交叉建置在 Cargo 快取中重用穩定的 Zig linker 路徑。前一版協定的 schema 匯出會先暫存檔案，再取代基準。 | 更新發行工具時確認快取重用與匯出失敗的行為。[Runner 建置](../scripts/build-remote-runner.ts) · [Schema 匯出程式](../apps/core/scripts/generate-client-protocol-compat.ts) |
+| Core 診斷與錯誤處理 | Worker 探針在記憶體事件加入各 isolate heap 計數，定期取樣包含 RSS 與峰值。Catalina 有自己的啟動 Result 邊界，並在 Bash 輸出清理期間保留延後拋出的 Panic。 | 沿用上游 watchdog 重啟策略，更新 runtime 時確認 worker 回應及錯誤保留。[記憶體診斷](./docker-deployment.md#core-memory-diagnostics) · [啟動](../apps/core/src/runtime/start-core-runtime.ts) · [輸出清理](../packages/execution/src/bash-output-sanitizer.ts) |
 
 ## 上游貢獻
 
@@ -139,10 +172,10 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 | Native 連線與 relay 修正 | — | `apps/web/src/main.tsx` 為已上線的客戶端觸發驗證資訊載入。`surface/bridge/subscribe-from-bus.ts` 將 commentary 邊界傳至下一條輸出串流，共用的 `relay-output-reducer.ts` 追蹤分隔符。 |
 | HEIF 模型輸入 | `apps/core/src/resource/heif-model-image.ts` 負責 Discord 摘要轉換與檔名辨識。 | `conversation/thread-service.ts` 為 Discord 摘要套用轉換。Native 的 `conversation-attachments.ts` 從二進位上傳檔名辨識 HEIF，並使用共用的預覽轉換。 |
 | OpenAI 網頁搜尋與設定 | `tool-server/tools/web-search/openai-web-search-provider.ts` 負責 Responses 請求及引用投影。`openai-web-search-model.ts` 解析端點。`packages/utils/core-config/openai-web-search.ts` 定義 provider 與調整選項的 schema。 | `tools/web-search.ts` 匯出 provider。`default-web-search-providers.ts`、`resolve-provider.ts` 與 `types.ts` 處理註冊、錯誤及 provider ID。`tools/web.ts` 與 `web/provider-page-extraction.ts` 處理環境及僅搜尋的路由。Core config 的 `types.ts`、`v2.ts` 接入 schema，Web 設定產生器也納入舊版別名。 |
-| 相容端點的圖像生成與工具圖像 | `tool-server/tools/image-script-openai-compatible.ts` 負責圖像 script provider，由 `apps/core/tests/tool-server/image-script-openai-compatible.test.ts` 涵蓋。圖像生成 skill 提供對應範例。`packages/utils/openai-compatible-tool-images.ts` 負責 chat 模型輸入的轉換。 | `tools/image-script.ts` 註冊 script provider，相關測試隔離環境選擇。`packages/utils/model-provider.ts` 將圖像轉換套用至相容的 Chat Completions。 |
+| 相容端點的圖像生成 | `tool-server/tools/image-script-openai-compatible.ts` 負責圖像 script provider。 | 圖像生成 skill 提供範例。媒體處理沿用上游。 |
 | 來源 session 權限與 Orchestrate | — | `tool-server/create-tool-server.ts`、`request-control-authority.ts`、`tools/surface.ts`、`tools/bash-impl.ts`、`apps/tool-bridge/client.ts` 與 `packages/plugin-runtime/types.ts` 傳遞或使用發起者的 session。`tools/orchestrate.ts` 與 `surface/discord/discord-thread-control.ts` 負責路由及已發送訊息的讀取限制。 |
 | GitHub 發布與替換 | — | `github/webhook/github-webhook-server.ts` 負責發布提示詞與重送檢查。`github/github-state.ts` 追蹤待完成的中斷。Permalink 與 UUID 產生方式繼承自上游 PR #35 和 #36。 |
-| Agent、subagent 與 Redis 修正 | — | `packages/agent/adapters/ai-sdk/adapter.ts` 與 `auto-compaction.ts` 處理結束原因與輸入保護。Core 的 `bus-agent-runner.ts` 提供輸入邊界。`workflow/workflow-subagent-dispatcher.ts`、`subagent-follow-up.ts` 及 `tools/orchestrate.ts` 處理重試與有 key 的傳送。`packages/event-bus/redis-streams-bus.ts` 協調訂閱清理。 |
+| Agent 與投遞 | — | `packages/agent/adapters/ai-sdk/adapter.ts` 處理本機工具呼叫與用量。`packages/request-delivery` 協調投遞，`packages/event-bus/redis-streams-bus.ts` 處理訂閱關閉。 |
 | Core 啟動與記憶體診斷 | `runtime/start-core-runtime.ts` 負責啟動 Result 收束。`shared/isolate-memory.ts` 負責探測與收集，`runtime/memory-sampler.ts` 負責定期取樣。 | `runtime/main.ts` 委派啟動流程，`create-core-runtime.ts` 接入收集器、事件診斷與取樣器。`thread-search-worker.ts`、`thread-materializer-worker-isolate.ts` 與 `thread-summarization-worker.ts` 安裝回應程式。重啟 watchdog 政策與上游共用。 |
 | 架構檢查 | — | `scripts/architecture/manifest.ts`、`precise-exception-identities.ts` 與 `core-final-boundary-identities.ts` 註冊 Catalina 的邊界。`architecture.test.ts` 涵蓋 Telegram router consumer 的註冊。 |
 

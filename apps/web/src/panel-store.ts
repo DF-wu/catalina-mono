@@ -24,7 +24,7 @@ const layoutSchema = (side: keyof typeof panelSizes) =>
       width: z.number().int().min(panelSizes[side].min).max(panelSizes[side].max),
     })
     .strict();
-const fileTargetSchema = z.discriminatedUnion("type", [
+export const fileTargetSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("path"),
@@ -310,6 +310,7 @@ export function createPanelStore(
         const activeId =
           current.activeId === id ? items[Math.min(index, items.length - 1)]?.id : current.activeId;
         updateTabs(threadId, { items, activeId });
+        if (!items.length) updateRight(threadId, { open: false });
       },
       resolveFile: (threadId, id, target) => {
         const current = get().tabs.get(threadId);

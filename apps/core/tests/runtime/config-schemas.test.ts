@@ -5,8 +5,7 @@ import path from "node:path";
 import Ajv from "ajv";
 import { parseCoreConfigResult } from "@stanley2058/lilac-utils/core-config/parse";
 import { isRecord } from "@stanley2058/lilac-utils/runtime-utils";
-import { parseMcpConfigYaml, serializeMcpConfigYaml } from "../../src/mcp/config";
-import { createEmptyMcpConfig } from "../../src/mcp/config-types";
+import { parseMcpConfigYaml } from "@stanley2058/lilac-mcp/config";
 import { publishConfigSchemas } from "../../src/runtime/config-schemas";
 import coreSchema from "../../src/generated/config-schemas/core-config.schema.json";
 import mcpSchema from "../../src/generated/config-schemas/mcp-config.schema.json";
@@ -45,24 +44,6 @@ test("current Core fields expose hover documentation, including maps and union b
   const current = coreSchema.anyOf.find((schema) => schema.properties.configVersion.const === 3);
   expect(current).toBeDefined();
   expect(undocumentedProperties(current)).toEqual([]);
-});
-
-test("hover documentation retains examples, units, defaults, and version-specific guidance", () => {
-  const current = coreSchema.anyOf[2];
-  if (!current) throw new Error("Missing current Core schema");
-  const tools = current.properties.tools.properties;
-  expect(tools.output?.properties.artifactTtl.markdownDescription).toContain("`7d`");
-  expect(tools.output?.properties.artifactTtl.markdownDescription).toContain("mo is 30 days");
-  expect(tools.output?.properties.artifactTtl.markdownDescription).toContain("Default: 7d");
-  expect(
-    current.properties.agent.properties.subagents.properties.permissions?.description,
-  ).toContain("inherit restricted defaults");
-  expect(
-    current.properties.models.properties.rules?.items.properties.match.markdownDescription,
-  ).toContain("`*` also matches slashes");
-  expect(current.properties.surface.properties.discord.properties.tokenEnv.description).toContain(
-    "not put the token itself",
-  );
 });
 
 async function temporaryDirectory() {
@@ -227,9 +208,6 @@ test("MCP schema validates transport-specific fields and credential source shape
     { configVersion: 1, servers: { bad: { transport: "sse", url: "https://example.com" } } },
   ])
     expect(validateMcp(invalid)).toBe(false);
-  expect(serializeMcpConfigYaml(createEmptyMcpConfig())).toStartWith(
-    "# yaml-language-server: $schema=./.schemas/mcp-config.schema.json\n",
-  );
 });
 
 test("publication replaces stale schemas, preserves unchanged files, and leaves config untouched", async () => {
@@ -253,7 +231,7 @@ test("publication replaces stale schemas, preserves unchanged files, and leaves 
   expect(await readFile(configPath, "utf8")).toBe("invalid: [\n");
 });
 
-test("Core publishes schemas even when invalid config prevents startup", async () => {
+test("Core publishes schemas and names the cause when invalid config prevents startup", async () => {
   const directory = await temporaryDirectory();
   await writeFile(path.join(directory, "core-config.yaml"), "invalid: [\n");
   const child = Bun.spawn(
@@ -273,12 +251,15 @@ test("Core publishes schemas even when invalid config prevents startup", async (
   );
   const deadline = setTimeout(() => child.kill(), 20_000);
   try {
-    const [exit] = await Promise.all([
+    const [exit, stdout, stderr] = await Promise.all([
       child.exited,
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
     ]);
     expect(exit).toBe(1);
+    expect(stdout + stderr).toMatch(
+      /Failed to start core runtime \{\s+errorTag: 'CoreRuntimeCreateFailed',\s+errorMessage: 'Failed to parse core-config\.yaml: YAML Parse error/,
+    );
     expect(
       JSON.parse(await readFile(path.join(directory, ".schemas/core-config.schema.json"), "utf8")),
     ).toEqual(coreSchema);

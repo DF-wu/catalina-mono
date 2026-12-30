@@ -1,10 +1,102 @@
 import { describe, expect, test } from "bun:test";
+import { Virtualizer } from "@tanstack/react-virtual";
 import {
+  anchorShift,
   bufferedRange,
   resizeCorrection,
   retryClampedShift,
+  rowsChangeCorrection,
   shiftScroll,
 } from "../src/components/use-reading-anchor";
+import { readRows } from "../src/components/use-virtual-rows";
+
+function scroller(start: number, max: number) {
+  let top = start;
+  return {
+    get scrollTop() {
+      return top;
+    },
+    set scrollTop(value: number) {
+      top = Math.max(0, Math.min(max, value));
+    },
+    scrollHeight: max + 500,
+    clientHeight: 500,
+    querySelector: () => null,
+    style: { overflowY: "" },
+  };
+}
+
+describe("filling in earlier turns", () => {
+  function timeline(initialOffset = 490, inserted = 6) {
+    const virtual = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: 20,
+      estimateSize: () => 240,
+      getScrollElement: () => null,
+      initialRect: { width: 400, height: 500 },
+      initialOffset,
+      overscan: 0,
+      scrollToFn: () => {},
+      observeElementRect: () => {},
+      observeElementOffset: () => {},
+    });
+    const { key, start } = virtual.getVirtualItems()[0]!;
+    virtual.setOptions({
+      ...virtual.options,
+      count: 20 + inserted,
+      getItemKey: (index) => index - inserted,
+    });
+    return { virtual, anchor: { key, start, inset: 0, block: undefined } };
+  }
+
+  test("renders the anchored turns before layout without moving the scroll offset", () => {
+    const { virtual, anchor } = timeline();
+    const shift = anchorShift(virtual, anchor)!;
+    expect(shift).toBe(6 * 240);
+    expect(readRows(virtual, 490 + shift).map((row) => row.key)).toEqual([2, 3, 4]);
+    expect(virtual.scrollOffset).toBe(490);
+    expect(readRows(virtual).map((row) => row.key)).toEqual([-4, -3, -2]);
+  });
+
+  test("a row removed above the anchor shifts the rendered window back", () => {
+    const { virtual, anchor } = timeline(490, -1);
+    const shift = anchorShift(virtual, anchor)!;
+    expect(shift).toBe(-240);
+    expect(readRows(virtual, 490 + shift).map((row) => row.key)).toEqual([2, 3, 4]);
+    expect(virtual.scrollOffset).toBe(490);
+  });
+
+  test("a measurement retry keeps the reading row mounted through a large prepend", () => {
+    const { virtual, anchor } = timeline(490, 10);
+    const windowKeys = (pending: number) =>
+      readRows(virtual, 490 + anchorShift(virtual, anchor, pending)!).map((row) => row.key);
+    expect(windowKeys(0)).toContain(anchor.key);
+    virtual.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+    virtual.resizeItem(9, 420);
+    const pending = rowsChangeCorrection(virtual, anchor);
+    expect(pending).toBe(2580);
+    expect(windowKeys(pending)).toContain(anchor.key);
+    expect(virtual.scrollOffset).toBe(490);
+  });
+
+  test("growth near the end is applied once even when layout changes the estimate", () => {
+    const { virtual, anchor } = timeline(4250, 2);
+    expect(anchorShift(virtual, anchor)).toBe(480);
+    virtual.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+    virtual.resizeItem(1, 640);
+    expect(rowsChangeCorrection(virtual, anchor)).toBe(880);
+    expect(rowsChangeCorrection(virtual, anchor)).toBe(0);
+  });
+
+  test("restoring includes the last height measured by a ref after render", () => {
+    const { virtual, anchor } = timeline();
+    const predicted = anchorShift(virtual, anchor)!;
+    virtual.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+    virtual.resizeItem(5, 429);
+    expect(anchorShift(virtual, anchor)).toBe(predicted + 189);
+    expect(anchorShift(virtual, { ...anchor, start: anchor.start + 189 })).toBe(predicted);
+    expect(anchorShift(virtual, { ...anchor, key: "removed" })).toBeUndefined();
+  });
+});
 
 const rows = Array.from({ length: 20 }, (_, index) => ({
   start: index * 500,
@@ -26,6 +118,52 @@ describe("bufferedRange", () => {
     const range = { startIndex: 0, endIndex: 1, overscan: 1, count: 3 };
     expect(bufferedRange(range, rows.slice(0, 3), 0, 800)).toEqual({ ...range, endIndex: 2 });
   });
+
+  test("keeps the last turn when its growth moved the offset past the end of the list", () => {
+    const [header, turn, trailing, footer] = [
+      { start: 0, end: 48 },
+      { start: 48, end: 96_877 },
+      { start: 96_877, end: 96_877 },
+      { start: 96_877, end: 97_017 },
+    ];
+    const range = { startIndex: 3, endIndex: 3, overscan: 1, count: 4 };
+    expect(bufferedRange(range, [header, turn, trailing, footer], 99_585, 900)).toEqual({
+      ...range,
+      startIndex: 1,
+    });
+  });
+});
+
+test("prepending DMs compensates for measured turns and a newly revealed timestamp once", () => {
+  const virtual = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+    count: 5,
+    initialRect: { width: 393, height: 852 },
+    measureElement: (row) => row.offsetHeight,
+    getScrollElement: () => null,
+    estimateSize: () => 240,
+    scrollToFn: () => {},
+    observeElementRect: () => {},
+    observeElementOffset: () => {},
+  });
+  virtual.getTotalSize();
+  virtual.resizeItem(1, 179);
+  virtual.isScrolling = true;
+  virtual.elementsCache.set(2, { offsetHeight: 314 } as HTMLDivElement);
+  virtual.elementsCache.set(3, {
+    offsetHeight: 350,
+    getBoundingClientRect: () => ({ top: 100 }),
+  } as HTMLDivElement);
+  const anchor = {
+    key: 3,
+    start: 240,
+    block: {
+      isConnected: true,
+      getBoundingClientRect: () => ({ top: 156 }),
+    } as HTMLElement,
+    inset: 20,
+  };
+  expect(rowsChangeCorrection(virtual, anchor)).toBe(179 + 314 + 36);
+  expect(rowsChangeCorrection(virtual, anchor)).toBe(0);
 });
 
 describe("resizeCorrection", () => {
@@ -79,21 +217,6 @@ describe("resizeCorrection", () => {
 });
 
 describe("shiftScroll", () => {
-  function scroller(start: number, max: number) {
-    let top = start;
-    return {
-      get scrollTop() {
-        return top;
-      },
-      set scrollTop(value: number) {
-        top = Math.max(0, Math.min(max, value));
-      },
-      scrollHeight: max + 500,
-      clientHeight: 500,
-      querySelector: () => null,
-    };
-  }
-
   test("keeps nothing when the scroll range takes the whole shift", () => {
     const virtual = { scrollOffset: 1000, isScrolling: false };
     expect(shiftScroll(virtual, scroller(1000, 2000), 100, "t")).toBeUndefined();

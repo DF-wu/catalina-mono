@@ -12,11 +12,11 @@ import {
 import {
   BusAgentRunnerAuthenticationProjectionInvalid,
   busAgentRunnerDeliveryDisposition,
-} from "../../src/surface/bridge/bus-agent-runner";
+} from "../../src/surface/bridge/bus-agent-runner/errors";
 import {
   isAuthenticatedRequestProjectionSemanticallyValid,
   isPersistedRecoveryAuthenticatedRequestProjectionSemanticallyValid,
-} from "../../src/surface/authenticated-request";
+} from "@stanley2058/lilac-surface-contracts/authenticated-request";
 
 function requestMessage(input: {
   readonly eventId: string;
@@ -70,13 +70,6 @@ function trustedUnknownProjection(input: {
 }
 
 describe("request message cache", () => {
-  it("has no independent bus subscription and accepts runner ingestion synchronously", () => {
-    const cache = createRequestMessageCache();
-    const message = requestMessage({ eventId: "1-0", requestId: "request-1" });
-    expect(cache.cacheMessage(message).status).toBe("ok");
-    expect(cache.get("request-1")).toHaveLength(1);
-  });
-
   it("preserves structured resources in current-request and alias message caches", () => {
     const cache = createRequestMessageCache();
     const resource = {

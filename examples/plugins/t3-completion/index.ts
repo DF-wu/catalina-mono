@@ -1,12 +1,12 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import type { JobOwner } from "../../../apps/core/src/jobs/job-domain";
-import type { JobInProcessOutput } from "../../../apps/core/src/jobs/job-service";
+import type { JobOwner } from "../../../packages/execution/src/jobs/job-domain";
+import type { JobInProcessOutput } from "../../../packages/execution/src/jobs/job-service";
 import type {
   McpCatalogTool,
   McpConvertedTool,
   McpRegistryApi,
-} from "../../../apps/core/src/mcp/registry-types";
+} from "../../../packages/mcp/src/registry-types";
 import type { CoreLevel1ToolSpec, CoreToolPlugin } from "../../../apps/core/src/plugins/types";
 
 const id = z

@@ -418,10 +418,10 @@ commands are logged.
 
 ### Conversation memory
 
-Telegram history joins the shared conversation memory in `apps/core/src/conversation`
+Telegram history joins the shared conversation memory in `packages/conversation-memory`
 the same way native history does. When the surface is running, Core attaches
 `telegram-surface.db` to the conversation thread store as a source
-(`apps/core/src/surface/telegram/telegram-conversation-source.ts`), and the
+(`packages/conversation-memory/src/telegram-conversation-source.ts`), and the
 summarization worker receives the same path.
 
 - **What is indexed.** Every session is one thread: a DM, a group chat, or one

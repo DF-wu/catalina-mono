@@ -1,7 +1,8 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { Panic, Result } from "better-result";
+import { Logger } from "@stanley2058/simple-module-logger";
 
-import { TemporaryTranscriptStore } from "../../helpers/migrated-native-dbs";
+import { TemporaryTranscriptStore } from "../../../../../packages/transcript/tests/helpers/migrated-transcript-db";
 import {
   adaptSurfaceOperationToRelay,
   bridgeBusToAdapter as bridgeBusToAdapterImpl,
@@ -10,25 +11,16 @@ import {
   mergeContinuationText,
 } from "../../../src/surface/bridge/subscribe-from-bus";
 import {
-  SurfaceInvalidInput,
-  SurfaceMessageNotFound,
-  SurfaceOperationPartiallyCompleted,
-  SurfaceOperationUnsupported,
   SurfacePermissionDenied,
-  SurfacePlatformMismatch,
-  SurfaceRateLimited,
-  SurfaceSessionMismatch,
   SurfaceUnavailable,
-  type SurfaceOperationError,
-} from "../../../src/surface/adapter";
+} from "@stanley2058/lilac-surface-contracts/adapter";
 import type {
-  SurfaceFinalTextMode,
   SurfaceOperationResult,
   SurfaceOutputPart,
   SurfaceOutputPartDisposition,
   SurfaceOutputResult,
   StartOutputOpts,
-} from "../../../src/surface/adapter";
+} from "@stanley2058/lilac-surface-contracts/adapter";
 import type {
   ContentOpts,
   LimitOpts,
@@ -36,11 +28,11 @@ import type {
   SurfaceMessage,
   SurfaceSelf,
   SurfaceSession,
-} from "../../../src/surface/types";
-import type { MsgRef, SessionRef } from "../../../src/surface/types";
-import { createDiscordRelayPolicy } from "../../../src/surface/discord/discord-runtime-descriptor";
-import { createGithubRelayPolicy } from "../../../src/surface/github/github-runtime-descriptor";
-import { SurfaceIngressAcknowledgementCleanupFailed } from "../../../src/surface/runtime-descriptor";
+} from "@stanley2058/lilac-surface-contracts/types";
+import type { MsgRef, SessionRef } from "@stanley2058/lilac-surface-contracts/types";
+import { createDiscordRelayPolicy } from "@stanley2058/lilac-surface-discord/discord-runtime-descriptor";
+import { createGithubRelayPolicy } from "@stanley2058/lilac-surface-github/github-runtime-descriptor";
+import { SurfaceIngressAcknowledgementCleanupFailed } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 
 import {
   createMemoryBlobStore,
@@ -50,8 +42,10 @@ import {
 import {
   createLilacBus,
   lilacEventTypes,
+  outReqTopic,
   type LilacDataForType,
   type LilacEventType,
+  type RawBus,
 } from "@stanley2058/lilac-event-bus";
 import {
   clearGithubAck,
@@ -59,16 +53,16 @@ import {
   setGithubAck,
   setGithubLatestRequestForSession,
   type GithubAckState,
-} from "../../../src/github/github-state";
+} from "../../../../../packages/surface-github/src/github-state";
 import {
   TranscriptStoreSqliteDriverFailure,
   type TranscriptStore,
-} from "../../../src/transcript/transcript-store";
-import { SurfaceAdapterTestBase } from "../../helpers/surface-adapter-test-base";
+} from "@stanley2058/lilac-transcript/transcript-store";
+import { SurfaceAdapterTestBase } from "../../../../../packages/surface-contracts/tests/helpers/surface-adapter-test-base";
 import {
   createInMemoryDeliveryBus as createInMemoryRawBus,
   type DeliveryObservation,
-} from "../../helpers/in-memory-delivery-bus";
+} from "../../../../../packages/event-bus/tests/helpers/in-memory-delivery-bus";
 
 class FakeOutputStream {
   public readonly parts: SurfaceOutputPart[] = [];
@@ -77,12 +71,16 @@ class FakeOutputStream {
   public aborted: string | undefined;
   public nextPushFailure: Error | null = null;
   public nextAbortFailure: Error | null = null;
+  public finishFailure: string | null = null;
+  /** Holds `finish` back, as a stream does while it waits for another attempt. */
+  public waitToFinish: (() => Promise<void>) | null = null;
+  public onAbort: (() => void) | null = null;
   public finishResult: SurfaceOutputResult | null = null;
   private created = false;
 
   constructor(
     private readonly onFirstPush?: () => void,
-    private readonly finalTextMode: SurfaceFinalTextMode = "continuation",
+
     private readonly platform: "discord" | "github" | "telegram" | "native" = "discord",
     private readonly terminalPartTypes: ReadonlySet<SurfaceOutputPart["type"]> = new Set(),
   ) {}
@@ -131,6 +129,16 @@ class FakeOutputStream {
   }
 
   async finish(): Promise<SurfaceOperationResult<SurfaceOutputResult>> {
+    await this.waitToFinish?.();
+    if (this.finishFailure !== null) {
+      return Result.err(
+        new SurfaceUnavailable({
+          platform: this.platform,
+          operation: "finish-output",
+          message: this.finishFailure,
+        }),
+      );
+    }
     this.finished = true;
     if (this.finishResult) return Result.ok(this.finishResult);
     const last: MsgRef = { platform: "discord", channelId: "chan", messageId: "m_out" };
@@ -151,11 +159,8 @@ class FakeOutputStream {
       );
     }
     this.aborted = reason;
+    this.onAbort?.();
     return Result.ok(undefined);
-  }
-
-  getFinalTextMode(): SurfaceFinalTextMode {
-    return this.finalTextMode;
   }
 }
 
@@ -167,8 +172,7 @@ class FakeAdapter extends SurfaceAdapterTestBase {
   public typingStarts: SessionRef[] = [];
   public typingStops = 0;
   public deletedMsgs: MsgRef[] = [];
-  public outputFinalTextMode: SurfaceFinalTextMode = "continuation";
-  public outputFinalTextModesByStart: SurfaceFinalTextMode[] = [];
+  public sentTexts: Array<string | undefined> = [];
   public terminalPartTypes = new Set<SurfaceOutputPart["type"]>();
   public failNextStart = false;
   public nextStreamPushFailure: Error | null = null;
@@ -201,7 +205,6 @@ class FakeAdapter extends SurfaceAdapterTestBase {
     this.lastStart = { sessionRef, opts };
     this.starts.push({ sessionRef, opts });
     const outputMessageId = `m_out_${this.nextOutputMessageId++}`;
-    const mode = this.outputFinalTextModesByStart.shift() ?? this.outputFinalTextMode;
     const s = new FakeOutputStream(
       () => {
         if (sessionRef.platform !== "discord") return;
@@ -211,7 +214,6 @@ class FakeAdapter extends SurfaceAdapterTestBase {
           messageId: outputMessageId,
         });
       },
-      mode,
       sessionRef.platform,
       this.terminalPartTypes,
     );
@@ -233,11 +235,16 @@ class FakeAdapter extends SurfaceAdapterTestBase {
   }
 
   async sendMsg(
-    _sessionRef: SessionRef,
-    _content: ContentOpts,
+    sessionRef: SessionRef,
+    content: ContentOpts,
     _opts?: SendOpts,
   ): Promise<SurfaceOperationResult<MsgRef>> {
-    throw new Error("not implemented");
+    this.sentTexts.push(content.text);
+    return Result.ok({
+      platform: sessionRef.platform,
+      channelId: sessionRef.channelId,
+      messageId: `m_sent_${this.sentTexts.length}`,
+    } as MsgRef);
   }
   async readMsg(_msgRef: MsgRef): Promise<SurfaceOperationResult<SurfaceMessage | null>> {
     throw new Error("not implemented");
@@ -271,25 +278,23 @@ class FakeAdapter extends SurfaceAdapterTestBase {
   async listReactions(_msgRef: MsgRef): Promise<SurfaceOperationResult<string[]>> {
     throw new Error("not implemented");
   }
-
-  async subscribe(): Promise<{ stop(): Promise<void> }> {
-    throw new Error("not implemented");
-  }
-
-  async markRead(
-    _sessionRef: SessionRef,
-    _upToMsgRef?: MsgRef,
-  ): Promise<SurfaceOperationResult<void>> {
-    throw new Error("not implemented");
-  }
 }
 
 async function bridgeBusToAdapter(
-  params: Omit<Parameters<typeof bridgeBusToAdapterImpl>[0], "policy" | "blobStore"> & {
+  input: Omit<
+    Parameters<typeof bridgeBusToAdapterImpl>[0],
+    "policy" | "blobStore" | "reportFatalError"
+  > & {
     readonly blobStore?: BlobStore;
   },
 ) {
-  const blobStore = params.blobStore ?? (await defaultBlobStore());
+  const blobStore = input.blobStore ?? (await defaultBlobStore());
+  const params = {
+    ...input,
+    reportFatalError: (error: Error) => {
+      throw error;
+    },
+  };
   if (params.platform === "discord") {
     return bridgeBusToAdapterImpl({
       ...params,
@@ -311,12 +316,7 @@ let sharedBlobStore: BlobStore | undefined;
 async function defaultBlobStore(): Promise<BlobStore> {
   if (sharedBlobStore) return sharedBlobStore;
   const created = await createMemoryBlobStore();
-  sharedBlobStore = created.match({
-    ok: (store) => store,
-    err: (error) => {
-      throw error;
-    },
-  });
+  sharedBlobStore = created.unwrap();
   return sharedBlobStore;
 }
 
@@ -325,24 +325,41 @@ async function startRelay(
   {
     adapter = new FakeAdapter(),
     onDelivery,
+    failStartForTopic,
     platform = "discord",
     sessionId = "chan",
     ...options
   }: Partial<Omit<Parameters<typeof bridgeBusToAdapter>[0], "adapter" | "bus">> & {
     adapter?: FakeAdapter;
     onDelivery?: (delivery: DeliveryObservation) => void;
+    failStartForTopic?: (topic: string) => boolean;
     sessionId?: string;
   } = {},
 ) {
-  const bus = createLilacBus(createInMemoryRawBus(onDelivery));
-  const bridge = await bridgeBusToAdapter({
-    adapter,
-    bus,
-    platform,
-    subscriptionId: "relay-test",
-    idleTimeoutMs: 10_000,
-    ...options,
+  const raw = createInMemoryRawBus(onDelivery, undefined, failStartForTopic);
+  const requestEventDeliveries: Array<() => Promise<unknown>> = [];
+  let handleRequestEvent: Parameters<RawBus["subscribe"]>[2] | undefined;
+  const bus = createLilacBus({
+    ...raw,
+    subscribe: (topic, opts, handler) => {
+      if (topic !== "evt.request") return raw.subscribe(topic, opts, handler);
+      handleRequestEvent = handler;
+      return raw.subscribe(topic, opts, (message, context) => {
+        requestEventDeliveries.push(() => handleRequestEvent!(message, context));
+        return handler(message, context);
+      });
+    },
   });
+  const startBridge = (bridgeAdapter: FakeAdapter) =>
+    bridgeBusToAdapter({
+      adapter: bridgeAdapter,
+      bus,
+      platform,
+      subscriptionId: "relay-test",
+      idleTimeoutMs: 10_000,
+      ...options,
+    });
+  const bridge = await startBridge(adapter);
   const headers = { request_id: requestId, session_id: sessionId, request_client: platform };
   const publishOutput = <TType extends LilacEventType>(
     type: TType,
@@ -354,6 +371,10 @@ async function startRelay(
     bridge,
     publishOutput,
     publishReply: () => bus.publish(lilacEventTypes.EvtRequestReply, {}, { headers }),
+    /** Starts the bridge of a restarted Core, which gets the events that are delivered from now on. */
+    startBridge,
+    /** Delivers a recorded evt.request event again, as after a lost acknowledgement. */
+    redeliverRequestEvent: (index: number) => requestEventDeliveries[index]!(),
     publishReanchor: () =>
       bus.publish(lilacEventTypes.CmdSurfaceOutputReanchor, { inheritReplyTo: true }, { headers }),
     publishDelta: (delta: string) =>
@@ -361,6 +382,12 @@ async function startRelay(
     publishFinal: (finalText: string) =>
       publishOutput(lilacEventTypes.EvtAgentOutputResponseText, { finalText }),
   };
+}
+
+function finishedAnswers(adapter: FakeAdapter): Array<string | undefined> {
+  return adapter.streams
+    .filter((stream) => stream.finished)
+    .map((stream) => stream.parts.findLast((part) => part.type === "text.set")?.text);
 }
 
 function discordHeaders(requestId: string, sessionId = "chan") {
@@ -398,30 +425,9 @@ async function uploadTestBlob(bytes: Uint8Array): Promise<BlobHandleV1> {
     source: bytes,
     retention: { kind: "durable" },
   });
-  const upload = started.match({
-    ok: (value) => value,
-    err: (error) => {
-      throw error;
-    },
-  });
-  (await upload.completion).match({
-    ok: () => undefined,
-    err: (error) => {
-      throw error;
-    },
-  });
+  const upload = started.unwrap();
+  (await upload.completion).unwrap();
   return upload.handle;
-}
-
-function relayFailure(error: SurfaceOperationError): BusToAdapterEffectFailed {
-  try {
-    adaptSurfaceOperationToRelay("push-output", Result.err(error));
-    throw new Error("expected relay adaptation failure");
-  } catch (cause) {
-    expect(cause).toBeInstanceOf(BusToAdapterEffectFailed);
-    if (!(cause instanceof BusToAdapterEffectFailed)) throw cause;
-    return cause;
-  }
 }
 
 describe("mergeContinuationText", () => {
@@ -429,116 +435,71 @@ describe("mergeContinuationText", () => {
     expect(mergeContinuationText("hello wor", "world")).toBe("hello world");
     expect(mergeContinuationText("abab", "ababc")).toBe("ababc");
     expect(mergeContinuationText("aaab", "abaa")).toBe("aaabaa");
-    expect(mergeContinuationText("first", "second")).toBe("firstsecond");
+    expect(mergeContinuationText("first", "second")).toBe("first\n\nsecond");
+    expect(mergeContinuationText("first\n", "second")).toBe("first\n\nsecond");
     expect(mergeContinuationText("", "next")).toBe("next");
     expect(mergeContinuationText("kept", "")).toBe("kept");
   });
 
   it("merges long repeated continuations at the longest overlap", () => {
     const replayed = "a".repeat(200_000);
-    expect(mergeContinuationText(`${replayed}b`, replayed)).toBe(`${replayed}b${replayed}`);
+    expect(mergeContinuationText(`${replayed}b`, replayed)).toBe(`${replayed}b\n\n${replayed}`);
     expect(mergeContinuationText(replayed, `${replayed.slice(1)}c`)).toBe(`${replayed}c`);
   });
 });
 
-describe("surface operation relay adaptation", () => {
-  it.each([
-    new SurfaceOperationUnsupported({
-      platform: "discord",
-      operation: "push-output",
-      message: "unsupported secret=hidden",
-    }),
-    new SurfacePlatformMismatch({
-      operation: "push-output",
-      refRole: "sessionRef",
-      expectedPlatform: "discord",
-      receivedPlatform: "github",
-      message: "platform mismatch secret=hidden",
-    }),
-    new SurfaceSessionMismatch({
-      operation: "push-output",
-      refRole: "replyTo",
-      expectedSessionId: "expected",
-      receivedSessionId: "received",
-      message: "session mismatch secret=hidden",
-    }),
-    new SurfaceInvalidInput({
-      platform: "discord",
-      operation: "push-output",
-      field: "content",
-      message: "invalid secret=hidden",
-    }),
-    new SurfaceMessageNotFound({
-      platform: "discord",
-      operation: "push-output",
-      message: "missing secret=hidden",
-    }),
-    new SurfacePermissionDenied({
-      platform: "discord",
-      operation: "push-output",
-      message: "forbidden secret=hidden",
-    }),
-  ])("classifies $error._tag as a safe permanent failure", (error) => {
-    const failure = relayFailure(error);
-
-    expect(failure).toMatchObject({
-      operation: "push-output",
-      failureKind: "permanent",
-      surfaceErrorTag: error._tag,
-      created: null,
-      cause: { errorTag: error._tag },
+describe("adaptSurfaceOperationToRelay", () => {
+  it("names the surface error without exposing the provider message", () => {
+    const failure = Result.try({
+      try: () =>
+        adaptSurfaceOperationToRelay(
+          "push-output",
+          Result.err(
+            new SurfacePermissionDenied({
+              platform: "discord",
+              operation: "push-output",
+              message: "forbidden secret=hidden",
+            }),
+          ),
+        ),
+      catch: (cause) => cause,
     });
-    expect(JSON.stringify(failure)).not.toContain("secret=hidden");
-  });
+    if (failure.isOk()) throw new Error("expected relay adaptation failure");
 
-  it.each([
-    new SurfaceRateLimited({
-      platform: "discord",
+    expect(failure.error).toBeInstanceOf(BusToAdapterEffectFailed);
+    expect(failure.error).toMatchObject({
       operation: "push-output",
-      retryAfterMs: 2500,
-      message: "rate limited secret=hidden",
-    }),
-    new SurfaceUnavailable({
-      platform: "discord",
-      operation: "push-output",
-      message: "unavailable secret=hidden",
-    }),
-  ])("classifies $error._tag as a safe transient failure", (error) => {
-    const failure = relayFailure(error);
-
-    expect(failure).toMatchObject({
-      operation: "push-output",
-      failureKind: "transient",
-      surfaceErrorTag: error._tag,
-      created: null,
-      cause: { errorTag: error._tag },
+      cause: { errorTag: "SurfacePermissionDenied" },
+      message: "Surface relay operation 'push-output' failed (SurfacePermissionDenied)",
     });
-    expect(JSON.stringify(failure)).not.toContain("secret=hidden");
-  });
-
-  it("preserves partial-completion context without exposing the provider message", () => {
-    const created = { platform: "discord" as const, channelId: "channel", messageId: "message" };
-    const failure = relayFailure(
-      new SurfaceOperationPartiallyCompleted({
-        platform: "discord",
-        operation: "push-output",
-        created,
-        message: "partial secret=hidden",
-      }),
-    );
-
-    expect(failure).toMatchObject({
-      operation: "push-output",
-      failureKind: "partial-completion",
-      surfaceErrorTag: "SurfaceOperationPartiallyCompleted",
-      created,
-      cause: { errorTag: "SurfaceOperationPartiallyCompleted" },
-    });
-    expect(JSON.stringify(failure)).not.toContain("secret=hidden");
+    expect(JSON.stringify(failure.error)).not.toContain("secret=hidden");
   });
 });
 
 describe("bridgeBusToAdapter", () => {
+  it("logs why the finished answer could not be linked to its transcript", async () => {
+    let finished = false;
+    const { transcriptStore } = recordingTranscriptStore({
+      linkSurfaceMessagesToRequest: () => {
+        if (finished) throw new Error("database is locked token=hidden");
+      },
+    });
+    const { bridge, publishReply, publishDelta, publishFinal } = await startRelay(
+      "discord:chan:msg_link_failure",
+      { transcriptStore },
+    );
+    using logged = spyOn(Logger.prototype, "error").mockImplementation(() => {});
+    await publishReply();
+    await publishDelta("answer");
+    finished = true;
+    await publishFinal("answer");
+    await bridge.stop();
+
+    const output = JSON.stringify(logged.mock.calls);
+    expect(output).toContain("failed to link transcript to surface messages");
+    expect(output).toContain("database is locked token=<redacted>");
+  });
+
   it("keeps an idle relay alive with invisible agent activity", async () => {
     const requestId = "discord:chan:msg_activity";
     const scheduled: Array<{ active: boolean; callback: () => void }> = [];
@@ -697,12 +658,7 @@ describe("bridgeBusToAdapter", () => {
 
   it("fully verifies a generated blob before pushing a Discord attachment", async () => {
     const created = await createMemoryBlobStore();
-    const blobStore = created.match({
-      ok: (store) => store,
-      err: (error) => {
-        throw error;
-      },
-    });
+    const blobStore = created.unwrap();
     const sourceController = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
     const uploadStarted = await blobStore.startUpload({
       source: new ReadableStream<Uint8Array>({
@@ -714,12 +670,7 @@ describe("bridgeBusToAdapter", () => {
       retention: { kind: "durable" },
     });
     const controlledSource = await sourceController.promise;
-    const upload = uploadStarted.match({
-      ok: (value) => value,
-      err: (error) => {
-        throw error;
-      },
-    });
+    const upload = uploadStarted.unwrap();
     const resolveStarted = Promise.withResolvers<{ readonly timeoutMs: number }>();
     const observedBlobStore = new Proxy(blobStore, {
       get(target, property, receiver) {
@@ -943,21 +894,153 @@ describe("bridgeBusToAdapter", () => {
     await bridge.stop();
   });
 
+  it("starts a relay once a connection for its output is free", async () => {
+    const requestId = "discord:chan:msg_no_connection";
+    let refusals = 1;
+    const dispositions: string[] = [];
+    const timeouts = new Set<() => void>();
+    const { adapter, bridge, publishReply, publishFinal } = await startRelay(requestId, {
+      failStartForTopic: (topic) => topic === outReqTopic(requestId) && refusals-- > 0,
+      onDelivery: ({ topic, disposition }) => {
+        if (topic === "evt.request") dispositions.push(disposition);
+      },
+      scheduleIdleTimeout: (callback) => {
+        timeouts.add(callback);
+        return () => timeouts.delete(callback);
+      },
+    });
+
+    await publishReply();
+    expect(dispositions).toEqual(["commit"]);
+    expect(adapter.typingStarts).toHaveLength(1);
+    // A timer that a failed start leaves behind would later end the relay of the next one.
+    expect(timeouts.size).toBe(1);
+
+    await publishFinal("done");
+    expect(adapter.stream?.finished).toBe(true);
+    expect(timeouts.size).toBe(0);
+
+    await bridge.stop();
+  });
+
+  it("gives a reply that waits for a connection back when the bridge stops", async () => {
+    const requestId = "discord:chan:msg_stop_without_connection";
+    let starts = 0;
+    const refused = Promise.withResolvers<void>();
+    const dispositions: string[] = [];
+    const { adapter, bridge, publishReply } = await startRelay(requestId, {
+      failStartForTopic: (topic) => {
+        if (topic !== outReqTopic(requestId)) return false;
+        starts += 1;
+        refused.resolve();
+        return true;
+      },
+      onDelivery: ({ topic, disposition }) => {
+        if (topic === "evt.request") dispositions.push(disposition);
+      },
+    });
+
+    const delivered = publishReply();
+    await refused.promise;
+    await bridge.stop();
+    await delivered;
+
+    expect(dispositions).toEqual(["retry"]);
+    expect(starts).toBe(1);
+    expect(adapter.typingStarts).toHaveLength(0);
+  });
+
   it("does not start a relay twice for duplicate reply events", async () => {
     const requestId = "discord:chan:msg_2";
 
-    const { adapter, bridge, publishReply, publishFinal } = await startRelay(requestId);
+    const { adapter, bridge, publishReply, publishFinal, redeliverRequestEvent } =
+      await startRelay(requestId);
 
     await publishReply();
     await publishReply();
     await publishFinal("done");
+    await redeliverRequestEvent(0);
 
+    expect(adapter.starts).toHaveLength(1);
     expect(adapter.lastStart).not.toBeNull();
     expect(adapter.stream?.finished).toBe(true);
 
     expect(adapter.typingStarts).toEqual([{ platform: "discord", channelId: "chan" }]);
     expect(adapter.typingStops).toBe(1);
 
+    await bridge.stop();
+  });
+
+  describe("a request that an earlier version ran twice", () => {
+    it("keeps the later answer when a restarted Core gets the first reply event again", async () => {
+      using transcriptStore = new TemporaryTranscriptStore();
+      const { bridge, publishReply, publishFinal, redeliverRequestEvent, startBridge } =
+        await startRelay("discord:chan:restart_redelivered_reply", { transcriptStore });
+      await bridge.stop();
+      for (const messageId of ["m_answer_one", "m_answer_two"]) {
+        const runAdapter = new FakeAdapter();
+        const runBridge = await startBridge(runAdapter);
+        await publishReply();
+        const last: MsgRef = { platform: "discord", channelId: "chan", messageId };
+        runAdapter.stream!.finishResult = { created: [last], last };
+        await publishFinal(messageId);
+        await runBridge.stop();
+      }
+
+      const restarted = new FakeAdapter();
+      const restartedBridge = await startBridge(restarted);
+      await redeliverRequestEvent(0);
+
+      expect(restarted.starts.map(({ opts }) => opts?.resumeAt?.messageId)).toEqual([
+        "m_answer_one",
+      ]);
+      expect(finishedAnswers(restarted)).toEqual(["m_answer_one"]);
+      await restartedBridge.stop();
+    });
+
+    it("recovers a later run without editing or repeating the earlier answer", async () => {
+      const { transcriptStore } = recordingTranscriptStore({
+        listSurfaceMessagesForRequest: () => [
+          { platform: "discord", channelId: "chan", messageId: "m_answer_one" },
+        ],
+      });
+      const { adapter, bridge, publishReply, publishDelta, publishFinal } = await startRelay(
+        "discord:chan:recovered_second_run",
+        { transcriptStore },
+      );
+
+      await publishFinal("Answer one.");
+      await publishDelta("Answer");
+      await publishReply();
+      await publishFinal("Answer two.");
+
+      expect(adapter.starts).toHaveLength(1);
+      expect(adapter.lastStart?.opts?.resumeAt).toBeUndefined();
+      expect(finishedAnswers(adapter)).toEqual(["Answer two."]);
+      await bridge.stop();
+    });
+  });
+
+  it("does not open a new output lane when a reanchor waits for the final post", async () => {
+    const { adapter, bridge, publishReply, publishReanchor, publishFinal } = await startRelay(
+      "discord:chan:reanchor_during_final_post",
+    );
+    await publishReply();
+    const finishing = Promise.withResolvers<void>();
+    const posted = Promise.withResolvers<void>();
+    adapter.stream!.waitToFinish = () => {
+      finishing.resolve();
+      return posted.promise;
+    };
+
+    const answer = publishFinal("Done.");
+    await finishing.promise;
+    const reanchor = publishReanchor();
+    posted.resolve();
+    await Promise.all([answer, reanchor]);
+
+    expect(adapter.starts).toHaveLength(1);
+    expect(finishedAnswers(adapter)).toEqual(["Done."]);
     await bridge.stop();
   });
 
@@ -1039,16 +1122,9 @@ describe("bridgeBusToAdapter", () => {
     await bridge.stop();
   });
 
-  it.each([
-    ["uses full final text mode", "", "full"],
-    ["keeps continuation slicing", " in inline mode", "continuation"],
-  ] as const)("%s across multiple reanchors%s", async (_behavior, _suffix, finalTextMode) => {
-    const adapter = new FakeAdapter();
-    adapter.outputFinalTextMode = finalTextMode;
-    const { bridge, publishReply, publishReanchor, publishDelta, publishFinal } = await startRelay(
-      "discord:chan:msg_reanchor_final_text",
-      { adapter },
-    );
+  it("keeps only the current lane's final text across multiple reanchors", async () => {
+    const { adapter, bridge, publishReply, publishReanchor, publishDelta, publishFinal } =
+      await startRelay("discord:chan:msg_reanchor_final_text");
 
     await publishReply();
     await publishDelta("a");
@@ -1191,53 +1267,6 @@ describe("bridgeBusToAdapter", () => {
     await bridge.stop();
   });
 
-  it("keeps full final text behavior in full mode without reanchor", async () => {
-    const adapter = new FakeAdapter();
-    adapter.outputFinalTextMode = "full";
-
-    const requestId = "discord:chan:msg_full_mode_no_reanchor";
-
-    const { bridge, publishReply, publishDelta, publishFinal } = await startRelay(requestId, {
-      adapter,
-    });
-
-    await publishReply();
-    await publishDelta("a");
-    await publishDelta("b");
-    await publishFinal("ab");
-
-    expect(adapter.streams).toHaveLength(1);
-    expect(adapter.streams[0]?.parts.at(-1)).toEqual({ type: "text.set", text: "ab" });
-
-    await bridge.stop();
-  });
-
-  it("refreshes final text mode when reanchor starts a new stream", async () => {
-    const adapter = new FakeAdapter();
-    adapter.outputFinalTextModesByStart = ["continuation", "full"];
-
-    const requestId = "discord:chan:msg_reanchor_mode_refresh";
-
-    const { bridge, publishReply, publishReanchor, publishDelta, publishFinal } = await startRelay(
-      requestId,
-      {
-        adapter,
-      },
-    );
-
-    await publishReply();
-    await publishDelta("a");
-    await publishReanchor();
-    await publishDelta("b");
-    await publishFinal("ab");
-
-    expect(adapter.streams).toHaveLength(2);
-    expect(adapter.streams[0]?.aborted).toBe("reanchor");
-    expect(adapter.streams[1]?.parts.at(-1)).toEqual({ type: "text.set", text: "b" });
-
-    await bridge.stop();
-  });
-
   it("reanchors with reasoning/tool replay but without prior text replay", async () => {
     const requestId = "discord:chan:msg_reanchor_reasoning_tools";
 
@@ -1310,6 +1339,32 @@ describe("bridgeBusToAdapter", () => {
 
     await bridge.stop();
   });
+
+  it.each([
+    ["no new content", "a", ["unseen"]],
+    ["new content", "ab", ["unseen", "m_out_2", "m_out"]],
+  ])(
+    "keeps and links what a lane posted while it ended, after %s",
+    async (_name, finalText, linkedIds) => {
+      const { linked, transcriptStore } = recordingTranscriptStore();
+      const { adapter, bridge, publishReply, publishReanchor, publishDelta, publishFinal } =
+        await startRelay("discord:chan:msg_reanchor_posts", { transcriptStore });
+      await publishReply();
+      const unseen: MsgRef = { platform: "discord", channelId: "chan", messageId: "unseen" };
+      adapter.streams[0]!.onAbort = () => adapter.starts[0]?.opts?.onMessageCreated?.(unseen);
+      await publishDelta("a");
+      linked.length = 0;
+
+      await publishReanchor();
+      expect(linked).toEqual([]);
+      await publishFinal(finalText);
+
+      expect(adapter.deletedMsgs).toEqual([]);
+      expect(linked.map((ref) => ref.messageId)).toEqual(linkedIds);
+
+      await bridge.stop();
+    },
+  );
 
   it("cancels an active relay on cmd.request cancel and clears typing", async () => {
     const requestId = "discord:chan:msg_cancel";
@@ -1521,35 +1576,6 @@ describe("bridgeBusToAdapter", () => {
     await bridge.stop();
   });
 
-  it("finishes skip cleanup when checkpoint candidate deletion fails", async () => {
-    const deletedCandidates: string[] = [];
-    const requestId = "discord:chan:msg_skip_cleanup_failure";
-    const { transcriptStore } = recordingTranscriptStore({
-      deleteUnlinkedCheckpointCandidate: (input) => {
-        deletedCandidates.push(input.requestId);
-        return Result.err(
-          new TranscriptStoreSqliteDriverFailure({
-            operation: "delete-unlinked-checkpoint-candidate",
-            code: "SQLITE_IOERR",
-            message: "cleanup failed",
-          }),
-        );
-      },
-    });
-    const { adapter, bridge, publishReply, publishFinal } = await startRelay(requestId, {
-      transcriptStore,
-    });
-
-    await publishReply();
-    await publishFinal("NO_REPLY");
-
-    expect(adapter.stream?.aborted).toBe("skip");
-    expect(deletedCandidates).toEqual([requestId]);
-    expect(adapter.typingStops).toBe(1);
-
-    await bridge.stop();
-  });
-
   it.each([
     ["NO_REPLY", ["NO_", "REPLY  "]],
     [`"NO_REPLY"`, [`"NO_`, `REPLY"  `]],
@@ -1680,7 +1706,7 @@ describe("bridgeBusToAdapter", () => {
   it("dead-letters incomplete headers only after an output becomes surface-bound", async () => {
     const deliveries: DeliveryObservation[] = [];
     const bus = createLilacBus(
-      createInMemoryRawBus((delivery) => deliveries.push(delivery), undefined, false),
+      createInMemoryRawBus((delivery) => deliveries.push(delivery), false),
     );
     const adapter = new FakeAdapter();
     const requestId = "discord:chan:missing-output-correlation";
@@ -1789,7 +1815,6 @@ describe("bridgeBusToAdapter", () => {
       { topic: "cmd.surface", disposition: "dead-letter" },
       { topic: "evt.request", disposition: "dead-letter" },
     ]);
-    expect(deliveries.every((delivery) => !delivery.contextHasCommit)).toBe(true);
 
     await bridge.stop();
   });
@@ -1841,7 +1866,6 @@ describe("bridgeBusToAdapter", () => {
     expect(deliveries.at(-1)).toMatchObject({
       topic: "cmd.surface",
       disposition: "commit",
-      contextHasCommit: false,
     });
 
     await bridge.stop();
@@ -1867,9 +1891,80 @@ describe("bridgeBusToAdapter", () => {
 
     expect(deliveries.find((delivery) => delivery.cursor === failed.cursor)).toMatchObject({
       disposition: "stop",
-      contextHasCommit: false,
     });
     expect(accepted.cursor).not.toBe(failed.cursor);
+
+    await bridge.stop();
+  });
+
+  it("tells the user once when an answer cannot be finished, and ends the relay", async () => {
+    const { adapter, bridge, publishReply, publishDelta, publishOutput } = await startRelay(
+      "discord:chan:finish_failure",
+    );
+
+    await publishReply();
+    await publishDelta("partial");
+    if (!adapter.stream) throw new Error("relay output stream was not started");
+    adapter.stream.finishFailure = "forced finish failure";
+    await publishOutput(lilacEventTypes.EvtAgentOutputResponseText, {
+      finalText: "partial answer",
+    });
+
+    expect(adapter.sentTexts).toEqual([
+      "This answer could not be posted in full. Ask me to send it again.",
+    ]);
+    expect(adapter.stream.aborted).toBe("failed");
+    expect(adapter.typingStops).toBe(1);
+
+    await bridge.stop();
+  });
+
+  it("lets a cancel end the retries of an answer, without a notice", async () => {
+    const requestId = "discord:chan:cancel_while_finishing";
+    const { bus, adapter, bridge, publishReply, publishDelta, publishFinal } =
+      await startRelay(requestId);
+    await publishReply();
+    await publishDelta("partial");
+    if (!adapter.stream) throw new Error("relay output stream was not started");
+    const waiting = Promise.withResolvers<void>();
+    const retries = Promise.withResolvers<void>();
+    adapter.stream.finishFailure = "forced finish failure";
+    adapter.stream.waitToFinish = () => {
+      waiting.resolve();
+      return retries.promise;
+    };
+    adapter.stream.onAbort = retries.resolve;
+
+    const finished = publishFinal("partial answer");
+    await waiting.promise;
+    await bus.publish(lilacEventTypes.CmdRequestMessage, interruptRequest({ cancel: true }), {
+      headers: discordHeaders(requestId),
+    });
+    await finished;
+
+    expect(adapter.stream.aborted).toBe("cancel");
+    expect(adapter.sentTexts).toEqual([]);
+    expect(adapter.typingStops).toBe(1);
+    await bridge.stop();
+  });
+
+  it("stops tail processing when a preview cannot be discarded", async () => {
+    const deliveries: DeliveryObservation[] = [];
+    const { adapter, bridge, publishReply, publishDelta, publishOutput } = await startRelay(
+      "discord:chan:discard_failure",
+      { onDelivery: (delivery) => deliveries.push(delivery) },
+    );
+
+    await publishReply();
+    await publishDelta("preview");
+    if (!adapter.stream) throw new Error("relay output stream was not started");
+    adapter.stream.nextAbortFailure = new Error("forced abort failure");
+    await publishOutput(lilacEventTypes.EvtAgentOutputTextReset, {
+      text: "",
+      discardPreview: true,
+    });
+
+    expect(deliveries.at(-1)).toMatchObject({ disposition: "stop" });
 
     await bridge.stop();
   });
@@ -1961,6 +2056,9 @@ describe("bridgeBusToAdapter", () => {
       policy,
       subscriptionId: `github-ack-failure-${crypto.randomUUID()}`,
       idleTimeoutMs: 10_000,
+      reportFatalError: (error) => {
+        throw error;
+      },
     });
 
     try {

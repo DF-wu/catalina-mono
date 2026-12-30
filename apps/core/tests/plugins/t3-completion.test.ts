@@ -10,15 +10,20 @@ import {
   nativeFixtureTextResponse,
   nativePrompt,
   waitForStore,
-  integrationValue,
 } from "../surface/native/integration-fixture";
-import { nativeThreadId, nativeSessionId } from "../../src/surface/native/native-protocol";
+import {
+  nativeThreadId,
+  nativeSessionId,
+} from "@stanley2058/lilac-surface-contracts/native/native-protocol";
 import { Panic, Result } from "better-result";
 import { parseCoreConfigV1ToUniversal } from "@stanley2058/lilac-utils";
-import { JobService, type JobWakePort } from "../../src/jobs/job-service";
-import { SqliteJobStore } from "../../src/jobs/job-store";
-import { buildJobEventMessage, formatJobWakeText } from "../../src/jobs/job-events";
-import { McpRegistry } from "../../src/mcp/registry";
+import { JobService, type JobWakePort } from "@stanley2058/lilac-execution/jobs/job-service";
+import { SqliteJobStore } from "@stanley2058/lilac-execution/jobs/job-store";
+import {
+  buildJobEventMessage,
+  formatJobWakeText,
+} from "@stanley2058/lilac-execution/jobs/job-events";
+import { McpRegistry } from "@stanley2058/lilac-mcp";
 import {
   createCoreToolPluginManager,
   type BuildLevel1ToolsetParams,
@@ -28,7 +33,7 @@ import {
   httpDefinition,
   mcpConfig,
   mcpToolDefinition,
-} from "../mcp/fixtures/registry-fixture";
+} from "../../../../packages/mcp/tests/fixtures/registry-fixture";
 
 const threadId = `mcp:launch:${"a1".repeat(32)}`;
 const runId = (ordinal: number, thread = threadId) =>
@@ -658,10 +663,10 @@ it("a real Native turn can discover and attach, finish, then receive the job eve
     const idle = () =>
       waitForStore(
         fixture.store,
-        () => integrationValue(fixture.store.getThreadRecord(thread.id)).activeRunId === undefined,
+        () => fixture.store.getThreadRecord(thread.id).unwrap().activeRunId === undefined,
       );
     await idle();
-    const [job] = integrationValue(jobs.list(nativeSessionId(thread.id)));
+    const [job] = jobs.list(nativeSessionId(thread.id)).unwrap();
     expect(job).toMatchObject({
       status: "running",
       userId: thread.starterId,

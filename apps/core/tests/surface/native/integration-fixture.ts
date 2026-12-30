@@ -1,6 +1,6 @@
-import { skipReplyTool } from "../../../src/tools/skip-reply";
-import type { JobService } from "../../../src/jobs/job-service";
-import { DurableWorkflowStore } from "../../../src/workflow/durable-workflow-store";
+import { skipReplyTool } from "@stanley2058/lilac-surface-discord/skip-reply";
+import type { JobService } from "@stanley2058/lilac-execution/jobs/job-service";
+import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,35 +14,38 @@ import { parseCoreConfigV2ToUniversal, type CoreConfig } from "@stanley2058/lila
 import { AiSdkPiAgent } from "@stanley2058/lilac-agent";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { Result, type Result as ResultType } from "better-result";
-import { createInMemoryDeliveryBus } from "../../helpers/in-memory-delivery-bus";
-import { migratedNativeDb, migratedTranscriptDb } from "../../helpers/migrated-native-dbs";
-import { migratedWorkflowDb } from "../../helpers/migrated-workflow-db";
-import { createRealCoreBusFixture } from "../../helpers/real-core-bus";
-import { CustomCommandManager } from "../../../src/custom-commands/manager";
-import { CoreResourceService, ResourceOriginAdapterRegistry } from "../../../src/resource";
-import { SqliteTranscriptStore } from "../../../src/transcript/transcript-store";
-import { SqliteAgentRunJournal } from "../../../src/surface/bridge/agent-run-journal";
+import { createInMemoryDeliveryBus } from "../../../../../packages/event-bus/tests/helpers/in-memory-delivery-bus";
+import { migratedNativeDb } from "../../../../../packages/native-store/tests/helpers/migrated-native-dbs";
+import { migratedTranscriptDb } from "../../../../../packages/transcript/tests/helpers/migrated-transcript-db";
+import { migratedWorkflowDb } from "../../../../../packages/workflow/tests/helpers/migrated-workflow-db";
+import { createRealCoreBusFixture } from "../../../../../packages/request-delivery/tests/helpers/real-core-bus";
+import { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
+import {
+  CoreResourceService,
+  ResourceOriginAdapterRegistry,
+} from "@stanley2058/lilac-transcript/resource";
+import { SqliteTranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
+import { SqliteAgentRunJournal } from "@stanley2058/lilac-request-delivery/agent-run-journal";
 import {
   startBusAgentRunner,
   resolveAgentRunModelResult,
 } from "../../../src/surface/bridge/bus-agent-runner";
-import { getBuiltinSurfaceProtocol } from "../../../src/surface/builtin-surface-protocols";
-import type { ResolvedSurfaceProtocol } from "../../../src/surface/runtime-descriptor";
+import { ConfigFiles } from "../../../src/runtime/config-files";
+import { getBuiltinSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
+import type { ResolvedSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 import {
   RequestDeliveryCoordinator,
   SqliteRequestDeliveryStore,
   coreRequestDeliveryCodecs,
   createCoreRequestDeliveryAdmission,
   createDurableCoreRequestBus,
-  abandonPublishedNativeSteer,
-  nativeDeliveryState,
   type RequestDeliveryPublisher,
   type CorePreparedRequestEnvelope,
-} from "../../../src/surface/bridge/request-delivery";
+} from "@stanley2058/lilac-request-delivery";
 import {
   createNativeLocalAuthenticator,
   type NativeLoginClient,
-} from "../../../src/surface/native/auth-local";
+} from "../../../../../packages/surface-native/src/auth-local";
 import {
   authFailure,
   sameNativePrincipal,
@@ -50,30 +53,23 @@ import {
   type NativeAuthContext,
   type NativeLogin,
   type NativeAuthError,
-} from "../../../src/surface/native/auth";
+} from "../../../../../packages/surface-native/src/auth";
 import {
   openNativeInstallation,
   type NativeInstallationSecrets,
-} from "../../../src/surface/native/installation";
+} from "@stanley2058/lilac-surface-native/installation";
 import {
   createNativeRuntime,
   type NativeRuntimeOptions,
-} from "../../../src/surface/native/runtime";
+} from "@stanley2058/lilac-surface-native/runtime";
 import type { CoreToolPluginManager, BuiltLevel1Toolset } from "../../../src/plugins";
-import { QuestionService } from "../../../src/question/question-service";
-import { SqliteQuestionStore } from "../../../src/question/question-store";
-import type { NativeStore } from "../../../src/surface/native/store";
-import { nativeSurfaceProtocol } from "../../../src/surface/native/native-protocol";
+import { QuestionService } from "@stanley2058/lilac-request-delivery/question-service";
+import { SqliteQuestionStore } from "@stanley2058/lilac-request-delivery/question-store";
+import type { NativeStore } from "@stanley2058/lilac-native-store/store";
+import { nativeSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/native/native-protocol";
 import { createQuestionTool } from "../../../src/tools/question";
-
-export function integrationValue<T, E>(result: ResultType<T, E>): T {
-  return result.match({
-    ok: (value) => value,
-    err: (error) => {
-      throw error;
-    },
-  });
-}
+import { createRequestSecretTool } from "../../../src/tools/request-secret";
+import type { NativeSecretRequestPort } from "@stanley2058/lilac-surface-native/tool-port";
 
 export function nativeFixtureTextResponse(text: string) {
   return {
@@ -95,15 +91,23 @@ export function nativeFixtureTextResponse(text: string) {
   };
 }
 
-function fixturePluginManager(questions?: QuestionService): CoreToolPluginManager {
+function fixturePluginManager(
+  requestSecret: NativeSecretRequestPort,
+  questions?: QuestionService,
+): CoreToolPluginManager {
   const toolset: BuiltLevel1Toolset = {
     tools: {
       skip_reply: skipReplyTool,
-      ...(questions ? { question: createQuestionTool(questions) } : {}),
+      ...(questions
+        ? {
+            question: createQuestionTool(questions),
+            request_secret: createRequestSecretTool(requestSecret),
+          }
+        : {}),
     },
     specs: new Map(),
     contributionInfo: new Map(),
-    directToolNames: new Set(["skip_reply", ...(questions ? ["question"] : [])]),
+    directToolNames: new Set(["skip_reply", ...(questions ? ["question", "request_secret"] : [])]),
     catalog: [],
     catalogMetadata: {},
     genericOutputNormalizerBypassTools: new Set(),
@@ -143,7 +147,7 @@ function fixtureQuestions(
 
 export async function createNativeIntegrationFixture(
   options: {
-    realBus?: boolean;
+    realBus?: boolean | "session";
     projectAuthenticatedRequest?: Parameters<
       typeof startBusAgentRunner
     >[0]["projectAuthenticatedRequest"];
@@ -198,7 +202,7 @@ export async function createNativeIntegrationFixture(
   config.surface.native.auth.ownerId = "owner";
   config.conversation.thread.summarization.enabled = false;
   await options.prepare?.({ workspaceRoot, dataDir, config });
-  integrationValue(resolveAgentRunModelResult({ cfg: config, runProfile: "primary" }));
+  resolveAgentRunModelResult({ cfg: config, runProfile: "primary" }).unwrap();
   await writeFile(
     path.join(dataDir, "core-config.yaml"),
     options.configFiles?.core ?? "configVersion: 2\n",
@@ -210,7 +214,7 @@ export async function createNativeIntegrationFixture(
   const username = "owner";
   const password = options.password ?? "native-fixture-password";
   migratedNativeDb(path.join(dataDir, "native-surface.db"));
-  const installation = integrationValue(
+  const installation = (
     await openNativeInstallation({
       config: config.surface.native,
       dataDir,
@@ -223,8 +227,8 @@ export async function createNativeIntegrationFixture(
         }),
         sessionSecret: "native-integration-session-key-0123456789",
       },
-    }),
-  );
+    })
+  ).unwrap();
   const store = installation.store;
   if (options.additionalLocalUsers?.length) {
     if (config.surface.native.auth.provider !== "local")
@@ -296,8 +300,14 @@ export async function createNativeIntegrationFixture(
     };
   }
 
-  const realBus = options.realBus ? await createRealCoreBusFixture() : undefined;
-  const blobs = realBus?.blobs ?? integrationValue(await createMemoryBlobStore());
+  const realBus = options.realBus
+    ? await createRealCoreBusFixture(
+        options.realBus === "session"
+          ? (envelope) => envelope.headers.session_id ?? envelope.data.requestDeliveryId
+          : undefined,
+      )
+    : undefined;
+  const blobs = realBus?.blobs ?? (await createMemoryBlobStore()).unwrap();
   const transcript = new SqliteTranscriptStore(
     migratedTranscriptDb(path.join(dataDir, "transcripts.db")),
   );
@@ -361,14 +371,14 @@ export async function createNativeIntegrationFixture(
   const bus = realBus?.bus ?? createDurableCoreRequestBus({ transportBus, coordinator, publisher });
   const journal = new SqliteAgentRunJournal({ dbPath: requestDb });
   const customCommands = new CustomCommandManager(dataDir);
-  integrationValue(await customCommands.init());
+  (await customCommands.init()).unwrap();
   const subagentWorkflows = new DurableWorkflowStore(
     migratedWorkflowDb(path.join(dataDir, "workflows.db")),
   );
   let runner: Awaited<ReturnType<typeof startBusAgentRunner>> | undefined;
   const fatalErrors: Error[] = [];
   const warnings: { message: string; error: Error }[] = [];
-  const runtime = integrationValue(
+  const runtime = (
     await createNativeRuntime({
       ...(options.jobs ? { jobs: options.jobs } : {}),
       generateTitle: async () =>
@@ -380,6 +390,8 @@ export async function createNativeIntegrationFixture(
       transcript,
       resourceAccess,
       getConfig: () => config,
+      resolveRunModel: resolveAgentRunModelResult,
+      configFiles: new ConfigFiles({ dataDir }),
       dataDir,
       workspaceRoot,
       denyPaths: [],
@@ -395,8 +407,7 @@ export async function createNativeIntegrationFixture(
       conversationThreads: () => undefined,
       runner: () => runner,
       workflows: subagentWorkflows,
-      deliveryState: (id) => nativeDeliveryState(deliveryStore, id),
-      abandonPublishedSteer: (id) => abandonPublishedNativeSteer(coordinator, id),
+      deliveryStore,
       operatorTokenSha256: options.operatorTokenSha256,
       ...(options.mcpOAuth ? { mcpOAuth: options.mcpOAuth } : {}),
       ...(options.mcpOAuthCallback ? { mcpOAuthCallback: options.mcpOAuthCallback } : {}),
@@ -406,15 +417,16 @@ export async function createNativeIntegrationFixture(
       warn: (message, error) => {
         warnings.push({ message, error });
       },
-    }),
-  );
-  integrationValue(await runtime.startOutput());
+    })
+  ).unwrap();
+  (await runtime.startOutput()).unwrap();
   const questionStore = options.questions
     ? new SqliteQuestionStore({ dbPath: requestDb })
     : undefined;
   const questions = questionStore ? fixtureQuestions(questionStore, runtime) : undefined;
-  if (questions) integrationValue(await questions.start());
-  const pluginManager = options.pluginManager ?? fixturePluginManager(questions);
+  if (questions) (await questions.start()).unwrap();
+  const pluginManager =
+    options.pluginManager ?? fixturePluginManager(runtime.requestSecret, questions);
   runner = await startBusAgentRunner({
     questions,
     projectAuthenticatedRequest: options.projectAuthenticatedRequest,
@@ -462,10 +474,12 @@ export async function createNativeIntegrationFixture(
       }),
   });
   await options.seed?.(store, transcript, installation.database);
-  integrationValue(await runtime.recover());
+  (await runtime.execution.recoverMutations()).unwrap();
+  (await runtime.execution.kick()).unwrap();
+  runtime.flushSurfaceSends().unwrap();
   await questions?.finishStartupRecovery();
   runner.activate();
-  const address = integrationValue(runtime.startIngress());
+  const address = runtime.startIngress().unwrap();
   const url = address.url;
   let loginData = { token: "" };
   if (config.surface.native.auth.provider === "local") {
@@ -523,7 +537,6 @@ export async function createNativeIntegrationFixture(
   async function close() {
     for (const socket of sockets) socket.close();
     await runtime.stopIngress();
-    await runtime.stopPublications();
     await runner?.stop();
     await questions?.stop();
     questionStore?.close();
@@ -585,7 +598,7 @@ export function waitForStore(store: NativeStore, predicate: () => boolean): Prom
 /** Output is projected separately, so a turn can still be open after its input completes. */
 export function turnSettled(store: NativeStore, threadId: string, turnId: string | undefined) {
   return waitForStore(store, () => {
-    const snapshot = integrationValue(store.sync("owner", threadId));
+    const snapshot = store.sync("owner", threadId).unwrap();
     return (
       snapshot.kind === "window" &&
       snapshot.slots.some(
@@ -596,10 +609,7 @@ export function turnSettled(store: NativeStore, threadId: string, turnId: string
 }
 
 export function completed(store: NativeStore, inputId: string) {
-  return waitForStore(
-    store,
-    () => integrationValue(store.getInput(inputId)).completedAt !== undefined,
-  );
+  return waitForStore(store, () => store.getInput(inputId).unwrap().completedAt !== undefined);
 }
 
 export function nativePrompt(

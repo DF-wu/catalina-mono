@@ -36,8 +36,13 @@ import {
   type ConfigFileKind,
   type ConfigFiles,
 } from "../../runtime/config-files";
-import type { McpRegistryApi } from "../../mcp/registry-types";
-import { defineServerTool, type ServerTool } from "../types";
+import type { McpRegistryApi } from "@stanley2058/lilac-mcp/registry-types";
+import {
+  DefinedServerTool,
+  defineServerTool,
+  type ServerTool,
+} from "@stanley2058/lilac-surface-contracts/server-tool";
+import { zodObjectToCliLines } from "./zod-cli";
 
 const fileSchema = z
   .enum(["core", "mcp"])
@@ -72,13 +77,21 @@ const operationSchema = z.discriminatedUnion("op", [
 
 const patchInputSchema = z.strictObject({
   file: fileSchema,
-  operations: z.array(operationSchema).min(1).max(50).describe("Edits applied in order."),
+  operations: z
+    .array(operationSchema)
+    .min(1)
+    .max(50)
+    .describe(
+      'Edits applied in order: [{op:"set", path, value}] or [{op:"unset", path}] (1-50 operations).',
+    ),
   dryRun: z.boolean().optional().describe("Validate and return the diff without writing."),
   expectedRevision: z
     .string()
     .max(128)
     .optional()
-    .describe("Revision from an earlier config.patch; the write fails if the file changed since."),
+    .describe(
+      "Revision from an earlier config.describe or config.patch; the write fails with conflict if the file changed since.",
+    ),
 });
 
 const SECRET_RULE =
@@ -166,9 +179,8 @@ type DescribeInput = z.output<typeof describeInputSchema>;
 type PatchInput = z.output<typeof patchInputSchema>;
 type ConfigRegistry = Pick<McpRegistryApi, "reload">;
 
-export class ConfigManagement implements ServerTool {
-  id = "config";
-  private readonly serverTool: ServerTool;
+export class ConfigManagement extends DefinedServerTool {
+  protected readonly tool: ServerTool;
 
   constructor(
     private readonly params: {
@@ -176,8 +188,9 @@ export class ConfigManagement implements ServerTool {
       readonly registry?: ConfigRegistry;
     },
   ) {
-    this.serverTool = defineServerTool({
-      id: this.id,
+    super();
+    this.tool = defineServerTool({
+      id: "config",
       callables: ({ callable }) => ({
         "config.describe": callable({
           name: "Config Describe",
@@ -191,26 +204,16 @@ export class ConfigManagement implements ServerTool {
           description: PATCH_DESCRIPTION,
           inputSchema: patchInputSchema,
           primaryPositional: "file",
+          cli: {
+            input: [
+              ...zodObjectToCliLines(patchInputSchema),
+              'Example: tools config.patch core --dry-run=true --operations:json=\'[{"op":"set","path":"agent.subagents.maxDepth","value":2},{"op":"unset","path":"tools.web.fetch.mode"}]\'',
+            ],
+          },
           run: (input) => this.callPatch(input),
         }),
       }),
     });
-  }
-
-  async init(): Promise<void> {
-    await this.serverTool.init();
-  }
-
-  async destroy(): Promise<void> {
-    await this.serverTool.destroy();
-  }
-
-  async list() {
-    return this.serverTool.list();
-  }
-
-  async call(callableId: string, rawInput: Record<string, unknown>): Promise<ServerToolResult> {
-    return this.serverTool.call(callableId, rawInput);
   }
 
   private async callDescribe(input: DescribeInput): Promise<ServerToolResult> {

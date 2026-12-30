@@ -1,11 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import { Panic, Result, type Result as ResultType } from "better-result";
 
-import type { SurfaceAttachment, TelegramSessionRef } from "../../../src/surface/types";
+import type {
+  SurfaceAttachment,
+  TelegramSessionRef,
+} from "@stanley2058/lilac-surface-contracts/types";
 import {
   SurfaceOperationPartiallyCompleted,
   type SurfaceOutputResult,
-} from "../../../src/surface/adapter";
+} from "@stanley2058/lilac-surface-contracts/adapter";
 import {
   TelegramOutputStreamWithAttachments,
   type TelegramAttachmentApi,

@@ -1,11 +1,15 @@
-import { captureError } from "../../shared/error-capture";
+import { rethrowPanic } from "@stanley2058/lilac-utils/mcp-error-format";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import {
+  EventDeliveryStartFailed,
+  EventFetchContractInvalid,
   lilacEventTypes,
   outReqTopic,
+  type Cursor,
   type DeliveryDisposition,
   type EventDeliveryDoneError,
-  type EventDeliveryStartFailed,
   type EventDeliveryStopFailed,
+  type EventFetchTransportFailed,
   type LilacBus,
 } from "@stanley2058/lilac-event-bus";
 import type { BlobStore } from "@stanley2058/lilac-blob-storage";
@@ -15,7 +19,6 @@ import { createLogger, env, formatTaggedErrorForLog } from "@stanley2058/lilac-u
 import type { Logger } from "@stanley2058/simple-module-logger";
 
 import type {
-  SurfaceFinalTextMode,
   SurfaceAdapter,
   SurfaceOutputPart,
   SurfaceOutputPartDisposition,
@@ -25,25 +28,25 @@ import type {
   SurfaceOperationResult,
   StartOutputOpts,
   TypingIndicatorSubscription,
-} from "../adapter";
-import type { MsgRef, SessionRef } from "../types";
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import type { MsgRef, SessionRef } from "@stanley2058/lilac-surface-contracts/types";
 import type {
   RegisteredSurfacePlatform,
   SurfaceIngressAcknowledgementCleanupFailed,
   SurfaceRelayPolicy,
   SurfaceReplyTargetInvalid,
   SurfaceRefInvalid,
-} from "../runtime-descriptor";
-import { requireSurfaceRelayPolicyRefs } from "../produced-ref-guard";
+} from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import { requireSurfaceRelayPolicyRefs } from "@stanley2058/lilac-surface-contracts/produced-ref-guard";
 
 import { parseRequestControlFromRaw } from "./bus-agent-runner/raw";
-import { resolveReplyDeliveryFromFinalText } from "./reply-directive";
+import { resolveReplyDeliveryFromFinalText } from "@stanley2058/lilac-surface-contracts/reply-directive";
 
-import type { TranscriptStore } from "../../transcript/transcript-store";
-import { consumerId } from "../../shared/event-bus-consumer";
-import { adaptEventPublishResultToHost } from "../../shared/event-bus-result";
-import { adaptToolResultToHost } from "../../tools/tool-result-adapters";
-import { formatBridgeTaggedErrorForLog } from "./bridge-log";
+import { withBlankLineBetweenTextParts } from "@stanley2058/lilac-transcript/assistant-text-history";
+import type { TranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
+import { consumerId } from "@stanley2058/lilac-event-bus/event-bus-consumer";
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
+import { formatBridgeTaggedErrorForLog } from "@stanley2058/lilac-surface-contracts/bridge-log";
 import {
   createRelayStreamState,
   reduceRelayStreamEvent,
@@ -52,7 +55,7 @@ import {
 import {
   finishDiscordMessageLatencyTrace,
   recordRequestLatencyStage,
-} from "./request-latency-trace";
+} from "@stanley2058/lilac-surface-contracts/request-latency-trace";
 import {
   materializeSurfaceOutputAttachment,
   type SurfaceOutputBlobMaterializationFailed,
@@ -62,21 +65,12 @@ class CmdRequestRequiredHeadersMissing extends TaggedError("CmdRequestRequiredHe
   readonly message: string;
 }> {}
 
-function selectResultValue<T, E extends Error>(result: ResultType<T, E>): T {
-  const select = result.match<() => T>({
-    ok: (value) => () => value,
-    err: (error) => () => adaptToolResultToHost(Result.err(error)),
-  });
-  return select();
-}
-
 class CmdRequestCancelFailed extends TaggedError("CmdRequestCancelFailed")<{
   readonly cause: BusToAdapterEffectFailed;
   readonly message: string;
 }> {}
 
 class RelayEventCorrelationInvalid extends TaggedError("RelayEventCorrelationInvalid")<{
-  readonly messageType: string;
   readonly message: string;
 }> {}
 
@@ -142,10 +136,16 @@ class EvtRequestReplyTargetInvalid extends TaggedError("EvtRequestReplyTargetInv
   readonly message: string;
 }> {}
 
+class EvtRequestRelayStartFailed extends TaggedError("EvtRequestRelayStartFailed")<{
+  readonly cause: EventDeliveryStartFailed | EventFetchTransportFailed;
+  readonly message: string;
+}> {}
+
 type EvtRequestDeliveryError =
   | EvtRequestRequiredHeadersMissing
   | EvtRequestStopTypingFailed
   | EvtRequestReplyTargetInvalid
+  | EvtRequestRelayStartFailed
   | RelayEventCorrelationInvalid;
 
 function applyEvtRequestDeliveryPolicy(error: EvtRequestDeliveryError): DeliveryDisposition {
@@ -156,6 +156,8 @@ function applyEvtRequestDeliveryPolicy(error: EvtRequestDeliveryError): Delivery
       return "dead-letter";
     case "EvtRequestStopTypingFailed":
       return "commit";
+    case "EvtRequestRelayStartFailed":
+      return "retry";
     case "RelayEventCorrelationInvalid":
       return "dead-letter";
   }
@@ -188,6 +190,7 @@ type BusToAdapterEffect =
   | "publish-output-created"
   | "push-output"
   | "reanchor-output"
+  | "send-failure-notice"
   | "start-output"
   | "start-typing"
   | "stop-output-subscription"
@@ -197,10 +200,9 @@ type BusToAdapterEffect =
 
 export class BusToAdapterEffectFailed extends TaggedError("BusToAdapterEffectFailed")<{
   readonly operation: BusToAdapterEffect;
-  readonly failureKind: "external-effect" | "partial-completion" | "permanent" | "transient";
-  readonly surfaceErrorTag: SurfaceOperationError["_tag"] | null;
-  readonly created: MsgRef | null;
   readonly cause: unknown;
+  /** Set for a plain throw only, so provider text from a surface error stays out of the logs. */
+  readonly causeErrorMessage?: string;
   readonly message: string;
 }> {}
 
@@ -215,14 +217,14 @@ function applyOutReqDeliveryPolicy(error: OutReqDeliveryError): DeliveryDisposit
   }
 }
 
+const RELAY_START_RETRY_MS = 500;
+const OUTPUT_SCAN_BATCH = 1_000;
+const FAILED_OUTPUT_NOTICE = "This answer could not be posted in full. Ask me to send it again.";
+
 type ResultSubscription = {
   readonly done: Promise<ResultType<void, EventDeliveryDoneError>>;
   stop(): Promise<ResultType<void, EventDeliveryStopFailed>>;
 };
-
-export function rethrowBusToAdapterPanic(cause: unknown): void {
-  if (Panic.is(cause)) throw cause;
-}
 
 export async function captureBusToAdapterEffect<T>(
   operation: BusToAdapterEffect,
@@ -237,15 +239,13 @@ export async function captureBusToAdapterEffect<T>(
 
   if (attempt.isErr()) {
     const cause = attempt.error.cause;
-    rethrowBusToAdapterPanic(cause);
+    rethrowPanic(cause);
     if (cause instanceof BusToAdapterEffectFailed) return Result.err(cause);
     return Result.err(
       new BusToAdapterEffectFailed({
         operation,
-        failureKind: "external-effect",
-        surfaceErrorTag: null,
-        created: null,
         cause,
+        causeErrorMessage: cause.message,
         message: `Bus-to-adapter effect failed: ${operation}`,
       }),
     );
@@ -253,82 +253,25 @@ export async function captureBusToAdapterEffect<T>(
   return attempt.value;
 }
 
-function classifySurfaceOperationForRelay(
+/** Keeps only the tag, because the message of a surface error can hold provider text. */
+function relaySurfaceOperationFailure(
   operation: BusToAdapterEffect,
   error: SurfaceOperationError,
 ): BusToAdapterEffectFailed {
-  switch (error._tag) {
-    case "SurfaceOperationUnsupported":
-    case "SurfacePlatformMismatch":
-    case "SurfaceSessionMismatch":
-    case "SurfaceInvalidInput":
-    case "SurfaceMessageNotFound":
-    case "SurfacePermissionDenied":
-      return new BusToAdapterEffectFailed({
-        operation,
-        failureKind: "permanent",
-        surfaceErrorTag: error._tag,
-        created: null,
-        cause: { errorTag: error._tag },
-        message: `Surface relay operation '${operation}' was rejected permanently (${error._tag})`,
-      });
-    case "SurfaceRateLimited":
-    case "SurfaceUnavailable":
-      return new BusToAdapterEffectFailed({
-        operation,
-        failureKind: "transient",
-        surfaceErrorTag: error._tag,
-        created: null,
-        cause:
-          error._tag === "SurfaceRateLimited"
-            ? { errorTag: error._tag, retryAfterMs: error.retryAfterMs }
-            : { errorTag: error._tag },
-        message: `Surface relay operation '${operation}' failed transiently (${error._tag})`,
-      });
-    case "SurfaceOperationPartiallyCompleted":
-      return new BusToAdapterEffectFailed({
-        operation,
-        failureKind: "partial-completion",
-        surfaceErrorTag: error._tag,
-        created: error.created,
-        cause: { errorTag: error._tag },
-        message: `Surface relay operation '${operation}' partially completed`,
-      });
-  }
+  return new BusToAdapterEffectFailed({
+    operation,
+    cause: { errorTag: error._tag },
+    message: `Surface relay operation '${operation}' failed (${error._tag})`,
+  });
 }
 
 export function adaptSurfaceOperationToRelay<T>(
   operation: BusToAdapterEffect,
   result: SurfaceOperationResult<T>,
 ): T {
-  return result.match({
-    ok: (value) => () => value,
-    err: (error) => () => {
-      throw classifySurfaceOperationForRelay(operation, error);
-    },
-  })();
-}
-
-export function adaptBusToAdapterSubscriptionStart(
-  started: ResultType<ResultSubscription, EventDeliveryStartFailed>,
-): ResultSubscription {
-  return started.match({
-    ok: (subscription) => () => subscription,
-    err: (error) => () => {
-      throw error;
-    },
-  })();
-}
-
-export function adaptBusToAdapterSubscriptionStop(
-  stopped: ResultType<void, EventDeliveryStopFailed>,
-): void {
-  stopped.match({
-    ok: () => () => undefined,
-    err: (error) => () => {
-      throw error;
-    },
-  })();
+  return adaptToolResultToHost(
+    result.mapError((error) => relaySurfaceOperationFailure(operation, error)),
+  );
 }
 
 export async function superviseBusToAdapterCleanup(
@@ -368,7 +311,10 @@ async function runBusToAdapterBestEffort(input: {
       if (!input.logger || !input.logLevel || !input.logMessage) return;
       input.logger[input.logLevel](
         input.logMessage,
-        formatBridgeTaggedErrorForLog(error, input.context),
+        formatBridgeTaggedErrorForLog(error, {
+          ...input.context,
+          causeErrorMessage: error.causeErrorMessage,
+        }),
       );
     },
   });
@@ -395,19 +341,21 @@ function observeSubscriptionDone(
   subscription: ResultSubscription,
   topic: string,
   logger: Logger,
+  onFailure?: (error: Error) => void,
 ): void {
   void subscription.done.then((done) => {
     done.match({
       ok: () => undefined,
       err: (error) => {
         logger.error("event subscription stopped", formatBridgeTaggedErrorForLog(error, { topic }));
+        onFailure?.(error);
       },
     });
   });
 }
 
 async function stopResultSubscription(subscription: ResultSubscription): Promise<void> {
-  adaptBusToAdapterSubscriptionStop(await subscription.stop());
+  adaptToolResultToHost(await subscription.stop());
 }
 
 function scheduleTimeout(callback: () => void, delayMs: number): () => void {
@@ -421,14 +369,11 @@ function parseRouterSessionMode(raw: string | undefined): "mention" | "active" |
 }
 
 type ActiveRelay = {
-  requestId: string;
   sessionId: string;
-  platform: RegisteredSurfacePlatform;
   stopTyping(): Promise<void>;
   stop(): Promise<void>;
   cancel(): Promise<void>;
-  startedAt: number;
-  firstOutLogged: boolean;
+  hasEnded(): boolean;
   reanchor(input: {
     inheritReplyTo: boolean;
     mode?: "steer" | "interrupt";
@@ -442,6 +387,13 @@ export function mergeContinuationText(existing: string, continuation: string): s
   if (continuation.startsWith(existing)) return continuation;
 
   const overlap = longestSuffixPrefixOverlap(existing, continuation);
+  if (overlap === 0) {
+    return `${existing}${withBlankLineBetweenTextParts({
+      accumulatedText: existing,
+      delta: continuation,
+      partChanged: true,
+    })}`;
+  }
   return `${existing}${continuation.slice(overlap)}`;
 }
 
@@ -475,6 +427,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
   idleTimeoutMs?: number;
   scheduleIdleTimeout?: (callback: () => void, delayMs: number) => () => void;
   transcriptStore?: TranscriptStore;
+  reportFatalError: (error: Error) => void;
 }) {
   const logger = createLogger({
     module: "bridge:bus-to-adapter",
@@ -494,12 +447,13 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
   const terminalLifecycleByRequestId = new Map<
     string,
     {
-      readonly platform: RegisteredSurfacePlatform;
       readonly sessionId: string;
       readonly at: number;
     }
   >();
   const TERMINAL_LIFECYCLE_TTL_MS = 5 * 60 * 1000;
+  // A request has one relay, also when its reply event is repeated.
+  const relayedAtByRequestId = new Map<string, number>();
 
   const pruneTerminalLifecycleCache = (nowMs: number) => {
     for (const [rid, terminal] of terminalLifecycleByRequestId) {
@@ -507,17 +461,21 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
         terminalLifecycleByRequestId.delete(rid);
       }
     }
+    for (const [rid, at] of relayedAtByRequestId) {
+      if (activeRelays.has(rid)) continue;
+      if (nowMs - at > TERMINAL_LIFECYCLE_TTL_MS) relayedAtByRequestId.delete(rid);
+    }
   };
   let ingressStopped = false;
-  const correlationError = (messageType: string) =>
+  const failIngress = (error: Error) => {
+    if (!ingressStopped) params.reportFatalError(error);
+  };
+  const correlationError = () =>
     Result.err(
       new RelayEventCorrelationInvalid({
-        messageType,
         message: "Relay event platform or session does not match its request correlation",
       }),
     );
-  const matchesRelay = (relay: ActiveRelay, eventPlatform: string, eventSessionId: string) =>
-    relay.platform === eventPlatform && relay.sessionId === eventSessionId;
 
   const cmdRequestStarted = await bus.subscribeTopic(
     "cmd.request",
@@ -537,7 +495,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       const requestClient = msg.headers?.request_client;
 
       if (!requestId || !sessionId || !requestClient) {
-        if (requestId && activeRelays.has(requestId)) return correlationError(msg.type);
+        if (requestId && activeRelays.has(requestId)) return correlationError();
         logger.warn("relay.event.rejected", {
           requestId,
           sessionId,
@@ -555,7 +513,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
 
       if (requestClient !== platform) {
         const relay = activeRelays.get(requestId);
-        if (relay) return correlationError(msg.type);
+        if (relay) return correlationError();
         return Result.ok(undefined);
       }
 
@@ -576,7 +534,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
         });
         return Result.ok(undefined);
       }
-      if (!matchesRelay(relay, requestClient, sessionId)) return correlationError(msg.type);
+      if (relay.sessionId !== sessionId) return correlationError();
 
       const cancelled = await captureBusToAdapterEffect("cancel-active-relay", () =>
         relay.cancel(),
@@ -599,8 +557,8 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
     },
     applyCmdRequestDeliveryPolicy,
   );
-  const cmdRequestSub = adaptBusToAdapterSubscriptionStart(cmdRequestStarted);
-  observeSubscriptionDone(cmdRequestSub, "cmd.request", logger);
+  const cmdRequestSub = adaptToolResultToHost(cmdRequestStarted);
+  observeSubscriptionDone(cmdRequestSub, "cmd.request", logger, failIngress);
 
   const cmdSurfaceStarted = await bus.subscribeTopic(
     "cmd.surface",
@@ -619,7 +577,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       const sessionId = msg.headers?.session_id;
       const requestClient = msg.headers?.request_client;
       if (!requestId || !sessionId || !requestClient) {
-        if (requestId && activeRelays.has(requestId)) return correlationError(msg.type);
+        if (requestId && activeRelays.has(requestId)) return correlationError();
         return Result.err(
           new CmdSurfaceRequiredHeadersMissing({
             message:
@@ -630,7 +588,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
 
       if (requestClient !== platform) {
         const relay = activeRelays.get(requestId);
-        if (relay) return correlationError(msg.type);
+        if (relay) return correlationError();
         return Result.ok(undefined);
       }
 
@@ -645,7 +603,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
         });
         return Result.ok(undefined);
       }
-      if (!matchesRelay(relay, requestClient, sessionId)) return correlationError(msg.type);
+      if (relay.sessionId !== sessionId) return correlationError();
 
       let replyTo: MsgRef | undefined;
       if (msg.data.replyTo) {
@@ -653,20 +611,19 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
           ref: msg.data.replyTo,
           expectedSessionId: sessionId,
         });
-        const decodedError = decoded.match({ ok: () => null, err: (error) => error });
-        if (decodedError) {
+        if (decoded.isErr()) {
           logger.warn(
             "relay reanchor target rejected",
-            formatBridgeTaggedErrorForLog(decodedError, { requestId, sessionId, platform }),
+            formatBridgeTaggedErrorForLog(decoded.error, { requestId, sessionId, platform }),
           );
           return Result.err(
             new CmdSurfaceReplyTargetInvalid({
-              cause: decodedError,
+              cause: decoded.error,
               message: "Output reanchor target is invalid",
             }),
           );
         }
-        replyTo = selectResultValue(decoded);
+        replyTo = decoded.value;
       }
 
       const reanchored = await captureBusToAdapterEffect("reanchor-output", () =>
@@ -681,7 +638,11 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
         err: (error) => {
           logger.error(
             "reanchor failed",
-            formatBridgeTaggedErrorForLog(error, { requestId, sessionId }),
+            formatBridgeTaggedErrorForLog(error, {
+              requestId,
+              sessionId,
+              causeErrorMessage: error.causeErrorMessage,
+            }),
           );
           return Result.err(
             new CmdSurfaceReanchorFailed({
@@ -694,15 +655,14 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
     },
     applyCmdSurfaceDeliveryPolicy,
   );
-  const cmdSurfaceStartError = cmdSurfaceStarted.match({ ok: () => null, err: (error) => error });
-  if (cmdSurfaceStartError) {
+  if (cmdSurfaceStarted.isErr()) {
     await runBusToAdapterBestEffort({
       operation: "stop-output-subscription",
       effect: () => stopResultSubscription(cmdRequestSub),
     });
   }
-  const cmdSurfaceSub = adaptBusToAdapterSubscriptionStart(cmdSurfaceStarted);
-  observeSubscriptionDone(cmdSurfaceSub, "cmd.surface", logger);
+  const cmdSurfaceSub = adaptToolResultToHost(cmdSurfaceStarted);
+  observeSubscriptionDone(cmdSurfaceSub, "cmd.surface", logger, failIngress);
 
   const subStarted = await bus.subscribeTopic(
     "evt.request",
@@ -712,7 +672,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       consumerId: consumerId(subscriptionId),
       batch: { maxWaitMs: 1000 },
     },
-    async (msg): Promise<ResultType<void, EvtRequestDeliveryError>> => {
+    async (msg, ctx): Promise<ResultType<void, EvtRequestDeliveryError>> => {
       if (
         msg.type !== lilacEventTypes.EvtRequestReply &&
         msg.type !== lilacEventTypes.EvtRequestLifecycleChanged
@@ -730,7 +690,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
           requestId &&
           (activeRelays.has(requestId) || terminalLifecycleByRequestId.has(requestId))
         ) {
-          return correlationError(msg.type);
+          return correlationError();
         }
         // Do not ack malformed messages: they need investigation.
         logger.error("relay.event.rejected", {
@@ -750,7 +710,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
 
       if (requestClient !== platform) {
         if (activeRelays.has(requestId) || terminalLifecycleByRequestId.has(requestId)) {
-          return correlationError(msg.type);
+          return correlationError();
         }
         return Result.ok(undefined);
       }
@@ -758,15 +718,12 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       pruneTerminalLifecycleCache(Date.now());
 
       const activeRelay = activeRelays.get(requestId);
-      if (activeRelay && !matchesRelay(activeRelay, requestClient, sessionId)) {
-        return correlationError(msg.type);
+      if (activeRelay && activeRelay.sessionId !== sessionId) {
+        return correlationError();
       }
       const terminalLifecycle = terminalLifecycleByRequestId.get(requestId);
-      if (
-        terminalLifecycle &&
-        (terminalLifecycle.platform !== requestClient || terminalLifecycle.sessionId !== sessionId)
-      ) {
-        return correlationError(msg.type);
+      if (terminalLifecycle && terminalLifecycle.sessionId !== sessionId) {
+        return correlationError();
       }
 
       if (msg.type === lilacEventTypes.EvtRequestLifecycleChanged) {
@@ -776,7 +733,6 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
           msg.data.state === "cancelled"
         ) {
           terminalLifecycleByRequestId.set(requestId, {
-            platform,
             sessionId,
             at: Date.now(),
           });
@@ -786,14 +742,10 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
             const stoppedTyping = await captureBusToAdapterEffect("stop-typing", () =>
               relay.stopTyping(),
             );
-            const stoppedTypingError = stoppedTyping.match({
-              ok: () => null,
-              err: (error) => error,
-            });
-            if (stoppedTypingError) {
+            if (stoppedTyping.isErr()) {
               logger.debug(
                 "failed to stop relay typing from lifecycle event",
-                formatBridgeTaggedErrorForLog(stoppedTypingError, {
+                formatBridgeTaggedErrorForLog(stoppedTyping.error, {
                   requestId,
                   sessionId,
                   lifecycleState: msg.data.state,
@@ -801,7 +753,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
               );
               return Result.err(
                 new EvtRequestStopTypingFailed({
-                  cause: stoppedTypingError,
+                  cause: stoppedTyping.error,
                   message: "Failed to stop relay typing from lifecycle event",
                 }),
               );
@@ -813,17 +765,19 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
         return Result.ok(undefined);
       }
 
-      if (activeRelays.has(requestId)) {
+      if (relayedAtByRequestId.has(requestId)) {
         logger.debug("relay.event.ignored", {
           requestId,
           sessionId,
           platform,
           requestClient,
-          reason: "already_active",
+          reason: "already_relayed",
           messageType: msg.type,
         });
         return Result.ok(undefined);
       }
+      const outputStart = await findRunOutputStart(requestId, msg.ts);
+      if (outputStart.isErr()) return Result.err(outputStart.error);
 
       if (requestClient === "discord") {
         recordRequestLatencyStage(requestId, "replyPublishedAt", msg.ts);
@@ -879,34 +833,43 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
         );
       }
 
-      const relay = await startRelay({
+      const relayInput: RelayInput = {
+        requestId,
+        sessionId,
         adapter,
         bus,
         platform,
-        requestId,
-        sessionId,
         requestStartedAtMs: msg.ts,
         routerSessionMode,
         requestClient,
         idleTimeoutMs,
         initialReplyTo: initialReplyTarget.kind === "target" ? initialReplyTarget.ref : undefined,
-      });
+        outputStart: outputStart.value,
+      };
 
-      activeRelays.set(requestId, relay);
+      const relayStarted = await startRelayWhenConnected(
+        relayInput,
+        ctx.mode === "tail" ? undefined : ctx.signal,
+      );
+      if (relayStarted.isErr()) return Result.err(relayStarted.error);
+
+      const relay = relayStarted.value;
+      // Its output can already be complete, so it may end while it starts.
+      if (!relay.hasEnded()) activeRelays.set(requestId, relay);
+      relayedAtByRequestId.set(requestId, Date.now());
 
       if (terminalLifecycleByRequestId.has(requestId)) {
         const stoppedTyping = await captureBusToAdapterEffect("stop-typing", () =>
           relay.stopTyping(),
         );
-        const stoppedTypingError = stoppedTyping.match({ ok: () => null, err: (error) => error });
-        if (stoppedTypingError) {
+        if (stoppedTyping.isErr()) {
           logger.debug(
             "failed to stop relay typing after delayed terminal lifecycle",
-            formatBridgeTaggedErrorForLog(stoppedTypingError, { requestId, sessionId }),
+            formatBridgeTaggedErrorForLog(stoppedTyping.error, { requestId, sessionId }),
           );
           return Result.err(
             new EvtRequestStopTypingFailed({
-              cause: stoppedTypingError,
+              cause: stoppedTyping.error,
               message: "Failed to stop relay typing after delayed terminal lifecycle",
             }),
           );
@@ -918,8 +881,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
     },
     applyEvtRequestDeliveryPolicy,
   );
-  const subStartError = subStarted.match({ ok: () => null, err: (error) => error });
-  if (subStartError) {
+  if (subStarted.isErr()) {
     await superviseBusToAdapterCleanup([
       () =>
         runBusToAdapterBestEffort({
@@ -933,8 +895,8 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
         }),
     ]);
   }
-  const sub = adaptBusToAdapterSubscriptionStart(subStarted);
-  observeSubscriptionDone(sub, "evt.request", logger);
+  const sub = adaptToolResultToHost(subStarted);
+  observeSubscriptionDone(sub, "evt.request", logger, failIngress);
 
   const stopIngress = async () => {
     if (ingressStopped) return;
@@ -952,22 +914,63 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
     typing?: TypingIndicatorSubscription;
   };
 
+  type RelayInput = {
+    adapter: SurfaceAdapter;
+    bus: LilacBus;
+    platform: P;
+    requestId: string;
+    sessionId: string;
+    requestStartedAtMs?: number;
+    routerSessionMode?: "mention" | "active";
+    requestClient?: string;
+    idleTimeoutMs: number;
+    initialReplyTo?: MsgRef;
+    /**
+     * The final answer of the run before this one. Only an earlier version gave a request a second
+     * run, which a restart can still resume.
+     */
+    outputStart?: Cursor;
+  };
+
+  /** Finds the last final answer that was published before the run's reply event. */
+  async function findRunOutputStart(
+    requestId: string,
+    replyTs: number,
+  ): Promise<ResultType<Cursor | undefined, EvtRequestRelayStartFailed>> {
+    let outputStart: Cursor | undefined;
+    let cursor: Cursor | undefined;
+    while (true) {
+      const fetched = await bus.fetchTopic(outReqTopic(requestId), {
+        offset: cursor ? { type: "cursor", cursor } : { type: "begin" },
+        limit: OUTPUT_SCAN_BATCH,
+      });
+      if (fetched.isErr()) {
+        // The relay's own subscription skips an invalid entry, so it must not hold the answer back.
+        if (EventFetchContractInvalid.is(fetched.error)) return Result.ok(outputStart);
+        return Result.err(
+          new EvtRequestRelayStartFailed({
+            cause: fetched.error,
+            message: "The reply relay could not read its output",
+          }),
+        );
+      }
+      const { messages, next } = fetched.value;
+      const finals = messages.filter(
+        ({ msg }) => msg.type === lilacEventTypes.EvtAgentOutputResponseText && msg.ts < replyTs,
+      );
+      outputStart = finals.at(-1)?.cursor ?? outputStart;
+      if (messages.length < OUTPUT_SCAN_BATCH || !next || next === cursor) {
+        return Result.ok(outputStart);
+      }
+      cursor = next;
+    }
+  }
+
   async function startRelayUnchecked(
-    input: {
-      adapter: SurfaceAdapter;
-      bus: LilacBus;
-      platform: P;
-      requestId: string;
-      sessionId: string;
-      requestStartedAtMs?: number;
-      routerSessionMode?: "mention" | "active";
-      requestClient?: string;
-      idleTimeoutMs: number;
-      initialReplyTo?: MsgRef;
-    },
+    input: RelayInput,
     startupResources: RelayStartupResources,
   ): Promise<ActiveRelay> {
-    const { requestId, sessionId, idleTimeoutMs } = input;
+    const { requestId, sessionId } = input;
     let stopped = false;
 
     const relayStartedAt = Date.now();
@@ -981,50 +984,50 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       const listSurfaceMessages = params.transcriptStore?.listSurfaceMessagesForRequest;
       if (!listSurfaceMessages || !params.transcriptStore) return [];
       const listed = Result.try({
-        try: () => listSurfaceMessages.call(params.transcriptStore, { requestId }),
+        try: () =>
+          listSurfaceMessages.call(params.transcriptStore, {
+            requestId,
+            firstRunOnly: true,
+          }),
         catch: captureError,
       });
-      const outcome = listed.match<
-        | { readonly kind: "refs"; readonly refs: readonly MsgRef[] }
-        | { readonly kind: "failed"; readonly cause: Error }
-      >({
-        ok: (refs) => ({ kind: "refs", refs }),
-        err: (error) => ({ kind: "failed", cause: error.cause }),
-      });
-      if (outcome.kind === "failed") {
-        rethrowBusToAdapterPanic(outcome.cause);
+      if (listed.isErr()) {
+        rethrowPanic(listed.error.cause);
         logger.warn("failed to resolve recovered surface output", {
           requestId,
           sessionId,
-          errorTag: outcome.cause.name,
+          errorTag: listed.error.cause.name,
         });
         return [];
       }
 
       const refs: MsgRef[] = [];
-      for (const ref of outcome.refs) {
+      for (const ref of listed.value) {
         if (ref.platform !== platform || ref.channelId !== sessionId) continue;
         const decoded = policy.refs.decodeReanchorTarget({
           ref,
           expectedSessionId: sessionId,
         });
-        const resumeAt = decoded.match({ ok: (value) => value, err: () => undefined });
-        if (resumeAt) refs.push(resumeAt);
+        if (decoded.isErr()) continue;
+        refs.push(decoded.value);
       }
       return refs;
     };
-    let recoveredOutputRefs = resolveRecoveredOutputRefs();
+    // Only the first run takes its messages over. A late reply event of it must not edit a later answer.
+    let recoveredOutputRefs = input.outputStart ? [] : resolveRecoveredOutputRefs();
     const recoveredOutputRef = recoveredOutputRefs.at(-1);
 
     let relayStream = createRelayStreamState();
     let streamShouldFinish = false;
     const createdOutputRefs: MsgRef[] = [];
     const createdOutputRefKeys = new Set<string>();
+    // Messages that an earlier lane posted while it ended. They are linked just before the next
+    // message, because a recovered relay turns the last linked message into its preview.
+    let endedLaneOutputRefs: MsgRef[] = [];
     let activeOutputRefs: MsgRef[] = recoveredOutputRef ? [recoveredOutputRef] : [];
     let activeOutputRefKeys = new Set(
       activeOutputRefs.map((ref) => `${ref.platform}:${ref.channelId}:${ref.messageId}`),
     );
-    let lastOutCursor: string | undefined;
 
     const recordCreatedOutputRef = (msgRef: MsgRef) => {
       const key = `${msgRef.platform}:${msgRef.channelId}:${msgRef.messageId}`;
@@ -1046,7 +1049,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       runBusToAdapterBestEffort({
         operation: "publish-output-created",
         effect: async () => {
-          adaptEventPublishResultToHost(
+          adaptToolResultToHost(
             await bus.publish(
               lilacEventTypes.EvtSurfaceOutputMessageCreated,
               {
@@ -1060,7 +1063,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
                 headers: {
                   request_id: requestId,
                   session_id: sessionId,
-                  request_client: input.platform,
+                  request_client: platform,
                 },
               },
             ),
@@ -1077,25 +1080,29 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
 
       // Prevents a reanchor from temporarily treating "frozen" follow-up messages (e.g. attachment
       // flushes) as the active streaming target.
-      if (token !== streamToken) return;
+      if (token !== streamToken) {
+        endedLaneOutputRefs.push(msgRef);
+        return;
+      }
       const transcriptStore = params.transcriptStore;
       if (transcriptStore) {
         const linked = Result.try({
           try: () =>
             transcriptStore.linkSurfaceMessagesToRequest({
               requestId,
-              created: [msgRef],
+              created: [...endedLaneOutputRefs, msgRef],
               last: msgRef,
+              outputStart: input.outputStart,
             }),
           catch: captureError,
         });
-        const linkError = linked.match({ ok: () => null, err: (error) => error.cause });
-        if (linkError) {
-          rethrowBusToAdapterPanic(linkError);
+        endedLaneOutputRefs = [];
+        if (linked.isErr()) {
+          rethrowPanic(linked.error.cause);
           logger.warn("failed to persist active surface output", {
             requestId,
             sessionId,
-            errorTag: linkError.name,
+            errorTag: linked.error.cause.name,
           });
         }
       }
@@ -1134,19 +1141,16 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       ),
     );
     startupResources.output = out;
-    let finalTextMode: SurfaceFinalTextMode = out.getFinalTextMode?.() ?? "continuation";
     const recordOutputPartDisposition = (disposition: SurfaceOutputPartDisposition): void => {
       if (disposition === "visible" || disposition === "terminal") {
         streamShouldFinish = true;
       }
     };
 
-    const switchOutputLane = async (lane: {
-      replyTo?: MsgRef;
-      resolveReplyToAfterAbort?: () => MsgRef | undefined;
-      abortReason: "reanchor" | "reanchor_interrupt";
-      replayStatus: boolean;
-    }): Promise<void> => {
+    const switchOutputLane = async (
+      nextReplyTo: MsgRef | undefined,
+      abortReason: "reanchor" | "reanchor_interrupt",
+    ): Promise<void> => {
       const continuesAfterCommentary = relayStream.textPhase === "commentary";
       // Make the new stream active before abort can create follow-up messages.
       streamToken += 1;
@@ -1156,11 +1160,10 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       await runBusToAdapterBestEffort({
         operation: "abort-output",
         effect: async () => {
-          adaptSurfaceOperationToRelay("abort-output", await out.abort(lane.abortReason));
+          adaptSurfaceOperationToRelay("abort-output", await out.abort(abortReason));
         },
       });
 
-      const nextReplyTo = lane.resolveReplyToAfterAbort?.() ?? lane.replyTo;
       currentReplyTo = nextReplyTo;
       relayStream = {
         ...relayStream,
@@ -1183,9 +1186,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
         "start-output",
         await adapter.startOutput(sessionRef, buildStartOpts(nextReplyTo, streamToken)),
       );
-      finalTextMode = out.getFinalTextMode?.() ?? "continuation";
 
-      if (!lane.replayStatus) return;
       if (typeof relayStream.reasoningStartedAtMs === "number") {
         recordOutputPartDisposition(
           adaptSurfaceOperationToRelay(
@@ -1194,7 +1195,6 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
               type: "reasoning.status",
               update: {
                 startedAtMs: relayStream.reasoningStartedAtMs,
-                frozenAtMs: relayStream.reasoningFrozenAtMs,
                 detailText: relayStream.reasoningDetailText,
               },
             }),
@@ -1277,11 +1277,10 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
           ref,
           expectedSessionId: sessionId,
         });
-        const decodedError = decoded.match({ ok: () => null, err: (error) => error });
-        if (decodedError) {
+        if (decoded.isErr()) {
           logger.warn(
             "skipped output cleanup ref rejected",
-            formatBridgeTaggedErrorForLog(decodedError, { requestId, sessionId, platform }),
+            formatBridgeTaggedErrorForLog(decoded.error, { requestId, sessionId, platform }),
           );
           continue;
         }
@@ -1289,13 +1288,13 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
           runBusToAdapterBestEffort({
             operation: "cleanup-skipped-output",
             effect: async () => {
-              await cleanup({ ref: selectResultValue(decoded) });
+              await cleanup({ ref: decoded.value });
               const unlinked = params.transcriptStore?.unlinkSurfaceMessage?.({
                 platform: ref.platform,
                 channelId: ref.channelId,
                 messageId: ref.messageId,
               });
-              if (unlinked) selectResultValue(unlinked);
+              if (unlinked) adaptToolResultToHost(unlinked);
             },
             logger,
             logLevel: "debug",
@@ -1352,14 +1351,12 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       relayStream = {
         ...relayStream,
         reasoningStartedAtMs: undefined,
-        reasoningFrozenAtMs: undefined,
         reasoningDetailText: "",
       };
       out = adaptSurfaceOperationToRelay(
         "start-output",
         await adapter.startOutput(sessionRef, buildStartOpts(currentReplyTo, ++streamToken)),
       );
-      finalTextMode = out.getFinalTextMode?.() ?? "continuation";
     };
 
     const unlinkDiscardedFinishedOutputRefs = async (
@@ -1381,7 +1378,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
             runBusToAdapterBestEffort({
               operation: "unlink-output",
               effect: async () => {
-                selectResultValue(
+                adaptToolResultToHost(
                   unlink.call(params.transcriptStore, {
                     platform: ref.platform,
                     channelId: ref.channelId,
@@ -1398,26 +1395,48 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       );
     };
 
+    const linkOutputRefs = async (created: readonly MsgRef[], last = created.at(-1)) => {
+      const { transcriptStore } = params;
+      if (!transcriptStore || !last) return;
+      await runBusToAdapterBestEffort({
+        operation: "link-transcript",
+        effect: async () => {
+          transcriptStore.linkSurfaceMessagesToRequest({
+            requestId,
+            created,
+            last,
+            outputStart: input.outputStart,
+          });
+        },
+        logger,
+        logLevel: "error",
+        logMessage: "failed to link transcript to surface messages",
+        context: { requestId, sessionId },
+      });
+    };
+
     const clearIngressAcknowledgement = async () => {
       const clear = policy.finalization?.clearIngressAcknowledgement;
       if (!clear) return;
       const cleared = await captureBusToAdapterEffect("clear-ingress-acknowledgement", () =>
         clear({ requestId, sessionId }),
       );
-      const clearError = cleared.match({ ok: () => null, err: (error) => error });
-      if (clearError) {
+      if (cleared.isErr()) {
         logger.warn(
           "failed to clear ingress acknowledgement",
-          formatBridgeTaggedErrorForLog(clearError, { requestId, sessionId }),
+          formatBridgeTaggedErrorForLog(cleared.error, {
+            requestId,
+            sessionId,
+            causeErrorMessage: cleared.error.causeErrorMessage,
+          }),
         );
         return;
       }
-      const clearResult = selectResultValue(cleared);
-      const clearResultError = clearResult.match({ ok: () => null, err: (error) => error });
-      if (clearResultError) {
+      const clearResult = cleared.value;
+      if (clearResult.isErr()) {
         logIngressAcknowledgementCleanupFailure({
           logger,
-          error: clearResultError,
+          error: clearResult.error,
           requestId,
           sessionId,
         });
@@ -1476,7 +1495,36 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       }
     };
 
-    bumpTimeout();
+    const giveUpOutput = async () => {
+      await superviseBusToAdapterCleanup([
+        () =>
+          runBusToAdapterBestEffort({
+            operation: "abort-output",
+            effect: async () => {
+              adaptSurfaceOperationToRelay("abort-output", await out.abort("failed"));
+            },
+          }),
+        () =>
+          runBusToAdapterBestEffort({
+            operation: "send-failure-notice",
+            effect: async () => {
+              const notice = await adapter.sendMsg(sessionRef, {
+                text: FAILED_OUTPUT_NOTICE,
+                style: "plain",
+              });
+              publishCreatedForToken(streamToken)(
+                adaptSurfaceOperationToRelay("send-failure-notice", notice),
+              );
+            },
+            logger,
+            logLevel: "warn",
+            logMessage: "failed to tell the user about incomplete output",
+            context: { requestId, sessionId },
+          }),
+        relayStop,
+        clearIngressAcknowledgement,
+      ]);
+    };
 
     const pushOutputPart = async (
       part: SurfaceOutputPart,
@@ -1488,21 +1536,25 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
           formatBridgeTaggedErrorForLog(error, { requestId, sessionId }),
         );
         return new OutReqPushFailed({
-          cause: classifySurfaceOperationForRelay("push-output", error),
+          cause: relaySurfaceOperationFailure("push-output", error),
           message: "Failed to push relay output",
         });
       });
     };
 
+    let finishing = false;
+    let cancelled = false;
     const finishOutput = async (): Promise<ResultType<SurfaceOutputResult, OutReqFinishFailed>> => {
+      finishing = true;
       const finished = await out.finish();
+      finishing = false;
       return finished.mapError((error) => {
         logger.error(
           "failed to finish relay output",
           formatBridgeTaggedErrorForLog(error, { requestId, sessionId }),
         );
         return new OutReqFinishFailed({
-          cause: classifySurfaceOperationForRelay("finish-output", error),
+          cause: relaySurfaceOperationFailure("finish-output", error),
           message: "Failed to finish relay output",
         });
       });
@@ -1513,21 +1565,20 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
       outReqTopic(requestId),
       {
         mode: "tail",
-        offset: lastOutCursor ? { type: "cursor", cursor: lastOutCursor } : { type: "begin" },
+        offset: input.outputStart
+          ? { type: "cursor", cursor: input.outputStart }
+          : { type: "begin" },
         batch: { maxWaitMs: 250 },
       },
-      async (outMsg, outCtx): Promise<ResultType<void, OutReqDeliveryError>> => {
+      async (outMsg): Promise<ResultType<void, OutReqDeliveryError>> => {
         if (
           outMsg.headers?.request_id !== requestId ||
           outMsg.headers?.session_id !== sessionId ||
           outMsg.headers?.request_client !== input.platform
         ) {
-          return correlationError(outMsg.type);
+          return correlationError();
         }
-        if (stopped) {
-          lastOutCursor = outCtx.cursor;
-          return Result.ok(undefined);
-        }
+        if (stopped) return Result.ok(undefined);
         await startTyping();
 
         if (env.perf.log && !firstOutLogged) {
@@ -1585,7 +1636,25 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
                   outMsg.data.discardPreview &&
                   platform === "discord"
                 ) {
-                  await discardCurrentPreview();
+                  const discarded = await captureBusToAdapterEffect(
+                    "abort-output",
+                    discardCurrentPreview,
+                  );
+                  if (discarded.isErr()) {
+                    logger.error(
+                      "failed to discard relay preview",
+                      formatBridgeTaggedErrorForLog(discarded.error, {
+                        requestId,
+                        sessionId,
+                        causeErrorMessage: discarded.error.causeErrorMessage,
+                      }),
+                    );
+                    processingError = new OutReqPushFailed({
+                      cause: discarded.error,
+                      message: "Failed to discard relay preview",
+                    });
+                    return { status: "return", value: undefined } as const;
+                  }
                   if (!relayStream.visibleTextAcc) part = null;
                 }
                 break;
@@ -1596,22 +1665,18 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
                   blobStore: params.blobStore,
                   ...outMsg.data,
                 });
-                const materializationError = materialized.match({
-                  ok: () => undefined,
-                  err: (error) => error,
-                });
-                if (materializationError) {
+                if (materialized.isErr()) {
                   logger.error("failed to materialize generated surface output", {
                     requestId,
                     sessionId,
-                    ...formatTaggedErrorForLog(materializationError),
+                    ...formatTaggedErrorForLog(materialized.error),
                   });
-                  processingError = materializationError;
+                  processingError = materialized.error;
                   return { status: "return", value: undefined } as const;
                 }
                 part = {
                   type: "attachment.add",
-                  attachment: selectResultValue(materialized).attachment,
+                  attachment: materialized.value,
                 };
                 break;
               }
@@ -1680,10 +1745,8 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
                   Math.min(relayStream.streamTextPrefixChars, finalText.length),
                 );
                 const isContinuationOnlyFinal = finalText.length < relayStream.totalTextChars;
-                const hasPriorLanePrefix = clampedStreamPrefixChars > 0;
-                const shouldUseFullLaneFinal = finalTextMode === "full" && !hasPriorLanePrefix;
                 let streamFinalText = finalText;
-                if (!shouldUseFullLaneFinal && !isContinuationOnlyFinal) {
+                if (!isContinuationOnlyFinal) {
                   streamFinalText = finalText.slice(clampedStreamPrefixChars);
                 }
 
@@ -1709,7 +1772,8 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
                           adaptSurfaceOperationToRelay("abort-output", await out.abort("skip"));
                         },
                       }),
-                    () => cleanupSkippedOutput(createdOutputRefs),
+                    () => cleanupSkippedOutput(activeOutputRefs),
+                    () => linkOutputRefs(endedLaneOutputRefs),
                     deleteUnlinkedCheckpointCandidate,
                     relayStop,
                     clearIngressAcknowledgement,
@@ -1727,12 +1791,8 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
                     type: "meta.stats",
                     line: statsLine,
                   });
-                  const pushedStatsError = pushedStats.match({
-                    ok: () => undefined,
-                    err: (error) => error,
-                  });
-                  if (pushedStatsError) {
-                    processingError = pushedStatsError;
+                  if (pushedStats.isErr()) {
+                    processingError = pushedStats.error;
                     return { status: "return", value: undefined } as const;
                   }
                 }
@@ -1747,11 +1807,6 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
                   visibleTextAcc: streamFinalText,
                   pendingNoReplyPrefix: "",
                   bufferNoReplyPrefix: false,
-                  reasoningFrozenAtMs:
-                    typeof relayStream.reasoningStartedAtMs === "number" &&
-                    typeof relayStream.reasoningFrozenAtMs !== "number"
-                      ? outMsg.ts
-                      : relayStream.reasoningFrozenAtMs,
                 };
                 const preservesCommentaryPrefix = streamFinalText.startsWith(
                   relayStream.commentaryText,
@@ -1788,48 +1843,21 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
                   phase: relayStream.textPhase,
                   ...(finalSegments === undefined ? {} : { finalSegments }),
                 });
-                const pushedFinalError = pushedFinal.match({
-                  ok: () => undefined,
-                  err: (error) => error,
-                });
-                if (pushedFinalError) {
-                  processingError = pushedFinalError;
+                if (pushedFinal.isErr()) {
+                  processingError = pushedFinal.error;
                   return { status: "return", value: undefined } as const;
                 }
-                recordOutputPartDisposition(selectResultValue(pushedFinal));
+                recordOutputPartDisposition(pushedFinal.value);
                 const finished = await finishOutput();
-                const finishError = finished.match({
-                  ok: () => undefined,
-                  err: (error) => error,
-                });
-                if (finishError) {
-                  processingError = finishError;
+                if (finished.isErr()) {
+                  processingError = finished.error;
                   return { status: "return", value: undefined } as const;
                 }
-                const res = selectResultValue(finished);
+                const res = finished.value;
 
-                const transcriptStore = params.transcriptStore;
                 await superviseBusToAdapterCleanup([
                   () => unlinkDiscardedFinishedOutputRefs(res),
-                  ...(transcriptStore
-                    ? [
-                        () =>
-                          runBusToAdapterBestEffort({
-                            operation: "link-transcript",
-                            effect: async () => {
-                              transcriptStore.linkSurfaceMessagesToRequest({
-                                requestId,
-                                created: res.created,
-                                last: res.last,
-                              });
-                            },
-                            logger,
-                            logLevel: "error",
-                            logMessage: "failed to link transcript to surface messages",
-                            context: { requestId, sessionId },
-                          }),
-                      ]
-                    : []),
+                  () => linkOutputRefs(res.created, res.last),
                   relayStop,
                   clearIngressAcknowledgement,
                 ]);
@@ -1848,29 +1876,34 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
 
             if (part) {
               const pushed = await pushOutputPart(part);
-              const pushError = pushed.match({ ok: () => undefined, err: (error) => error });
-              if (pushError) {
-                processingError = pushError;
+              if (pushed.isErr()) {
+                processingError = pushed.error;
                 return { status: "return", value: undefined } as const;
               }
-              recordOutputPartDisposition(selectResultValue(pushed));
+              recordOutputPartDisposition(pushed.value);
             }
 
             return { status: "continue" } as const;
-          })().finally(() => {
-            handlingOutputEvent = false;
-          });
+          })()
+            .then(async (settled) => {
+              // Before the flag changes, because relayStop would then wait for this handler.
+              if (processingError && !cancelled) await giveUpOutput();
+              return settled;
+            })
+            .finally(() => {
+              handlingOutputEvent = false;
+            });
           if (outcome.status === "return") return outcome.value;
         });
 
         if (processingError) return Result.err(processingError);
-        lastOutCursor = outCtx.cursor;
         return Result.ok(undefined);
       },
       applyOutReqDeliveryPolicy,
     );
-    outputSub = adaptBusToAdapterSubscriptionStart(outputStarted);
+    outputSub = adaptToolResultToHost(outputStarted);
     startupResources.subscription = outputSub;
+    if (!stopped) bumpTimeout();
     observeSubscriptionDone(outputSub, outReqTopic(requestId), logger);
 
     if (env.perf.log) {
@@ -1916,16 +1949,18 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
           },
         }),
       );
-      const capturedError = captured.match({ ok: () => null, err: (error) => error });
-      if (capturedError) {
-        logger.warn("surface typing indicator unavailable", {
-          requestId,
-          sessionId,
-          ...formatTaggedErrorForLog(capturedError),
-        });
+      if (captured.isErr()) {
+        logger.warn(
+          "surface typing indicator unavailable",
+          formatBridgeTaggedErrorForLog(captured.error, {
+            requestId,
+            sessionId,
+            causeErrorMessage: captured.error.causeErrorMessage,
+          }),
+        );
         return;
       }
-      selectResultValue(captured).match({
+      captured.value.match({
         ok: (subscription) => {
           typing = subscription;
           startupResources.typing = typing;
@@ -1943,41 +1978,38 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
     await startTyping();
 
     return {
-      requestId,
       sessionId,
-      platform: input.platform,
       stopTyping,
       stop: relayStop,
+      hasEnded: () => stopped,
       cancel: async () => {
+        cancelled = true;
+        const abortOutput = () =>
+          runBusToAdapterBestEffort({
+            operation: "abort-output",
+            effect: async () => {
+              adaptSurfaceOperationToRelay("abort-output", await out.abort("cancel"));
+            },
+            logger,
+            logLevel: "error",
+            logMessage: "failed to abort output stream on cancel",
+            context: { requestId },
+          });
+        // An output that waits to repeat a write holds the queue until it is aborted.
+        const aborted = finishing ? abortOutput() : null;
         await enqueue(async () => {
-          await superviseBusToAdapterCleanup([
-            () =>
-              runBusToAdapterBestEffort({
-                operation: "abort-output",
-                effect: async () => {
-                  adaptSurfaceOperationToRelay("abort-output", await out.abort("cancel"));
-                },
-                logger,
-                logLevel: "error",
-                logMessage: "failed to abort output stream on cancel",
-                context: { requestId },
-              }),
-            relayStop,
-          ]);
+          if (stopped) return;
+          await superviseBusToAdapterCleanup([() => aborted ?? abortOutput(), relayStop]);
         });
       },
-      startedAt: relayStartedAt,
-      firstOutLogged,
       reanchor: async (reanchorInput) => {
         await enqueue(async () => {
+          if (stopped) return;
           const nextReplyTo = reanchorInput.inheritReplyTo ? currentReplyTo : reanchorInput.replyTo;
-          const reanchorAbortReason =
-            reanchorInput.mode === "interrupt" ? "reanchor_interrupt" : "reanchor";
-          await switchOutputLane({
-            replyTo: nextReplyTo,
-            abortReason: reanchorAbortReason,
-            replayStatus: true,
-          });
+          await switchOutputLane(
+            nextReplyTo,
+            reanchorInput.mode === "interrupt" ? "reanchor_interrupt" : "reanchor",
+          );
         });
       },
     };
@@ -1985,7 +2017,7 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
 
   async function startRelay(
     input: Parameters<typeof startRelayUnchecked>[0],
-  ): Promise<ActiveRelay> {
+  ): Promise<ResultType<ActiveRelay, EvtRequestRelayStartFailed>> {
     const resources: RelayStartupResources = {};
     {
       const attempt = await Result.tryPromise({
@@ -2023,10 +2055,40 @@ export async function bridgeBusToAdapter<P extends RegisteredSurfacePlatform>(pa
             cause,
           });
         }
+        if (EventDeliveryStartFailed.is(cause)) {
+          return Result.err(
+            new EvtRequestRelayStartFailed({
+              cause,
+              message: "The reply relay could not subscribe to its output",
+            }),
+          );
+        }
         throw cause;
       }
-      return attempt.value;
+      return Result.ok(attempt.value);
     }
+  }
+
+  /** Waits for a connection, because agents can hold all of them for longer than a delivery is retried. */
+  async function startRelayWhenConnected(
+    input: Parameters<typeof startRelay>[0],
+    signal: AbortSignal | undefined,
+  ): ReturnType<typeof startRelay> {
+    const failureOf = (result: Awaited<ReturnType<typeof startRelay>>) =>
+      result.match({ ok: () => null, err: (error) => error });
+    let started = await startRelay(input);
+    const failure = failureOf(started);
+    if (!failure || !signal) return started;
+    logger.warn("reply relay waits for a connection", {
+      requestId: input.requestId,
+      sessionId: input.sessionId,
+      ...formatTaggedErrorForLog(failure),
+    });
+    while (failureOf(started) && !signal.aborted) {
+      await Bun.sleep(RELAY_START_RETRY_MS);
+      if (!signal.aborted) started = await startRelay(input);
+    }
+    return started;
   }
 
   const handle = {

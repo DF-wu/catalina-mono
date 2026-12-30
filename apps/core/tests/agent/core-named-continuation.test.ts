@@ -4,78 +4,25 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { modelMessageSchema, type ModelMessage } from "ai";
-import { MockLanguageModelV4 } from "ai/test";
-import { Result, type Result as ResultType } from "better-result";
-import type {
-  ClaudeNativeAttemptObservation,
-  ClaudeNativeSessionStart,
-  MaterializedClaudeCodeRun,
-} from "@stanley2058/lilac-claude-code-bridge";
+import { Result } from "better-result";
+import type { ClaudeNativeSessionStart } from "@stanley2058/lilac-claude-code-bridge";
 
 import {
   coreProfileExecutionScopeAuthority,
-  createCoreNamedClaudeRuntime as createCoreNamedClaudeRuntimeResult,
+  createCoreNamedClaudeRuntime,
+  type CoreNamedClaudeRuntime,
   hashCoreNamedExecutionScope,
   prepareCoreNamedHistoryView,
 } from "../../src/agent/core-named-continuation";
-import { migratedTranscriptDb } from "../helpers/migrated-native-dbs";
+import { migratedTranscriptDb } from "../../../../packages/transcript/tests/helpers/migrated-transcript-db";
 import {
-  type CoreClaudeBindingReadError,
   SqliteTranscriptStore,
   TranscriptStoreSqliteDriverFailure,
-} from "../../src/transcript/transcript-store";
-import { projectStoredMessagesV1 } from "../../src/transcript/stored-message-materialization";
+} from "@stanley2058/lilac-transcript/transcript-store";
+import { projectStoredMessagesV1 } from "@stanley2058/lilac-transcript/stored-message-materialization";
+import { fakeMaterializedRun, prepareContext } from "./claude-continuation-test-support";
 
 const directories: string[] = [];
-
-function resultValue<T, E>(result: ResultType<T, E>): T {
-  if (result.status === "error") throw result.error;
-  return result.value;
-}
-
-function createCoreNamedClaudeRuntime(
-  input: Parameters<typeof createCoreNamedClaudeRuntimeResult>[0],
-) {
-  return resultValue(createCoreNamedClaudeRuntimeResult(input));
-}
-
-function bindingValue<T>(result: ResultType<T, CoreClaudeBindingReadError>): T {
-  if (result.status === "ok") return result.value;
-  switch (result.error._tag) {
-    case "CoreClaudeBindingCorrupt":
-    case "TranscriptStoreSqliteDriverFailure":
-      throw result.error;
-  }
-}
-
-function getNamedBinding(
-  store: SqliteTranscriptStore,
-  input: Parameters<SqliteTranscriptStore["getCoreNamedClaudeSessionBinding"]>[0],
-) {
-  return bindingValue(store.getCoreNamedClaudeSessionBinding(input));
-}
-
-function getRequestTranscript(
-  store: SqliteTranscriptStore,
-  input: Parameters<SqliteTranscriptStore["getRequestTranscript"]>[0],
-) {
-  return resultValue(store.getRequestTranscript(input));
-}
-
-function getLatestCompleteNamedTranscript(
-  store: SqliteTranscriptStore,
-  input: Parameters<SqliteTranscriptStore["getLatestCompleteNamedTranscript"]>[0],
-) {
-  return resultValue(store.getLatestCompleteNamedTranscript(input));
-}
-
-function deferred<T>() {
-  let resolve: (value: T) => void = () => {};
-  const promise = new Promise<T>((nextResolve) => {
-    resolve = nextResolve;
-  });
-  return { promise, resolve };
-}
 
 afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true })));
@@ -88,107 +35,23 @@ async function createStore(dbPath?: string) {
   return new SqliteTranscriptStore(migratedTranscriptDb(path.join(directory, "transcripts.db")));
 }
 
-function fakeMaterializedRun(
-  start: ClaudeNativeSessionStart,
-  modelId: string,
-): MaterializedClaudeCodeRun {
-  if (start.mode === "ephemeral") throw new Error("persistent test run cannot be ephemeral");
-  const model = new MockLanguageModelV4({ modelId });
-  const observation: ClaudeNativeAttemptObservation = {
-    requestedSessionId: start.sessionId,
-    sourceSessionId: start.mode === "fork" ? start.baseSessionId : null,
-    initSessionId: start.sessionId,
-    resultSessionId: start.sessionId,
-    contextTokens: 120,
-    contextMaxTokens: 1_000,
-    requestedModel: modelId,
-    initializedModel: modelId,
-    requestedReasoning: "high",
-    providerWarnings: [],
-    invoked: true,
-    requiredObservabilityError: null,
-    callbackError: null,
-  };
-  return {
-    agentModel: model,
-    continuationModel: model,
-    createUtilityModelResult: () => Result.ok(model),
-    createUtilityModel: () => model,
-    control: {
-      inject: () => false,
-      interrupt: async () => false,
-      async interruptResult() {
-        return Result.ok(await this.interrupt());
-      },
-      clear: () => {},
-      clearResult() {
-        this.clear();
-        return Result.ok();
-      },
-    },
-    nativeSession: {
-      getObservation: () => observation,
-      waitForObservation: async () => observation,
-      recordWarning: () => {},
-      finalize: async () => ({
-        status: "promotable",
-        issues: [],
-        observations: observation,
-        candidate: { sessionId: start.sessionId, cwd: "/workspace", lastModified: 100 },
-        sourcePreflight:
-          start.mode === "fork"
-            ? { sessionId: start.baseSessionId, cwd: "/workspace", lastModified: 50 }
-            : null,
-        sourceFinal:
-          start.mode === "fork"
-            ? { sessionId: start.baseSessionId, cwd: "/workspace", lastModified: 50 }
-            : null,
-      }),
-      async finalizeResult() {
-        return Result.ok(await this.finalize());
-      },
-    },
-    dispose: async () => {},
-    async disposeResult() {
-      await this.dispose();
-      return Result.ok();
-    },
-  };
-}
-
-function prepareContext(messages: readonly ModelMessage[]) {
-  const model = new MockLanguageModelV4({ modelId: "claude-code/test" });
-  return {
-    canonicalMessages: [...messages],
-    fullBudgetView: [...messages],
-    runtime: {
-      model,
-      modelSpecifier: "claude-code/test",
-      executionMode: "provider-tools" as const,
-      streamTextMaxRetries: 0,
-    },
-    payload: { mode: "full" as const },
-    transformContext: { system: "test", tools: {} },
-  };
-}
-
 async function commitRuntime(input: {
   store: SqliteTranscriptStore;
-  runtime: ReturnType<typeof createCoreNamedClaudeRuntime>;
+  runtime: CoreNamedClaudeRuntime;
   requestId: string;
   sessionId: string;
   messages: readonly ModelMessage[];
 }) {
   await input.runtime.recordSuccessfulModelCall(input.messages);
-  resultValue(
-    input.store.saveRequestTranscript({
+  input.store
+    .saveRequestTranscript({
       requestId: input.requestId,
       sessionId: input.sessionId,
       requestClient: "unknown",
-      messages: resultValue(projectStoredMessagesV1(input.messages)),
-    }),
-  );
-  const terminal = getRequestTranscript(input.store, { requestId: input.requestId });
+      messages: projectStoredMessagesV1(input.messages).unwrap(),
+    })
+    .unwrap();
+  const terminal = input.store.getRequestTranscript({ requestId: input.requestId }).unwrap();
   if (!terminal) throw new Error("terminal transcript missing");
   return await input.runtime.finalize({
     terminalTranscript: terminal,
@@ -219,7 +82,7 @@ describe("Core named Claude continuation", () => {
       executionCwd: "/workspace",
       sourceTranscript: null,
       materialize: async (start) => fakeMaterializedRun(start, "sonnet"),
-    });
+    }).unwrap();
     await firstRuntime.prepareModelCall(prepareContext(messages));
     expect(
       firstStore.getCoreNamedClaudeSessionAttempt({
@@ -247,7 +110,7 @@ describe("Core named Claude continuation", () => {
       sourceTranscript: null,
       materialize: async (start) => fakeMaterializedRun(start, "sonnet"),
       onDiagnostic: (event, detail) => diagnostics.push({ event, detail }),
-    });
+    }).unwrap();
     await recoveredRuntime.prepareModelCall(prepareContext(messages));
 
     expect(
@@ -298,7 +161,7 @@ describe("Core named Claude continuation", () => {
         return fakeMaterializedRun(start, "sonnet");
       },
       onDiagnostic: (event, detail) => diagnostics.push({ event, detail }),
-    });
+    }).unwrap();
     const firstInput = [{ role: "user", content: "first" }] satisfies ModelMessage[];
     expect((await firstRuntime.prepareModelCall(prepareContext(firstInput))).payload).toEqual({
       mode: "full",
@@ -318,10 +181,12 @@ describe("Core named Claude continuation", () => {
     ).toBe(true);
     await firstRuntime.retireAtRunEnd();
 
-    const source = getLatestCompleteNamedTranscript(store, {
-      requestClient: "discord",
-      sessionId,
-    });
+    const source = store
+      .getLatestCompleteNamedTranscript({
+        requestClient: "discord",
+        sessionId,
+      })
+      .unwrap();
     const secondRuntime = createCoreNamedClaudeRuntime({
       store,
       requestClient: "discord",
@@ -338,7 +203,7 @@ describe("Core named Claude continuation", () => {
         return fakeMaterializedRun(start, "opus");
       },
       onDiagnostic: (event, detail) => diagnostics.push({ event, detail }),
-    });
+    }).unwrap();
     const secondInput = [
       ...firstTerminal,
       { role: "user", content: "second" },
@@ -387,7 +252,6 @@ describe("Core named Claude continuation", () => {
     expect(
       secondRuntime.inputEstimateFloor({
         canonicalMessages: secondInput,
-        overlay: [],
         estimateMessagesTokens: (messages) => messages.length * 10,
       }),
     ).toBe(130);
@@ -414,7 +278,7 @@ describe("Core named Claude continuation", () => {
       executionCwd: "/workspace",
       sourceTranscript: null,
       materialize: async (start) => fakeMaterializedRun(start, "sonnet"),
-    });
+    }).unwrap();
     await seed.prepareModelCall(prepareContext([baseMessages[0]!]));
     expect(
       await commitRuntime({
@@ -427,10 +291,12 @@ describe("Core named Claude continuation", () => {
     ).toBe(true);
 
     for (const mismatch of ["scope", "head"] as const) {
-      const source = getLatestCompleteNamedTranscript(store, {
-        requestClient: "discord",
-        sessionId,
-      });
+      const source = store
+        .getLatestCompleteNamedTranscript({
+          requestClient: "discord",
+          sessionId,
+        })
+        .unwrap();
       if (!source) throw new Error("source transcript missing");
       const selectedSource =
         mismatch === "head"
@@ -455,7 +321,7 @@ describe("Core named Claude continuation", () => {
           starts.push(start);
           return fakeMaterializedRun(start, "sonnet");
         },
-      });
+      }).unwrap();
       const canonical = modelMessageSchema
         .array()
         .parse([...selectedSource.messages, { role: "user", content: "next" }]);
@@ -467,11 +333,13 @@ describe("Core named Claude continuation", () => {
       await runtime.retireAtRunEnd();
     }
     expect(
-      getNamedBinding(store, {
-        providerId: "claude-code",
-        requestClient: "discord",
-        lilacSessionId: sessionId,
-      })?.terminalRequestId,
+      store
+        .getCoreNamedClaudeSessionBinding({
+          providerId: "claude-code",
+          requestClient: "discord",
+          lilacSessionId: sessionId,
+        })
+        .unwrap()?.terminalRequestId,
     ).toBe("seed");
     store.close();
   });
@@ -495,7 +363,7 @@ describe("Core named Claude continuation", () => {
       executionCwd: "/workspace",
       sourceTranscript: null,
       materialize: async (start) => fakeMaterializedRun(start, "sonnet"),
-    });
+    }).unwrap();
     await seed.prepareModelCall(prepareContext([baseMessages[0]!]));
     expect(
       await commitRuntime({
@@ -506,11 +374,13 @@ describe("Core named Claude continuation", () => {
         messages: baseMessages,
       }),
     ).toBe(true);
-    const clean = getNamedBinding(store, {
-      providerId: "claude-code",
-      requestClient: "discord",
-      lilacSessionId: sessionId,
-    });
+    const clean = store
+      .getCoreNamedClaudeSessionBinding({
+        providerId: "claude-code",
+        requestClient: "discord",
+        lilacSessionId: sessionId,
+      })
+      .unwrap();
     const cancelled = createCoreNamedClaudeRuntime({
       store,
       requestClient: "discord",
@@ -521,12 +391,14 @@ describe("Core named Claude continuation", () => {
       reasoning: "high",
       executionScopeHash: "scope",
       executionCwd: "/workspace",
-      sourceTranscript: getLatestCompleteNamedTranscript(store, {
-        requestClient: "discord",
-        sessionId,
-      }),
+      sourceTranscript: store
+        .getLatestCompleteNamedTranscript({
+          requestClient: "discord",
+          sessionId,
+        })
+        .unwrap(),
       materialize: async (start) => fakeMaterializedRun(start, "opus"),
-    });
+    }).unwrap();
     await cancelled.prepareModelCall(
       prepareContext([...baseMessages, { role: "user", content: "cancel this" }]),
     );
@@ -534,11 +406,13 @@ describe("Core named Claude continuation", () => {
     await cancelled.retireAtRunEnd();
 
     expect(
-      getNamedBinding(store, {
-        providerId: "claude-code",
-        requestClient: "discord",
-        lilacSessionId: sessionId,
-      }),
+      store
+        .getCoreNamedClaudeSessionBinding({
+          providerId: "claude-code",
+          requestClient: "discord",
+          lilacSessionId: sessionId,
+        })
+        .unwrap(),
     ).toEqual(clean);
     expect(
       store.getCoreNamedClaudeSessionAttempt({
@@ -571,7 +445,7 @@ describe("Core named Claude continuation", () => {
       executionCwd: "/workspace",
       sourceTranscript: null,
       materialize: async (start) => fakeMaterializedRun(start, "sonnet"),
-    });
+    }).unwrap();
     await seed.prepareModelCall(prepareContext([baseMessages[0]!]));
     expect(
       await commitRuntime({
@@ -582,13 +456,15 @@ describe("Core named Claude continuation", () => {
         messages: baseMessages,
       }),
     ).toBe(true);
-    const clean = getNamedBinding(store, {
-      providerId: "claude-code",
-      requestClient: "discord",
-      lilacSessionId: sessionId,
-    });
-    const finalizationStarted = deferred<void>();
-    const releaseFinalization = deferred<void>();
+    const clean = store
+      .getCoreNamedClaudeSessionBinding({
+        providerId: "claude-code",
+        requestClient: "discord",
+        lilacSessionId: sessionId,
+      })
+      .unwrap();
+    const finalizationStarted = Promise.withResolvers<void>();
+    const releaseFinalization = Promise.withResolvers<void>();
     let cancellationRequested = false;
     const runtime = createCoreNamedClaudeRuntime({
       store,
@@ -600,10 +476,12 @@ describe("Core named Claude continuation", () => {
       reasoning: "high",
       executionScopeHash: "scope",
       executionCwd: "/workspace",
-      sourceTranscript: getLatestCompleteNamedTranscript(store, {
-        requestClient: "discord",
-        sessionId,
-      }),
+      sourceTranscript: store
+        .getLatestCompleteNamedTranscript({
+          requestClient: "discord",
+          sessionId,
+        })
+        .unwrap(),
       materialize: async (start) => {
         const run = fakeMaterializedRun(start, "opus");
         const lifecycle = run.nativeSession;
@@ -613,19 +491,15 @@ describe("Core named Claude continuation", () => {
           nativeSession: {
             getObservation: lifecycle.getObservation,
             waitForObservation: lifecycle.waitForObservation,
-            recordWarning: lifecycle.recordWarning,
-            finalize: async () => {
+            finalizeResult: async () => {
               finalizationStarted.resolve();
               await releaseFinalization.promise;
-              return await lifecycle.finalize();
-            },
-            async finalizeResult() {
-              return Result.ok(await this.finalize());
+              return await lifecycle.finalizeResult();
             },
           },
         };
       },
-    });
+    }).unwrap();
     const inputMessages = [
       ...baseMessages,
       { role: "user", content: "cancel while finalizing" },
@@ -642,7 +516,7 @@ describe("Core named Claude continuation", () => {
       requestClient: "unknown",
       messages: terminalMessages,
     });
-    const terminal = getRequestTranscript(store, { requestId: "cancel-during-finalize" });
+    const terminal = store.getRequestTranscript({ requestId: "cancel-during-finalize" }).unwrap();
     if (!terminal) throw new Error("terminal transcript missing");
     const promotion = runtime.finalize({
       terminalTranscript: terminal,
@@ -656,11 +530,13 @@ describe("Core named Claude continuation", () => {
 
     expect(await promotion).toBe(false);
     expect(
-      getNamedBinding(store, {
-        providerId: "claude-code",
-        requestClient: "discord",
-        lilacSessionId: sessionId,
-      }),
+      store
+        .getCoreNamedClaudeSessionBinding({
+          providerId: "claude-code",
+          requestClient: "discord",
+          lilacSessionId: sessionId,
+        })
+        .unwrap(),
     ).toEqual(clean);
     expect(
       store.getCoreNamedClaudeSessionAttempt({
@@ -691,7 +567,7 @@ describe("Core named Claude continuation", () => {
       sourceTranscript: null,
       materialize: async (start) => fakeMaterializedRun(start, "sonnet"),
       onDiagnostic: (event, detail) => diagnostics.push({ event, detail }),
-    });
+    }).unwrap();
     const inputMessages = [{ role: "user", content: "publish first" }] satisfies ModelMessage[];
     await runtime.prepareModelCall(prepareContext(inputMessages));
     const terminalMessages = [
@@ -705,7 +581,7 @@ describe("Core named Claude continuation", () => {
       requestClient: "unknown",
       messages: terminalMessages,
     });
-    const terminal = getRequestTranscript(store, { requestId: "promotion-error" });
+    const terminal = store.getRequestTranscript({ requestId: "promotion-error" }).unwrap();
     if (!terminal) throw new Error("terminal transcript missing");
     store.promoteCoreNamedClaudeSessionBinding = () =>
       Result.err(
@@ -757,7 +633,7 @@ describe("Core named Claude continuation", () => {
       executionCwd: "/workspace",
       sourceTranscript: null,
       materialize: async (start) => fakeMaterializedRun(start, "sonnet"),
-    });
+    }).unwrap();
     const firstInput = [{ role: "user", content: "read it" }] satisfies ModelMessage[];
     await runtime.prepareModelCall(prepareContext(firstInput));
     const synchronized = [
@@ -793,7 +669,6 @@ describe("Core named Claude continuation", () => {
     expect(
       runtime.inputEstimateFloor({
         canonicalMessages: secondLoop,
-        overlay: [],
         estimateMessagesTokens: (messages) => messages.length * 10,
       }),
     ).toBe(130);
@@ -817,7 +692,7 @@ describe("Core named Claude continuation", () => {
       executionCwd: "/workspace",
       sourceTranscript: null,
       materialize: async (start) => fakeMaterializedRun(start, "sonnet"),
-    });
+    }).unwrap();
     const seedInput = [{ role: "user", content: "seed" }] satisfies ModelMessage[];
     await seed.prepareModelCall(prepareContext(seedInput));
     const seedTerminal = [
@@ -845,10 +720,12 @@ describe("Core named Claude continuation", () => {
       reasoning: "medium",
       executionScopeHash: "scope",
       executionCwd: "/workspace",
-      sourceTranscript: getLatestCompleteNamedTranscript(store, {
-        requestClient: "discord",
-        sessionId,
-      }),
+      sourceTranscript: store
+        .getLatestCompleteNamedTranscript({
+          requestClient: "discord",
+          sessionId,
+        })
+        .unwrap(),
       materialize: async (start) => {
         starts.push(start);
         const run = fakeMaterializedRun(start, "sonnet");
@@ -863,13 +740,11 @@ describe("Core named Claude continuation", () => {
           nativeSession: {
             getObservation: () => observation,
             waitForObservation: async () => observation,
-            recordWarning: lifecycle.recordWarning,
-            finalize: lifecycle.finalize,
             finalizeResult: lifecycle.finalizeResult,
           },
         };
       },
-    });
+    }).unwrap();
     const continued = [
       ...seedTerminal,
       { role: "user", content: "continue" },
@@ -877,7 +752,6 @@ describe("Core named Claude continuation", () => {
     expect(
       runtime.inputEstimateFloor({
         canonicalMessages: continued,
-        overlay: [],
         estimateMessagesTokens: (messages) => messages.length * 10,
       }),
     ).toBe(130);
@@ -896,7 +770,6 @@ describe("Core named Claude continuation", () => {
     expect(
       runtime.inputEstimateFloor({
         canonicalMessages: nextLoop,
-        overlay: [],
         estimateMessagesTokens: (messages) => messages.length * 10,
       }),
     ).toBe(250);
@@ -1004,8 +877,6 @@ describe("Core named Claude continuation", () => {
       sourceMessages,
       currentTurnMessages: [current],
       replayHistoricalPrefix: true,
-      targetFamily: "claude-code",
-      modelSpecifier: "claude-code/sonnet",
     });
     expect(replay.at(-1)).toEqual(current);
     expect(replay.some((message) => message.role === "tool")).toBe(false);
@@ -1050,8 +921,6 @@ describe("Core named Claude continuation", () => {
       sourceMessages,
       currentTurnMessages: [current],
       replayHistoricalPrefix: true,
-      targetFamily: "claude-code",
-      modelSpecifier: "claude-code/sonnet",
     });
 
     expect(replay.at(-1)).toEqual(current);

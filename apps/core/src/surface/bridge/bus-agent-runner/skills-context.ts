@@ -1,4 +1,4 @@
-import { captureError } from "../../../shared/error-capture";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import {
   discoverSkills,
   env,
@@ -14,7 +14,7 @@ export async function maybeBuildSkillsSectionForPrimary(
   authenticatedOriginPlatform?: string,
 ): Promise<string | null> {
   const workspaceRoot = findWorkspaceRootResult();
-  const root = workspaceRoot.match({ ok: (value) => value, err: () => null });
+  const root = workspaceRoot.unwrapOr(null);
   if (root === null) return null;
 
   const attempt = await Result.tryPromise({

@@ -4,7 +4,7 @@ import { z } from "zod";
 import {
   decodeCodexTokens,
   startCodexOAuthLogin,
-  type CodexOAuthLoginWithResult,
+  type CodexOAuthLogin,
   type StartCodexOAuthLoginOptions,
 } from "../../../packages/utils/codex-oauth";
 import {
@@ -134,7 +134,7 @@ type ProviderModels = { id: ProviderId; main: Model; fast: Model };
 export type SetupFetch = (url: string, init?: RequestInit) => Promise<Response>;
 type ProviderDependencies = {
   fetch?: SetupFetch;
-  startOAuth?: (options: StartCodexOAuthLoginOptions) => Promise<CodexOAuthLoginWithResult>;
+  startOAuth?: (options: StartCodexOAuthLoginOptions) => Promise<CodexOAuthLogin>;
 };
 
 export class ProviderCheckFailed extends TaggedError("ProviderCheckFailed")<{
@@ -244,9 +244,8 @@ async function configureApi(
       required: provider.id !== "openai-compatible",
     });
     const checked = await validateProvider(provider.id, key, baseUrl, fetchFn);
-    const issue = checked.match({ ok: () => undefined, err: (error) => error.message });
-    if (issue) {
-      prompt.note(issue);
+    if (checked.isErr()) {
+      prompt.note(checked.error.message);
       if (await prompt.confirm("Retry this provider?", true)) continue;
       return false;
     }
@@ -277,7 +276,7 @@ async function configureCodex(
 ): Promise<boolean> {
   const existing = await codexContents(draft);
   const decoded = readExistingCodexLogin(existing);
-  const hasTokens = decoded.match({ ok: (value) => value, err: () => false });
+  const hasTokens = decoded.unwrapOr(false);
   if (hasTokens && (await prompt.confirm("Keep the existing Codex login?", true))) return true;
   let stagedTokens: string | undefined;
   const started = await Result.tryPromise({
@@ -294,7 +293,7 @@ async function configureCodex(
         message: "Could not start Codex login. Retry or choose another provider.",
       }),
   });
-  const login = started.match<CodexOAuthLoginWithResult | ProviderCheckFailed>({
+  const login = started.match<CodexOAuthLogin | ProviderCheckFailed>({
     ok: (value) => value,
     err: (error) => error,
   });
@@ -403,10 +402,7 @@ async function currentProviderModels(draft: SetupDraft): Promise<ProviderModels[
     if (!main && !fast) continue;
     const authenticated =
       provider.id === "codex"
-        ? readExistingCodexLogin(await codexContents(draft)).match({
-            ok: (value) => value,
-            err: () => false,
-          })
+        ? readExistingCodexLogin(await codexContents(draft)).unwrapOr(false)
         : Boolean(
             draft.secrets[provider.key] ||
             (provider.id === "openai-compatible" && draft.secrets[provider.baseEnv]),

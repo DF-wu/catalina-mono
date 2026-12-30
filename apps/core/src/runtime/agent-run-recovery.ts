@@ -10,13 +10,13 @@ import {
 import {
   createCoreRequestDelivery,
   type CoreAcceptedRequestWork,
-} from "../surface/bridge/request-delivery";
-import { isHeartbeatSessionId } from "../heartbeat/common";
+} from "@stanley2058/lilac-request-delivery";
+import { isHeartbeatSessionId } from "@stanley2058/lilac-surface-contracts/heartbeat-session";
 import {
   type AgentRunJournal,
   type AgentRunJournalSqliteFailure,
   type AgentRunRecoveryHead,
-} from "../surface/bridge/agent-run-journal";
+} from "@stanley2058/lilac-request-delivery/agent-run-journal";
 
 type AgentRunRecoveryJoinLogger = {
   warn(message: string, context: Readonly<Record<string, string | number | boolean>>): void;
@@ -51,32 +51,15 @@ function settleAgentRunRecoveryHeadCleanup(input: {
     input.operation === "reconcile"
       ? input.journal.removeReconciled(input.head.handle.runId)
       : input.journal.resetRun(input.head.handle.runId);
-  const notice = result.match<
-    | { readonly kind: "completed" }
-    | {
-        readonly kind: "failed";
-        readonly error: AgentRunJournalSqliteFailure;
-        readonly errorTag: string;
-        readonly errorCode: string;
-      }
-  >({
-    ok: () => ({ kind: "completed" }),
-    err: (error) => ({
-      kind: "failed",
-      error,
-      errorTag: error.name,
-      errorCode: error.code,
-    }),
-  });
-  if (notice.kind === "failed") {
+  if (result.isErr()) {
     input.logger.warn("Agent run journal startup cleanup failed", {
       requestDeliveryId: input.head.handle.runId,
       operation: input.operation,
       reason: input.reason,
-      errorTag: notice.errorTag,
-      errorCode: notice.errorCode,
+      errorTag: result.error.name,
+      errorCode: result.error.code,
     });
-    return input.operation === "reset" ? notice.error : null;
+    return input.operation === "reset" ? result.error : null;
   }
   input.logger.warn("Agent run journal startup progress discarded", {
     requestDeliveryId: input.head.handle.runId,
@@ -523,22 +506,18 @@ export function recoverAgentRunCheckpointBlobReferences<
         ]
       : [],
   );
-  const reconciliationError = input
-    .reconcile({ checkpoints })
-    .match({ ok: () => null, err: (error) => error });
-  if (!reconciliationError) return { kind: "retained" };
+  const reconciled = input.reconcile({ checkpoints });
+  if (reconciled.isErr()) {
+    const reconciliationError = reconciled.error;
+    const reset = input.resetAll();
+    if (reset.isErr()) return { kind: "disabled", reconciliationError, resetError: reset.error };
 
-  const resetError = input.resetAll().match({ ok: () => null, err: (error) => error });
-  if (resetError) return { kind: "disabled", reconciliationError, resetError };
-
-  const cleanupError = input
-    .reconcile({ checkpoints: [] })
-    .match({ ok: () => undefined, err: (error) => error });
-  return {
-    kind: "reset",
-    reconciliationError,
-    ...(cleanupError ? { cleanupError } : {}),
-  };
+    const cleanupError = input
+      .reconcile({ checkpoints: [] })
+      .match({ ok: () => undefined, err: (error) => error });
+    return { kind: "reset", reconciliationError, ...(cleanupError ? { cleanupError } : {}) };
+  }
+  return { kind: "retained" };
 }
 
 export type AgentRunAcceptedRecoveryDecision =

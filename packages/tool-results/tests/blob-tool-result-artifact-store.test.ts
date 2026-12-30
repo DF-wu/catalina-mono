@@ -19,10 +19,10 @@ import { createBlobBackedToolResultArtifactStore } from "../src/blob-tool-result
 import {
   ToolResultArtifactContentMismatch,
   ToolResultArtifactDecryptAuthenticationFailed,
+  ToolResultArtifactNotRetained,
   ToolResultArtifactReadCancelled,
   ToolResultArtifactReadTooLarge,
   ToolResultArtifactStorageFailure,
-  ToolResultArtifactTooLargeError,
 } from "../src/tool-result-artifact-store";
 
 describe("blob-backed tool result artifact store", () => {
@@ -82,7 +82,7 @@ describe("blob-backed tool result artifact store", () => {
     };
   }
 
-  it("forgets unlinked metadata when blob deletion fails", async () => {
+  it("forgets an evicted artifact when blob deletion fails", async () => {
     const blobs = await memoryStore();
     const artifacts = createBlobBackedToolResultArtifactStore(baseDir, blobs);
     await artifacts.init();
@@ -90,9 +90,7 @@ describe("blob-backed tool result artifact store", () => {
     const remove = spyOn(blobs, "delete").mockResolvedValue(
       Result.err(
         new BlobDeleteFailed({
-          objectId: "test",
           failure: new BlobAdapterFailure({
-            adapter: "memory",
             kind: "io",
             operation: "delete",
             message: "delete failed",
@@ -122,9 +120,7 @@ describe("blob-backed tool result artifact store", () => {
     const remove = spyOn(blobs, "delete").mockResolvedValue(
       Result.err(
         new BlobDeleteFailed({
-          objectId: "test",
           failure: new BlobAdapterFailure({
-            adapter: "memory",
             kind: "io",
             operation: "delete",
             message: "delete failed",
@@ -157,12 +153,11 @@ describe("blob-backed tool result artifact store", () => {
       expect(timer.mock.calls.some((call) => typeof call[1] === "number" && call[1] >= 1_000)).toBe(
         true,
       );
-      await writeFile(path.join(baseDir, "unrelated.meta"), "invalid metadata");
       expect((await artifacts.create(params("second"))).isOk()).toBe(true);
       const maintained = await artifacts.maintain(Date.now() + 2_000);
       expect(maintained).toMatchObject({
         status: "ok",
-        value: { removedExpired: 2, removedInvalid: 1 },
+        value: { removedExpired: 2 },
       });
       expect(open).not.toHaveBeenCalled();
     } finally {
@@ -184,7 +179,7 @@ describe("blob-backed tool result artifact store", () => {
     const created = await artifacts.create(params("hello"));
     expect(created.status).toBe("ok");
     if (created.status === "error") throw created.error;
-    expect(await readdir(artifacts.rootDir)).toHaveLength(1);
+    expect(await readdir(artifacts.rootDir)).toEqual([]);
     expect(refs).toHaveLength(1);
     expect(refs[0]).toMatchObject({ byteLength: 33, expiresAt: 1_767_225_601_000 });
 
@@ -360,9 +355,7 @@ describe("blob-backed tool result artifact store", () => {
           ),
           completion: read.completion.then((completed) =>
             failure === "completion"
-              ? Result.err(
-                  new BlobReadCancelled({ objectId: ref.objectId, message: "test failure" }),
-                )
+              ? Result.err(new BlobReadCancelled({ message: "test failure" }))
               : completed,
           ),
         })),
@@ -370,7 +363,6 @@ describe("blob-backed tool result artifact store", () => {
     const artifacts = createBlobBackedToolResultArtifactStore(
       path.join(baseDir, "metadata"),
       observed,
-      { onDiagnostic: () => undefined },
     );
     await artifacts.init();
     const created = await artifacts.create(params("requested page\nlater text"));
@@ -448,7 +440,6 @@ describe("blob-backed tool result artifact store", () => {
                 terminal.resolve(
                   Result.err(
                     new BlobReadCancelled({
-                      objectId: ref.objectId,
                       message: "test read cancelled",
                     }),
                   ),
@@ -580,7 +571,6 @@ describe("blob-backed tool result artifact store", () => {
               return Promise.resolve(
                 Result.err(
                   new BlobReadCancelled({
-                    objectId: ref.objectId,
                     message: "test read cancelled",
                   }),
                 ),
@@ -619,25 +609,6 @@ describe("blob-backed tool result artifact store", () => {
     });
   }
 
-  it("rejects an oversized stream and deletes the completed partial blob", async () => {
-    const artifacts = createBlobBackedToolResultArtifactStore(
-      path.join(baseDir, "metadata"),
-      await memoryStore(),
-    );
-    await artifacts.init();
-    const { content: _content, ...streamParams } = params("unused");
-    const created = await artifacts.createFromStream({
-      ...streamParams,
-      maxArtifactBytes: 5,
-      source: Readable.from(["123", "456"]),
-    });
-
-    expect(created.status === "error" && created.error).toBeInstanceOf(
-      ToolResultArtifactTooLargeError,
-    );
-    expect(await readdir(artifacts.rootDir)).toEqual([]);
-  });
-
   it("maps a failed source and releases serialized artifact operations", async () => {
     const artifacts = createBlobBackedToolResultArtifactStore(
       path.join(baseDir, "metadata"),
@@ -659,38 +630,75 @@ describe("blob-backed tool result artifact store", () => {
     expect(created.status).toBe("ok");
   });
 
-  it("unlinks evicted metadata before deleting its blob", async () => {
+  it("lets other scopes go on while one upload is slow", async () => {
     const blobs = await memoryStore();
-    const metadataRoot = path.join(baseDir, "metadata");
-    const metadataCountsAtDelete: number[] = [];
-    const observed: BlobStore = {
-      startStagedUpload: (input) => blobs.startStagedUpload(input),
-      adopt: (handle) => blobs.adopt(handle),
-      startUpload: (input) => blobs.startUpload(input),
-      resolve: (handle, options) => blobs.resolve(handle, options),
-      open: (ref) => blobs.open(ref),
-      async delete(target) {
-        metadataCountsAtDelete.push(
-          (await readdir(metadataRoot)).filter((entry) => entry.endsWith(".meta")).length,
-        );
-        return blobs.delete(target);
-      },
-      maintain: (input) => blobs.maintain(input),
-      close: (input) => blobs.close(input),
-    };
-    const artifacts = createBlobBackedToolResultArtifactStore(metadataRoot, observed);
+    const artifacts = createBlobBackedToolResultArtifactStore(baseDir, blobs);
     await artifacts.init();
-    const first = await artifacts.create(params("first", 5));
-    if (first.status === "error") throw first.error;
-    const second = await artifacts.create({ ...params("last", 5), toolCallId: "call-b" });
-    if (second.status === "error") throw second.error;
-
-    expect(second.value.evicted).toBe(1);
-    expect(metadataCountsAtDelete).toEqual([0]);
-    expect(await artifacts.read(first.value.uri, "scope-a")).toMatchObject({ status: "error" });
-    expect(await artifacts.read(second.value.uri, "scope-a")).toMatchObject({
-      status: "ok",
-      value: { content: "last" },
+    const release = Promise.withResolvers<void>();
+    const source = async function* () {
+      await release.promise;
+      yield "slow";
+    };
+    const { content: _content, ...slowParams } = params("");
+    const slow = artifacts.createFromStream({ ...slowParams, source: Readable.from(source()) });
+    try {
+      const other = await artifacts.create({ ...params("other"), scopeId: "scope-b" });
+      if (other.isErr()) throw other.error;
+      expect((await artifacts.read(other.value.uri, "scope-b")).isOk()).toBe(true);
+    } finally {
+      release.resolve();
+    }
+    const created = await slow;
+    if (created.isErr()) throw created.error;
+    expect(await artifacts.read(created.value.uri, "scope-a")).toMatchObject({
+      value: { content: "slow" },
     });
+  });
+
+  it("removes no result of the current step to make room, and refuses the one that does not fit", async () => {
+    const refs: BlobRefV1[] = [];
+    const blobs = await memoryStore();
+    const artifacts = createBlobBackedToolResultArtifactStore(baseDir, observeUploads(blobs, refs));
+    await artifacts.init();
+    const create = async (content: string, requestId = "request-a") =>
+      artifacts.create({ ...params(content, 10), requestId });
+    const uri = async (content: string, requestId?: string) => {
+      const created = await create(content, requestId);
+      if (created.isErr()) throw created.error;
+      return created.value.uri;
+    };
+    const isReadable = async (target: string) => (await artifacts.read(target, "scope-a")).isOk();
+
+    artifacts.startStep("request-a");
+    const earlier = await uri("earlier");
+    artifacts.startStep("request-a");
+    const first = await uri("first");
+    expect(await isReadable(earlier)).toBe(false);
+    const second = await uri("two");
+
+    const refused = await create("third");
+    expect(refused.isErr() && refused.error).toBeInstanceOf(ToolResultArtifactNotRetained);
+    expect((await blobs.open(refs.at(-1)!)).isErr()).toBe(true);
+    expect(await create("longer than the limit").then((result) => result.isErr())).toBe(true);
+    const fits = await uri("4");
+    for (const target of [first, second, fits]) expect(await isReadable(target)).toBe(true);
+
+    artifacts.startStep("request-a");
+    const next = await uri("next step");
+    expect(await isReadable(first)).toBe(false);
+    expect(await isReadable(next)).toBe(true);
+
+    artifacts.endSteps("request-a");
+    const other = await uri("other", "request-b");
+    expect(await isReadable(next)).toBe(false);
+    expect(await isReadable(other)).toBe(true);
+  });
+
+  it("clears the files of an earlier version at start", async () => {
+    await writeFile(path.join(baseDir, "old.meta"), "old metadata");
+    await writeFile(path.join(baseDir, "other.log"), "kept");
+    const artifacts = createBlobBackedToolResultArtifactStore(baseDir, await memoryStore());
+    expect((await artifacts.init()).isOk()).toBe(true);
+    expect(await readdir(baseDir)).toEqual(["other.log"]);
   });
 });

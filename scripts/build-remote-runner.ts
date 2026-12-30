@@ -3,18 +3,20 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
-  mkdirSync,
   readFileSync,
+  mkdirSync,
+  renameSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
 
 import {
+  hostRunnerTarget,
   REMOTE_RUNNER_BINARY_NAME as BINARY_NAME,
   REMOTE_RUNNER_DIST_DIR as DIST_DIR,
   REMOTE_RUNNER_TARGETS as ALL_TARGETS,
   type RemoteRunnerTarget as Target,
-} from "../apps/remote-runner/index";
+} from "../apps/remote-runner/binaries";
 
 const RUNNER_DIR = path.resolve(import.meta.dir, "../apps/remote-runner");
 const TARGET_DIR = path.join(RUNNER_DIR, "target");
@@ -28,11 +30,9 @@ function isTarget(value: string): value is Target {
 }
 
 function hostTarget(): Target {
-  const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : null;
-  if (!arch) throw new Error(`No remote runner target matches this machine (${process.arch})`);
-  if (process.platform === "linux") return `${arch}-unknown-linux-musl`;
-  if (process.platform === "darwin") return `${arch}-apple-darwin`;
-  throw new Error(`No remote runner target matches this machine (${process.platform})`);
+  const target = hostRunnerTarget();
+  if (target) return target;
+  throw new Error(`No runner target matches this machine (${process.platform}-${process.arch})`);
 }
 
 function parseTargets(args: readonly string[]): Target[] {
@@ -149,8 +149,11 @@ function build(target: Target) {
   const outputDir = path.join(DIST_DIR, target);
   mkdirSync(outputDir, { recursive: true });
   const output = path.join(outputDir, BINARY_NAME);
-  copyFileSync(path.join(TARGET_DIR, target, "release", BINARY_NAME), output);
-  chmodSync(output, 0o755);
+  // A test suite in another package can be running the binary, so replace the file.
+  const incoming = `${output}.${process.pid}`;
+  copyFileSync(path.join(TARGET_DIR, target, "release", BINARY_NAME), incoming);
+  chmodSync(incoming, 0o755);
+  renameSync(incoming, output);
   console.log(`built ${path.relative(process.cwd(), output)}`);
 }
 

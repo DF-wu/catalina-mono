@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import type { Result as ResultType } from "better-result";
 
-import type { StartOutputOpts } from "../../../src/surface/adapter";
-import type { MsgRef, TelegramSessionRef } from "../../../src/surface/types";
+import type { StartOutputOpts } from "@stanley2058/lilac-surface-contracts/adapter";
+import type { MsgRef, TelegramSessionRef } from "@stanley2058/lilac-surface-contracts/types";
 import { projectTelegramError } from "../../../src/surface/telegram/telegram-error-projection";
 import {
   TelegramOutputStream,

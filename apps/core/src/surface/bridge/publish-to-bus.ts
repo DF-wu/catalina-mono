@@ -1,4 +1,5 @@
-import { captureError } from "../../shared/error-capture";
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import type {
   EventPublishContractInvalid,
   EventPublishTransportFailed,
@@ -8,27 +9,27 @@ import { lilacEventTypes } from "@stanley2058/lilac-event-bus";
 import { createLogger } from "@stanley2058/lilac-utils";
 import { Panic, Result, type Result as ResultType } from "better-result";
 
-import type { SurfaceAdapterEventSource } from "../adapter";
-import type { AdapterEvent } from "../events";
-import { requireDescriptorBoundAdapterEvent } from "../produced-ref-guard";
-import type { RegisteredSurfacePlatform } from "../types";
+import type { SurfaceAdapterEventSource } from "@stanley2058/lilac-surface-contracts/adapter";
+import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
+import { requireDescriptorBoundAdapterEvent } from "@stanley2058/lilac-surface-contracts/produced-ref-guard";
+import type { RegisteredSurfacePlatform } from "@stanley2058/lilac-surface-contracts/types";
 import {
-  toBusEvtAdapterMessageCreated,
+  toBusEvtAdapterMessage,
   toBusEvtAdapterMessageDeleted,
-  toBusEvtAdapterMessageUpdated,
-  toBusEvtAdapterReactionAdded,
-  toBusEvtAdapterReactionRemoved,
+  toBusEvtAdapterReaction,
 } from "./adapter-event-projection";
-import { toBusDiscordCommandInvokedData } from "../discord/discord-command-projection";
-import type { TranscriptStore } from "../../transcript/transcript-store";
-import { adaptEventPublishResultToHost } from "../../shared/event-bus-result";
-import { formatBridgeLogContext, formatBridgeTaggedErrorForLog } from "./bridge-log";
+import { toBusDiscordCommandInvokedData } from "@stanley2058/lilac-surface-discord/discord-command-projection";
+import type { TranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
+import { acceptPendingPublication } from "@stanley2058/lilac-event-bus/event-bus-result";
+import {
+  formatBridgeLogContext,
+  formatBridgeTaggedErrorForLog,
+} from "@stanley2058/lilac-surface-contracts/bridge-log";
 
 export async function bridgeAdapterToBus(params: {
   eventSource: SurfaceAdapterEventSource;
   platform: RegisteredSurfacePlatform;
   bus: LilacBus;
-  subscriptionId: string;
   transcriptStore?: TranscriptStore;
 }) {
   const { eventSource, bus } = params;
@@ -67,13 +68,12 @@ export async function bridgeAdapterToBus(params: {
     published: ResultType<T, EventPublishContractInvalid | EventPublishTransportFailed>,
     context: Omit<Parameters<typeof logPublish>[0], "errorClass" | "ok">,
   ): void => {
-    published.match({
-      err: (error) => () => {
-        logPublish({ ...context, ok: false, errorClass: error._tag });
-        adaptEventPublishResultToHost(published);
-      },
-      ok: () => () => logPublish({ ...context, ok: true }),
-    })();
+    if (published.isErr()) {
+      logPublish({ ...context, ok: false, errorClass: published.error._tag });
+      adaptToolResultToHost(published);
+    } else {
+      logPublish({ ...context, ok: true });
+    }
   };
 
   return await eventSource.subscribe(async (evt: AdapterEvent) => {
@@ -84,7 +84,7 @@ export async function bridgeAdapterToBus(params: {
       case "adapter.message.created": {
         const published = await bus.publish(
           lilacEventTypes.EvtAdapterMessageCreated,
-          toBusEvtAdapterMessageCreated(evt),
+          toBusEvtAdapterMessage(evt),
         );
         finishPublish(published, {
           adapterEventType: evt.type,
@@ -101,7 +101,7 @@ export async function bridgeAdapterToBus(params: {
       case "adapter.message.updated": {
         const published = await bus.publish(
           lilacEventTypes.EvtAdapterMessageUpdated,
-          toBusEvtAdapterMessageUpdated(evt),
+          toBusEvtAdapterMessage(evt),
         );
         finishPublish(published, {
           adapterEventType: evt.type,
@@ -124,31 +124,29 @@ export async function bridgeAdapterToBus(params: {
                 channelId: evt.messageRef.channelId,
                 messageId: evt.messageRef.messageId,
               });
-              unlinkResult?.match({
-                err: (error) => () =>
-                  logger.warn(
-                    "failed to unlink deleted surface message",
-                    formatBridgeTaggedErrorForLog(error, {
-                      platform: evt.messageRef.platform,
-                      channelId: evt.messageRef.channelId,
-                      messageId: evt.messageRef.messageId,
-                    }),
-                  ),
-                ok: (value) => () => {
-                  if (value.checkpointDeleted) {
-                    logger.info(
-                      "compaction checkpoint deleted",
-                      formatBridgeLogContext({
-                        requestId: value.requestId,
-                        platform: evt.messageRef.platform,
-                        channelId: evt.messageRef.channelId,
-                        messageId: evt.messageRef.messageId,
-                        reason: "last_surface_link_deleted",
-                      }),
-                    );
-                  }
-                },
-              })();
+              if (!unlinkResult) return;
+              if (unlinkResult.isErr()) {
+                logger.warn(
+                  "failed to unlink deleted surface message",
+                  formatBridgeTaggedErrorForLog(unlinkResult.error, {
+                    platform: evt.messageRef.platform,
+                    channelId: evt.messageRef.channelId,
+                    messageId: evt.messageRef.messageId,
+                  }),
+                );
+                return;
+              }
+              if (!unlinkResult.value.checkpointDeleted) return;
+              logger.info(
+                "compaction checkpoint deleted",
+                formatBridgeLogContext({
+                  requestId: unlinkResult.value.requestId,
+                  platform: evt.messageRef.platform,
+                  channelId: evt.messageRef.channelId,
+                  messageId: evt.messageRef.messageId,
+                  reason: "last_surface_link_deleted",
+                }),
+              );
             },
             catch: captureError,
           });
@@ -162,7 +160,7 @@ export async function bridgeAdapterToBus(params: {
                 platform: evt.messageRef.platform,
                 channelId: evt.messageRef.channelId,
                 messageId: evt.messageRef.messageId,
-                errorMessage: cause instanceof Error ? cause.message : "Unknown unlink failure",
+                errorMessage: cause.message,
               }),
             );
           }
@@ -186,7 +184,7 @@ export async function bridgeAdapterToBus(params: {
       case "adapter.reaction.added": {
         const published = await bus.publish(
           lilacEventTypes.EvtAdapterReactionAdded,
-          toBusEvtAdapterReactionAdded(evt),
+          toBusEvtAdapterReaction(evt),
         );
         finishPublish(published, {
           adapterEventType: evt.type,
@@ -203,7 +201,7 @@ export async function bridgeAdapterToBus(params: {
       case "adapter.reaction.removed": {
         const published = await bus.publish(
           lilacEventTypes.EvtAdapterReactionRemoved,
-          toBusEvtAdapterReactionRemoved(evt),
+          toBusEvtAdapterReaction(evt),
         );
         finishPublish(published, {
           adapterEventType: evt.type,
@@ -245,7 +243,7 @@ export async function bridgeAdapterToBus(params: {
             },
           },
         );
-        finishPublish(published, {
+        finishPublish(acceptPendingPublication(published), {
           adapterEventType: evt.type,
           busType: lilacEventTypes.CmdRequestMessage,
           platform: evt.platform,
@@ -271,7 +269,7 @@ export async function bridgeAdapterToBus(params: {
             },
           },
         );
-        finishPublish(published, {
+        finishPublish(acceptPendingPublication(published), {
           adapterEventType: evt.type,
           busType: lilacEventTypes.CmdRequestMessage,
           platform: evt.platform,
@@ -283,7 +281,7 @@ export async function bridgeAdapterToBus(params: {
       }
 
       case "adapter.action.invoked": {
-        adaptEventPublishResultToHost(
+        adaptToolResultToHost(
           await bus.publish(lilacEventTypes.EvtAdapterActionInvoked, {
             actionId: evt.actionId,
             platform: evt.platform,

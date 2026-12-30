@@ -15,14 +15,16 @@ import type {
   AdapterEventHandler,
   SurfaceAdapter,
   SurfaceAdapterEventSource,
-} from "../../src/surface/adapter";
-import { createDescriptorBoundSurfaceEventSource } from "../../src/surface/produced-ref-guard";
-import type { SurfaceRuntimeHealthPort } from "../../src/surface/runtime-descriptor";
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import { createDescriptorBoundSurfaceEventSource } from "@stanley2058/lilac-surface-contracts/produced-ref-guard";
+import { nativeSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/native/native-protocol";
+import type {
+  SurfaceRuntimeDescriptor,
+  SurfaceRuntimeHealthPort,
+} from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import { createInMemoryDeliveryBus } from "../../../../packages/event-bus/tests/helpers/in-memory-delivery-bus";
 import type { TelegramAdapterHealthSnapshot } from "../../src/surface/telegram/telegram-adapter";
-import { nativeSurfaceProtocol } from "../../src/surface/native/native-protocol";
-import type { SurfaceRuntimeDescriptor } from "../../src/surface/runtime-descriptor";
-import { createInMemoryDeliveryBus } from "../helpers/in-memory-delivery-bus";
-import type { DiscordRelayPort } from "../../src/surface/discord/discord-relay";
+import type { DiscordRelayPort } from "@stanley2058/lilac-discord-store/discord-relay";
 
 function createComposition(input: {
   readonly webhookSecret?: string;
@@ -185,8 +187,6 @@ describe("built-in surface runtime composition", () => {
           relayEffects.push("sources");
           return [{ platform: "native", threadId: "private-fixture", userId: "owner" }];
         },
-        findRelayResult: () => null,
-        recordRelayResult: (_nonce, result) => result,
       },
     });
     const port = composition.registry.threadControlResolver().resolve("discord");
@@ -370,7 +370,6 @@ describe("built-in surface runtime composition", () => {
         const ingress = await telegram.requestIngress!.start();
         const failure = new EventDeliveryTransportFailed({
           operation: "read",
-          topic,
           message: "Telegram router subscription lost",
           cause: new Error("read failed"),
         });
@@ -531,7 +530,7 @@ describe("built-in surface runtime composition", () => {
         {
           level: "debug",
           message: "bridgeAdapterToBus started",
-          context: { subscriptionId: "focused:adapter-to-bus" },
+          context: { platform: "discord" },
         },
         {
           level: "debug",

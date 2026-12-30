@@ -22,12 +22,16 @@ import {
   type OpenAICompatibleServers,
 } from "./openai-compatible-servers";
 import { withOpenAIImageEditFilenamesFetch } from "./openai-image-edit-fetch";
-import { withOpenAICompatibleToolImages } from "./openai-compatible-tool-images";
 import { createOpenAIResponsesWebSocketFetch } from "./openai-responses-websocket-fetch";
 import { withLlmWireDebugFetch } from "./llm-wire-debug";
-import { captureResultOutcome, isPanic, isRecord } from "./runtime-utils";
+import { isPanic, isRecord } from "./runtime-utils";
 import { withServerCompactionRequestFetch } from "./server-compaction-request";
 import type { OpenAICompatibleServerConfig } from "./core-config/types";
+import {
+  isImageFile,
+  isOpenAICompatibleFile,
+  moveToolMediaToUserMessages,
+} from "./tool-media-prompt";
 
 export { claudeCodeExecutableSettings } from "./claude-code-executable";
 export { configureOpenAICompatibleServers, type OpenAICompatibleServers };
@@ -142,10 +146,11 @@ export function decodeCodexResponsesRequestBody(body: string): Record<string, un
     try: () => JSON.parse(body) as unknown,
     catch: (cause) => ({ cause }),
   });
-  const outcome = captureResultOutcome(captured);
-  if (!outcome.ok && isPanic(outcome.error.cause)) throw outcome.error.cause;
-  const decoded = outcome.ok ? outcome.value : undefined;
-  const parsed = codexResponsesRequestRecordSchema.safeParse(decoded);
+  if (captured.isErr()) {
+    if (isPanic(captured.error.cause)) throw captured.error.cause;
+    return undefined;
+  }
+  const parsed = codexResponsesRequestRecordSchema.safeParse(captured.value);
   return parsed.success ? parsed.data : undefined;
 }
 
@@ -245,14 +250,8 @@ export function normalizeCodexResponsesRequestRecord(
   record: Record<string, unknown>,
 ): Record<string, unknown> {
   const result = normalizeCodexResponsesRequestRecordResult(record);
-  const resolved = result.match<
-    { readonly value: Record<string, unknown> } | { readonly error: CodexRequestInvalid }
-  >({
-    ok: (value) => ({ value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw new Error(resolved.error.message);
-  return resolved.value;
+  if (result.isErr()) throw new Error(result.error.message);
+  return result.value;
 }
 
 function codexReasoningSummaryKey(event: Record<string, unknown>): string | undefined {
@@ -343,7 +342,6 @@ export function createCodexOAuthProvider(options: CreateCodexOAuthProviderOption
   const responsesFetch = createOpenAIResponsesWebSocketFetch({
     mode: options.responsesTransport ?? env.providers.codex.responsesTransport,
     url: "wss://chatgpt.com/backend-api/codex/responses",
-    completionEventTypes: ["response.completed", "response.done"],
     createEventNormalizer: createCodexResponsesEventNormalizer,
     turnStateHeaderName: "x-codex-turn-state",
     onTransportSelected: (details) => {
@@ -487,20 +485,17 @@ function createOpenAICompatibleServer(
 
 function createOpenAICompatibleClient(baseURL: string, apiKey: string | undefined) {
   // Every server shares the `openaiCompatible` options namespace that rules and aliases target.
-  return withOpenAICompatibleToolImages(
-    loadOpenAICompatible().createOpenAICompatible({
-      name: "openaiCompatible",
-      baseURL,
-      apiKey,
-      includeUsage: true,
-    }),
-  );
+  return loadOpenAICompatible().createOpenAICompatible({
+    name: "openaiCompatible",
+    baseURL,
+    apiKey,
+    includeUsage: true,
+  });
 }
 
 export type OpenAICompatibleRoute = { provider: OpenAICompatibleProvider; modelId: string };
 
 export class OpenAICompatibleModelUnrouted extends TaggedError("OpenAICompatibleModelUnrouted")<{
-  readonly modelId: string;
   readonly reason: "no-server" | "no-model";
   readonly message: string;
 }> {}
@@ -516,7 +511,6 @@ export function routeOpenAICompatibleModel(
   if (server && !serverModelId) {
     return Result.err(
       new OpenAICompatibleModelUnrouted({
-        modelId,
         reason: "no-model",
         message: `'${modelId}' names OpenAI-compatible server '${name}' without a model`,
       }),
@@ -532,7 +526,6 @@ export function routeOpenAICompatibleModel(
   if (legacy) return Result.ok({ provider: legacy, modelId });
   return Result.err(
     new OpenAICompatibleModelUnrouted({
-      modelId,
       reason: "no-server",
       message: `No OpenAI-compatible server for '${modelId}': name a server from models.providers.openaiCompatible or set OPENAI_COMPATIBLE_BASE_URL`,
     }),
@@ -723,3 +716,25 @@ export function getModelProviders() {
 }
 
 export const providers = getModelProviders();
+
+/** These adapters write the media of a tool result as text. */
+const TOOL_MEDIA_AS_USER_MESSAGE = {
+  "openai-compatible": isOpenAICompatibleFile,
+  groq: isImageFile,
+} as const;
+
+export function withToolMediaInUserMessages(
+  provider: keyof typeof TOOL_MEDIA_AS_USER_MESSAGE,
+  model: Parameters<(typeof import("ai"))["wrapLanguageModel"]>[0]["model"],
+) {
+  const accepts = TOOL_MEDIA_AS_USER_MESSAGE[provider];
+  return loadAi().wrapLanguageModel({
+    model,
+    middleware: {
+      transformParams: async ({ params }) => ({
+        ...params,
+        prompt: moveToolMediaToUserMessages(params.prompt, accepts),
+      }),
+    },
+  });
+}

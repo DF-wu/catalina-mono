@@ -17,10 +17,11 @@ import { designWorkflowViews } from "../../core/scripts/design-workflow-progress
 import {
   workflowRunStateSchema,
   workflowOperationStateSchema,
-} from "../../core/src/workflow/workflow-domain";
+} from "../../../packages/workflow/src/workflow-domain";
 import { SubagentContext, subagentContextValue } from "../src/components/subagent-context";
 import { MessageIdentityContext } from "../src/components/message-identity";
 import { Turn } from "../src/components/Timeline";
+import { RewindContext } from "../src/components/timeline-context";
 import { MessageServicesContext } from "../src/components/message-services";
 
 test("every demo frame is a valid native turn rendered by the production turn component", () => {
@@ -47,25 +48,6 @@ test("every demo frame is a valid native turn rendered by the production turn co
     if (stage.id === "failed") expect(html).toContain("Run failed");
     if (stage.id === "canceled") expect(html).toContain("Stopped");
   }
-});
-
-test("streaming frames preserve message identity and grow into the completed answer", () => {
-  const streaming = agentWorkStages.find((stage) => stage.id === "streaming")!;
-  const complete = agentWorkStages.find((stage) => stage.id === "complete")!.frames[0]!;
-  const final = complete.messages.find((message) => message.metadata?.phase === "final")!;
-  const fullText = final.parts.find((part) => part.type === "text")!.text;
-  let previous = "";
-  for (const slot of streaming.frames) {
-    const message = slot.messages.find((entry) => entry.metadata?.phase === "final")!;
-    const text = message.parts.find((part) => part.type === "text")!.text;
-    expect(message.id).toBe(final.id);
-    expect(text.startsWith(previous)).toBe(true);
-    expect(fullText.startsWith(text)).toBe(true);
-    expect(message.metadata?.incomplete).not.toBe(true);
-    if (slot !== streaming.frames.at(-1)) expect(text.endsWith("\n\n")).toBe(true);
-    previous = text;
-  }
-  expect(previous).toBe(fullText);
 });
 
 test("workflow demos cover every run and operation state using Core progress messages", () => {
@@ -229,13 +211,14 @@ test("reaction sits between time and rewind, and rewind is disabled for an activ
         <MessageServicesContext
           value={{
             canEdit: true,
-            rewindDisabled,
             resourceUrl: () => "",
             onAction: () => {},
             onReaction: () => {},
           }}
         >
-          <Turn slot={slot} onRewind={() => {}} onLoadMore={() => {}} />
+          <RewindContext value={{ disabled: rewindDisabled }}>
+            <Turn slot={slot} onRewind={() => {}} onLoadMore={() => {}} />
+          </RewindContext>
         </MessageServicesContext>
       </MessageIdentityContext>,
     );

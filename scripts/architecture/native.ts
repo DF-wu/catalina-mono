@@ -2,18 +2,12 @@ import path from "node:path";
 
 import { ANALYZER_BINARY, ANALYZER_TARGET } from "./build.ts";
 import type {
-  ApprovedExceptionAdapter,
   BlobStorageArchitecturePolicy,
   SymbolIdentity,
   WorkspaceArchitecture,
 } from "./manifest.ts";
 import { BLOB_STORAGE_ARCHITECTURE_POLICY, PERSISTED_CODEC_FIXTURE_CASES } from "./manifest.ts";
 import { ARCHITECTURE_RULES, type ArchitectureDiagnostic } from "./model.ts";
-import {
-  CORE_FATAL_SIGNAL_IDENTITIES,
-  CORE_REVIEWED_PANIC_IDENTITIES,
-  PRECISE_EXCEPTION_IDENTITIES,
-} from "./precise-exception-identities.ts";
 import {
   CANONICAL_RECORD_GUARDS,
   PRODUCTION_FILE_EXCLUSIONS,
@@ -35,7 +29,6 @@ interface PackageIdentity {
 export interface ActivePersistenceInfrastructure {
   readonly persistedCodecs: readonly PackageIdentity[];
   readonly sqliteTransactionAdapters: readonly PackageIdentity[];
-  readonly scanAllProductionModules: boolean;
 }
 
 export interface WorkspaceAnalysis {
@@ -43,7 +36,8 @@ export interface WorkspaceAnalysis {
   readonly packageRoots: readonly WorkspacePackageRoot[];
   readonly eventDeliveryApiPackages: readonly string[];
   readonly persistence: ActivePersistenceInfrastructure;
-  readonly approvedExceptionAdapters: readonly ApprovedExceptionAdapter[];
+  /** Callables of every workspace that signal a host failure. */
+  readonly signalHosts: readonly PackageIdentity[];
 }
 
 export type WorkspaceOutcome =
@@ -75,15 +69,10 @@ interface AnalyzerResponse {
   readonly syntax: SyntaxOutcome | null;
 }
 
-type CoreIdentity = readonly [module: string, exportName: string, ...details: unknown[]];
-
 export interface AnalysisOptions {
   /** Checkers per workspace, in place of the number that suits its size. */
   readonly checkers?: number;
   readonly cacheFile?: string;
-  readonly coreSignalIdentities?: readonly CoreIdentity[];
-  readonly coreReviewedPanicIdentities?: readonly CoreIdentity[];
-  readonly coreFatalSignalIdentities?: readonly CoreIdentity[];
 }
 
 /** Answers in the order of the workspaces. Uses the analyzer as built. */
@@ -92,18 +81,10 @@ export async function analyzeWorkspaces(
   analyses: readonly WorkspaceAnalysis[],
   options: AnalysisOptions = {},
 ): Promise<readonly WorkspaceOutcome[]> {
-  const analyzer = Bun.spawn({
-    cmd: [ANALYZER_BINARY],
-    stdin: encodeRequest(repositoryRoot, analyses, options),
-    stdout: "pipe",
-    stderr: "inherit",
-  });
-  const [output, exitCode] = await Promise.all([
-    new Response(analyzer.stdout).text(),
-    analyzer.exited,
-  ]);
-  if (exitCode !== 0) throw analyzerStopped(analyzer);
-  return decodeResponse(output, analyses.length).outcomes;
+  const analyzer = startAnalyzer(encodeRequest(repositoryRoot, analyses, options));
+  const { outcomes } = await readResponse(analyzer, analyses.length);
+  if ((await analyzer.exited) !== 0) throw analyzerStopped(analyzer);
+  return outcomes;
 }
 
 /** Judges the workspaces and scans for the syntax rules. */
@@ -169,15 +150,6 @@ function encodeRequest(
       architectureRules: ARCHITECTURE_RULES,
       productionFileExclusions,
       persistedCodecFixtureCases: PERSISTED_CODEC_FIXTURE_CASES,
-      coreSignalIdentities: identityPairs(
-        options.coreSignalIdentities ?? PRECISE_EXCEPTION_IDENTITIES["apps/core"],
-      ),
-      coreReviewedPanicIdentities: identityPairs(
-        options.coreReviewedPanicIdentities ?? CORE_REVIEWED_PANIC_IDENTITIES,
-      ),
-      coreFatalSignalIdentities: identityPairs(
-        options.coreFatalSignalIdentities ?? CORE_FATAL_SIGNAL_IDENTITIES,
-      ),
     },
     analyses,
     syntax: scan && {
@@ -199,10 +171,4 @@ function decodeResponse(output: string, expected: number): AnalyzerResponse {
     throw new Error(`The architecture analyzer judged ${judged} of ${expected} workspaces.`);
   }
   return response;
-}
-
-function identityPairs(
-  identities: readonly CoreIdentity[],
-): readonly (readonly [module: string, exportName: string])[] {
-  return identities.map(([module, exportName]) => [module, exportName]);
 }

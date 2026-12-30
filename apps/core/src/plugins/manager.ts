@@ -1,5 +1,5 @@
-import type { McpRunScope } from "../mcp/registry-types";
-import { bindMcpToolToSession } from "../mcp/session-context";
+import type { McpRunScope } from "@stanley2058/lilac-mcp/registry-types";
+import { bindMcpToolToSession } from "@stanley2058/lilac-mcp/session-context";
 import type { ToolSet } from "ai";
 import type { ClaudeCodeToolCatalogMetadataMap } from "@stanley2058/lilac-claude-code-bridge";
 import {
@@ -40,35 +40,37 @@ import {
   type CatalogNamespaceSummary,
   type CatalogToolCandidate,
   type CatalogToolEntry,
+  type DeferredBuiltinSummary,
   type UnifiedToolCatalogInvalid,
-} from "../mcp/catalog";
+} from "./tool-catalog";
 import {
   assignCatalogToolNames,
   baseCatalogToolName,
   catalogToolStableId,
-} from "../mcp/catalog-identity";
+  type CatalogToolIdentity,
+} from "@stanley2058/lilac-mcp/catalog-identity";
 import {
   createMcpBinaryResultMaterializer,
   type McpBinaryResultMaterializerOptions,
   wrapMcpToolWithBinaryMaterialization,
-} from "../mcp/binary-result-materializer";
-import { adaptToolResultToHost } from "../tools/tool-result-adapters";
+} from "@stanley2058/lilac-mcp/binary-result-materializer";
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
 import {
+  deferredToolSummary,
   hasBoundedBuiltinOutput,
   isAggregateOutputBudgetExempt,
   type CoreLevel1ToolSpec,
   type CoreToolPluginRuntime,
 } from "./types";
-import type { RegisteredSurfacePlatform } from "../surface/types";
+import type { RegisteredSurfacePlatform } from "@stanley2058/lilac-surface-contracts/types";
 
 function isStructurallyAllowed(
   specName: string,
-  contribution: import("@stanley2058/lilac-plugin-runtime").Level1ContributionInfo | undefined,
+  contribution: Level1ContributionInfo,
   params: Pick<BuildLevel1ToolsetParams, "runProfile">,
   config: CoreConfig,
 ): boolean {
   if (params.runProfile === "primary") return true;
-  if (!contribution) return false;
   const profile = resolveSubagentPermissionProfile(config, params.runProfile);
   // `job` lists, reads, and stops the background commands that `bash` starts, so it follows `bash`.
   // Only the built-in tool does; an external plugin's tool named `job` keeps its own allowlists.
@@ -112,6 +114,10 @@ function isMcpStructurallyAllowed(params: {
   );
 }
 
+function builtinCatalogIdentity(name: string): CatalogToolIdentity {
+  return { source: "builtin", sourceId: "lilac", rawToolName: name };
+}
+
 export type BuildLevel1ToolsetParams = {
   onMcpImageMaterialized?: McpBinaryResultMaterializerOptions["onImageMaterialized"];
   cwd: string;
@@ -137,7 +143,7 @@ export type BuildLevel1ToolsetParams = {
 export type BuiltLevel1Toolset = {
   mcpDiagnostics?: string;
   release(): Promise<ResultType<void, ToolPluginCleanupError>>;
-  /** Every executable tool, including deferred plugin and MCP tools. */
+  /** Every executable tool, including deferred tools. */
   tools: ToolSet;
   specs: ReadonlyMap<string, CoreLevel1ToolSpec>;
   /** Builtins that may be active before any deferred catalog selection. */
@@ -150,7 +156,6 @@ export type BuiltLevel1Toolset = {
 };
 
 export class Level1ToolsetBuildFailed extends TaggedError("Level1ToolsetBuildFailed")<{
-  readonly operation: string;
   readonly cause: import("@stanley2058/lilac-plugin-runtime").ToolPluginManagerError;
   readonly message: string;
 }> {}
@@ -166,22 +171,6 @@ export class Level1ToolsetAssemblyFailed extends TaggedError("Level1ToolsetAssem
   readonly message: string;
 }> {}
 
-function selectResultValue<T, E extends Error>(result: ResultType<T, E>): T {
-  const select = result.match<() => T>({
-    ok: (value) => () => value,
-    err: (error) => () => adaptToolResultToHost(Result.err(error)),
-  });
-  return select();
-}
-
-function resultErrorOrNull<T, E>(result: ResultType<T, E>): E | null {
-  const select = result.match<() => E | null>({
-    ok: () => () => null,
-    err: (error) => () => error,
-  });
-  return select();
-}
-
 type CreatedCoreToolPluginManager = ReturnType<typeof createCoreToolPluginManager>;
 export type CoreToolPluginManager = Omit<
   CreatedCoreToolPluginManager,
@@ -195,10 +184,6 @@ export function resolveOpaquePluginConfig(config: CoreConfig, pluginId: string):
 
 export function assignOpaqueTool(target: ToolSet, name: string, executable: unknown): void {
   (target as Record<string, unknown>)[name] = executable;
-}
-
-export function readOpaqueTool(target: ToolSet, name: string): unknown {
-  return (target as Record<string, unknown>)[name];
 }
 
 export function createCoreToolPluginManager(params: {
@@ -226,12 +211,10 @@ export function createCoreToolPluginManager(params: {
     operation: string,
     result: ResultType<T, import("@stanley2058/lilac-plugin-runtime").ToolPluginManagerError>,
   ): T => {
-    return result.match({
-      ok: (value) => () => value,
-      err: (error) => () => {
-        throw new Error(logPluginOperation(operation, error));
-      },
-    })();
+    if (result.isErr()) {
+      throw new Error(logPluginOperation(operation, result.error));
+    }
+    return result.value;
   };
 
   const pluginOperationFailure = (
@@ -239,7 +222,6 @@ export function createCoreToolPluginManager(params: {
     error: import("@stanley2058/lilac-plugin-runtime").ToolPluginManagerError,
   ): Level1ToolsetBuildFailed =>
     new Level1ToolsetBuildFailed({
-      operation,
       cause: error,
       message: logPluginOperation(operation, error),
     });
@@ -253,9 +235,8 @@ export function createCoreToolPluginManager(params: {
     >
   > {
     const initialized = await manager.init();
-    const initializationError = resultErrorOrNull(initialized);
-    if (initializationError) {
-      return Result.err(pluginOperationFailure("init", initializationError));
+    if (initialized.isErr()) {
+      return Result.err(pluginOperationFailure("init", initialized.error));
     }
     const generation = manager.acquireGeneration();
     const mcpRun = params.runtime.mcpRegistry?.acquireRun?.(
@@ -269,7 +250,7 @@ export function createCoreToolPluginManager(params: {
       assembleLevel1ToolsetResult(buildParams, generation, mcpRun),
     ]);
     if (built.status === "fulfilled") {
-      const toolset = built.value.match({ ok: (value) => value, err: () => null });
+      const toolset = built.value.unwrapOr(null);
       if (toolset) return Result.ok({ ...toolset, release });
     }
     const [cleanup] = await Promise.allSettled([release()]);
@@ -306,28 +287,12 @@ export function createCoreToolPluginManager(params: {
     const resolvedConfig = await resolveConfig();
 
     const tools: ToolSet = {} as ToolSet;
-    const directTools: ToolSet = {} as ToolSet;
+    const builtinTools: ToolSet = {} as ToolSet;
     const specs = new Map<string, CoreLevel1ToolSpec>();
-    const directSpecs = new Map<string, CoreLevel1ToolSpec>();
+    const builtinSpecsByName = new Map<string, CoreLevel1ToolSpec>();
     const contributionInfo = generation.level1ContributionInfo;
     const level1Capabilities = generation.level1Capabilities;
     const level1Specs = generation.level1;
-    for (const spec of level1Specs) {
-      if (!level1Capabilities.has(spec)) {
-        return Result.err(
-          new Level1ToolsetInvariantViolation({
-            message: "Missing captured Level 1 plugin capability",
-          }),
-        );
-      }
-      if (!contributionInfo.has(spec)) {
-        return Result.err(
-          new Level1ToolsetInvariantViolation({
-            message: "Missing captured Level 1 contribution identity",
-          }),
-        );
-      }
-    }
     const capabilityForSpec = (
       spec: CoreLevel1ToolSpec,
     ): Level1ToolSpecCapabilitySnapshot<CoreToolPluginRuntime> => level1Capabilities.get(spec)!;
@@ -364,11 +329,10 @@ export function createCoreToolPluginManager(params: {
         capability: capabilityForSpec(spec),
         context: runContext,
       });
-      const enabledError = resultErrorOrNull(enabled);
-      if (enabledError) {
-        return Result.err(pluginOperationFailure("level1.isEnabled", enabledError));
+      if (enabled.isErr()) {
+        return Result.err(pluginOperationFailure("level1.isEnabled", enabled.error));
       }
-      const enabledValue = selectResultValue(enabled);
+      const enabledValue = enabled.value;
       if (
         enabledValue &&
         isStructurallyAllowed(specName, contribution, buildParams, resolvedConfig)
@@ -390,7 +354,16 @@ export function createCoreToolPluginManager(params: {
           onImageMaterialized: buildParams.onMcpImageMaterialized,
         })
       : undefined;
+    const deferredBuiltins: DeferredBuiltinSummary[] = [];
+    const directToolNames = new Set<string>();
+    for (const spec of builtinSpecs) {
+      const name = nameForSpec(spec);
+      const summary = deferredToolSummary(spec);
+      if (summary === undefined) directToolNames.add(name);
+      else deferredBuiltins.push({ name, summary });
+    }
     const identities = [
+      ...deferredBuiltins.map(({ name }) => builtinCatalogIdentity(name)),
       ...externalSpecs.map((spec) => {
         const contribution = contributionForSpec(spec);
         const specName = nameForSpec(spec);
@@ -402,11 +375,11 @@ export function createCoreToolPluginManager(params: {
       }),
       ...allMcpTools.map((entry) => entry.identity),
     ];
-    const directToolNames = new Set(builtinSpecs.map(nameForSpec));
     const reservedNames = new Set(
       level1Specs.filter((spec) => contributionForSpec(spec).source === "builtin").map(nameForSpec),
     );
     reservedNames.add("find_tools");
+    for (const { name } of deferredBuiltins) reservedNames.delete(name);
     const nameAssignment = assignCatalogToolNames(identities, reservedNames);
     if (nameAssignment.collisions.length > 0) {
       return Result.err(
@@ -479,7 +452,7 @@ export function createCoreToolPluginManager(params: {
     for (const spec of builtinSpecs) {
       const specName = nameForSpec(spec);
       specs.set(specName, spec);
-      directSpecs.set(specName, spec);
+      builtinSpecsByName.set(specName, spec);
     }
     for (const spec of externalSpecs) {
       const contribution = contributionForSpec(spec);
@@ -502,8 +475,8 @@ export function createCoreToolPluginManager(params: {
 
     const buildContext = {
       ...runContext,
-      getTools: () => directTools,
-      getLevel1ToolSpecs: () => directSpecs,
+      getTools: () => builtinTools,
+      getLevel1ToolSpecs: () => builtinSpecsByName,
       resolveEditTargets: async <TArgs>(
         spec: CoreLevel1ToolSpec,
         args: TArgs,
@@ -523,6 +496,7 @@ export function createCoreToolPluginManager(params: {
       reportToolStatus: buildParams.reportToolStatus,
     };
 
+    const candidates: CatalogToolCandidate[] = [];
     for (const spec of builtinSpecs) {
       const contribution = contributionForSpec(spec);
       const specName = nameForSpec(spec);
@@ -533,16 +507,28 @@ export function createCoreToolPluginManager(params: {
         capability: capabilityForSpec(spec),
         context: buildContext,
       });
-      const executableError = resultErrorOrNull(executable);
-      if (executableError) {
-        return Result.err(pluginOperationFailure("level1.createTool", executableError));
+      if (executable.isErr()) {
+        return Result.err(pluginOperationFailure("level1.createTool", executable.error));
       }
-      const executableValue = selectResultValue(executable);
-      assignOpaqueTool(tools, specName, executableValue);
-      assignOpaqueTool(directTools, specName, executableValue);
+      const executableValue = adaptToolResultToHost(executable);
+      assignOpaqueTool(builtinTools, specName, executableValue);
+      if (deferredToolSummary(spec) === undefined) {
+        assignOpaqueTool(tools, specName, executableValue);
+        continue;
+      }
+      const metadata = decodeLevel1ExecutableMetadata(contribution.pluginId, executableValue);
+      if (metadata.isErr()) {
+        return Result.err(pluginOperationFailure("level1.executableMetadata", metadata.error));
+      }
+      candidates.push({
+        identity: builtinCatalogIdentity(specName),
+        ...(metadata.value.description === undefined
+          ? {}
+          : { description: metadata.value.description }),
+        tool: executableValue,
+      });
     }
 
-    const candidates: CatalogToolCandidate[] = [];
     for (const spec of externalSpecs) {
       const contribution = contributionForSpec(spec);
       const specName = nameForSpec(spec);
@@ -558,17 +544,15 @@ export function createCoreToolPluginManager(params: {
         capability: capabilityForSpec(spec),
         context: buildContext,
       });
-      const executableError = resultErrorOrNull(executable);
-      if (executableError) {
-        return Result.err(pluginOperationFailure("level1.createTool", executableError));
+      if (executable.isErr()) {
+        return Result.err(pluginOperationFailure("level1.createTool", executable.error));
       }
-      const executableValue = selectResultValue(executable);
+      const executableValue = adaptToolResultToHost(executable);
       const metadata = decodeLevel1ExecutableMetadata(contribution.pluginId, executableValue);
-      const metadataError = resultErrorOrNull(metadata);
-      if (metadataError) {
-        return Result.err(pluginOperationFailure("level1.executableMetadata", metadataError));
+      if (metadata.isErr()) {
+        return Result.err(pluginOperationFailure("level1.executableMetadata", metadata.error));
       }
-      const metadataValue = selectResultValue(metadata);
+      const metadataValue = metadata.value;
       candidates.push({
         identity,
         ...(metadataValue.title === undefined ? {} : { title: metadataValue.title }),
@@ -605,16 +589,15 @@ export function createCoreToolPluginManager(params: {
       candidates,
       reservedNames: catalogReservedNames,
     });
-    const catalogError = resultErrorOrNull(catalogResult);
-    if (catalogError) {
+    if (catalogResult.isErr()) {
       return Result.err(
         new Level1ToolsetAssemblyFailed({
-          cause: catalogError,
-          message: catalogError.message,
+          cause: catalogResult.error,
+          message: catalogResult.error.message,
         }),
       );
     }
-    const catalog = selectResultValue(catalogResult);
+    const catalog = catalogResult.value;
     for (const entry of catalog.entries) {
       assignOpaqueTool(tools, entry.modelName, catalogCandidateExecutable(entry));
     }
@@ -622,6 +605,7 @@ export function createCoreToolPluginManager(params: {
       directToolNames.add("find_tools");
       const searchTool = createPortableToolSearch({
         catalog: catalog.entries,
+        builtinSummaries: deferredBuiltins,
         namespaceSummaries: mcpNamespaceSummaries,
         onSelectCatalogIds: buildParams.onSelectCatalogIds,
       });

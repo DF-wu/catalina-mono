@@ -1,21 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { asSchema } from "ai";
+import { z } from "zod";
 import { Result } from "better-result";
-import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
-import type { LilacBus } from "@stanley2058/lilac-event-bus";
 
-import { corePreparedRequestEnvelopeSchema } from "../../src/surface/bridge/request-delivery/core-integration";
-import { SurfaceUnavailable } from "../../src/surface/adapter";
-import type { SurfaceThreadControlPort } from "../../src/surface/thread-control";
+import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
+import { EventPublishTransportFailed, type LilacBus } from "@stanley2058/lilac-event-bus";
+
+import { corePreparedRequestEnvelopeSchema } from "@stanley2058/lilac-request-delivery/core-integration";
+import { SurfaceUnavailable } from "@stanley2058/lilac-surface-contracts/adapter";
+import type { SurfaceThreadControlPort } from "@stanley2058/lilac-surface-contracts/thread-control";
 import { createOrchestrateTool, type OrchestrateToolOptions } from "../../src/tools/orchestrate";
-import type { SubagentDelegationRegistration } from "../../src/tools/subagent";
-import { WorkflowSubagentDispatcher } from "../../src/workflow/workflow-subagent-dispatcher";
-import { subagentFollowUpRegistration } from "../../src/workflow/subagent-follow-up";
-import { createDurableCoreRequestBus } from "../../src/surface/bridge/request-delivery";
-import { createWorkflowTestBlobStore } from "../workflow/workflow-test-blob-store";
-import { workflowStoreValue } from "../workflow/workflow-store-test-helpers";
-import { sha256 } from "../../src/workflow/workflow-definition";
-import { createRealCoreBusFixture, requireBusOk, withBusDeadline } from "../helpers/real-core-bus";
+import type { SubagentDelegationRegistration } from "@stanley2058/lilac-workflow/subagent-delegation";
+import {
+  createRealCoreBusFixture,
+  withBusDeadline,
+} from "../../../../packages/request-delivery/tests/helpers/real-core-bus";
+import { authFailure } from "../../../../packages/surface-native/src/auth";
+import { linkedDiscordIds } from "../../../../packages/surface-native/src/auth-clerk";
 import {
   CONFIG,
   createTargetFixture,
@@ -112,14 +113,56 @@ describe("orchestrate tool", () => {
       },
       headers: { request_id: child.requestId, session_id: child.childSessionId },
     });
+    // The durable request bus accepts the steer only if it meets the prepared-envelope contract.
+    expect(
+      corePreparedRequestEnvelopeSchema.safeParse({
+        headers: published[0]!.headers,
+        data: published[0]!.data,
+      }).success,
+    ).toBe(true);
   });
 
-  it("delivers keyed steering and cancellation through the real durable Redis bus", async () => {
+  it("assigns a fresh receipt identity to each automatic steer and leaves forced steers unmarked", async () => {
+    const child = seedRun({ id: "repeat", subagent: { parentSessionId: PARENT_SESSION } });
+    const tool = build();
+    for (const mode of ["auto", "auto", "steer"]) {
+      expect(
+        await call(tool, { action: "send", ref: child.runId, message: "Repeat", mode }),
+      ).toMatchObject({ disposition: "steered" });
+    }
+    const ids = published.map(({ data }) => data.requestDeliveryId);
+    expect(new Set(ids).size).toBe(3);
+    expect(z.tuple([z.uuidv7(), z.uuidv7(), z.uuidv4()]).safeParse(ids).success).toBe(true);
+    expect(published[2]!.data.raw).not.toHaveProperty("autoFollowUp");
+  });
+
+  it("reports a steer as sent when Core publishes it later", async () => {
+    const child = seedRun({ id: "steer", subagent: { parentSessionId: PARENT_SESSION } });
+    const failed = (pending?: true) =>
+      ({
+        publish: async () =>
+          Result.err(
+            new EventPublishTransportFailed({
+              cause: new Error("Synthetic outage"),
+              eventType: "cmd.request.message",
+              message: "Synthetic outage",
+              ...(pending ? { pending } : {}),
+            }),
+          ),
+      }) as unknown as LilacBus;
+    const send = { action: "send", ref: child.runId, message: "Focus on auth" };
+    expect(await call(build({ bus: failed(true) }), send)).toMatchObject({
+      disposition: "steered",
+    });
+    await expect(call(build({ bus: failed() }), send)).rejects.toThrow("Synthetic outage");
+  });
+
+  it("delivers steering and cancellation through the real durable Redis bus", async () => {
     const fixture = await createRealCoreBusFixture();
     const child = seedRun({ id: "real-bus", subagent: { parentSessionId: PARENT_SESSION } });
     const received: Array<{ queue: string; requestDeliveryId: string; requestId?: string }> = [];
     const arrivals = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
-    const subscription = requireBusOk(
+    const subscription = (
       await fixture.bus.subscribeTopic(
         "cmd.request",
         { mode: "fanout", subscriptionId: "orchestrate-controls" },
@@ -133,27 +176,14 @@ describe("orchestrate tool", () => {
           return Result.ok(undefined);
         },
         () => "commit",
-      ),
-    );
+      )
+    ).unwrap();
     try {
       const built = build({ bus: fixture.bus });
-      const command = {
-        action: "send",
-        ref: child.runId,
-        message: "Focus on auth",
-        commandId: "stable-command",
-      };
-      expect(await call(built, command)).toMatchObject({ disposition: "steered" });
-      await withBusDeadline(arrivals[0]!.promise, "orchestrate steer");
-      expect(await call(built, command)).toMatchObject({ disposition: "steered" });
       expect(
-        requireBusOk(
-          await fixture.bus.fetchTopic("cmd.request", {
-            offset: { type: "begin" },
-            limit: 10,
-          }),
-        ).messages,
-      ).toHaveLength(1);
+        await call(built, { action: "send", ref: child.runId, message: "Focus on auth" }),
+      ).toMatchObject({ disposition: "steered" });
+      await withBusDeadline(arrivals[0]!.promise, "orchestrate steer");
       expect(await call(built, { action: "interrupt", ref: child.runId })).toMatchObject({
         status: "cancelled",
       });
@@ -166,11 +196,11 @@ describe("orchestrate tool", () => {
       expect(received[1]!.requestDeliveryId).not.toBe(received[0]!.requestDeliveryId);
       for (const message of received) {
         expect(
-          requireBusOk(fixture.store.load(message.requestDeliveryId)).publication?.streamId,
+          fixture.store.load(message.requestDeliveryId).unwrap().publication?.streamId,
         ).toBeString();
       }
     } finally {
-      requireBusOk(await subscription.stop());
+      (await subscription.stop()).unwrap();
       await fixture.close();
     }
   });
@@ -557,9 +587,7 @@ describe("orchestrate tool", () => {
     const built = build({
       threadControl: { resolve: (platform) => (platform === "native" ? port : null) },
     });
-    expect(
-      await call(built, { action: "create", title: "Plan", message: "Start", commandId: "k1" }),
-    ).toEqual({
+    expect(await call(built, { action: "create", title: "Plan", message: "Start" })).toEqual({
       kind: "thread",
       ref: "native:new-thread",
       title: "Plan",
@@ -569,12 +597,12 @@ describe("orchestrate tool", () => {
     });
     const caller = { userId: "owner", sourceThreadId: PARENT_SESSION };
     expect(calls).toEqual([
-      { op: "create", caller, input: { title: "Plan", commandId: "k1" } },
+      { op: "create", caller, input: { title: "Plan" } },
       {
         op: "send",
         caller,
         threadId: "new-thread",
-        input: { text: "Start", mode: "auto", commandId: "create:new-thread:k1" },
+        input: { text: "Start", mode: "auto" },
       },
     ]);
 
@@ -635,199 +663,11 @@ describe("orchestrate tool", () => {
     );
   });
 
-  it("does not send a keyed message twice", async () => {
-    const running = seedRun({ id: "keyed-steer", subagent: { parentSessionId: PARENT_SESSION } });
-    const built = build();
-    const steer = { action: "send", ref: running.runId, message: "Focus", commandId: "k1" };
-    await call(built, steer);
-    await call(built, steer);
-    expect(published).toHaveLength(2);
-    expect(published[0]!.data.requestDeliveryId).toBe(published[1]!.data.requestDeliveryId);
-    // The durable request bus accepts the steer only if it meets the prepared-envelope contract.
-    expect(
-      corePreparedRequestEnvelopeSchema.safeParse({
-        headers: published[0]!.headers,
-        data: published[0]!.data,
-      }).success,
-    ).toBe(true);
-
-    const finished = seedRun({
-      id: "keyed-follow-up",
-      subagent: { parentSessionId: PARENT_SESSION, sessionName: "full-keyed" },
-      finished: { result: "done" },
+  it("takes no delivery key from the model", () => {
+    expect(asSchema(build().inputSchema as never).jsonSchema).toMatchObject({
+      additionalProperties: false,
+      properties: expect.not.objectContaining({ commandId: expect.anything() }),
     });
-    const followUp = { action: "send", ref: finished.runId, message: "Next", commandId: "k2" };
-    const first = await call(
-      build({
-        delegate: async (registration) => {
-          launches.push(registration);
-          // The dispatcher stores the follow-up so a retry can find it.
-          seedRun({
-            id: "keyed-follow-up-run",
-            subagent: {
-              parentSessionId: PARENT_SESSION,
-              sessionName: "full-keyed",
-              childRequestId: registration.childRequestId,
-            },
-          });
-          return {
-            runId: "wfrun:subagent:keyed-follow-up-run",
-            completion: new Promise(() => {}),
-            cancel: async () => {},
-          };
-        },
-      }),
-      followUp,
-    );
-    const retried = await call(built, followUp);
-    expect(retried).toEqual(first);
-    expect(launches).toHaveLength(1);
-  });
-
-  it("replays a keyed send even after the child changed state", async () => {
-    const child = seedRun({ id: "keyed-cross", subagent: { parentSessionId: PARENT_SESSION } });
-    const built = build({
-      requestDeliveryKnown: (id) => published.some((item) => item.data.requestDeliveryId === id),
-    });
-    const send = { action: "send", ref: child.runId, message: "Focus", commandId: "k3" };
-    expect(await call(built, send)).toMatchObject({ disposition: "steered" });
-    store.transitionRun({ runId: child.runId, from: "running", to: "succeeded", now: Date.now() });
-
-    expect(await call(built, send)).toMatchObject({ disposition: "steered", runId: child.runId });
-    expect(launches).toHaveLength(0);
-  });
-
-  it("keeps concurrent keyed auto sends on one outcome while the child ends", async () => {
-    const child = seedRun({ id: "keyed-ending", subagent: { parentSessionId: PARENT_SESSION } });
-    const { dir } = fixture;
-    const busFixture = await createRealCoreBusFixture();
-    const blobStore = await createWorkflowTestBlobStore();
-    const dispatcher = WorkflowSubagentDispatcher.create({ store, blobStore, dataDir: dir });
-    let live = true;
-    const acquire = busFixture.publisher.acquire.bind(busFixture.publisher);
-    busFixture.publisher.acquire = async (...args) => {
-      live = false;
-      store.cancelRunAndChildren({ runId: child.runId, now: Date.now(), detail: "child ended" });
-      return acquire(...args);
-    };
-    const options: Partial<OrchestrateToolOptions> = {
-      bus: createDurableCoreRequestBus({
-        transportBus: busFixture.transportBus,
-        coordinator: busFixture.coordinator,
-        publisher: busFixture.publisher,
-      }),
-      requestDeliveryKnown: (id) =>
-        busFixture.store.load(id).match({ ok: () => true, err: () => false }),
-      liveSubagents: () => ({
-        readSubagentSnapshot: () =>
-          live ? { messages: [], streaming: true, title: "Working" } : undefined,
-      }),
-      delegate: (registration) =>
-        dispatcher.delegate({
-          ...registration,
-          projectRoot: dir,
-          fallbackSurface: { platform: "native", userId: "owner", sessionId: PARENT_SESSION },
-        }),
-    };
-    try {
-      const command = { action: "send", ref: child.runId, message: "once", commandId: "ending" };
-      const results = await Promise.all([
-        call(build(options), command),
-        call(build(options), command),
-      ]);
-      const requests = requireBusOk(
-        await busFixture.bus.fetchTopic("cmd.request", {
-          offset: { type: "begin" },
-          limit: 10,
-        }),
-      ).messages;
-      expect(requests).toHaveLength(1);
-      const envelope = corePreparedRequestEnvelopeSchema.parse({
-        data: requests[0]!.msg.data,
-        headers: requests[0]!.msg.headers,
-      });
-      const run = workflowStoreValue(store.getRun(child.runId))!;
-      const revision = workflowStoreValue(store.getRevision(run.revisionId))!;
-      const registration = subagentFollowUpRegistration({
-        run,
-        revision,
-        policy: null,
-        task: "once",
-        idleTimeoutMs: 60_000,
-        requestDeliveryId: envelope.data.requestDeliveryId,
-        config: CONFIG,
-        sender: { parentRequestId: primaryContext().requestId, parentToolCallId: "tool-call" },
-      })!;
-      await dispatcher.delegate(registration);
-      expect(results[1]).toEqual(results[0]);
-      expect(results[0]).toMatchObject({ disposition: "steered", runId: child.runId });
-      expect(await call(build(options), command)).toEqual(results[0]);
-      expect(workflowStoreValue(store.listSubagentRuns(PARENT_SESSION))).toHaveLength(2);
-    } finally {
-      await busFixture.close();
-      await blobStore.close({ deadlineAtMs: Date.now() + 5000 });
-    }
-  });
-
-  it("lets a queued keyed retry proceed after delegation fails", async () => {
-    const child = seedRun({
-      id: "keyed-failure",
-      subagent: { parentSessionId: PARENT_SESSION },
-      finished: { result: "done" },
-    });
-    let attempts = 0;
-    const options: Partial<OrchestrateToolOptions> = {
-      delegate: async () => {
-        if (++attempts === 1) throw new Error("invocation was not accepted");
-        return {
-          runId: "wfrun:subagent:retried",
-          completion: new Promise(() => {}),
-          cancel: async () => {},
-        };
-      },
-    };
-    const command = { action: "send", ref: child.runId, message: "retry", commandId: "failure" };
-    const results = await Promise.allSettled([
-      call(build(options), command),
-      call(build(options), command),
-    ]);
-    expect(results[0]).toMatchObject({
-      status: "rejected",
-      reason: expect.objectContaining({ message: "invocation was not accepted" }),
-    });
-    expect(results[1]).toMatchObject({
-      status: "fulfilled",
-      value: { disposition: "started", runId: "wfrun:subagent:retried" },
-    });
-    expect(attempts).toBe(2);
-  });
-
-  it("finds a keyed follow-up beyond the newest page of subagent runs", async () => {
-    const suffix = `:cmd-${sha256(`${PARENT_SESSION}:k9`).slice(0, 40)}`;
-    const target = seedRun({
-      id: "aaa-old-follow-up",
-      subagent: {
-        parentSessionId: PARENT_SESSION,
-        sessionName: "full-paged",
-        childRequestId: `sub:x${suffix}`,
-      },
-    });
-    for (let index = 0; index < 101; index += 1)
-      seedRun({ id: `zzz-${index}`, subagent: { parentSessionId: PARENT_SESSION } });
-    const finished = seedRun({
-      id: "aab-finished",
-      subagent: { parentSessionId: PARENT_SESSION, sessionName: "full-paged" },
-      finished: { result: "done" },
-    });
-
-    const result = await call(build(), {
-      action: "send",
-      ref: finished.runId,
-      message: "Next",
-      commandId: "k9",
-    });
-    expect(result).toMatchObject({ disposition: "started", runId: target.runId });
-    expect(launches).toHaveLength(0);
   });
 
   it.each([
@@ -851,13 +691,25 @@ describe("orchestrate tool", () => {
     };
     const linked = build({
       threadControl: { resolve: (platform) => (platform === "discord" ? discordPort : null) },
-      native: { linkedDiscordIds: async () => ["d-owner"] },
+      native: { linkedDiscordIds: async () => Result.ok(["d-owner"]) },
     });
 
     await expect(
       call(linked, { ...input, ref: "discord:111", message: "Synthetic control" }),
     ).rejects.toThrow(/another surface/u);
     expect(destinationCalls).toEqual([]);
+  });
+
+  it("denies a cross-surface send even when the account provider is down", async () => {
+    const lookupUser = async () =>
+      Result.err(authFailure("unavailable", "Provider user is unavailable"));
+    const built = build({
+      threadControl: { resolve: () => null },
+      native: { linkedDiscordIds: (userId) => linkedDiscordIds({ lookupUser }, userId) },
+    });
+    await expect(
+      call(built, { action: "send", ref: "discord:111", message: "Hi" }),
+    ).rejects.toThrow(/another surface/u);
   });
 
   it("takes the thread or run in a ref, and refuses a place in a channel", async () => {
@@ -880,7 +732,7 @@ describe("orchestrate tool", () => {
     };
     const built = build({
       threadControl: { resolve: () => port },
-      native: { linkedDiscordIds: async () => ["d-owner"] },
+      native: { linkedDiscordIds: async () => Result.ok(["d-owner"]) },
     });
     const send = (ref: string) => call(built, { action: "send", ref, message: "Hi" });
 

@@ -1,13 +1,23 @@
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { mkdtemp, rm, copyFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { asSchema } from "ai";
-import { Result } from "better-result";
+import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
+import {
+  completed as inputCompleted,
+  createNativeIntegrationFixture,
+  nativeFixtureTextResponse,
+  nativePrompt,
+  waitForStore,
+  integrationValue,
+} from "../surface/native/integration-fixture";
+import { nativeThreadId, nativeSessionId } from "../../src/surface/native/native-protocol";
+import { Panic, Result } from "better-result";
 import { parseCoreConfigV1ToUniversal } from "@stanley2058/lilac-utils";
 import { JobService, type JobWakePort } from "../../src/jobs/job-service";
 import { SqliteJobStore } from "../../src/jobs/job-store";
-import { buildJobEventMessage } from "../../src/jobs/job-events";
+import { buildJobEventMessage, formatJobWakeText } from "../../src/jobs/job-events";
 import { McpRegistry } from "../../src/mcp/registry";
 import {
   createCoreToolPluginManager,
@@ -20,7 +30,10 @@ import {
   mcpToolDefinition,
 } from "../mcp/fixtures/registry-fixture";
 
-const receipt = { environmentId: "linked-machine", threadId: "thread-1", runId: "run-1" };
+const threadId = `mcp:launch:${"a1".repeat(32)}`;
+const runId = (ordinal: number, thread = threadId) =>
+  `run:thread:${encodeURIComponent(thread)}:ordinal:${ordinal}`;
+const receipt = { environmentId: "linked-machine", threadId, runId: runId(1) };
 const completed = {
   threadId: receipt.threadId,
   runId: receipt.runId,
@@ -53,10 +66,13 @@ let manager: ReturnType<typeof createCoreToolPluginManager>;
 let calls: unknown[];
 let wait: (signal: AbortSignal) => Promise<object>;
 let wake: PromiseWithResolvers<Wake>;
+let read: object;
+let reported: PromiseWithResolvers<Panic>;
 
 function openJobs() {
   store = new SqliteJobStore({ dbPath: path.join(dir, "jobs.db") });
-  jobs = new JobService({ store, logDir: path.join(dir, "logs") });
+  reported = Promise.withResolvers<Panic>();
+  jobs = new JobService({ store, logDir: path.join(dir, "logs"), reportPanic: reported.resolve });
   jobs.reconcileAfterRestart();
   wake = Promise.withResolvers<Wake>();
   jobs.startWakes({
@@ -95,7 +111,9 @@ async function fakeT3(request: Request) {
     });
   if (method === "tools/list")
     return reply({
-      tools: ["t3_thread_launch", "t3_thread_wait"].map((name) => mcpToolDefinition(name)),
+      tools: ["t3_thread_launch", "t3_thread_wait", "t3_thread_read"].map((name) =>
+        mcpToolDefinition(name),
+      ),
       ttlMs: 0,
       cacheScope: "private",
     });
@@ -111,13 +129,20 @@ async function fakeT3(request: Request) {
         modelSelection: { instanceId: "fixture", model: "test" },
       },
     });
+  if (params.name === "t3_thread_read") return reply(read);
   return reply(await wait(request.signal));
 }
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), "t3-completion-"));
   calls = [];
-  serverId = "t3-code";
+  serverId = "t3code";
+  read = {
+    content: [],
+    structuredContent: {
+      thread: { threadId, activeRunId: null, latestRunId: receipt.runId, pendingRequestCount: 0 },
+    },
+  };
   wait = async () => ({ content: [], structuredContent: completed });
   registry = new McpRegistry({
     configPath: path.join(dir, "mcp-config.yaml"),
@@ -168,7 +193,7 @@ async function build(context: Context = native) {
 it("an external launch alone creates no Mono job or wake, even with notifyOnCompletion", async () => {
   const tools = await build();
   expect(tools.tools[name]).toBeUndefined();
-  const launch = tools.tools["mcp_t3_code_t3_thread_launch"]!;
+  const launch = tools.tools["mcp_t3code_t3_thread_launch"]!;
   await launch.execute!(
     { projectId: "project", message: "test", notifyOnCompletion: true },
     { messages: [], toolCallId: "launch", context: native },
@@ -245,7 +270,7 @@ for (const context of [native, discord]) {
         content: [{ type: "text", text: "worker prose" }],
         structuredContent: {
           ...completed,
-          resultRun: { runId: "answer", status: "completed" },
+          resultRun: { runId: runId(2), status: "completed" },
           output: "private output",
         },
       };
@@ -253,7 +278,7 @@ for (const context of [native, discord]) {
     const { attach, settle } = await client(context);
     const first = await attach(receipt, "first");
     await started.promise;
-    expect(await attach()).toEqual(first);
+    expect(await attach(receipt, "first")).toEqual(first);
     await expect(attach({ ...receipt, runId: "another" }, "first")).rejects.toThrow("replay");
     expect(jobs.hasActiveAwait(context.requestId)).toBeFalse();
     await settle();
@@ -276,9 +301,22 @@ for (const context of [native, discord]) {
       name: "t3_thread_wait",
       arguments: { ...receipt, timeoutMs: 30000, untilDelegatedWorkSettled: true },
     };
-    expect(calls).toMatchObject([expected, expected]);
+    expect(calls).toMatchObject([
+      expected,
+      {
+        name: "t3_thread_read",
+        arguments: {
+          environmentId: receipt.environmentId,
+          threadId,
+          limit: 1,
+          runLimit: 1,
+          maxCharsPerItem: 1,
+        },
+      },
+      expected,
+    ]);
     const [event] = await jobs.pendingEvents(context.sessionId);
-    expect(event!.outputTail).toContain("answer");
+    expect(event!.outputTail).toContain(runId(2));
     const message = JSON.stringify(buildJobEventMessage(event!));
     expect(message).not.toContain("worker prose");
     expect(message).not.toContain("private output");
@@ -334,8 +372,14 @@ it("handles immediate results, input, invalid correlation and MCP errors without
     [{ ...completed, resultRun: { runId: "private text", status: "completed" } }, 1, "invalid"],
     [{ ...completed, status: "interrupted" }, 1, "interrupted"],
     [{ ...completed, status: "rolled_back" }, 1, "rolled_back"],
-    [{ ...completed, resultRun: { runId: "answer", status: "cancelled" } }, 1, "cancelled"],
+    [{ ...completed, resultRun: { runId: runId(2), status: "cancelled" } }, 1, "cancelled"],
     [{ ...completed, runId: "wrong" }, 1, "different"],
+    [{ ...completed, runId: runId(1, "other") }, 1, "different"],
+    [
+      { ...completed, resultRun: { runId: runId(1, "other"), status: "completed" } },
+      1,
+      "unverified",
+    ],
     [{ ...completed, threadId: "wrong" }, 1, "different"],
     [{ ...completed, timedOut: "private" }, 1, "invalid"],
     [null, 1, "failed"],
@@ -412,10 +456,18 @@ it("reports a lost watch after reopening SQLite and can reattach an already fini
 
 it("recovers a transient error on a later send to the same thread", async () => {
   await install();
-  const target = { ...receipt, runId: "follow-up" };
+  const thread = "mcp:41379ca3-d22f-442d-a4ab-2c765062a47d";
+  const target = { threadId: thread, runId: runId(1, thread) };
   wait = async () => {
     if (calls.length === 1) throw new Error("disconnected");
-    return { content: [], structuredContent: { ...completed, runId: target.runId } };
+    return {
+      content: [],
+      structuredContent: {
+        ...completed,
+        ...target,
+        resultRun: { runId: runId(2, thread), status: "completed" },
+      },
+    };
   };
   const { attach, settle } = await client();
   await attach(target);
@@ -439,3 +491,193 @@ it("retries a dropped connection once and reports persistent transport failure s
   expect(event!.outputTail).toContain("unavailable");
   expect(event!.outputTail).not.toContain("private");
 });
+
+it("surfaces a pending request only for the watched thread and run after a timeout", async () => {
+  await install();
+  const { attach, settle } = await client();
+  const pending = {
+    threadId,
+    pendingRequestCount: 1,
+    latestRunId: receipt.runId,
+    activeRunId: null,
+  };
+  for (const [thread, code] of [
+    [pending, 2],
+    [{ ...pending, activeRunId: runId(3) }, 0],
+    [{ ...pending, latestRunId: runId(3) }, 0],
+    [{ ...pending, threadId: "different" }, 1],
+  ] as const) {
+    read = {
+      content: [{ type: "text", text: "private" }],
+      structuredContent: { thread, items: [{ text: "private" }] },
+    };
+    let first = true;
+    wait = async () => {
+      const timedOut = first;
+      first = false;
+      return { content: [], structuredContent: { ...completed, timedOut } };
+    };
+    wake = Promise.withResolvers<Wake>();
+    await attach();
+    const [job] = (await wake.promise).jobs;
+    expect(job!.exitCode).toBe(code);
+    const [event] = await jobs.pendingEvents(native.sessionId);
+    expect(event!.outputTail).not.toContain("private");
+    if (code === 2) expect(event!.outputTail).toContain("pending input");
+    jobs.acknowledgeEvents([job!.jobId]);
+  }
+  await settle();
+});
+
+it("gives a candidate receipt for a transferred or continued run without accepting it as the answer", async () => {
+  await install();
+  const { attach, settle } = await client();
+  const candidate = { ...receipt, runId: runId(3) };
+  wait = async () => ({
+    content: [],
+    structuredContent: { ...completed, runId: candidate.runId, output: "private" },
+  });
+  await attach();
+  await settle();
+  expect((await wake.promise).jobs[0]!.exitCode).toBe(1);
+  const [event] = await jobs.pendingEvents(native.sessionId);
+  expect(event!.outputTail).toContain(JSON.stringify(candidate));
+  expect(event!.outputTail).not.toContain("private");
+  expect(calls).toHaveLength(1);
+});
+
+it("preserves each durable launch key even when a new watch is active", async () => {
+  await install();
+  const { attach, settle } = await client();
+  const signal = block();
+  const a = await attach(receipt, "a");
+  await signal;
+  const b = await attach(receipt, "b");
+  expect(b.jobId).not.toBe(a.jobId);
+  await jobs.stop(native.sessionId, a.jobId);
+  expect((await attach(receipt, "a")).jobId).toBe(a.jobId);
+  await jobs.stop(native.sessionId, b.jobId);
+  expect((await attach(receipt, "b")).status).toBe("stopped");
+  await settle();
+});
+
+it("passes the host Panic to Core without retrying or delivering an ordinary failure", async () => {
+  await install();
+  const { attach, settle } = await client();
+  const defect = new Panic({ message: "invariant" });
+  let attempts = 0;
+  const acquire = spyOn(registry, "acquireRun").mockReturnValue({
+    bindTool: (entry) => ({
+      ...entry.tool,
+      execute: async () => {
+        attempts++;
+        throw defect;
+      },
+    }),
+    release: async () => {
+      throw new Error("cleanup failure");
+    },
+  });
+  try {
+    await attach();
+    expect(await reported.promise).toBe(defect);
+    expect(attempts).toBe(1);
+    expect(jobs.hasPendingEvents(native.sessionId)).toBeFalse();
+  } finally {
+    acquire.mockRestore();
+    await settle();
+  }
+});
+
+it("a real Native turn can discover and attach, finish, then receive the job event on the same thread", async () => {
+  await install();
+  const finish = Promise.withResolvers<void>();
+  const received = Promise.withResolvers<string>();
+  wait = async () => {
+    await finish.promise;
+    return {
+      content: [],
+      structuredContent: {
+        ...completed,
+        resultRun: { runId: runId(4), status: "completed" },
+        output: "private answer",
+      },
+    };
+  };
+  let step = 0;
+  const fixture = await createNativeIntegrationFixture({
+    realBus: true,
+    jobs,
+    pluginManager: manager,
+    model: new MockLanguageModelV4({
+      doStream: async ({ prompt }) => {
+        step++;
+        if (step > 3) received.resolve(JSON.stringify(prompt));
+        if (step > 2) return nativeFixtureTextResponse("NO_REPLY");
+        const search = step === 1;
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: "tool-call" as const,
+                toolCallId: search ? "search" : "attach",
+                toolName: search ? "find_tools" : name,
+                input: JSON.stringify(search ? { query: `select:${name}` } : receipt),
+              },
+              {
+                type: "finish" as const,
+                finishReason: { unified: "tool-calls" as const, raw: "tool-calls" },
+                usage: {
+                  inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
+                  outputTokens: { total: 0, text: 0, reasoning: 0 },
+                },
+              },
+            ],
+          }),
+        };
+      },
+    }),
+  });
+  try {
+    jobs.startWakes({
+      isSessionBusy: fixture.runner.isSessionBusy,
+      port: {
+        deliver: async ({ wakeId, sessionId, jobs }) =>
+          fixture.runtime.deliverJobWake({
+            wakeId,
+            threadId: nativeThreadId(sessionId),
+            userId: jobs[0]!.userId,
+            text: formatJobWakeText(jobs),
+          }),
+      },
+    });
+    const { client } = fixture.connect();
+    const thread = await client.threads.create({ commandId: crypto.randomUUID(), title: "T3" });
+    const input = await client.inputs.submit(nativePrompt(thread.id, "Attach"));
+    await inputCompleted(fixture.store, input.inputId);
+    const idle = () =>
+      waitForStore(
+        fixture.store,
+        () => integrationValue(fixture.store.getThreadRecord(thread.id)).activeRunId === undefined,
+      );
+    await idle();
+    const [job] = integrationValue(jobs.list(nativeSessionId(thread.id)));
+    expect(job).toMatchObject({
+      status: "running",
+      userId: thread.starterId,
+      toolCallId: "attach",
+    });
+    expect(step).toBe(3);
+    finish.resolve();
+    const prompt = await received.promise;
+    expect(prompt).toContain(job!.jobId);
+    expect(prompt).toContain(runId(4));
+    expect(prompt).not.toContain("private answer");
+    await idle();
+    expect(fixture.fatalErrors).toEqual([]);
+    expect(jobs.hasPendingEvents(nativeSessionId(thread.id))).toBeFalse();
+  } finally {
+    finish.resolve();
+    await fixture.close();
+  }
+}, 15_000);

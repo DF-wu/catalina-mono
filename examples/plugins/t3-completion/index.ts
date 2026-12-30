@@ -12,7 +12,7 @@ import type { CoreLevel1ToolSpec, CoreToolPlugin } from "../../../apps/core/src/
 const id = z
   .string()
   .max(256)
-  .regex(/^[A-Za-z0-9_.:-]+$/);
+  .regex(/^(?:[A-Za-z0-9_.:-]|%[0-9a-fA-F]{2})+$/);
 const receipt = z.strictObject({
   environmentId: id
     .optional()
@@ -23,6 +23,17 @@ const receipt = z.strictObject({
 type Receipt = z.infer<typeof receipt>;
 
 const terminal = z.enum(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
+const threadResponse = z.object({
+  isError: z.literal(false).optional(),
+  structuredContent: z.object({
+    thread: z.object({
+      threadId: id,
+      activeRunId: id.nullable(),
+      latestRunId: id.nullable(),
+      pendingRequestCount: z.int().nonnegative(),
+    }),
+  }),
+});
 const response = z.object({
   isError: z.literal(false).optional(),
   structuredContent: z.object({
@@ -39,6 +50,11 @@ function outcome(stdout: string, exitCode = 1): JobInProcessOutput {
   return { stdout, stderr: "", exitCode };
 }
 
+function isThreadRun(threadId: string, runId: string) {
+  const prefix = `run:thread:${encodeURIComponent(threadId)}:ordinal:`;
+  return runId.startsWith(prefix) && /^\d+$/.test(runId.slice(prefix.length));
+}
+
 function readWait(value: unknown, target: Receipt) {
   const parsed = response.safeParse(value);
   if (!parsed.success)
@@ -46,13 +62,27 @@ function readWait(value: unknown, target: Receipt) {
       "T3 wait failed or returned an invalid response. Check the receipt before reattaching.",
     );
   const run = parsed.data.structuredContent;
-  if (run.threadId !== target.threadId || run.runId !== target.runId)
-    return outcome("T3 returned a different thread or run. Verify the original receipt.");
+  if (run.threadId !== target.threadId)
+    return outcome("T3 returned a different thread. Verify the original receipt.");
+  if (run.runId !== target.runId) {
+    if (!isThreadRun(target.threadId, run.runId))
+      return outcome("T3 returned a different run. Verify the original receipt.");
+    const candidate = { ...target, runId: run.runId };
+    return outcome(
+      `T3 returned a different run. Check the original message and continuation in T3. Only if verified, attach ${JSON.stringify(candidate)}`,
+    );
+  }
   if (run.status === "waiting" || run.pendingQuestionRequestIds?.length)
     return outcome("T3 needs attention. Check pending input, then reattach if still active.", 2);
   if (run.timedOut) return null;
   if (!terminal.safeParse(run.status).success)
     return outcome("T3 returned an unsettled run. Check the receipt.");
+  if (
+    run.resultRun &&
+    run.resultRun.runId !== target.runId &&
+    !isThreadRun(target.threadId, run.resultRun.runId)
+  )
+    return outcome("T3 returned an unverified result run. Verify the original receipt.");
   const final = run.resultRun ?? { runId: run.runId, status: run.status };
   return outcome(
     JSON.stringify({ status: run.status, resultRun: final }),
@@ -60,36 +90,66 @@ function readWait(value: unknown, target: Receipt) {
   );
 }
 
-async function waitForRun(
-  execute: NonNullable<McpConvertedTool["execute"]>,
-  target: Receipt,
-  signal: AbortSignal,
-) {
-  let retry = true;
-  for (;;) {
+type Execute = NonNullable<McpConvertedTool["execute"]>;
+
+// Core and a bundled plugin have different Panic constructors. Preserve the original host error.
+function rethrowPanic(error: unknown) {
+  if (error instanceof Error && "_tag" in error && error._tag === "Panic") throw error;
+}
+
+async function call(execute: Execute, input: Record<string, unknown>, signal: AbortSignal) {
+  for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
-    const abortSignal = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
-    let value: unknown;
     try {
-      value = await execute(
-        { ...target, timeoutMs: 30_000, untilDelegatedWorkSettled: true },
-        { toolCallId: crypto.randomUUID(), messages: [], context: {}, abortSignal },
-      );
+      return await execute(input, {
+        toolCallId: crypto.randomUUID(),
+        messages: [],
+        context: {},
+        abortSignal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+      });
     } catch (error) {
-      if (signal.aborted || !retry) throw error;
-      retry = false;
+      rethrowPanic(error);
+      if (signal.aborted || attempt > 0) throw error;
       await delay(1_000, undefined, { signal });
-      continue;
     }
+  }
+}
+
+async function waitForRun(wait: Execute, read: Execute, target: Receipt, signal: AbortSignal) {
+  const { environmentId, threadId } = target;
+  for (;;) {
+    const value = await call(
+      wait,
+      { ...target, timeoutMs: 30_000, untilDelegatedWorkSettled: true },
+      signal,
+    );
     const result = readWait(value, target);
     if (result) return result;
-    retry = true;
+
+    // External MCP waits lack a question cursor. A completed parent can still have a blocked delegate.
+    const page = await call(
+      read,
+      { environmentId, threadId, limit: 1, runLimit: 1, maxCharsPerItem: 1 },
+      signal,
+    );
+    const parsed = threadResponse.safeParse(page);
+    if (!parsed.success || parsed.data.structuredContent.thread.threadId !== threadId)
+      return outcome("T3 pending input check failed. Verify the thread and receipt.");
+    const thread = parsed.data.structuredContent.thread;
+    if (
+      thread.pendingRequestCount > 0 &&
+      (thread.activeRunId ?? thread.latestRunId) === target.runId
+    )
+      return outcome(
+        "T3 reports pending input in the watched thread. Verify the request before responding, then reattach if needed.",
+        2,
+      );
   }
 }
 
 async function watch(
   registry: McpRegistryApi,
-  entry: McpCatalogTool,
+  tools: { wait: McpCatalogTool; read: McpCatalogTool },
   target: Receipt,
   signal: AbortSignal,
 ) {
@@ -100,13 +160,15 @@ async function watch(
     const scope = registry.acquireRun?.(crypto.randomUUID());
     if (!scope) return unavailable;
     try {
-      const execute = scope.bindTool(entry).execute;
-      if (!execute) return unavailable;
-      return await waitForRun(execute, target, signal);
+      const wait = scope.bindTool(tools.wait).execute;
+      const read = scope.bindTool(tools.read).execute;
+      if (!wait || !read) return unavailable;
+      return await waitForRun(wait, read, target, signal);
     } finally {
-      await scope.release();
+      await scope.release().catch(rethrowPanic);
     }
-  } catch {
+  } catch (error) {
+    rethrowPanic(error);
     return unavailable;
   }
 }
@@ -163,10 +225,11 @@ function ownerFor({
   };
 }
 
-function waitTool(registry?: McpRegistryApi) {
-  return registry
-    ?.getTools()
-    .find((entry) => entry.serverId === "t3-code" && entry.rawName === "t3_thread_wait");
+function t3Tools(registry?: McpRegistryApi) {
+  const entries = registry?.getTools().filter((entry) => entry.serverId === "t3code");
+  const wait = entries?.find((entry) => entry.rawName === "t3_thread_wait");
+  const read = entries?.find((entry) => entry.rawName === "t3_thread_read");
+  return wait && read ? { wait, read } : undefined;
 }
 
 const attach: CoreLevel1ToolSpec = {
@@ -180,26 +243,26 @@ const attach: CoreLevel1ToolSpec = {
       !disabled.includes("builtin-job") &&
       !disabled.includes("builtin-local-tools") &&
       mcpRegistry?.acquireRun &&
-      waitTool(mcpRegistry)
+      t3Tools(mcpRegistry)
     );
   },
   createTool(run) {
     const { jobs, mcpRegistry } = run.runtime;
     return {
       description:
-        "After each T3 launch or send, watch its exact run through delegated completion. Returns a service job. End the request without polling. On job_event verify the result with t3_thread_read. If lost, reattach the same receipt, never relaunch. Job stop only detaches.",
+        "Attach once per T3 run after launch or send. A new call starts a new watch through delegated completion. Returns a service job. End the request without polling. On job_event verify the result with t3_thread_read. If lost, reattach the same receipt, never relaunch. Job stop only detaches.",
       inputSchema: receipt,
       async execute(
         input: unknown,
         options: { toolCallId: string; context: unknown; abortSignal?: AbortSignal },
       ) {
         const owner = ownerFor(run);
-        const entry = waitTool(mcpRegistry);
+        const tools = t3Tools(mcpRegistry);
         if (
           !owner ||
           !jobs ||
           !mcpRegistry ||
-          !entry ||
+          !tools ||
           !run.getLevel1ToolSpecs().has("job") ||
           options.context !== run.requestContext ||
           !options.toolCallId ||
@@ -213,16 +276,6 @@ const attach: CoreLevel1ToolSpec = {
           throw new Error("Copy only the threadId, runId and optional environmentId from T3.");
         const target = parsed.data;
         const label = `T3 attach (if lost, reattach without relaunching) ${JSON.stringify(target)}`;
-        const listed = jobs.list(owner.sessionId);
-        if (listed.isErr()) throw new Error("Cannot check active T3 jobs.");
-        const active = listed.value.find(
-          (job) =>
-            job.command === "t3_thread_wait" &&
-            job.label === label &&
-            job.userId === owner.userId &&
-            (job.status === "starting" || job.status === "running"),
-        );
-        if (active) return { jobId: active.jobId, status: active.status };
         const started = await jobs.start({
           owner,
           toolCallId: options.toolCallId,
@@ -232,7 +285,7 @@ const attach: CoreLevel1ToolSpec = {
             kind: "in-process",
             cwd: run.cwd,
             redactedCommand: "t3_thread_wait",
-            run: (signal) => watch(mcpRegistry, entry, target, signal),
+            run: (signal) => watch(mcpRegistry, tools, target, signal),
           },
         });
         if (started.isErr())

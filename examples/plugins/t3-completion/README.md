@@ -33,6 +33,18 @@ The wait response does not echo the environment. Use the same MCP server and tar
 If launch returned a null run ID, there is no run to attach. If a receipt is missing or ambiguous,
 reconcile it with T3 before proceeding. Never guess from the latest reply.
 
+### After a Core restart
+
+- **Before attach** — If T3 accepted the work but Core crashed before recording the watch,
+  there is no job to report as `lost` and no completion wake. Use the original launch or send receipt.
+- **After attach** — Core marks an interrupted watch `lost` and queues a job event. It does
+  not resume the wait. The job label contains the receipt.
+
+A recovered Native turn can lack an authenticated message reference (`currentTurnMessageRef`).
+In that case, attach is unavailable. Wait for a fresh authorized user turn in the originating
+session. In either recovery case, check `job` list first. If no watch is active and you still need
+a wake, attach the exact existing receipt with a new tool call. Never relaunch or resend the work.
+
 ## Install or remove
 
 Use Core with the existing T3 Code MCP server registered as `t3code` and exposing
@@ -54,9 +66,13 @@ cp examples/plugins/t3-completion/package.json "$out/"
 
 Copy that directory to `DATA_DIR/plugins/t3-completion` and
 [reload tools](../../../PLUGIN_AUTHORING.md#runtime-notes). Confirm the tool appears through
-`find_tools` in a new eligible request. To remove it, stop active watches with `job`, remove the
-directory or add `t3-completion` to `plugins.disabled`, then reload. Reload alone leaves
-running jobs intact.
+`find_tools` in a new eligible request.
+
+Before removal, use `job` to list and stop active watches **in each session that attached them**.
+The tool can only see and stop jobs in its own session. Remove the directory or add
+`t3-completion` to `plugins.disabled`, then reload. Reload leaves running watches intact for up
+to the four-hour service limit. If you cannot reach every session, restarting Core also ends
+the waits, but marks all active jobs `lost` and can wake their owners. T3 work continues.
 
 ## What wakes the session
 
@@ -80,7 +96,7 @@ accept the candidate as the answer. A different `resultRun` on a matching wait i
 | Exit 0 | Read the answer for `resultRun.runId`, which can differ from the attached run. A completed turn still needs verification. |
 | Exit 2 | T3 reported `waiting` or pending questions. Inspect pending requests, obtain any required decision, then reattach if work continues. |
 | Exit 1 | Check the reported terminal failure, cancellation, interruption or rollback. For a mismatched receipt, invalid response or connection failure, check T3 before reattaching. A thrown transport error gets one retry. |
-| `lost` or `timed_out` | Core restarted or the four-hour service limit expired. Use a new attach call with the receipt in the label. Core reports interrupted jobs as lost and does not restart the wait. |
+| `lost` or `timed_out` | Follow the [restart steps](#after-a-core-restart) for a lost watch. If the four-hour service limit expired, use a new attach call with the receipt in the label. |
 | `job` stop | Detaches and suppresses the wake. T3 work continues. |
 
 [Normal job limits](../../../PROJECT.md#background-jobs)

@@ -15,7 +15,7 @@ When a PR is available, replace the temporary source-commit reference with its P
   after a primary request ends, then wakes the originating native or Discord session for
   completion, pending input or a replacement run that needs verification.
   [Setup and handoff](examples/plugins/t3-completion/README.md) ·
-  [`bffe60a5`](https://github.com/DF-wu/catalina-mono/commit/bffe60a55599e96f33d35c32056cd86196dd9731).
+  [#186](https://github.com/DF-wu/catalina-mono/pull/186).
 
 - **Fixed — Upgrade tests.** Build the previous release's workflow parser before starting its
   Core, including when its dependencies are already cached.

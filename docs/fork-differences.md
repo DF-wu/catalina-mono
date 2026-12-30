@@ -69,8 +69,10 @@ image identities and [review snapshot rules](./upstream-sync.md#open-review-snap
 When a new automatic steer misses a workflow child, Core uses the accepted delivery ID to
 create or recover one follow-up. Recovery checks the invocation receipt first, even while the
 target is finishing its answer. Without a committed follow-up, an active child keeps its steer
-and an interrupted child stays cancelled. A transient dispatch failure leaves the steer accepted
-for the next startup. Separate sends get separate IDs even when their text matches.
+and an interrupted child stays cancelled. This also covers steers that arrive after the interrupt,
+including redelivery after a restart. Core checks again before committing a new follow-up.
+A transient dispatch failure leaves the steer accepted for the next startup. Separate sends get
+separate IDs even when their text matches.
 
 Only automatic steers from the new producer use UUIDv7. Earlier deliveries (v4 or v8) may
 already have started a follow-up without a receipt, so they keep their earlier recovery

@@ -13,8 +13,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Fixed — Subagent retries.** Concurrent dispatches of one registration now share a run.
   After a restart, a missed automatic steer reaches its follow-up once. It cannot also steer
-  the next child in the session. Interrupted children stay cancelled. Separate sends of the
-  same text still run separately.
+  the next child in the session. An interrupt also stops a delayed steer from starting a new
+  child, even across a restart. Separate sends of the same text still run separately.
   [Recovery](docs/fork-differences.md#automatic-subagent-steers) ·
   [Rollback](MIGRATIONS.md#automatic-subagent-steer-recovery) ·
   [#176](https://github.com/DF-wu/catalina-mono/pull/176), adapted from

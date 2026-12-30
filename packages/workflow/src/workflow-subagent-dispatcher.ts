@@ -19,6 +19,7 @@ import {
 import {
   DEFAULT_MAX_ACTIVE_WORKFLOW_RUNS,
   DurableWorkflowSqliteDriverFailure,
+  WorkflowSteerTargetCancelled,
   DurableWorkflowStore,
 } from "./durable-workflow-store";
 import {
@@ -67,6 +68,7 @@ function subagentInvocationIdentity(
   // The generated child request and effective model settings can change on restart.
   return {
     key: missedSteerInvocationKey(missedSteer.requestDeliveryId),
+    missedSteerRequestId: missedSteer.requestId,
     fingerprintSha256: canonicalJsonSha256({
       requestId: missedSteer.requestId,
       childSessionId: registration.childSessionId,
@@ -126,7 +128,9 @@ async function captureSubagentExternal<T>(
   return Result.ok(settled.value);
 }
 
-function adaptWorkflowSubagentResultToHost<T>(result: WorkflowSubagentDispatchResult<T>): T {
+function adaptWorkflowSubagentResultToHost<T>(
+  result: ResultType<T, WorkflowSubagentDispatchFailed | WorkflowSteerTargetCancelled>,
+): T {
   return adaptToolResultToHost(result);
 }
 
@@ -328,7 +332,12 @@ export class WorkflowSubagentDispatcher {
   private async delegateResult(
     registration: TrustedSubagentDelegationRegistration,
     missedSteer?: MissedSteer,
-  ): Promise<WorkflowSubagentDispatchResult<SubagentDelegationHandle>> {
+  ): Promise<
+    ResultType<
+      SubagentDelegationHandle,
+      WorkflowSubagentDispatchFailed | WorkflowSteerTargetCancelled
+    >
+  > {
     return Result.gen(async function* (this: WorkflowSubagentDispatcher) {
       const definitions = yield* Result.await(this.definitions(registration.projectRoot));
       const now = this.input.now?.() ?? Date.now();
@@ -446,7 +455,9 @@ export class WorkflowSubagentDispatcher {
           ),
         })
         .mapError((error) =>
-          subagentDispatchFailure(error.message, DurableWorkflowSqliteDriverFailure.is(error)),
+          WorkflowSteerTargetCancelled.is(error)
+            ? error
+            : subagentDispatchFailure(error.message, DurableWorkflowSqliteDriverFailure.is(error)),
         );
       if (invocation.status === "rejected_capacity") {
         return Result.err(

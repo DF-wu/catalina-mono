@@ -274,7 +274,12 @@ export class WorkflowInvocationConflict extends TaggedError("WorkflowInvocationC
   readonly message: string;
 }> {}
 
+export class WorkflowSteerTargetCancelled extends TaggedError("WorkflowSteerTargetCancelled")<{
+  readonly message: string;
+}> {}
+
 export type CreateWorkflowInvocationError =
+  | WorkflowSteerTargetCancelled
   | PersistedDataError
   | DurableWorkflowSqliteDriverFailure
   | WorkflowInvocationInvalid
@@ -869,10 +874,40 @@ export class DurableWorkflowStore {
     );
   }
 
+  private steerTargetState(
+    requestId: string,
+  ): ResultType<"active" | "ended" | "cancelled", DurableWorkflowReadError> {
+    return Result.gen(function* (this: DurableWorkflowStore) {
+      const receipt = yield* this.getWorkflowRequestTerminalReceipt(requestId);
+      if (receipt?.state === "cancelled") return Result.ok("cancelled" as const);
+      // An interrupt can arrive after the runner records a result but before the engine adopts it.
+      const operation = yield* this.getOperationByRequestId(requestId);
+      if (operation?.state === "cancelled") return Result.ok("cancelled" as const);
+      // During publication the operation is already terminal and only the run changes.
+      const runId = operation?.runId ?? receipt?.runId;
+      const run = runId ? yield* this.getRun(runId) : null;
+      if (run?.state === "cancelled") return Result.ok("cancelled" as const);
+      return Result.ok(receipt ? ("ended" as const) : ("active" as const));
+    }, this);
+  }
+
+  missedSteerDisposition(
+    requestId: string,
+    invocationKey: string,
+  ): ResultType<"started" | "active" | "ended" | "cancelled", DurableWorkflowReadError> {
+    // A follow-up may have committed before its target finished or was interrupted.
+    return runWorkflowTransaction(this.db, () =>
+      Result.gen(function* (this: DurableWorkflowStore) {
+        if (yield* this.hasInvocationReceipt(invocationKey)) return Result.ok("started" as const);
+        return this.steerTargetState(requestId);
+      }, this),
+    );
+  }
+
   createInvocation(input: {
     revision: WorkflowRevision;
     run: WorkflowRun;
-    idempotency?: { key: string; fingerprintSha256: string };
+    idempotency?: { key: string; fingerprintSha256: string; missedSteerRequestId?: string };
     maxActiveRuns?: number;
   }): ResultType<CreateWorkflowInvocationResult, CreateWorkflowInvocationError> {
     const revision = input.revision;
@@ -903,6 +938,19 @@ export class DurableWorkflowStore {
           CreateWorkflowInvocationResult,
           CreateWorkflowInvocationError
         > => {
+          // Preparation can yield to an interrupt. Recheck under the same write lock as the
+          // new receipt, after giving an already committed invocation precedence.
+          if (input.idempotency?.missedSteerRequestId !== undefined) {
+            const target = this.steerTargetState(input.idempotency.missedSteerRequestId);
+            if (target.isErr()) return Result.err(target.error);
+            if (target.value === "cancelled") {
+              return Result.err(
+                new WorkflowSteerTargetCancelled({
+                  message: "Automatic steer target was cancelled",
+                }),
+              );
+            }
+          }
           const activeRuns = this.countActiveRuns();
           if (activeRuns >= maxActiveRuns) {
             return Result.ok<CreateWorkflowInvocationResult>({

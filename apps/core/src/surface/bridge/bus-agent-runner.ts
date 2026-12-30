@@ -142,6 +142,7 @@ import {
 import {
   type DurableWorkflowStore,
   DurableWorkflowSqliteDriverFailure,
+  WorkflowSteerTargetCancelled,
 } from "@stanley2058/lilac-workflow/durable-workflow-store";
 import type { WorkflowUsage } from "@stanley2058/lilac-workflow/workflow-domain";
 import type { WorkflowRequestPolicy } from "@stanley2058/lilac-workflow/workflow-request-authority";
@@ -2970,14 +2971,31 @@ export async function startBusAgentRunner(params: {
     return resumeAcceptedDelivery(record);
   }
 
-  async function followUpMissedSteer(
+  type MissedSteerResult = "started" | "skipped" | "failed" | "retry" | "cancelled";
+
+  async function followUpMissedSteer(entry: Enqueued): Promise<MissedSteerResult> {
+    const delivery = automaticSteerDelivery(entry);
+    const store = params.durableWorkflowStore;
+    if (store && delivery) {
+      const decision = store.missedSteerDisposition(
+        entry.requestId,
+        missedSteerInvocationKey(delivery.requestDeliveryId),
+      );
+      if (decision.isErr()) return "retry";
+      if (decision.value === "started" || decision.value === "cancelled") return decision.value;
+    }
+    // A live control can miss a finalizing child before it records a terminal receipt.
+    return dispatchMissedSteer(entry, delivery);
+  }
+
+  async function dispatchMissedSteer(
     entry: Enqueued,
-  ): Promise<"started" | "skipped" | "failed" | "retry"> {
+    delivery: ReturnType<typeof automaticSteerDelivery>,
+  ): Promise<MissedSteerResult> {
     const store = params.durableWorkflowStore;
     const dispatcher = params.workflowSubagentDispatcher;
     const sender = parseRequestControlFromRaw(entry.raw).autoFollowUp;
     if (!store || !dispatcher || !sender) return "skipped";
-    const delivery = automaticSteerDelivery(entry);
     const task = entry.storedMessages
       .flatMap((message) => {
         if (typeof message.content === "string") return [message.content];
@@ -3030,6 +3048,7 @@ export async function startBusAgentRunner(params: {
         return "started" as const;
       },
       err: ({ cause }) => {
+        if (WorkflowSteerTargetCancelled.is(cause)) return "cancelled" as const;
         logger.error("automatic subagent follow-up dispatch reported an error", {
           requestId: entry.requestId,
           sessionId: entry.sessionId,
@@ -3048,11 +3067,13 @@ export async function startBusAgentRunner(params: {
     });
   }
 
-  function followUpOutcome<Kind extends string>(
-    followUp: "started" | "skipped" | "failed",
-    fallback: { readonly kind: Kind; readonly code: string },
-  ): { readonly kind: Kind | "completed" | "abandoned"; readonly code: string } {
+  function followUpOutcome(
+    followUp: Exclude<MissedSteerResult, "retry">,
+    fallback: RequestDeliveryTerminalOutcome,
+  ): RequestDeliveryTerminalOutcome {
     switch (followUp) {
+      case "cancelled":
+        return { kind: "cancelled" };
       case "started":
         return { kind: "completed", code: "continued-as-follow-up" };
       case "failed":
@@ -8798,30 +8819,16 @@ export async function startBusAgentRunner(params: {
     const settle = async (outcome: RequestDeliveryTerminalOutcome) =>
       (await delivery.terminalize({ requestDeliveryId, outcome })).map(() => undefined);
 
-    // A follow-up can commit while its target is draining output, before that target ends.
-    const committed = store.hasInvocationReceipt(missedSteerInvocationKey(requestDeliveryId));
-    if (committed.isErr()) return Result.err(committed.error);
-    if (committed.value) return settle({ kind: "completed", code: "continued-as-follow-up" });
-
-    const receipt = store.getWorkflowRequestTerminalReceipt(entry.requestId);
-    if (receipt.isErr()) return Result.err(receipt.error);
-    if (receipt.value?.state === "cancelled") return settle({ kind: "cancelled" });
-
-    // An interrupt can cancel the operation after the runner records a result but before the engine adopts it.
-    const operation = store.getOperationByRequestId(entry.requestId);
-    if (operation.isErr()) return Result.err(operation.error);
-    if (operation.value?.state === "cancelled") return settle({ kind: "cancelled" });
-
-    // Interrupting during publication leaves an already terminal operation unchanged.
-    const runId = operation.value?.runId ?? receipt.value?.runId;
-    if (runId) {
-      const run = store.getRun(runId);
-      if (run.isErr()) return Result.err(run.error);
-      if (run.value?.state === "cancelled") return settle({ kind: "cancelled" });
-    }
-    if (!receipt.value) return;
-
-    const followUp = await followUpMissedSteer(entry);
+    const decision = store.missedSteerDisposition(
+      entry.requestId,
+      missedSteerInvocationKey(requestDeliveryId),
+    );
+    if (decision.isErr()) return Result.err(decision.error);
+    if (decision.value === "active") return;
+    const followUp =
+      decision.value === "ended"
+        ? await dispatchMissedSteer(entry, { requestId: entry.requestId, requestDeliveryId })
+        : decision.value;
     if (followUp === "retry")
       return Result.err(new Error("Automatic subagent follow-up deferred until the next start"));
     return settle(followUpOutcome(followUp, { kind: "abandoned", code: "control-target-absent" }));

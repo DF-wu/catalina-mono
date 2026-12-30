@@ -266,7 +266,7 @@ packages/web-tools/src/web-search/types.ts  # "openai" provider id
 packages/web-tools/src/web.ts  # openai environment/policy plumbing; web.extract skips search-only providers
 packages/web-tools/src/web/provider-page-extraction.ts  # openai environment and supportsPageExtraction
 packages/web-tools/tests/web.test.ts  # covers search-only provider skipping
-packages/workflow/src/durable-workflow-store.ts  # Telegram target revalidation and read-only invocation receipt check for automatic steers
+packages/workflow/src/durable-workflow-store.ts  # Telegram target revalidation and atomic cancellation and receipt checks for automatic steers
 packages/workflow/src/workflow-domain.ts  # Telegram workflow targets
 packages/workflow/src/workflow-engine.ts  # Telegram waitForReply and target integration
 packages/workflow/src/workflow-operation-policy.ts  # Telegram waitForReply policy

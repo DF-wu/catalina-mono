@@ -40,7 +40,9 @@ existing delivery ID marks a producer that records a missed steer under
 with the follow-up and stays with its run, including after completion, failure or cancellation.
 A follow-up can commit before the original child finishes publishing its answer. Recovery checks
 that receipt first, even if the child has no terminal receipt yet. A notification failure cannot
-undo the commit. External tool effects remain outside this guarantee.
+undo the commit. If the target was interrupted first, Core cancels the steer even when it was
+still awaiting acceptance at shutdown. Core checks the target again in the transaction that
+creates the follow-up. External tool effects remain outside this guarantee.
 
 Ordinary delegations keep Catalina's existing receipt key, derived from the project, parent
 session, child session and child request ID. A retry of the same registration reuses its run.

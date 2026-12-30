@@ -11,6 +11,8 @@ import {
   createLilacBus,
   createRedisStreamsBus,
   lilacEventTypes,
+  RedisManagedDelivery,
+  managedRedisPhysicalGroup,
 } from "@stanley2058/lilac-event-bus";
 import { parseCoreConfigV3ToUniversal, toDurableResolvedModelPlan } from "@stanley2058/lilac-utils";
 import { createLocalBlobStore } from "@stanley2058/lilac-blob-storage";
@@ -40,9 +42,19 @@ import {
 import { Result } from "better-result";
 import { WorkflowEngine } from "@stanley2058/lilac-workflow/workflow-engine";
 import { WorkflowLiveParentBridge } from "@stanley2058/lilac-workflow/workflow-live-parent-bridge";
-import { WorkflowSubagentDispatcher } from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
-const [phase, cut, keyPrefix] = process.argv.slice(2);
-assert(cut);
+import {
+  missedSteerInvocationKey,
+  WorkflowSubagentDispatcher,
+} from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
+const [phase, scenario, keyPrefix] = process.argv.slice(2);
+assert(scenario);
+const cut = scenario.replace(/^(prepared|live|race)-/, "");
+const delayed = cut !== scenario;
+const crashPrepared = scenario.startsWith("prepared-");
+const dispatchRace = scenario.startsWith("race-");
+const preparing = Promise.withResolvers<void>();
+const finishPreparation = Promise.withResolvers<void>();
+const arrival = Promise.withResolvers<{ id: string; streamId: string }>();
 const dataDir = process.env.DATA_DIR!;
 const projectRoot = dataDir + "/project";
 mkdirSync(projectRoot, { recursive: true });
@@ -75,6 +87,16 @@ const journal = new SqliteAgentRunJournal({ dbPath });
 const blobStore = (await createLocalBlobStore({ root: dataDir + "/blobs" })).unwrap();
 const { store: deliveryStore, coordinator } = createCoreRequestDelivery({ dbPath, blobStore });
 const redis = new Redis(process.env.REDIS_URL!);
+if (!start && crashPrepared) {
+  // Release only this fixture's dead runner lease so Redis redelivers the original stream entry.
+  await new RedisManagedDelivery(
+    redis,
+    `${keyPrefix}:v2:cmd.request`,
+    managedRedisPhysicalGroup("work", "steer-runner"),
+    "fixture-restart",
+    "fixture-restart",
+  ).endLeases("other");
+}
 const raw = createRedisStreamsBus({ redis, keyPrefix });
 const transportBus = createLilacBus(raw, {
   postCommitObserver: createRequestDeliveryPostCommitObserver({
@@ -123,7 +145,13 @@ const dispatcher = WorkflowSubagentDispatcher.create({
   store,
   blobStore,
   dataDir,
-  getMaxActiveRuns: () => (phase === "capacity" ? 1 : 64),
+  getMaxActiveRuns: async () => {
+    if (dispatchRace && steer()) {
+      preparing.resolve();
+      await finishPreparation.promise;
+    }
+    return phase === "capacity" ? 1 : 64;
+  },
   onRunCreated: async (run) => {
     if (
       run.completionTarget.kind !== "live_parent" ||
@@ -154,12 +182,19 @@ const dispatcher = WorkflowSubagentDispatcher.create({
 const handle = coordinator.handleDelivery.bind(coordinator);
 coordinator.handleDelivery = async (id, streamId) => {
   const row = deliveryStore.load(id).unwrap();
-  if (!start || row.state !== "prepared" || row.envelope.data.queue !== "steer")
-    return handle(id, streamId);
+  if (row.state !== "prepared" || row.envelope.data.queue !== "steer") return handle(id, streamId);
+  if (delayed) {
+    assert(streamId);
+    arrival.resolve({ id, streamId });
+  }
+  if (!start) return handle(id, streamId);
   await admitSteer.promise;
   const result = await handle(id, streamId);
   assert.equal(steer()?.requestDeliveryId, id);
-  if (["before", "active", "notify"].includes(cut) || (interrupt && !committedBeforeInterrupt))
+  if (
+    ["before", "active", "notify"].includes(cut) ||
+    (interrupt && !committedBeforeInterrupt && !delayed)
+  )
     process.exit(77);
   if (cut === "retry" || cut === "unconsumed") store.createInvocation = () => Result.err(busy());
   return result;
@@ -260,9 +295,7 @@ if (phase === "lookup" || phase === "run-lookup" || phase === "capacity") {
   process.exit(79);
 }
 assert.deepEqual(recovered.failures, []);
-if (!start && interrupt) {
-  assert(pendingSteer);
-  const requestId = pendingSteer.record.unwrap().requestId;
+function assertInterruptedTarget(requestId: string) {
   const operation = store.getOperationByRequestId(requestId).unwrap();
   assert(operation);
   assert.equal(operation.state, terminalOperation ?? "cancelled");
@@ -277,6 +310,10 @@ if (!start && interrupt) {
     committedBeforeInterrupt ? ["cancelled", "queued"] : ["cancelled"],
   );
   assert.equal(notifications, 0);
+}
+if (!start && interrupt && !crashPrepared) {
+  assert(pendingSteer);
+  assertInterruptedTarget(pendingSteer.record.unwrap().requestId);
   const result = deliveryStore.load(pendingSteer.requestDeliveryId).unwrap();
   assert(result.state === "terminal");
   assert.deepEqual(
@@ -314,8 +351,37 @@ const engine = new WorkflowEngine({
     };
   },
 });
+function preparedSteer() {
+  const rows = deliveryStore.listPreparedForPublication().unwrap();
+  assert.equal(rows.length, 1);
+  const record = rows[0]!.record.unwrap();
+  assert.equal(record.envelope.data.queue, "steer");
+  assert(record.publication);
+  return {
+    id: record.requestDeliveryId,
+    streamId: record.publication.streamId,
+    requestId: record.requestId,
+  };
+}
+async function verifyDelayedCancellation({
+  id,
+  streamId,
+  requestId,
+}: ReturnType<typeof preparedSteer>) {
+  assert.deepEqual(await arrival.promise, { id, streamId });
+  await waitFor(() => deliveryStore.load(id).unwrap().state === "terminal");
+  const result = deliveryStore.load(id).unwrap();
+  assert(result.state === "terminal");
+  assert.deepEqual(result.outcome, { kind: "cancelled" });
+  assertInterruptedTarget(requestId);
+  assert.equal(store.hasInvocationReceipt(missedSteerInvocationKey(id)).unwrap(), false);
+  assert.deepEqual(calls, start ? [["first audit"]] : []);
+  process.exit(0);
+}
+const redelivery = !start && crashPrepared ? preparedSteer() : undefined;
 await engine.start();
 runner.activate();
+if (redelivery) await verifyDelayedCancellation(redelivery);
 
 if (start) {
   const handle = await dispatcher.delegate({
@@ -419,12 +485,29 @@ if (start) {
         await followUpCommitted.promise;
       }
     }
+    const held = delayed ? preparedSteer() : undefined;
+    if (held) assert.deepEqual(await arrival.promise, { id: held.id, streamId: held.streamId });
+    if (dispatchRace) {
+      admitSteer.resolve();
+      await preparing.promise;
+    }
     if (interrupt) {
       const stopped = (await tool.execute!(
         { action: "interrupt", ref: handle.runId } as never,
         { toolCallId: "tool:interrupt", messages: [] } as never,
       )) as { status: string };
       assert.equal(stopped.status, "cancelled");
+      if (held) {
+        if (crashPrepared) {
+          assert.deepEqual(preparedSteer(), held);
+          assertInterruptedTarget(held.requestId);
+          assert.deepEqual(calls, [["first audit"]]);
+          process.exit(77);
+        }
+        admitSteer.resolve();
+        finishPreparation.resolve();
+        await verifyDelayedCancellation(held);
+      }
       if (committedBeforeInterrupt) {
         assert(steer());
         process.exit(77);

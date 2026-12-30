@@ -17,6 +17,17 @@ for (const [cut, name] of [
   ["cancel-failed", "respects interruption after a failed receipt before engine adoption"],
   ["cancel-operation-succeeded", "respects run cancellation after the agent operation succeeds"],
   ["cancel-operation-failed", "respects run cancellation after the agent operation fails"],
+  ["live-cancel-resolved", "cancels delayed admission before result adoption"],
+  ["live-cancel-operation-succeeded", "cancels delayed admission during result publication"],
+  [
+    "prepared-cancel-resolved",
+    "cancels redelivery after a crash before admission and result adoption",
+  ],
+  [
+    "prepared-cancel-operation-succeeded",
+    "cancels redelivery after a crash before admission during result publication",
+  ],
+  ["race-cancel-resolved", "cancels dispatch interrupted during follow-up preparation"],
   ["cancel-committed", "preserves a follow-up committed before interruption of its target"],
   ["retry", "leaves a missed steer accepted through transient read and capacity failures"],
   ["unconsumed", "recovers an unconsumed steer after follow-up dispatch failed during cleanup"],
@@ -53,7 +64,8 @@ for (const [cut, name] of [
         }
       }
       try {
-        if (cut === "repeat") return await run("start", 0);
+        if (cut === "repeat" || cut.startsWith("live-") || cut.startsWith("race-"))
+          return await run("start", 0);
         await run("start", 77);
         if (cut === "after") await run("interrupt", 78);
         if (cut === "cancel-operation-succeeded") await run("run-lookup", 79);

@@ -38,6 +38,7 @@
 | [`generate-image-openai-compatible.md`](./generate-image-openai-compatible.md) | `generate.image` script runner、其 providers，以及本 fork 的 OpenAI-compatible provider 與 recipe |
 | [`web-search-openai.md`](./web-search-openai.md) | 以 OpenAI Responses `web_search` 工具執行 `web.search`：中介模型拿到什麼、對話模型收到什麼、設定與限制 |
 | [`../PLUGIN_AUTHORING.md`](../PLUGIN_AUTHORING.md) | Level 1/Level 2 external plugin contract、lifecycle 與權限 |
+| [T3 Code completion](../examples/plugins/t3-completion/README.md) | Attach a Mono service job to an existing T3 run and resume the originating session |
 | [`../examples/plugins/custom-media/README.md`](../examples/plugins/custom-media/README.md) | 可部署的 OpenAI-compatible image/video plugin 範例 |
 | [Core 語音使用指南](./core-speech.zh-TW.md) · [英文版](./core-speech.md) | 用錄音提問、請助理回傳音檔，以及管理者如何安裝與設定 ASR 和 TTS |
 | [需求](./core-speech-requirements.md) · [設計](./core-speech-design.md) · [開發](./core-speech-development.md) · [驗收](./core-speech-verification.md) | Core 語音外掛的使用情境、架構取捨、建置步驟與驗收證據 |

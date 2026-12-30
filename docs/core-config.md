@@ -66,6 +66,37 @@ The generated JSON Schema can also be read directly without an LSP client.
 
 See [configuration migrations](core-config-migrations.md) before changing a file's version.
 
+## OpenAI prompt cache lifetime
+
+GPT-5.6 and later models keep cached prompt prefixes for at least 30 minutes by default. For runs
+spaced further apart, such as heartbeat, you can request a 12-hour minimum on an OpenAI Responses
+alias. The following example uses implicit caching and medium reasoning.
+
+```yaml
+configVersion: 3
+models:
+  def:
+    heartbeat-gpt-model:
+      model: openai/gpt-6.3-astra
+      reasoning: medium
+      options:
+        openai:
+          promptCacheOptions:
+            mode: implicit
+            ttl: 12h
+          parallelToolCalls: true
+          store: false
+          textVerbosity: medium
+```
+
+Core sends no lifetime unless you set one. With `OPENAI_RESPONSES_TRANSPORT=sse` (the default),
+the SDK accepts `30m` and `12h` and rejects other lifetimes before sending the request. Core drops
+this option from `codex/` requests.
+
+OpenAI bills 12-hour cache writes at 2.5 times the uncached input rate, compared with 1.25 times
+for 30 minutes. Both lifetimes have the same cache-read rate. See OpenAI's
+[prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching/).
+
 ## Settings pages
 
 Owners can edit both files under Settings > Core and Settings > MCP. Each has form pages and a

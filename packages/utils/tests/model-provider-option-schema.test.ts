@@ -42,6 +42,14 @@ describe("model provider option schemas", () => {
     expect(accepts("anthropic", { cacheControl: { ttl: "1h" } })).toBe(false);
   });
 
+  it("validate OpenAI prompt cache lifetimes", () => {
+    for (const ttl of ["30m", "12h"]) {
+      expect(accepts("openai", { promptCacheOptions: { mode: "implicit", ttl } })).toBe(true);
+    }
+    expect(accepts("openai", { promptCacheOptions: { mode: "implicit" } })).toBe(true);
+    expect(accepts("openai", { promptCacheOptions: { mode: "implicit", ttl: "24h" } })).toBe(false);
+  });
+
   it("reject unknown keys", () => {
     expect(accepts("anthropic", { serviceTeir: "auto" })).toBe(false);
   });

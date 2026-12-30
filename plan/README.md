@@ -55,5 +55,8 @@ From the November 2026 audit:
 - A Cancel that lands during finalization can leave its own delivery accepted.
 - `oxc-transform-react` must move together with `@vitejs/plugin-react`; 6.2 and later need 0.152 up to,
   not including, 0.157.
+- When upgrading `@ai-sdk/openai` past 4.0.99, check that `ai` accepts the provider's finish reasons.
+  The `ai` 7.0.130 types exclude `interrupted`. Once `ai` passes decision state as parts, remove the
+  raw-state conversion in `packages/utils/openai-decision-model.ts` and retest text and image input.
 - Bare `git checkout <name>` with an ambiguous name stays fail-open by design, as does Bash safety in
   general.

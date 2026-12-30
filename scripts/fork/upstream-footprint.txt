@@ -340,3 +340,10 @@ packages/event-bus/tests/native-output.test.ts  # cover Native usage codec compa
 apps/web/src/components/Timeline.tsx  # shares turn selection between the desktop rail and the touch header
 apps/web/src/components/TimelineRail.tsx  # shares outline and preview queries with the touch prompt list
 apps/web/src/components/timeline-context.tsx  # lets the conversation header place the timeline's touch control
+
+# --- OpenAI Responses prompt cache lifetime
+packages/utils/package.json  # pins the first OpenAI SDK release with 12-hour Responses cache writes
+packages/utils/model-provider-option-schema.generated.ts  # reflects the pinned SDK's prompt cache options
+packages/utils/openai-decision-model.ts  # adapts raw ai decision state to the SDK's ordered parts and preserves image input
+packages/utils/tests/model-provider-option-schema.test.ts  # covers supported and rejected cache lifetimes
+packages/utils/tests/openai-decision-model.test.ts  # verifies the SDK's text input shape alongside concurrent image requests

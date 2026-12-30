@@ -909,9 +909,12 @@ export const MODEL_PROVIDER_OPTION_SCHEMAS = {
             type: "string",
             enum: ["explicit", "implicit"],
           },
+          prewarm: {
+            type: "boolean",
+          },
           ttl: {
             type: "string",
-            enum: ["30m"],
+            enum: ["12h", "30m"],
           },
         },
         additionalProperties: false,

@@ -162,6 +162,7 @@ export async function createNativeIntegrationFixture(
     publishableKey?: string;
     model?: MockLanguageModelV4;
     questions?: boolean;
+    pluginManager?: CoreToolPluginManager;
     jobs?: JobService;
     seed?: (
       store: NativeStore,
@@ -424,7 +425,8 @@ export async function createNativeIntegrationFixture(
     : undefined;
   const questions = questionStore ? fixtureQuestions(questionStore, runtime) : undefined;
   if (questions) (await questions.start()).unwrap();
-  const pluginManager = fixturePluginManager(runtime.requestSecret, questions);
+  const pluginManager =
+    options.pluginManager ?? fixturePluginManager(runtime.requestSecret, questions);
   runner = await startBusAgentRunner({
     questions,
     projectAuthenticatedRequest: options.projectAuthenticatedRequest,

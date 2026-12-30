@@ -14,7 +14,7 @@ When a PR is available, replace the temporary source-commit reference with its P
 - **Fixed — OpenAI 12-hour prompt cache.** Model aliases can set `promptCacheOptions.ttl: 12h` over SSE,
   which the previous SDK rejected before sending the request. The default lifetime is unchanged.
   [OpenAI prompt cache lifetime](docs/core-config.md#openai-prompt-cache-lifetime) ·
-  Reference: branch `fix/openai-12h-prompt-cache`.
+  [#187](https://github.com/DF-wu/catalina-mono/pull/187).
 
 - **Added — T3 Code completion.** An optional plugin watches an existing T3 run and its delegates
   after a primary request ends, then wakes the originating native or Discord session for

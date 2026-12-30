@@ -9,7 +9,7 @@ export const RewindRestrictionContext = createContext<RewindRestriction | undefi
 
 export type TimelineProps = MessageServices & {
   rewindRestriction?: RewindRestriction;
-  header?: ReactNode;
+  header?: (promptJump: ReactNode) => ReactNode;
   footer?: ReactNode;
   trailing?: ReactNode;
   client: Pick<NativeClient, "thread" | "hydrate" | "loadTurnPage" | "subscribe">;

@@ -46,6 +46,8 @@ import {
 import { WorkingText } from "./ui/working-text";
 import { AssistantSelectionToolbar } from "./AssistantSelectionToolbar";
 import { useCitationNavigation } from "./use-citation-navigation";
+import { PromptJump } from "./PromptJump";
+import { useTouchActions } from "./ThreadActions";
 import { TimelineRail } from "./TimelineRail";
 import { loadTurnAt, visiblePositions } from "../timeline-outline";
 import { useEventCallback } from "../use-event-callback";
@@ -378,6 +380,7 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
   useLayoutEffect(() => {
     shownThread.current = props.threadId;
   }, [props.threadId]);
+  const touch = useTouchActions();
   const jumpRequest = useRef(0);
   const jumpTo = useEventCallback(async (position: number, target?: JumpTarget) => {
     const threadId = props.threadId;
@@ -399,7 +402,15 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
       );
     if (superseded()) return;
     positionTarget(slot.slotId);
-    setJump({ threadId, slotId: slot.slotId, at: performance.now(), target });
+    // Keep the prompt in view while newly hydrated rows above it finish measuring.
+    const prompt =
+      touch && !target ? slot.messages.find((message) => message.role === "user") : undefined;
+    setJump({
+      threadId,
+      slotId: slot.slotId,
+      at: performance.now(),
+      target: prompt ? { element: "message", messageId: prompt.id } : target,
+    });
   });
   const selectTurn = useCallback((position: number) => void jumpTo(position), [jumpTo]);
   const messageTarget = useStore(messageTargetStore, (state) =>
@@ -443,6 +454,17 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
   const centered = empty && !!props.centerEmpty;
   const bottomOrigin = isIOS();
   const Body = bottomOrigin ? "div" : Fragment;
+  const promptJump =
+    touch && props.outline && !switching ? (
+      <PromptJump
+        key={props.threadId}
+        source={props.outline}
+        threadId={props.threadId}
+        store={store}
+        visibleRange={visibleRange}
+        onSelect={selectTurn}
+      />
+    ) : null;
   return (
     <MessageArrivalsContext value={arrivals}>
       <TimelineContext value={timeline}>
@@ -494,7 +516,7 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
                     data-index={0}
                     className="chat-sticky-header sticky top-0 z-3 shadow-(--ui-header-edge) [background:color-mix(in_srgb,_var(--ui-background)_var(--ui-glass-opacity),_transparent)] [backdrop-filter:blur(var(--ui-glass-blur))]"
                   >
-                    {props.header}
+                    {props.header ? props.header(promptJump) : promptJump}
                   </div>
                   <div
                     data-timeline-canvas
@@ -579,7 +601,7 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
                   ) : null}
                 </Body>
               </div>
-              {props.outline && !switching ? (
+              {!touch && props.outline && !switching ? (
                 <TimelineRail
                   source={props.outline}
                   threadId={props.threadId}

@@ -137,7 +137,7 @@ export type ChatProps = Pick<ChatCommon, "catalog" | "onError"> & {
   onLocalChange: (id: string, update: (thread: DraftThread) => DraftThread) => void;
   onLocalSubmit: (id: string, submission: ComposerSubmission) => void;
   onDiscardCreation: (id: string) => void;
-  header: ReactNode;
+  header: (promptJump: ReactNode) => ReactNode;
   draft?: Draft;
   onDraft: (id: string, draft: Draft) => void;
   pending: PendingInput[];

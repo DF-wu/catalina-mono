@@ -119,7 +119,13 @@ export type RawClaimedRequestPublishOutcome =
   | { readonly status: "published"; readonly receipt: PublishReceipt }
   | { readonly status: "fenced" };
 
-export type RequestPublicationConfirmation = "absent" | "confirmed" | "fenced" | "mismatch";
+/** After `entry-missing` the caller still owns its claim. */
+export type RequestPublicationConfirmation =
+  | "absent"
+  | "confirmed"
+  | "entry-missing"
+  | "fenced"
+  | "mismatch";
 
 export type RequestPublicationClaimAbandonment =
   | "abandoned"
@@ -135,18 +141,6 @@ export type PublishReceipt = {
   /** Conservative absolute expiry for a sliding output replay stream. */
   readonly replayDeadline?: number;
 };
-
-export type OutputStreamExpiry =
-  | { readonly kind: "present"; readonly expiresAt: number }
-  | { readonly kind: "absent" };
-
-/** Raw transport result when the stream exists but its expiry cannot be established. */
-export type RawOutputStreamExpiry =
-  | OutputStreamExpiry
-  | {
-      readonly kind: "uncertain";
-      readonly reason: "stream-has-no-expiry" | "invalid-transport-response";
-    };
 
 export type SubscriptionWaitOptions = {
   maxWaitMs?: number;
@@ -169,6 +163,12 @@ export type WorkOrFanoutSubscriptionOptions = {
   consumerId?: string;
   /** Destroy this consumer group when the subscription stops. */
   ephemeral?: boolean;
+  /**
+   * Hand out each entry only once every older one is settled or parked. An entry that waits for a
+   * retry therefore holds back all newer ones. Only for a group with one reader, because a reader
+   * takes over at its start what others hold.
+   */
+  ordered?: boolean;
   batch?: SubscriptionWaitOptions;
 };
 

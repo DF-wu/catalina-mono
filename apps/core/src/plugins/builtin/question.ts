@@ -1,8 +1,8 @@
 import type { CoreLevel1ToolSpec, CoreToolPlugin } from "../types";
 import { markBoundedBuiltinOutput } from "../types";
-import { QuestionUnavailable } from "../../question/question-service";
 import { createQuestionTool, formatQuestionToolArgs } from "../../tools/question";
-import { adaptToolResultToHost } from "../../tools/tool-result-adapters";
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
+import { QuestionUnavailable } from "@stanley2058/lilac-surface-contracts/question-domain";
 import { Result } from "better-result";
 
 const QUESTION_TOOL: CoreLevel1ToolSpec = markBoundedBuiltinOutput({
@@ -17,13 +17,17 @@ const QUESTION_TOOL: CoreLevel1ToolSpec = markBoundedBuiltinOutput({
     return runtime.questions.supports(requestContext.requestClient);
   },
   formatArgs: formatQuestionToolArgs,
-  createTool: ({ runtime }) => {
+  createTool: ({ runtime, requestContext }) => {
     if (!runtime.questions) {
       return adaptToolResultToHost(
         Result.err(new QuestionUnavailable({ message: "question service is unavailable" })),
       );
     }
-    return createQuestionTool(runtime.questions);
+    const client = requestContext?.requestClient;
+    return createQuestionTool(
+      runtime.questions,
+      client === "native" || client === "discord" ? client : undefined,
+    );
   },
 });
 

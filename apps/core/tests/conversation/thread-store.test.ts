@@ -4,16 +4,17 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { parseCoreConfigV1ToUniversal, type CoreConfig } from "@stanley2058/lilac-utils";
+import {
+  configureOpenAICompatibleServers,
+  parseCoreConfigV1ToUniversal,
+  type CoreConfig,
+} from "@stanley2058/lilac-utils";
 import type { ModelMessage } from "ai";
-import { Result, type Result as ResultType } from "better-result";
-import type { ServerToolResult } from "@stanley2058/lilac-plugin-runtime";
+import { Panic, Result } from "better-result";
 import { z } from "zod";
 
 import {
   autoInjectQueryPlanSchema,
-  buildAutoInjectQueryPlanInstructions,
-  buildThreadSummaryInstructions,
   buildThreadSummaryModelMessages,
   createConversationThreadToolService,
   ConversationThreadOperationFailed,
@@ -23,35 +24,26 @@ import {
   filterUtilityModelAttachments,
   selectAutoInjectPlannerModel,
   type ConversationThreadQueryAboutnessSummarizer,
-} from "../../src/conversation/thread-service";
-import { ConversationThreadSummarizationRemoteError } from "../../src/conversation/thread-worker";
-import type { ConversationThreadEmbeddingAdapter } from "../../src/conversation/thread-embedding";
+} from "@stanley2058/lilac-conversation-memory/thread-service";
+import { ConversationThreadSummarizationRemoteError } from "@stanley2058/lilac-conversation-memory/thread-worker";
+import type { ConversationThreadEmbeddingAdapter } from "@stanley2058/lilac-conversation-memory/thread-embedding";
 import {
   classifyConversationThreadMessageUpdate,
   CONVERSATION_THREAD_SUMMARY_VERSION,
   ConversationThreadStore,
-} from "../../src/conversation/thread-store";
+} from "@stanley2058/lilac-conversation-memory/thread-store";
 import {
   DiscordSearchStore,
   type DiscordSearchIndexedMessage,
-} from "../../src/surface/store/discord-search-store";
-import { migratedSearchDb } from "../helpers/migrated-search-db";
-import { DiscordSurfaceStore } from "../../src/surface/store/discord-surface-store";
-import type { SurfaceMessage } from "../../src/surface/types";
+} from "@stanley2058/lilac-discord-store/discord-search-store";
+import { migratedSearchDb } from "../../../../packages/conversation-memory/tests/helpers/migrated-search-db";
+import { DiscordSurfaceStore } from "@stanley2058/lilac-discord-store/discord-surface-store";
+import type { SurfaceMessage } from "@stanley2058/lilac-surface-contracts/types";
 import {
   ConversationThread,
   resolveConversationThreadSummarizationToolOperation,
 } from "../../src/tool-server/tools/conversation-thread";
 import { hasHeicDecoder, heicBytes } from "../test-support/heic";
-
-function serverToolValue<T>(result: ServerToolResult<T>): T {
-  return result.match({
-    ok: (value) => () => value,
-    err: (error) => () => {
-      throw new Error(error.message);
-    },
-  })();
-}
 
 const HOUR = 60 * 60 * 1000;
 
@@ -102,17 +94,11 @@ async function openSurfaceStores(options?: ThreadStoreOptions) {
   };
 }
 
-function okValue<T, E>(result: ResultType<T, E>): T {
-  expect(result.status).toBe("ok");
-  if (result.status === "error") throw new Error("Expected persistence operation to succeed");
-  return result.value;
-}
-
 function readThreadResult(
   store: ConversationThreadStore,
   ...args: Parameters<ConversationThreadStore["readThread"]>
 ) {
-  return okValue(store.readThread(...args));
+  return store.readThread(...args).unwrap();
 }
 
 function messageIds(...args: Parameters<typeof readThreadResult>) {
@@ -127,28 +113,28 @@ function getSummaryResult(
   store: ConversationThreadStore,
   ...args: Parameters<ConversationThreadStore["getSummary"]>
 ) {
-  return okValue(store.getSummary(...args));
+  return store.getSummary(...args).unwrap();
 }
 
 function searchSemanticResult(
   store: ConversationThreadStore,
   ...args: Parameters<ConversationThreadStore["searchSemantic"]>
 ) {
-  return okValue(store.searchSemantic(...args));
+  return store.searchSemantic(...args).unwrap();
 }
 
 async function serviceSearch(
   service: RuntimeConversationThreadService,
   ...args: Parameters<RuntimeConversationThreadService["search"]>
 ) {
-  return okValue(await service.search(...args));
+  return (await service.search(...args)).unwrap();
 }
 
 async function serviceRead(
   service: RuntimeConversationThreadService,
   ...args: Parameters<RuntimeConversationThreadService["read"]>
 ) {
-  return okValue(await service.read(...args));
+  return (await service.read(...args)).unwrap();
 }
 
 function testConfig(): CoreConfig {
@@ -402,6 +388,43 @@ class ConversationThreadService extends RuntimeConversationThreadService {
   }
 }
 
+/** A model server whose replies have no text, because the output limit cut them off. */
+function useEmptyReplies(): AsyncDisposable & { config: CoreConfig; tlsConfig: CoreConfig } {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      Response.json({
+        id: "reply",
+        object: "chat.completion",
+        created: 1,
+        model: "test",
+        choices: [
+          { index: 0, message: { role: "assistant", content: "" }, finish_reason: "length" },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+  });
+  const openaiCompatible = {
+    plain: { baseUrl: `http://127.0.0.1:${server.port}/v1` },
+    tls: { baseUrl: `https://127.0.0.1:${server.port}/v1` },
+  };
+  configureOpenAICompatibleServers(openaiCompatible);
+  const config = (name: keyof typeof openaiCompatible): CoreConfig => {
+    const cfg = testConfig();
+    const fast = { ...cfg.models.fast, model: `openai-compatible/${name}/test` };
+    return { ...cfg, models: { ...cfg.models, fast, providers: { openaiCompatible } } };
+  };
+  return {
+    config: config("plain"),
+    tlsConfig: config("tls"),
+    async [Symbol.asyncDispose]() {
+      configureOpenAICompatibleServers({});
+      await server.stop(true);
+    },
+  };
+}
+
 function threadService(
   store: ConversationThreadStore,
   params: Partial<ConstructorParameters<typeof RuntimeConversationThreadService>[0]> = {},
@@ -520,21 +543,6 @@ describe("conversation thread store", () => {
     threadStore.close();
   });
 
-  it("instructs summaries to use broad natural retrieval hints", () => {
-    const instructions = buildThreadSummaryInstructions();
-    expect(instructions).toContain("Never use first-person pronouns");
-    expect(instructions).toContain("I, me, my, mine, we, us, our, or ours");
-    expect(instructions).toContain("Avoid ambiguous pronouns in retrievalHints");
-    expect(instructions).toContain("aboutness.userWouldAskForThisAs");
-    expect(instructions).toContain("Do not create negative aboutness fields");
-    expect(instructions).toContain("Cover multiple abstraction levels");
-    expect(instructions).toContain("broad remembered wording");
-    expect(instructions).toContain("Do not pack every important detail into every hint");
-    expect(instructions).toContain(
-      "Do not solve broad lookup with fixed domain-specific synonym lists",
-    );
-  });
-
   it("groups indexed messages into inferred threads and reads stable membership", async () => {
     using stores = await openStores();
     const { searchStore, threadStore } = stores;
@@ -595,7 +603,6 @@ describe("conversation thread store", () => {
     ]);
     threadStore.refreshInferredThreads();
     const before = threadStore.getThread(threadId);
-    expect(before).not.toBeNull();
     threadStore.upsertSummary(
       threadId,
       before!.summary_input_hash!,
@@ -702,7 +709,7 @@ describe("conversation thread store", () => {
 
     const read = await serviceRead(service, { threadId });
     expect(read.messages.map((message) => message.messageId)).toEqual(["m1", "m2"]);
-    const metadata = okValue(await service.metadata({ threadIds: [threadId] }));
+    const metadata = (await service.metadata({ threadIds: [threadId] })).unwrap();
     expect(metadata.threads[0]?.messageCount).toBe(2);
     expect(threadStore.getThread(threadId)?.message_count).toBe(2);
   });
@@ -716,7 +723,7 @@ describe("conversation thread store", () => {
       msg({ messageId: "b", userId: "u2", text: "B", ts: 1 }),
       msg({ messageId: "c", userId: "u1", text: "C", ts: 2 * HOUR }),
       msg({ messageId: "d", userId: "u2", text: "D", ts: 2 * HOUR + 1 }),
-      msg({ messageId: "e", userId: "u1", text: "!cont=3 E", ts: 4 * HOUR }),
+      msg({ messageId: "e", userId: "u1", text: "@lilac !cont=3 E", ts: 4 * HOUR }),
     ]);
 
     const refreshed = threadStore.refreshInferredThreads({ cfg: testConfig() });
@@ -1173,6 +1180,31 @@ describe("conversation thread store", () => {
     expect(second?.messages.map((item) => item.messageId)).toEqual(["b1", "b2"]);
   });
 
+  it("reports damaged stored data as internal and a blank thread id as usage", async () => {
+    using stores = await openStores();
+    const { searchStore, threadStore, dbPath } = stores;
+    searchStore.upsertMessages([
+      msg({ messageId: "m1", userId: "u1", text: "we discussed vector search for memory", ts: 1 }),
+      msg({ messageId: "m2", userId: "u2", text: "sqlite vec can back thread embeddings", ts: 2 }),
+    ]);
+    const service = threadService(threadStore, {
+      summarizer: async () => ({ title: "Title", brief: "Brief", topics: ["topic"] }),
+    });
+    const run = await service.runSummarization({ now: Date.now() + 2 * HOUR });
+    expect(run.summarized).toBe(1);
+    using database = new Database(dbPath, { strict: true });
+    database.run("UPDATE conversation_thread_summaries SET importance = 'bogus'");
+    const tool = new ConversationThread({ service: createConversationThreadToolService(service) });
+
+    expect(
+      await tool.call("conversation.thread.metadata", { threadIds: ["discord:channel:c1:m1"] }),
+    ).toMatchObject({ status: "error", error: { kind: "internal" } });
+    expect(await tool.call("conversation.thread.metadata", { threadIds: [" "] })).toMatchObject({
+      status: "error",
+      error: { kind: "usage", message: "conversation thread metadata requires threadIds" },
+    });
+  });
+
   it("summarizes, searches, and reads through conversation.thread tools", async () => {
     using stores = await openStores();
     const { searchStore, threadStore } = stores;
@@ -1206,11 +1238,11 @@ describe("conversation thread store", () => {
     expect(dryRun.eligible).toBe(1);
     expect(dryRun.summarized).toBe(0);
     expect(
-      serverToolValue(
+      (
         await resolveConversationThreadSummarizationToolOperation(
           Promise.resolve(Result.ok(dryRun)),
-        ),
-      ),
+        )
+      ).unwrap(),
     ).toBe(dryRun);
 
     const remoteFailure = new ConversationThreadSummarizationRemoteError({
@@ -1229,11 +1261,11 @@ describe("conversation thread store", () => {
     const run = await service.runSummarization({ now: eligibleNow });
     expect(run.summarized).toBe(1);
 
-    const compactSearch = serverToolValue(
+    const compactSearch = (
       await tool.call("conversation.thread.search", {
         query: "vector retrieval",
-      }),
-    ) as {
+      })
+    ).unwrap() as {
       results: Array<{
         threadId: string;
         title: string;
@@ -1248,12 +1280,12 @@ describe("conversation thread store", () => {
     ]);
     expect(compactSearch.results[0]?.title).toBe("Memory search architecture");
 
-    const search = serverToolValue(
+    const search = (
       await tool.call("conversation.thread.search", {
         query: "vector retrieval",
         verbose: true,
-      }),
-    ) as {
+      })
+    ).unwrap() as {
       results: Array<{
         threadId: string;
         title: string;
@@ -1275,11 +1307,11 @@ describe("conversation thread store", () => {
       "Captures reusable architecture decisions for conversation retrieval.",
     ]);
 
-    const metadata = serverToolValue(
+    const metadata = (
       await tool.call("conversation.thread.metadata", {
         threadIds: [search.results[0]!.threadId, "missing-thread"],
-      }),
-    ) as {
+      })
+    ).unwrap() as {
       threads: Array<{
         threadId: string;
         title?: string;
@@ -1310,13 +1342,13 @@ describe("conversation thread store", () => {
     expect(metadata.threads[0]?.messageCount).toBe(2);
     expect(metadata.threads[0]?.messages).toBeUndefined();
 
-    const read = serverToolValue(
+    const read = (
       await tool.call("conversation.thread.read", {
         threadId: search.results[0]!.threadId,
         offset: 1,
         limit: 1,
-      }),
-    ) as {
+      })
+    ).unwrap() as {
       thread: {
         retrievalHints?: string[];
         aboutness?: { domains: string[] };
@@ -1384,7 +1416,6 @@ describe("conversation thread store", () => {
       summarizer: async ({ threadId }) => {
         attemptedThreadIds.push(threadId);
         throw new ConversationThreadOperationFailed({
-          operation: "summarize-thread",
           message: "model rejected request",
         });
       },
@@ -1404,7 +1435,7 @@ describe("conversation thread store", () => {
       threadStore
         .listEligibleForSummarization({ now: now + HOUR })
         .map((item) => item.thread.thread_id),
-    ).toEqual(["discord:channel:c1:a1", "discord:channel:c1:b1", "discord:channel:c2:new-1"]);
+    ).toEqual(["discord:channel:c2:new-1", "discord:channel:c1:a1", "discord:channel:c1:b1"]);
   });
 
   it("does not apply stale failure backoff after concurrent content invalidation", async () => {
@@ -1422,7 +1453,6 @@ describe("conversation thread store", () => {
         started.resolve();
         await release.promise;
         throw new ConversationThreadOperationFailed({
-          operation: "summarize-thread",
           message: "stale attempt failed",
         });
       },
@@ -1469,27 +1499,6 @@ describe("conversation thread store", () => {
     expect(threadStore.getThread(threadId)?.summary_input_hash).toStartWith("dirty:");
   });
 
-  it("uses active !cont as a forward thread merge across natural groups", async () => {
-    using stores = await openStores();
-    const { searchStore, threadStore } = stores;
-
-    searchStore.upsertMessages([
-      msg({ messageId: "a", userId: "u1", text: "A", ts: 0 }),
-      msg({ messageId: "b", userId: "u2", text: "B", ts: 1 }),
-      msg({
-        messageId: "d",
-        userId: "u1",
-        text: "@lilac !cont=2 D",
-        ts: 2 * HOUR,
-      }),
-      msg({ messageId: "e", userId: "u2", text: "E", ts: 2 * HOUR + 1 }),
-    ]);
-
-    const refreshed = threadStore.refreshInferredThreads({ cfg: testConfig() });
-    expect(refreshed.threads).toBe(1);
-    expect(messageIds(threadStore, "discord:channel:c1:a", 0, 10)).toEqual(["a", "b", "d", "e"]);
-  });
-
   it("does not classify SQLite-looking Error text as a driver failure", async () => {
     using stores = await openStores();
     const { searchStore, threadStore } = stores;
@@ -1521,6 +1530,80 @@ describe("conversation thread store", () => {
     expect(attemptedThreadIds).toEqual(["discord:channel:c1:busy-a1"]);
   });
 
+  it.each(["config", "tlsConfig"] as const)(
+    "delays a thread whose summary call fails with an unknown error (%s)",
+    async (name) => {
+      using stores = await openStores();
+      await using replies = useEmptyReplies();
+      const { searchStore, threadStore } = stores;
+      searchStore.upsertMessages([
+        msg({ messageId: "p1", userId: "u1", text: "provider topic", ts: 1 }),
+        msg({ messageId: "p2", userId: "u2", text: "provider reply", ts: 2 }),
+      ]);
+      const service = threadService(threadStore, { getConfig: async () => replies[name] });
+
+      const now = Date.now() + 2 * HOUR;
+      expect(await service.runSummarization({ now })).toMatchObject({
+        failed: 1,
+        failures: [{ threadId: "discord:channel:c1:p1", error: "Summary generation failed" }],
+      });
+      expect(threadStore.listEligibleForSummarization({ now: now + 1 })).toEqual([]);
+    },
+  );
+
+  it("falls back when the planner model replies without text", async () => {
+    using stores = await openStores();
+    await using replies = useEmptyReplies();
+    const { searchStore, threadStore } = stores;
+    searchStore.upsertMessages([
+      msg({ messageId: "e1", userId: "u1", text: "empty topic", ts: 1 }),
+      msg({ messageId: "e2", userId: "u2", text: "empty reply", ts: 2 }),
+      msg({ messageId: "e3", userId: "u1", text: "empty later", ts: 2 * HOUR }),
+      msg({ messageId: "e4", userId: "u2", text: "empty later reply", ts: 2 * HOUR + 1 }),
+    ]);
+    const service = threadService(threadStore, {
+      getConfig: async () => replies.config,
+      getEmbeddingAdapter: async () => equalEmbeddingAdapter,
+      summarizer: async () => ({ title: "Empty", brief: "Empty summary", topics: [] }),
+    });
+    await service.runSummarization({ now: Date.now() + 2 * HOUR });
+
+    const found = await serviceSearch(service, { query: "empty", verbose: true });
+    expect(found.results).toHaveLength(2);
+    expect(found.meta.queryAboutnessError).toBe("Query aboutness generation failed");
+    const planned = await service.planAutoInjectSearch({ text: "empty" });
+    expect(planned.isErr() && planned.error.message).toBe("Query planning failed");
+  });
+
+  it("treats every embedding error except a Panic as a failed embedding", async () => {
+    using stores = await openStores();
+    const { searchStore, threadStore } = stores;
+    searchStore.upsertMessages([
+      msg({ messageId: "n1", userId: "u1", text: "network topic", ts: 1 }),
+      msg({ messageId: "n2", userId: "u2", text: "network reply", ts: 2 }),
+    ]);
+    const embeddingFails = (cause: Error) =>
+      threadService(threadStore, {
+        getEmbeddingAdapter: async () => ({
+          ...equalEmbeddingAdapter,
+          embed: async () => {
+            throw cause;
+          },
+        }),
+        summarizer: async () => ({ title: "Network", brief: "Network summary", topics: [] }),
+      });
+    const now = Date.now() + 2 * HOUR;
+
+    const offline = embeddingFails(new Error("getaddrinfo ENOTFOUND"));
+    expect(await offline.runSummarization({ now })).toMatchObject({
+      failures: [{ error: "Thread embedding failed" }],
+    });
+    expect((await serviceSearch(offline, { query: "network" })).results).toHaveLength(1);
+
+    const defect = new Panic({ message: "embedding defect" });
+    await expect(serviceSearch(embeddingFails(defect), { query: "network" })).rejects.toBe(defect);
+  });
+
   it("retries parse failures without aborting the summarization run", async () => {
     using stores = await openStores();
     const { searchStore, threadStore } = stores;
@@ -1536,7 +1619,9 @@ describe("conversation thread store", () => {
       summarizer: async ({ threadId }) => {
         attemptedThreadIds.push(threadId);
         if (threadId === "discord:channel:c1:a1") {
-          throw new ConversationThreadSummaryParseError("JSON Parse error: Unterminated string");
+          throw new ConversationThreadSummaryParseError({
+            message: "JSON Parse error: Unterminated string",
+          });
         }
         return {
           title: "Recovered thread",
@@ -1874,6 +1959,45 @@ describe("conversation thread store", () => {
     ]);
   });
 
+  it("finds Chinese, Japanese, and Korean words inside a sentence", async () => {
+    using stores = await openStores();
+    const { searchStore, threadStore } = stores;
+    const titles = {
+      zh: "部署伺服器到正式環境的 release 流程",
+      ja: "データベースの移行を確認する",
+      ko: "서버를 배포했습니다",
+      escaped: "使用率50%以上_警告",
+      similar: "使用率50個以上的警告",
+    };
+    for (const [index, [messageId, title]] of Object.entries(titles).entries()) {
+      searchStore.upsertMessages([
+        msg({ messageId, userId: "u1", text: title, ts: (index + 1) * 2 * HOUR }),
+      ]);
+      threadStore.refreshInferredThreads();
+      threadStore.upsertSummary(`discord:channel:c1:${messageId}`, messageId, {
+        title,
+        brief: "A summary",
+        topics: ["release notes"],
+      });
+    }
+
+    const service = threadService(threadStore);
+    const find = async (query: string) =>
+      (await serviceSearch(service, { query, mode: "lexical" })).results
+        .map((item) => item.title)
+        .sort();
+    expect(await find("部署")).toEqual([titles.zh]);
+    expect(await find("「正式環境」 部署？")).toEqual([titles.zh]);
+    expect(await find("移行")).toEqual([titles.ja]);
+    expect(await find("배포")).toEqual([titles.ko]);
+    expect(await find("部署 release")).toEqual([titles.zh]);
+    expect(await find("部署 rollback")).toEqual([]);
+    expect(await find("測試 release")).toEqual([]);
+    expect(await find("使用率50%以上")).toEqual([titles.escaped]);
+    expect(await find("以上_警告")).toEqual([titles.escaped]);
+    expect(await find("release")).toHaveLength(5);
+  });
+
   it("combines multiple query variants with verbose-only attribution", async () => {
     using stores = await openStores();
     const { searchStore, threadStore } = stores;
@@ -2125,11 +2249,11 @@ describe("conversation thread store", () => {
     });
 
     await service.runSummarization({ now: Date.now() + 2 * HOUR });
-    const plan = okValue(
+    const plan = (
       await service.planAutoInjectSearch({
         text: "Long message about precomputed topic",
-      }),
-    );
+      })
+    ).unwrap();
     const result = await serviceSearch(service, {
       query: plan.searches[0]!.queries,
       queryAboutness: plan.searches[0]!.aboutness,
@@ -2148,16 +2272,9 @@ describe("conversation thread store", () => {
       reused: "inline",
     });
     const serialized = JSON.stringify(jsonSchema);
-    const instructions = buildAutoInjectQueryPlanInstructions();
 
     expect(serialized).not.toContain("minItems");
     expect(serialized).not.toContain("maxItems");
-    expect(instructions).toContain(
-      'Return {"searches":[]} when the input has no identifiable subject',
-    );
-    expect(instructions).toContain("Use one search per distinct subject");
-    expect(instructions).toContain("up to three");
-    expect(instructions).toContain("Each search contains 1-3 short query variants");
   });
 
   it("uses the text planner only for text-only auto-inject input", () => {
@@ -2239,9 +2356,9 @@ describe("conversation thread store", () => {
       }),
     });
 
-    const plan = okValue(
-      await service.planAutoInjectSearch({ text: "Long message with many facets" }),
-    );
+    const plan = (
+      await service.planAutoInjectSearch({ text: "Long message with many facets" })
+    ).unwrap();
 
     expect(plan.searches).toHaveLength(3);
     expect(plan.searches[0]?.queries).toEqual(["one", "one alias", "one exact"]);
@@ -2268,7 +2385,6 @@ describe("conversation thread store", () => {
       getEmbeddingAdapter: async () => equalEmbeddingAdapter,
       queryAboutnessSummarizer: async () => {
         throw new ConversationThreadOperationFailed({
-          operation: "capture-query-aboutness",
           message: "query capture unavailable",
         });
       },
@@ -2310,7 +2426,6 @@ describe("conversation thread store", () => {
         ...equalEmbeddingAdapter,
         embed: async () => {
           throw new ConversationThreadOperationFailed({
-            operation: "search-embedding",
             message: "embedding server unavailable",
           });
         },
@@ -2507,70 +2622,6 @@ describe("conversation thread store", () => {
     expect(seenPromptContexts[1]).toContain("Memory context v2");
   });
 
-  it("adds maintenance retry columns to existing thread tables", async () => {
-    const dbPath = await createEmptyDbPath();
-    const db = new Database(dbPath);
-    db.run(`
-      CREATE TABLE conversation_threads (
-        thread_id TEXT PRIMARY KEY,
-        channel_id TEXT NOT NULL,
-        guild_id TEXT,
-        parent_channel_id TEXT,
-        kind TEXT NOT NULL,
-        start_message_id TEXT NOT NULL,
-        end_message_id TEXT NOT NULL,
-        start_ts INTEGER NOT NULL,
-        end_ts INTEGER NOT NULL,
-        message_count INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        last_summarized_at INTEGER,
-        last_embedded_at INTEGER,
-        summary_input_hash TEXT,
-        summary_prompt_context_hash TEXT,
-        embedding_input_hash TEXT,
-        summary_version INTEGER NOT NULL DEFAULT 1,
-        embedding_version INTEGER NOT NULL DEFAULT 1
-      );
-    `);
-    db.close();
-
-    const threadStore = new ConversationThreadStore(dbPath);
-    threadStore.close();
-    const migrated = new Database(dbPath);
-    const columns = migrated.query("PRAGMA table_info(conversation_threads)").all() as Array<{
-      name: string;
-    }>;
-    expect(columns.map((column) => column.name)).toContain("maintenance_attempted_at");
-    expect(columns.map((column) => column.name)).toContain("maintenance_retry_after");
-    migrated.close();
-  });
-
-  it("drops legacy persisted facet weights during migration", async () => {
-    const dbPath = await createEmptyDbPath();
-    const db = new Database(dbPath);
-    db.run(`
-      CREATE TABLE conversation_thread_facets (
-        thread_id TEXT NOT NULL,
-        facet TEXT NOT NULL,
-        text TEXT NOT NULL,
-        weight REAL NOT NULL,
-        updated_at INTEGER NOT NULL,
-        PRIMARY KEY (thread_id, facet)
-      );
-    `);
-    db.close();
-
-    const threadStore = new ConversationThreadStore(dbPath);
-    const migrated = new Database(dbPath);
-    const columns = migrated.query("PRAGMA table_info(conversation_thread_facets)").all() as Array<{
-      name: string;
-    }>;
-    expect(columns.map((column) => column.name)).not.toContain("weight");
-
-    migrated.close();
-    threadStore.close();
-  });
-
   it("applies allowlist before search result limits", async () => {
     using stores = await openStores();
     const { searchStore, threadStore } = stores;
@@ -2714,6 +2765,35 @@ describe("conversation thread store", () => {
     if (file?.type === "file") expect(file.data).toEqual(new Uint8Array([1, 2, 3]));
   });
 
+  it("cuts the longest messages of a summary to a total size and keeps the others", async () => {
+    const long = `start ${"長い文章".repeat(200_000)} end`;
+    const message = diagramSummaryInput.messages[0]!;
+    const texts = [long, "a short question", long, "x".repeat(3_000), long];
+    const messages = await buildThreadSummaryModelMessages({
+      ...diagramSummaryInput,
+      messages: texts.map((text, ordinal) => ({ ...message, ordinal, text, attachments: [] })),
+    });
+    const parts = multipartUserContent(messages).flatMap((part) =>
+      part.type === "text" ? [part.text] : [],
+    );
+    const [introduction, first, second, , fourth, last] = parts;
+    expect(introduction).toContain("## Transcript");
+    expect(Buffer.byteLength(parts.join(""))).toBeLessThan(301_000);
+    expect(Buffer.byteLength(parts.join(""))).toBeGreaterThan(299_000);
+    expect(second).toEndWith("\na short question");
+    expect(fourth).toEndWith(texts[3]!);
+    for (const part of [first!, last!]) {
+      expect(part).toMatch(
+        /\nstart [長い文章]+\n\[text truncated: \d+ middle characters omitted\]\n/u,
+      );
+      expect(part).toEndWith(" end");
+      const omitted = Number(/truncated: (\d+)/u.exec(part)![1]);
+      const marker = `\n[text truncated: ${omitted} middle characters omitted]\n`;
+      const header = part.indexOf("\nstart ") + 1;
+      expect(part.length - header - marker.length + omitted).toBe(long.length);
+    }
+  });
+
   async function buildDiscordImageSummary(data: Uint8Array, mimeType: string) {
     const [message] = await buildThreadSummaryModelMessages({
       previous: "(none)",
@@ -2785,6 +2865,23 @@ describe("conversation thread store", () => {
     const content = multipartUserContent(messages);
     expect(content.map((part) => part.type)).toEqual(["text", "text", "text"]);
     expect(fetchCalls).toBe(0);
+  });
+
+  it("omits unsupported utility media that has no declared type", async () => {
+    using _fetch = stubFetch(
+      async () => new Response(Buffer.from("%PDF-1.7\n"), { headers: { "content-type": "" } }),
+    );
+    const message = diagramSummaryInput.messages[0]!;
+    const url = "https://cdn.discordapp.com/attachments/1/2/scan";
+    const messages = await buildThreadSummaryModelMessages({
+      ...diagramSummaryInput,
+      messages: [{ ...message, attachments: [{ id: "a1", url, filename: "scan" }] }],
+      capability: null,
+    });
+    expect(multipartUserContent(messages)[2]).toEqual({
+      type: "text",
+      text: expect.stringContaining('filename="scan" mime="application/pdf"'),
+    });
   });
 
   it("encodes inline file bytes as base64 and leaves other parts unchanged", () => {
@@ -2956,99 +3053,6 @@ describe("conversation thread store", () => {
       afterTs: HOUR,
     });
     expect(timeFiltered.results.map((item) => item.title)).toEqual(["Dessert planning"]);
-  });
-
-  it("merges lexical and semantic auto-inject candidates even when a word matches", async () => {
-    using stores = await openStores();
-    const { searchStore, threadStore } = stores;
-    searchStore.upsertMessages([
-      msg({ messageId: "m1", userId: "u1", text: "sqlite storage", ts: 1 }),
-      msg({ messageId: "m2", userId: "u2", text: "database indexing", ts: 2 }),
-      msg({ messageId: "m3", userId: "u1", text: "later cooking discussion", ts: 2 + 2 * HOUR }),
-      msg({ messageId: "m4", userId: "u3", text: "banana dessert follow-up", ts: 3 + 2 * HOUR }),
-    ]);
-    const embeddedTexts: string[] = [];
-    const service = threadService(threadStore, {
-      getEmbeddingAdapter: async () => ({
-        ...fakeEmbeddingAdapter,
-        embed: async (input) => {
-          embeddedTexts.push(input.text);
-          return fakeEmbeddingAdapter.embed(input);
-        },
-      }),
-      summarizer: async ({ threadId }) =>
-        threadId.endsWith(":m3") ? dessertSummary : databaseSummary,
-    });
-    await service.runSummarization({ now: Date.now() + 2 * HOUR });
-    const shortlist = async (
-      input: Partial<
-        Parameters<RuntimeConversationThreadService["shortlistAutoInjectCandidates"]>[0]
-      >,
-    ) =>
-      okValue(
-        await service.shortlistAutoInjectCandidates({
-          text: "",
-          limit: 5,
-          semanticFallback: true,
-          ...input,
-        }),
-      );
-
-    // One matching word is enough; the planner-style search would require every token.
-    const lexical = await shortlist({ text: "what did we decide on sqlite pragmas last week?" });
-    expect(lexical.source).toBe("hybrid");
-    expect(lexical.results.map((result) => result.title)).toContain("Database storage");
-    expect(new Set(lexical.results.map((result) => result.threadId)).size).toBe(
-      lexical.results.length,
-    );
-    expect(lexical.results.length).toBeLessThanOrEqual(5);
-    expect(lexical.results[0]?.timeRange).toBeDefined();
-
-    const combined = await shortlist({ text: "sqlite yellow fruit", limit: 2 });
-    expect(combined.source).toBe("hybrid");
-    expect(combined.results.map((result) => result.title)).toEqual([
-      "Database storage",
-      "Dessert planning",
-    ]);
-    const oneSemantic = await shortlist({ text: "yellow fruit", limit: 1 });
-    expect(oneSemantic.source).toBe("semantic");
-    expect(oneSemantic.results.map((result) => result.title)).toEqual(["Dessert planning"]);
-    expect((await shortlist({ text: "sqlite yellow fruit", limit: 1 })).results).toHaveLength(1);
-    const lexicalOnly = await shortlist({ text: "sqlite yellow fruit", semanticFallback: false });
-    expect(lexicalOnly.results.map((result) => result.title)).toEqual(["Database storage"]);
-
-    const excluded = await shortlist({
-      text: "sqlite yellow fruit",
-      excludeThreadIds: [lexical.results[0]!.threadId],
-    });
-    expect(excluded.source).toBe("semantic");
-    expect(excluded.results[0]?.title).toBe("Dessert planning");
-    expect(excluded.results.map((result) => result.threadId)).not.toContain(
-      lexical.results[0]!.threadId,
-    );
-
-    for (const url of [
-      "https://example.test/banana",
-      "http://example.test/banana",
-      "www.example.test/banana",
-      "https://example.test/Banana_(fruit)",
-    ]) {
-      const withoutUrl = await shortlist({ text: `sqlite ${url}`, limit: 2 });
-      expect(embeddedTexts.at(-1)).toBe("sqlite");
-      expect(withoutUrl.results.map((result) => result.title)).toEqual(["Database storage"]);
-    }
-    const embeddingCount = embeddedTexts.length;
-    expect(await shortlist({ text: "https://example.test/banana" })).toEqual({
-      source: "none",
-      results: [],
-    });
-    expect(embeddedTexts).toHaveLength(embeddingCount);
-
-    const noFallback = await shortlist({ text: "黃色水果", semanticFallback: false });
-    expect(noFallback).toEqual({ source: "none", results: [] });
-
-    const stopwordsOnly = await shortlist({ text: "what was that about", semanticFallback: false });
-    expect(stopwordsOnly).toEqual({ source: "none", results: [] });
   });
 
   it("uses the latest embedding adapter on subsequent runs", async () => {

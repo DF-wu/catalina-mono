@@ -1,21 +1,26 @@
 import { z } from "zod";
 import { Fzf } from "fzf";
-import { Panic, Result, type Result as ResultType } from "better-result";
+import { Result, type Result as ResultType } from "better-result";
 import {
   serverToolFailure,
   type ServerToolFailure,
   type ServerToolResult,
 } from "@stanley2058/lilac-plugin-runtime";
-import { defineServerTool, type ServerTool, type ServerToolCallOptions } from "../types";
+import {
+  DefinedServerTool,
+  defineServerTool,
+  type ServerToolCallOptions,
+} from "@stanley2058/lilac-surface-contracts/server-tool";
 
 import {
   discoverSkills,
+  errorCode,
   parseSkillMarkdownResult,
   skillAvailableOn,
   type DiscoveredSkill,
   env,
 } from "@stanley2058/lilac-utils";
-import { preserveToolPanic } from "../../tools/tool-result-adapters";
+import { captureToolPromise } from "@stanley2058/lilac-utils/tool-result-adapters";
 import { requestInvocationCwd } from "../request-invocation-cwd";
 
 function skillDiscoveryCwd(opts: ServerToolCallOptions | undefined): string {
@@ -37,14 +42,13 @@ const listInputSchema = z.object({
   query: z
     .string()
     .optional()
-    .describe("Search query (fuzzy-matched against name/description/source)"),
+    .describe("Optional fuzzy search query over skill name, description, and source."),
   limit: z.coerce
     .number()
     .int()
     .positive()
     .max(500)
-    .optional()
-    .describe("Max results (default: 50)")
+    .describe("Maximum skills to return (default: 50, max: 500).")
     .default(50),
   sources: z
     .union([z.string().min(1), z.array(z.string().min(1))])
@@ -59,7 +63,7 @@ const listInputSchema = z.object({
 });
 
 const readInputSchema = z.object({
-  name: z.string().min(1).describe("Skill name"),
+  name: z.string().min(1).describe("Exact skill name from skills.list."),
 });
 
 function scoreAndFilter(
@@ -102,18 +106,11 @@ async function loadSkillsForToolHost(
   const cwd = skillDiscoveryCwd(opts);
   return Result.gen(async function* () {
     const discovered = yield* Result.await(
-      Result.tryPromise({
-        try: () => discoverSkills({ workspaceRoot: cwd, dataDir: env.dataDir }),
-        catch: (cause) => ({ cause }),
-      }).then((result) =>
-        result.mapError(({ cause }) => {
-          if (Panic.is(cause)) return preserveToolPanic(cause);
-          return skillsFailure(
-            "unavailable",
-            cause instanceof Error ? cause.message : "Skill discovery failed",
-          );
-        }),
-      ),
+      captureToolPromise({
+        run: () => discoverSkills({ workspaceRoot: cwd, dataDir: env.dataDir }),
+        fallback: "Skill discovery failed",
+        mapError: (cause) => skillsFailure("unavailable", cause.message),
+      }),
     );
     const requestClient = opts?.context?.requestClient;
     return Result.ok({
@@ -133,23 +130,12 @@ async function readSkillForToolHost(
     const { skills } = yield* Result.await(loadSkillsForToolHost(opts));
     const found = yield* requireSkillByName(skills, input.name);
     const raw = yield* Result.await(
-      Result.tryPromise({
-        try: () => Bun.file(found.location).text(),
-        catch: (cause) => ({ cause }),
-      }).then((result) =>
-        result.mapError(({ cause }) => {
-          if (Panic.is(cause)) return preserveToolPanic(cause);
-          return skillsFailure(
-            typeof cause === "object" &&
-              cause !== null &&
-              "code" in cause &&
-              cause.code === "ENOENT"
-              ? "not_found"
-              : "unavailable",
-            cause instanceof Error ? cause.message : "Skill could not be read",
-          );
-        }),
-      ),
+      captureToolPromise({
+        run: () => Bun.file(found.location).text(),
+        fallback: "Skill could not be read",
+        mapError: (cause) =>
+          skillsFailure(errorCode(cause) === "ENOENT" ? "not_found" : "unavailable", cause.message),
+      }),
     );
     const parsed = yield* parseSkillMarkdownResult(raw).mapError((error) =>
       skillsFailure("unavailable", error.message),
@@ -163,13 +149,14 @@ async function readSkillForToolHost(
   });
 }
 
-export class Skills implements ServerTool {
-  private readonly tool = defineServerTool({
+export class Skills extends DefinedServerTool {
+  protected readonly tool = defineServerTool({
     id: "skills",
     callables: ({ callable }) => ({
       "skills.list": callable({
         name: "Skills List",
-        description: "List and search skills discovered from common directories.",
+        description:
+          "List or fuzzy-search installed skills visible to the current surface, returning name, description, source, and location.",
         inputSchema: listInputSchema,
         validation: "zod",
         primaryPositional: "query",
@@ -197,7 +184,7 @@ export class Skills implements ServerTool {
       "skills.read": callable({
         name: "Skills Read",
         description:
-          "Read a complete SKILL.md. Returns path, length in characters, metadata, and full file content.",
+          "Read a skill's complete SKILL.md by name, returning path, character length, frontmatter metadata, and full content.",
         inputSchema: readInputSchema,
         validation: "zod",
         primaryPositional: "name",
@@ -205,28 +192,4 @@ export class Skills implements ServerTool {
       }),
     }),
   });
-
-  get id(): string {
-    return this.tool.id;
-  }
-
-  init(): Promise<void> {
-    return this.tool.init();
-  }
-
-  destroy(): Promise<void> {
-    return this.tool.destroy();
-  }
-
-  list() {
-    return this.tool.list();
-  }
-
-  call(
-    callableId: string,
-    input: Record<string, unknown>,
-    opts?: ServerToolCallOptions,
-  ): Promise<ServerToolResult> {
-    return this.tool.call(callableId, input, opts);
-  }
 }

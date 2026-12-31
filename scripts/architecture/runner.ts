@@ -3,9 +3,9 @@ import path from "node:path";
 import { buildAnalyzer } from "./build.ts";
 import type { ArchitectureManifest } from "./manifest.ts";
 import {
-  APPROVED_EXCEPTION_ADAPTER_CATALOG,
   architectureManifest,
   assertArchitectureManifestIntegrity,
+  assertArchitectureRegistrations,
 } from "./manifest.ts";
 import type { ArchitectureDiagnostic } from "./model.ts";
 import {
@@ -46,10 +46,12 @@ export function planWorkspaceAnalyses(
       sqliteTransactionAdapters: workspaces.flatMap(({ packageName, sqliteTransactionAdapters }) =>
         sqliteTransactionAdapters.map(({ identity }) => ({ packageName, identity })),
       ),
-      scanAllProductionModules: true,
     },
-    approvedExceptionAdapters:
-      manifest.approvedExceptionAdapters ?? APPROVED_EXCEPTION_ADAPTER_CATALOG,
+    signalHosts: workspaces.flatMap(({ packageName, exceptionAdapters }) =>
+      exceptionAdapters
+        .filter(({ direction }) => direction === "signal-host")
+        .map(({ identity }) => ({ packageName, identity })),
+    ),
   };
   return workspaces.map((workspace) => ({ workspace, ...shared }));
 }
@@ -58,7 +60,7 @@ function formatDiagnostic(diagnostic: ArchitectureDiagnostic): string {
   const location = diagnostic.location
     ? `${diagnostic.workspace}/${diagnostic.location.file}:${diagnostic.location.line}:${diagnostic.location.column}`
     : diagnostic.workspace;
-  return `${location} ${diagnostic.severity} ${diagnostic.rule}: ${diagnostic.message} ${diagnostic.suggestion} [${diagnostic.fingerprint}]`;
+  return `${location} error ${diagnostic.rule}: ${diagnostic.message} ${diagnostic.suggestion} [${diagnostic.identity}]`;
 }
 
 export function formatSyntaxFinding(finding: SyntaxFinding): string {
@@ -94,7 +96,7 @@ export async function checkArchitecture(
   write: (line: string) => void,
   options: Pick<AnalysisOptions, "cacheFile"> = {},
 ): Promise<boolean> {
-  assertArchitectureManifestIntegrity(manifest);
+  assertArchitectureRegistrations(manifest);
   buildAnalyzer();
   const { outcomes, syntax } = await analyzeRepository(
     repositoryRoot,
@@ -115,6 +117,7 @@ async function main(): Promise<void> {
   }
   if (options.length > 0) throw new Error(`Unknown architecture option '${options[0]}'.`);
   await validateWorkspaceInventory(repositoryRoot);
+  assertArchitectureManifestIntegrity(architectureManifest);
   const hasFindings = await checkArchitecture(
     repositoryRoot,
     architectureManifest,

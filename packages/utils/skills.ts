@@ -1,10 +1,11 @@
+import { OperationAndCleanupFailed } from "./error-capture";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
 import { Result, TaggedError, type Result as ResultType } from "better-result";
 import { z } from "zod";
 
-import { captureResultOutcome, errorMessage, isPanic, settlePromiseResult } from "./runtime-utils";
+import { errorMessage, isPanic, settlePromiseResult } from "./runtime-utils";
 
 export type SkillSource =
   | "lilac-builtin"
@@ -54,16 +55,7 @@ const MAX_NAME_LENGTH = 64;
 const MAX_DESCRIPTION_LENGTH = 1024;
 
 export class SkillFilesystemError extends TaggedError("SkillFilesystemError")<{
-  readonly operation: "access" | "open-directory" | "open-file" | "read-file" | "close-file";
-  readonly path: string;
   readonly cause: unknown;
-  readonly message: string;
-}> {}
-
-export class SkillReadAndCleanupFailed extends TaggedError("SkillReadAndCleanupFailed")<{
-  readonly path: string;
-  readonly readError: SkillFilesystemError;
-  readonly cleanupError: SkillFilesystemError;
   readonly message: string;
 }> {}
 
@@ -73,59 +65,15 @@ async function pathExists(p: string): Promise<boolean> {
   return settlement.kind === "value";
 }
 
-async function scanSkillPathsBounded(
-  root: SkillScanRoot,
-  baseDir: string,
-  maxEntries: number,
-): Promise<{ paths: string[]; scannedEntries: number; truncated: boolean }> {
-  const absoluteBaseDir = path.resolve(baseDir);
-  const relativePattern = path
-    .relative(absoluteBaseDir, path.resolve(root.pattern))
-    .split(path.sep)
-    .join("/");
-  const matcher = new Bun.Glob(relativePattern);
-  const pending = [absoluteBaseDir];
-  const paths: string[] = [];
-  let scannedEntries = 0;
-
-  while (pending.length > 0) {
-    const currentDirectory = pending.shift();
-    if (currentDirectory === undefined) break;
-    const opened = await settlePromiseResult(() => fs.opendir(currentDirectory));
-    if (opened.kind === "panic") throw opened.panic;
-    if (opened.kind === "failure") continue;
-    const directory = opened.value;
-    for await (const entry of directory) {
-      scannedEntries += 1;
-      if (scannedEntries > maxEntries) {
-        return { paths, scannedEntries: maxEntries, truncated: true };
-      }
-      if (entry.isSymbolicLink()) continue;
-      const entryPath = path.join(currentDirectory, entry.name);
-      const relativeEntryPath = path.relative(absoluteBaseDir, entryPath).split(path.sep).join("/");
-      if (entry.isFile() && matcher.match(relativeEntryPath)) {
-        paths.push(entryPath);
-        continue;
-      }
-      if (entry.isDirectory() && entry.name !== "node_modules" && !entry.name.startsWith(".")) {
-        pending.push(entryPath);
-      }
-    }
-  }
-  return { paths, scannedEntries, truncated: false };
-}
-
 export async function readTextPrefixResult(
   filePath: string,
   maxBytes: number,
-): Promise<ResultType<string, SkillFilesystemError | SkillReadAndCleanupFailed>> {
+): Promise<ResultType<string, SkillFilesystemError | OperationAndCleanupFailed>> {
   const opened = await settlePromiseResult(() => fs.open(filePath, "r"));
   if (opened.kind === "panic") throw opened.panic;
   if (opened.kind === "failure") {
     return Result.err(
       new SkillFilesystemError({
-        operation: "open-file",
-        path: filePath,
         cause: opened.restoreCause(),
         message: `Failed to open skill file '${filePath}'`,
       }),
@@ -146,8 +94,6 @@ export async function readTextPrefixResult(
   const readError =
     read.kind === "failure"
       ? new SkillFilesystemError({
-          operation: "read-file",
-          path: filePath,
           cause: read.restoreCause(),
           message: `Failed to read skill file '${filePath}'`,
         })
@@ -155,8 +101,6 @@ export async function readTextPrefixResult(
   const cleanupError =
     cleanup.kind === "failure"
       ? new SkillFilesystemError({
-          operation: "close-file",
-          path: filePath,
           cause: cleanup.restoreCause(),
           message: `Failed to close skill file '${filePath}'`,
         })
@@ -164,10 +108,7 @@ export async function readTextPrefixResult(
 
   if (readError && cleanupError) {
     return Result.err(
-      new SkillReadAndCleanupFailed({
-        path: filePath,
-        readError,
-        cleanupError,
+      new OperationAndCleanupFailed({
         message: `Failed to read and close skill file '${filePath}'`,
       }),
     );
@@ -245,18 +186,19 @@ export function parseSkillMarkdownResult(
     try: () => Bun.YAML.parse(parts.frontmatterText),
     catch: (cause) => ({ cause }),
   });
-  const decodeOutcome = captureResultOutcome(decoded);
-  if (!decodeOutcome.ok && isPanic(decodeOutcome.error.cause)) throw decodeOutcome.error.cause;
-  if (!decodeOutcome.ok) {
+  if (decoded.isErr()) {
+    if (isPanic(decoded.error.cause)) {
+      throw decoded.error.cause;
+    }
     return Result.err(
       new SkillMarkdownInvalid({
         issue: "malformed-yaml",
-        cause: decodeOutcome.error.cause,
-        message: `Failed to parse YAML frontmatter: ${errorMessage(decodeOutcome.error.cause)}`,
+        cause: decoded.error.cause,
+        message: `Failed to parse YAML frontmatter: ${errorMessage(decoded.error.cause)}`,
       }),
     );
   }
-  const yaml = decodeOutcome.value;
+  const yaml = decoded.value;
 
   const parsed = skillFrontmatterSchema.safeParse(yaml);
   if (!parsed.success) {
@@ -280,25 +222,12 @@ export function parseSkillMarkdownResult(
   });
 }
 
-export function parseSkillMarkdown(raw: string): ParsedSkillFile {
-  const result = parseSkillMarkdownResult(raw);
-  const resolved = result.match<
-    { readonly value: ParsedSkillFile } | { readonly error: SkillMarkdownInvalid }
-  >({
-    ok: (value) => ({ value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw new Error(resolved.error.message);
-  return resolved.value;
-}
-
-export type SkillScanRoot = {
+type SkillScanRoot = {
   pattern: string;
   source: SkillSource;
-  precedence: number;
 };
 
-export function defaultSkillScanRoots(params: {
+function defaultSkillScanRoots(params: {
   workspaceRoot: string;
   dataDir: string;
   homeDir?: string;
@@ -316,110 +245,89 @@ export function defaultSkillScanRoots(params: {
     {
       pattern: path.join(params.dataDir, "skills", "*", "SKILL.md"),
       source: "lilac-data",
-      precedence: 300,
     },
 
     {
       pattern: path.join(ws, ".agents", "skills", "**", "SKILL.md"),
       source: "agent-project",
-      precedence: 200,
     },
     {
       pattern: path.join(ws, ".claude", "skills", "*", "SKILL.md"),
       source: "claude-project",
-      precedence: 200,
     },
     {
       pattern: path.join(ws, ".cursor", "skills", "*", "SKILL.md"),
       source: "cursor-project",
-      precedence: 200,
     },
     {
       pattern: path.join(ws, ".github", "skills", "*", "SKILL.md"),
       source: "copilot-project",
-      precedence: 200,
     },
     {
       pattern: path.join(ws, ".github", "copilot", "skills", "*", "SKILL.md"),
       source: "copilot-project-legacy",
-      precedence: 200,
     },
     {
       pattern: path.join(ws, ".codex", "skills", "**", "SKILL.md"),
       source: "codex-project",
-      precedence: 200,
     },
     {
       pattern: path.join(ws, ".opencode", "skill", "*", "SKILL.md"),
       source: "opencode-project",
-      precedence: 200,
     },
     {
       pattern: path.join(ws, ".opencode", "skills", "*", "SKILL.md"),
       source: "opencode-project",
-      precedence: 200,
     },
     {
       pattern: path.join(ws, ".agent", "skills", "**", "SKILL.md"),
       source: "agent-project",
-      precedence: 200,
     },
     {
       pattern: path.join(ws, ".gemini", "skills", "**", "SKILL.md"),
       source: "gemini-project",
-      precedence: 200,
     },
     {
       pattern: path.join(ws, ".windsurf", "skills", "*", "SKILL.md"),
       source: "windsurf-project",
-      precedence: 200,
     },
 
     {
       pattern: path.join(home, ".claude", "skills", "*", "SKILL.md"),
       source: "claude-user",
-      precedence: 100,
     },
     {
       pattern: path.join(home, ".cursor", "skills", "*", "SKILL.md"),
       source: "cursor-user",
-      precedence: 100,
     },
     {
       pattern: path.join(home, ".copilot", "skills", "*", "SKILL.md"),
       source: "copilot-user",
-      precedence: 100,
     },
     {
       pattern: path.join(home, ".agents", "skills", "**", "SKILL.md"),
       source: "agent-user",
-      precedence: 100,
     },
     {
       pattern: path.join(home, ".codex", "skills", "**", "SKILL.md"),
       source: "codex-user",
-      precedence: 100,
     },
     {
       pattern: path.join(xdgConfigHome, "opencode", "skill", "*", "SKILL.md"),
       source: "opencode-user",
-      precedence: 100,
     },
     {
       // add-skill installs opencode skills here by default.
       pattern: path.join(xdgConfigHome, "opencode", "skills", "*", "SKILL.md"),
       source: "opencode-user",
-      precedence: 100,
     },
     {
       pattern: path.join(home, ".gemini", "skills", "**", "SKILL.md"),
       source: "gemini-user",
-      precedence: 100,
     },
     {
       pattern: path.join(import.meta.dir, "builtin-skills", "*", "SKILL.md"),
       source: "lilac-builtin",
-      precedence: 0,
     },
   ];
 }
@@ -503,21 +411,10 @@ export async function discoverSkills(params: {
   workspaceRoot: string;
   dataDir: string;
   homeDir?: string;
-  roots?: SkillScanRoot[];
-  maxSkills?: number;
-  maxScanEntries?: number;
 }): Promise<DiscoverSkillsResult> {
-  const rootsInput =
-    params.roots ??
-    defaultSkillScanRoots({
-      workspaceRoot: params.workspaceRoot,
-      dataDir: params.dataDir,
-      homeDir: params.homeDir,
-    });
-
   const roots: SkillScanRoot[] = [];
   const seenRootPatterns = new Set<string>();
-  for (const r of rootsInput) {
+  for (const r of defaultSkillScanRoots(params)) {
     const key = path.normalize(r.pattern);
     if (seenRootPatterns.has(key)) continue;
     seenRootPatterns.add(key);
@@ -527,9 +424,8 @@ export async function discoverSkills(params: {
   const warnings: SkillWarning[] = [];
   const byName = new Map<string, DiscoveredSkill>();
   const seenSkillPaths = new Set<string>();
-  let scannedEntries = 0;
 
-  scanRoots: for (const root of roots) {
+  for (const root of roots) {
     const rootBaseDir = globBaseDir(root.pattern);
 
     // Bun.Glob currently throws in some cases when scanning missing roots.
@@ -537,25 +433,11 @@ export async function discoverSkills(params: {
       continue;
     }
 
-    const boundedScan =
-      params.maxScanEntries === undefined
-        ? undefined
-        : await scanSkillPathsBounded(root, rootBaseDir, params.maxScanEntries - scannedEntries);
-    const skillPaths =
-      boundedScan?.paths ??
-      new Bun.Glob(root.pattern).scan({
-        onlyFiles: true,
-        absolute: true,
-        followSymlinks: true,
-      });
-    scannedEntries += boundedScan?.scannedEntries ?? 0;
-    if (boundedScan?.truncated) {
-      warnings.push({
-        location: rootBaseDir,
-        message: `skill filesystem scan capped at ${params.maxScanEntries} entries`,
-      });
-    }
-
+    const skillPaths = new Bun.Glob(root.pattern).scan({
+      onlyFiles: true,
+      absolute: true,
+      followSymlinks: true,
+    });
     for await (const skillPath of skillPaths) {
       const normalizedSkillPath = path.normalize(skillPath);
       if (seenSkillPaths.has(normalizedSkillPath)) continue;
@@ -564,24 +446,17 @@ export async function discoverSkills(params: {
 
       // Read a prefix large enough to include YAML frontmatter.
       const rawPrefix = await readTextPrefixResult(skillPath, 64 * 1024);
-      const raw = rawPrefix.match<string | SkillFilesystemError | SkillReadAndCleanupFailed>({
-        ok: (value) => value,
-        err: (error) => error,
-      });
-      if (SkillFilesystemError.is(raw) || SkillReadAndCleanupFailed.is(raw)) {
-        warnings.push({ location: skillPath, message: `read failed: ${raw.message}` });
+      if (rawPrefix.isErr()) {
+        warnings.push({ location: skillPath, message: `read failed: ${rawPrefix.error.message}` });
         continue;
       }
 
-      const parsedResult = parseSkillMarkdownResult(raw);
-      const parsed = parsedResult.match<ParsedSkillFile | SkillMarkdownInvalid>({
-        ok: (value) => value,
-        err: (error) => error,
-      });
-      if (SkillMarkdownInvalid.is(parsed)) {
-        warnings.push({ location: skillPath, message: parsed.message });
+      const parsedResult = parseSkillMarkdownResult(rawPrefix.value);
+      if (parsedResult.isErr()) {
+        warnings.push({ location: skillPath, message: parsedResult.error.message });
         continue;
       }
+      const parsed = parsedResult.value;
 
       const nameErrors = validateSkillName(parsed.name);
       for (const err of nameErrors) {
@@ -627,15 +502,7 @@ export async function discoverSkills(params: {
         disableModelInvocation: parsed.disableModelInvocation,
         ...(parsed.surfaces ? { surfaces: parsed.surfaces } : {}),
       });
-      if (params.maxSkills !== undefined && byName.size >= params.maxSkills) {
-        warnings.push({
-          location: rootBaseDir,
-          message: `skill discovery capped at ${params.maxSkills} entries`,
-        });
-        break scanRoots;
-      }
     }
-    if (boundedScan?.truncated) break scanRoots;
   }
 
   const skills = Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));

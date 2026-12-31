@@ -1,11 +1,11 @@
-import type { WorkflowRevision, WorkflowRun } from "../src/workflow/workflow-domain";
+import type { WorkflowRevision, WorkflowRun } from "@stanley2058/lilac-workflow/workflow-domain";
 import {
   buildWorkflowProgressCard,
   renderWorkflowProgressView,
   toSurfaceActions,
   type WorkflowProgressCounts,
   type WorkflowProgressView,
-} from "../src/workflow/workflow-progress-view";
+} from "@stanley2058/lilac-workflow/workflow-progress-view";
 
 const now = Date.parse("2026-09-19T09:00:00Z");
 const hash = "a".repeat(64);
@@ -369,18 +369,29 @@ export function designWorkflowProgress() {
         agents: { ...view.agents, active: 0, queued: 0 },
         availableActions: [],
       };
-      return [
-        key,
-        {
-          ...render(view),
-          transitions: {
-            paused: render({ ...paused, availableActions: [...paused.availableActions] }),
-            resumed: render({ ...resumed, availableActions: [...resumed.availableActions] }),
-            cancelled: render(cancelled),
-          },
-        },
-      ];
+      const base = render(view);
+      const pausable = view.availableActions.some((action) => action !== "cancel");
+      const transitions = {
+        ...(pausable
+          ? {
+              paused: render({ ...paused, availableActions: [...paused.availableActions] }),
+              resumed: render({ ...resumed, availableActions: [...resumed.availableActions] }),
+            }
+          : {}),
+        ...(view.availableActions.length ? { cancelled: render(cancelled) } : {}),
+      };
+      return [key, { ...base, transitions: changedCards(base, transitions) }];
     }),
+  );
+}
+
+/** The demo shows the base card for a transition that is left out. */
+function changedCards(
+  base: ReturnType<typeof render>,
+  transitions: Record<string, ReturnType<typeof render>>,
+) {
+  return Object.fromEntries(
+    Object.entries(transitions).filter(([, card]) => !Bun.deepEquals(card, base)),
   );
 }
 

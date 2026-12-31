@@ -1,9 +1,28 @@
-import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { FocusEvent, KeyboardEvent, PointerEvent, TouchEvent, WheelEvent } from "react";
 import type { VirtualItem, Virtualizer } from "@tanstack/react-virtual";
 import type { NativeThreadStore } from "@stanley2058/lilac-client";
 import { useEventCallback } from "../use-event-callback";
-import { clearShift, contentOffset } from "./scroll-shift";
+import { useNarrowWorkspace } from "../workspace-breakpoint";
+import {
+  clearShift,
+  contentOffset,
+  distanceFromEnd,
+  nativeOffset,
+  atResizedEnd,
+  resetBottomPosition,
+  syncBottomPosition,
+} from "./scroll-shift";
+import { renderedRowStart } from "./timeline-slots";
 
 type TimelineVirtualizer = Virtualizer<HTMLDivElement, HTMLDivElement>;
 
@@ -23,16 +42,114 @@ export type ScrollMode = "position" | "follow" | "read";
 const END_SLACK = 1;
 /** Opening settles in a few renders; the cap only stops a layout that never settles. */
 const MAX_POSITION_PASSES = 20;
+const TOWARD_END_KEYS = new Set(["ArrowDown", "PageDown", "End"]);
 const LEAVE_END_KEYS = new Set(["ArrowUp", "PageUp", "Home"]);
 const EDITABLE = "input, textarea, select, [contenteditable]:not([contenteditable='false'])";
+
+// React also bubbles events from portals such as the attachment preview.
+function outsideScroller(event: {
+  currentTarget?: EventTarget | null;
+  target?: EventTarget | null;
+}) {
+  return (
+    event.currentTarget instanceof Node &&
+    event.target instanceof Node &&
+    !event.currentTarget.contains(event.target)
+  );
+}
+
+function scrollsInsideTimeline(viewport: HTMLElement, target: EventTarget | null | undefined) {
+  if (!(target instanceof Element) || !viewport.contains(target)) return false;
+  if (target.closest(EDITABLE)) return true;
+  for (let node: Element | null = target; node && node !== viewport; node = node.parentElement) {
+    if (node.scrollHeight <= node.clientHeight) continue;
+    const overflow = getComputedStyle(node).overflowY;
+    if (overflow === "auto" || overflow === "scroll") return true;
+  }
+  return false;
+}
 
 // Memory only, so a reload opens every thread at the bottom. Keying by store forgets evicted threads.
 const savedPositions = new WeakMap<NativeThreadStore, SavedPosition>();
 
-export function distanceFromEnd(
-  viewport: Pick<HTMLElement, "scrollHeight" | "clientHeight" | "scrollTop">,
+export const TIMELINE_PAGE = 10;
+const NARROW_OPENING_TURNS = 3;
+
+export function timelinePageStart(
+  store: NativeThreadStore,
+  ids: readonly string[],
+  end: number,
+  limit = TIMELINE_PAGE,
 ): number {
-  return viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+  const start = Math.max(0, end - limit);
+  // Leave gaps out until the reader approaches them. A gap can span thousands of turns.
+  for (let index = end - 1; index >= start; index--) {
+    if (store.get(ids[index]!)?.kind !== "deferred") continue;
+    return index === end - 1 ? index : index + 1;
+  }
+  return start;
+}
+
+type Boundary = { store: NativeThreadStore; before?: string };
+
+/** Leave a page of context above an older destination so a jump can land away from the top edge. */
+export function timelineTargetStart(
+  store: NativeThreadStore,
+  ids: readonly string[],
+  start: number,
+  target: number,
+): number {
+  if (target < 0 || target >= start) return start;
+  return timelinePageStart(store, ids, target + 1);
+}
+
+export function timelineStart(
+  store: NativeThreadStore,
+  ids: readonly string[],
+  boundary?: Boundary,
+  saved?: SavedPosition,
+  narrow = false,
+): number {
+  if (boundary?.store === store) {
+    if (!boundary.before) return 0;
+    const index = ids.lastIndexOf(boundary.before);
+    if (index >= 0) return index + 1;
+  }
+  const start = timelinePageStart(
+    store,
+    ids,
+    ids.length,
+    narrow ? NARROW_OPENING_TURNS : TIMELINE_PAGE,
+  );
+  return saved ? timelineTargetStart(store, ids, start, ids.lastIndexOf(saved.slotId)) : start;
+}
+
+export function useTimelineWindow(store: NativeThreadStore, storedIds: readonly string[]) {
+  // Anchor the boundary to a slot so incoming turns never push the reader's row out of view.
+  const [boundary, setBoundary] = useState<Boundary>();
+  const narrow = useNarrowWorkspace();
+  const first = timelineStart(store, storedIds, boundary, savedPositions.get(store), narrow);
+  // A closing reply can fold the first card into an earlier turn without changing the slot IDs.
+  const subscribe = useCallback((notify: () => void) => store.subscribe(notify), [store]);
+  const snapshot = () => renderedRowStart(store, first);
+  const start = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const before = storedIds[start - 1];
+  if (storedIds.length && (boundary?.store !== store || boundary.before !== before))
+    setBoundary({ store, before });
+  else if (boundary && !storedIds.length) setBoundary(undefined);
+  const showEarlier = useEventCallback(() => {
+    if (!start) return;
+    const next = timelinePageStart(store, storedIds, start);
+    setBoundary({ store, before: storedIds[next - 1] });
+  });
+  const showTarget = useEventCallback((target: number) => {
+    // Resolving a link may have hydrated a gap since the last render.
+    const ids = store.slotIds;
+    const current = timelineStart(store, ids, boundary, savedPositions.get(store), narrow);
+    const next = timelineTargetStart(store, ids, current, target);
+    if (next !== current) setBoundary({ store, before: ids[next - 1] });
+  });
+  return { start, showEarlier, showTarget };
 }
 
 export function scrollOutcome(input: {
@@ -98,10 +215,10 @@ export function openingOffset({
 }
 
 /**
- * The virtualizer still holds the last thread's offset. Rendering there mounts rows the opening
- * position discards, and can load older history nobody scrolled to.
+ * After a thread switch or a prepend at the bottom, the previous offset can mount rows that
+ * immediately disappear and request older history nobody scrolled to.
  */
-function primeOpeningOffset(
+function primeOffset(
   virtual: TimelineVirtualizer,
   input: Pick<SavedRow, "ids" | "saved" | "readingInset">,
 ): void {
@@ -143,15 +260,19 @@ export function useTimelineScroll({
   const positioning = positioned !== threadId;
   // A draft never becomes ready, so the thread shown before it must position again on return.
   if (positioned !== undefined && positioning) setPositioned(undefined);
-  if (positioning)
-    primeOpeningOffset(virtual, { ids, saved: savedPositions.get(store), readingInset });
   const [settledMode, setSettledMode] = useState<"follow" | "read">("follow");
+  if (positioning || settledMode === "follow")
+    primeOffset(virtual, {
+      ids,
+      saved: positioning ? savedPositions.get(store) : undefined,
+      readingInset,
+    });
   const modeRef = useRef<"follow" | "read">("follow");
   const pinnedTop = useRef(0);
   const dragging = useRef(false);
   // A wheel notch animates from frames under 1px, so its first scroll events still sit at the bottom.
   const leaving = useRef(false);
-  const touchY = useRef<number>(undefined);
+  const gesture = useRef<{ x: number; y: number; lastY: number } | undefined>(undefined);
   const opening = useRef<{
     threadId: string;
     saved: SavedPosition | undefined;
@@ -172,18 +293,25 @@ export function useTimelineScroll({
   });
   const place = useEventCallback((element: HTMLDivElement, offset?: number) => {
     clearShift(element);
-    element.scrollTop = offset ?? element.scrollHeight;
+    element.scrollTop = nativeOffset(
+      element,
+      offset ?? element.scrollHeight - element.clientHeight,
+    );
     // The scroll event arrives after paint; the next render should already use the new offset.
-    virtual.scrollOffset = element.scrollTop;
-    pinnedTop.current = element.scrollTop;
+    virtual.scrollOffset = contentOffset(element);
+    pinnedTop.current = virtual.scrollOffset;
+    resetBottomPosition(element);
   });
   const pin = useEventCallback(() => {
     if (!viewport || currentMode() !== "follow") return;
     if (distanceFromEnd(viewport) > 0) place(viewport);
-    else pinnedTop.current = viewport.scrollTop;
+    else pinnedTop.current = contentOffset(viewport);
   });
   const follow = useEventCallback(() => {
-    if (modeRef.current !== "follow") setMode("follow");
+    if (modeRef.current === "follow") return pin();
+    setMode("follow");
+    // A pending margin can put the last message in view while native scroll room remains.
+    if (viewport?.dataset.bottomOrigin) return place(viewport);
     pin();
   });
   const positionAgain = useEventCallback((state: string) => {
@@ -224,12 +352,30 @@ export function useTimelineScroll({
     pin();
   });
 
+  const onResize = useEffectEvent((reconnecting: boolean) => {
+    if (!viewport) return;
+    if (currentMode() === "read") {
+      syncBottomPosition(viewport, virtual, reconnecting);
+      return;
+    }
+    pin();
+    resetBottomPosition(viewport);
+  });
   useLayoutEffect(() => {
     if (!viewport) return;
-    const observer = new ResizeObserver(() => pin());
+    // Design hides the same viewport. Reconcile its height before the observer's first frame.
+    onResize(true);
+    const resize = () => onResize(false);
+    const observer = new ResizeObserver(resize);
     observer.observe(viewport);
-    return () => observer.disconnect();
-  }, [viewport, pin]);
+    // Safari can report successive keyboard heights within one observer pass.
+    const visual = viewport.dataset.bottomOrigin ? window.visualViewport : null;
+    visual?.addEventListener("resize", resize);
+    return () => {
+      observer.disconnect();
+      visual?.removeEventListener("resize", resize);
+    };
+  }, [viewport]);
 
   useEffect(() => {
     const release = () => {
@@ -244,48 +390,99 @@ export function useTimelineScroll({
   }, []);
 
   const leaveEnd = useEventCallback(() => {
-    if (currentMode() !== "follow" || !viewport || viewport.scrollTop <= 0) return;
+    // One step can reach the top before its wheel event arrives, so `scrollTop` cannot tell a short thread.
+    if (currentMode() !== "follow" || pinnedTop.current <= 0) return;
     setMode("read");
     leaving.current = true;
   });
 
   const onScroll = useEventCallback(() => {
     if (!viewport || currentMode() === "position") return;
+    // A resize can place the reader within the follow threshold without a gesture.
+    const resized = modeRef.current === "read" && syncBottomPosition(viewport, virtual);
     const distance = distanceFromEnd(viewport);
+    const offset = contentOffset(viewport);
     if (distance > END_SLACK) leaving.current = false;
     const outcome = scrollOutcome({
       mode: modeRef.current,
       distance,
-      scrollTop: viewport.scrollTop,
+      scrollTop: offset,
       pinnedTop: pinnedTop.current,
       dragging: dragging.current,
-      leaving: leaving.current,
+      leaving: leaving.current || resized,
     });
     if (outcome !== "read") {
       follow();
       return;
     }
-    if (modeRef.current !== "read") setMode("read");
-    const line = contentOffset(viewport) + readingInset;
+    if (modeRef.current !== "read") {
+      resetBottomPosition(viewport);
+      setMode("read");
+    }
+    const line = offset + readingInset;
     const position = readingPosition(ids, virtual.getVirtualItemForOffset(line), line);
     if (position) savedPositions.set(store, position);
   });
 
   // Wheel and key scrolling animate, so leaving before the first frame keeps a pin from cancelling it.
-  const onWheel = useEventCallback((event: Pick<WheelEvent, "deltaY">) => {
-    if (event.deltaY < 0) leaveEnd();
+  const scrollIntent = useEventCallback((delta: number, target?: EventTarget | null) => {
+    if (delta < 0) return leaveEnd();
+    // At the end a gesture toward newer messages cannot produce another scroll event.
+    if (!delta || !viewport || currentMode() !== "read" || !atResizedEnd(viewport)) return;
+    if (!scrollsInsideTimeline(viewport, target)) follow();
   });
+  const onWheel = useEventCallback(
+    (
+      event: Pick<WheelEvent, "deltaY"> &
+        Partial<Pick<WheelEvent, "target" | "currentTarget" | "ctrlKey" | "deltaX">>,
+    ) => {
+      if (
+        outsideScroller(event) ||
+        event.ctrlKey ||
+        (event.deltaY > 0 && event.deltaY <= Math.abs(event.deltaX ?? 0))
+      )
+        return;
+      scrollIntent(event.deltaY, event.target);
+    },
+  );
   const onKeyDown = useEventCallback((event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.target instanceof Element && event.target.closest(EDITABLE)) return;
-    if (LEAVE_END_KEYS.has(event.key) || (event.key === " " && event.shiftKey)) leaveEnd();
+    if (
+      outsideScroller(event) ||
+      event.defaultPrevented ||
+      (event.target instanceof Element && event.target.closest(EDITABLE))
+    )
+      return;
+    if (LEAVE_END_KEYS.has(event.key) || (event.key === " " && event.shiftKey)) return leaveEnd();
+    if (
+      TOWARD_END_KEYS.has(event.key) ||
+      (event.key === " " && event.target === event.currentTarget)
+    )
+      scrollIntent(1, event.target);
   });
   const onTouchStart = useEventCallback((event: TouchEvent<HTMLDivElement>) => {
-    touchY.current = event.touches[0]?.clientY;
+    const point =
+      !outsideScroller(event) && event.touches.length === 1 ? event.touches[0] : undefined;
+    gesture.current = point
+      ? { x: point.clientX, y: point.clientY, lastY: point.clientY }
+      : undefined;
+  });
+  const onTouchEnd = useEventCallback(() => {
+    gesture.current = undefined;
   });
   const onTouchMove = useEventCallback((event: TouchEvent<HTMLDivElement>) => {
-    const y = event.touches[0]?.clientY;
-    if (y !== undefined && touchY.current !== undefined && y > touchY.current) leaveEnd();
-    touchY.current = y;
+    const start = gesture.current;
+    const point = event.touches[0];
+    if (!start) return;
+    if (!point || event.touches.length !== 1 || outsideScroller(event)) return onTouchEnd();
+    const delta = start.lastY - point.clientY;
+    start.lastY = point.clientY;
+    const dx = Math.abs(start.x - point.clientX);
+    const dy = start.y - point.clientY;
+    // Use the message touch menu's 10 px movement threshold. Once a pan
+    // belongs to a wide block, reversing it must not resume follow.
+    if (dx > 10 && dx >= Math.abs(dy)) return onTouchEnd();
+    if (delta > 0 && dy <= 10) return;
+    scrollIntent(delta, event.target);
   });
   const onPointerDown = useEventCallback((event: PointerEvent<HTMLDivElement>) => {
     // A selection drag past the edge scrolls the conversation; one inside the composer scrolls the composer.
@@ -321,6 +518,7 @@ export function useTimelineScroll({
       onKeyDown,
       onTouchStart,
       onTouchMove,
+      onTouchEnd,
       onPointerDown,
       onFocus,
     },

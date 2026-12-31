@@ -1,22 +1,27 @@
-import { formatJobWakeText } from "../jobs/job-events";
-import { JobService } from "../jobs/job-service";
-import { SqliteJobStore } from "../jobs/job-store";
-import { nativeThreadId } from "../surface/native/native-protocol";
-import { ConversationThreadSearchPool } from "../conversation/thread-search-pool";
-import { nativeFailure } from "../surface/native/errors";
+import { checkLocalRunner } from "@stanley2058/lilac-execution/check-local-runner";
+import { formatJobWakeText } from "@stanley2058/lilac-execution/jobs/job-events";
+import { JobService } from "@stanley2058/lilac-execution/jobs/job-service";
+import { SqliteJobStore } from "@stanley2058/lilac-execution/jobs/job-store";
+import {
+  requestedSecretsDir,
+  sweepRequestedSecrets,
+} from "@stanley2058/lilac-execution/requested-secrets";
+import { nativeThreadId } from "@stanley2058/lilac-surface-contracts/native/native-protocol";
+import { ConversationThreadSearchPool } from "@stanley2058/lilac-conversation-memory/thread-search-pool";
+import { nativeFailure } from "@stanley2058/lilac-native-store/errors";
 import {
   openNativeInstallation,
-  readRetainedNativeSteerDeliveryIds,
   type NativeInstallation,
-} from "../surface/native/installation";
+} from "@stanley2058/lilac-surface-native/installation";
 import {
   createNativeRuntime,
   nativeRuntimeResultToHost,
   type NativeRuntime,
-} from "../surface/native/runtime";
-import { maintainWorkflowArtifactPublications } from "../workflow/workflow-artifact-store";
-import { captureError } from "../shared/error-capture.js";
-import { createIsolateMemoryCollector } from "../shared/isolate-memory";
+} from "@stanley2058/lilac-surface-native/runtime";
+import { maintainWorkflowArtifactPublications } from "@stanley2058/lilac-workflow/workflow-artifact-store";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
+import { createIsolateMemoryCollector } from "@stanley2058/lilac-utils/isolate-memory";
 import { startMemorySampler, type MemorySampler } from "./memory-sampler";
 import type { LogLevel } from "@stanley2058/simple-module-logger";
 import {
@@ -46,11 +51,13 @@ import { watch, type FSWatcher } from "node:fs";
 import fs from "node:fs/promises";
 import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
 import type { BlobStore } from "@stanley2058/lilac-blob-storage";
-import { lilacEventTypes } from "@stanley2058/lilac-event-bus";
+import { lilacEventTypes, REQUEST_PUBLICATION_CLAIM_TTL_MS } from "@stanley2058/lilac-event-bus";
 
-import { DiscordAdapter } from "../surface/discord/discord-adapter";
-import { createDiscordResourceOriginAdapter } from "../surface/discord/discord-resource-origin";
-import { GithubAdapter } from "../surface/github/github-adapter";
+import { DiscordAdapter } from "@stanley2058/lilac-surface-discord/discord-adapter";
+import { createDiscordResourceOriginAdapter } from "@stanley2058/lilac-surface-discord/discord-resource-origin";
+import { GithubAdapter } from "@stanley2058/lilac-surface-github/github-adapter";
+import { createDiscordRuntimeHealthPort } from "@stanley2058/lilac-surface-discord/discord-runtime-health";
+import { createDescriptorBoundSurfaceEventSource } from "@stanley2058/lilac-surface-contracts/produced-ref-guard";
 import type { TelegramAdapter } from "../surface/telegram/telegram-adapter";
 import {
   createTelegramWorkflowTargetAuthorizer,
@@ -60,25 +67,30 @@ import {
   hydrateTelegramConversationAttachments,
   telegramConversationMemoryInput,
 } from "../surface/telegram/telegram-surface-runtime";
-import { createDiscordRuntimeHealthPort } from "../surface/discord/discord-runtime-health";
-import { createDescriptorBoundSurfaceEventSource } from "../surface/produced-ref-guard";
 import {
   adaptDiscordRequestRouterStartOutcomeToHost,
   startDiscordRequestRouter,
   type DiscordRequestRouter,
   type ResidualDiscordRequestRouter,
-} from "../surface/discord/discord-request-router";
+} from "@stanley2058/lilac-surface-discord/discord-request-router";
 import {
   resolveAgentRunModel,
   resolveAgentRunModelFallbacks,
+  resolveAgentRunModelResult,
   startBusAgentRunner,
 } from "../surface/bridge/bus-agent-runner";
-import { startDiscordSearchIndexer } from "../surface/bridge/discord-search-indexer";
-import { adaptEventPublishResultToHost } from "../shared/event-bus-result";
-import { DiscordSearchService, DiscordSearchStore } from "../surface/store/discord-search-store";
-import { DiscordSurfaceStore } from "../surface/store/discord-surface-store";
-import { createDiscordEntityMapper } from "../entity/entity-mapper";
-import { DiscoveryService } from "../discovery/discovery-service";
+import { startDiscordSearchIndexer } from "@stanley2058/lilac-surface-discord/discord-search-indexer";
+import {
+  removeToolTemporaryFiles,
+  sweepMcpFiles,
+} from "@stanley2058/lilac-utils/core-temporary-files";
+import {
+  DiscordSearchService,
+  DiscordSearchStore,
+} from "@stanley2058/lilac-discord-store/discord-search-store";
+import { DiscordSurfaceStore } from "@stanley2058/lilac-discord-store/discord-surface-store";
+import { createDiscordEntityMapper } from "@stanley2058/lilac-discord-store/entity-mapper";
+import { DiscoveryService } from "@stanley2058/lilac-conversation-memory/discovery-service";
 import {
   createConversationThreadToolService,
   type ConversationThreadAttachmentHydrator,
@@ -86,53 +98,55 @@ import {
   ConversationThreadService,
   type ConversationThreadRunSummarizationInput,
   type ConversationThreadToolService,
-} from "../conversation/thread-service";
-import { toReplyChainMessage } from "../surface/bridge/request-composition/reply-chain";
+} from "@stanley2058/lilac-conversation-memory/thread-service";
+import { toReplyChainMessage } from "@stanley2058/lilac-surface-discord/request-composition/reply-chain";
 import {
   createCoreRequestDelivery,
-  abandonPublishedNativeSteer,
   createDurableCoreRequestBus,
-  nativeDeliveryState,
-  recoverPreparedNativeSteers,
   createLilacBusRequestDeliveryPublisher,
+  createRequestDeadLetters,
   createRequestDeliveryPostCommitObserver,
+  startRequestPublicationRetry,
   type CoreRequestOutputMetadata,
-} from "../surface/bridge/request-delivery";
+  type RequestPublicationRetry,
+} from "@stanley2058/lilac-request-delivery";
 import {
   DiscordRequestDeliveryFailed,
   type DiscordRequestDeliveryPort,
-} from "../surface/discord/discord-request-router/publish";
-import { ConversationThreadStore } from "../conversation/thread-store";
-import { createConversationThreadEmbeddingAdapterResolver } from "../conversation/thread-embedding";
+} from "@stanley2058/lilac-surface-discord/discord-request-router/publish";
+import { ConversationThreadStore } from "@stanley2058/lilac-conversation-memory/thread-store";
+import { createConversationThreadEmbeddingAdapterResolver } from "@stanley2058/lilac-conversation-memory/thread-embedding";
 import {
   startConversationThreadMaterializer,
   type ConversationThreadMaterializer,
-} from "../conversation/thread-materializer-worker";
+} from "@stanley2058/lilac-conversation-memory/thread-materializer-worker";
 import {
   startConversationThreadSummarizationWorker,
   startConversationThreadWorker,
   ConversationThreadSummarizationRuntimeError,
   ConversationThreadSummarizationTransportError,
-  type ConversationThreadSummarizationRuntimeOperation,
   type ConversationThreadSummarizationRunner,
-} from "../conversation/thread-worker";
+} from "@stanley2058/lilac-conversation-memory/thread-worker";
 
-import { readGithubAppSecretResult } from "../github/github-app";
+import { readGithubAppSecretResult } from "@stanley2058/lilac-surface-github/github-app";
 
-import { SqliteTranscriptStore } from "../transcript/transcript-store";
-import { CoreResourceService, ResourceOriginAdapterRegistry } from "../resource";
+import { SqliteTranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
+import {
+  CoreResourceService,
+  ResourceOriginAdapterRegistry,
+} from "@stanley2058/lilac-transcript/resource";
 import { startHeartbeatServiceResult, type HeartbeatService } from "../heartbeat/heartbeat-service";
 
-import { DurableWorkflowStore } from "../workflow/durable-workflow-store";
-import { startWorkflowActionResolver } from "../workflow/workflow-action-resolver";
-import { WorkflowProgressProjector } from "../workflow/workflow-progress-projector";
-import { WorkflowEngine } from "../workflow/workflow-engine";
-import { checkWorkflowParser } from "../workflow/workflow-parser";
-import { WorkflowWaitResolver } from "../workflow/workflow-wait-resolver";
-import { WorkflowTriggerScheduler } from "../workflow/workflow-trigger-scheduler";
-import { shouldSuppressRouterForWorkflowReply } from "../workflow/workflow-router-suppression";
-import { WorkflowLiveParentBridge } from "../workflow/workflow-live-parent-bridge";
-import { WorkflowSubagentDispatcher } from "../workflow/workflow-subagent-dispatcher";
+import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { startWorkflowActionResolver } from "@stanley2058/lilac-workflow/workflow-action-resolver";
+import { WorkflowProgressProjector } from "@stanley2058/lilac-workflow/workflow-progress-projector";
+import { WorkflowEngine } from "@stanley2058/lilac-workflow/workflow-engine";
+import { checkWorkflowParser } from "@stanley2058/lilac-workflow/workflow-parser";
+import { WorkflowWaitResolver } from "@stanley2058/lilac-workflow/workflow-wait-resolver";
+import { WorkflowTriggerScheduler } from "@stanley2058/lilac-workflow/workflow-trigger-scheduler";
+import { shouldSuppressRouterForWorkflowReply } from "@stanley2058/lilac-workflow/workflow-router-suppression";
+import { WorkflowLiveParentBridge } from "@stanley2058/lilac-workflow/workflow-live-parent-bridge";
+import { WorkflowSubagentDispatcher } from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
 
 import { createToolServer } from "../tool-server/create-tool-server";
 import { resolveConversationThreadSummarizationToolOperation } from "../tool-server/tools/conversation-thread";
@@ -152,29 +166,25 @@ import {
 import {
   projectAuthenticatedRequest,
   type AuthenticatedRequestProjection,
-} from "../surface/authenticated-request";
-import type { AuthenticatedSurfaceOrigin } from "../surface/types";
+} from "@stanley2058/lilac-surface-contracts/authenticated-request";
+import type { AuthenticatedSurfaceOrigin } from "@stanley2058/lilac-surface-contracts/types";
 import {
-  AgentRunJournalMigrationFailure,
   SqliteAgentRunJournal,
-  type AgentRunJournalSqliteFailure,
   type AgentRunRecoveryHead,
-} from "../surface/bridge/agent-run-journal";
+} from "@stanley2058/lilac-request-delivery/agent-run-journal";
+import { StoredSchemaTooOld } from "@stanley2058/lilac-utils/sqlite";
 import { createCoreToolPluginManager, type CoreToolPluginManager } from "../plugins";
-import {
-  createDiscordContextReportProvider,
-  DiscordContextReportFailed,
-  type DiscordContextReportProvider,
-} from "../surface/discord/discord-context-report";
-import { CustomCommandManager } from "../custom-commands/manager";
-import { handleCoreConfigWatchEvent } from "./core-config-watch";
+import { createDiscordContextReportProvider } from "./discord-context-report";
+import { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
+import { createCoreConfigValidationLog, handleCoreConfigWatchEvent } from "./core-config-watch";
 import { publishConfigSchemas } from "./config-schemas";
 import {
   captureRuntimeError,
+  formatRuntimeErrorForLog,
   projectCapturedRuntimeError,
   projectRuntimeError,
   safeRuntimeErrorText,
-} from "./error-format";
+} from "@stanley2058/lilac-utils/runtime-error-format";
 import {
   connectAndValidateSurfaceAdapters,
   createSurfaceWorkflowProgressPortMap,
@@ -191,19 +201,18 @@ import {
   type SurfaceRequestIngressHandles,
 } from "./surface-runtime-lifecycle";
 
-import type { SurfaceRuntimeRegistry } from "../surface/runtime-descriptor";
-import { resolveAuthenticatedRequestSafetyMode } from "../surface/builtin-surface-protocols";
-import { resolveSessionSafetyMode } from "../surface/session-policy";
-import type { SurfacePrincipal } from "../surface/types";
+import type { SurfaceRuntimeRegistry } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import { resolveAuthenticatedRequestSafetyMode } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
+import type { SurfacePrincipal } from "@stanley2058/lilac-surface-contracts/types";
 import { composeBuiltinSurfaceRuntimes } from "./compose-builtin-surface-runtimes";
+import { ConfigFiles } from "./config-files";
 import { createCoreBlobStore, type CoreBlobStoreCreateError } from "./create-core-blob-store";
-import { prewarmFffFinders } from "@stanley2058/lilac-fs";
-import { SqliteQuestionStore } from "../question/question-store";
-import { QuestionService } from "../question/question-service";
+import { SqliteQuestionStore } from "@stanley2058/lilac-request-delivery/question-store";
+import { QuestionService } from "@stanley2058/lilac-request-delivery/question-service";
 import {
   adaptToolResultArtifactStoreInitToHost,
   createToolResultArtifactStore,
-} from "../artifacts/tool-result-artifact-store";
+} from "@stanley2058/lilac-tool-results/core-artifact-store";
 import {
   AttachmentOutputLifecycleError,
   type AttachmentOutputLifecycle,
@@ -219,10 +228,9 @@ import {
   resolveMcpOAuthCallbackUrl,
   createMcpOAuthControl,
   type McpOAuthCallbackListenerStatus,
-  type McpRegistry,
   type McpRegistryOptionsInvalid,
   type UniversalMcpConfig,
-} from "../mcp";
+} from "@stanley2058/lilac-mcp";
 import {
   type AgentRunCheckpointBlobRecoveryDecision,
   emptyAgentRunRecoveryJoin,
@@ -247,43 +255,15 @@ import {
   stopCoreResidualDiscordRequestRouter,
   superviseCoreRouterDone,
 } from "./residual-discord-router";
-import { createCoreRuntimeCleanupSupervisor } from "./core-runtime-cleanup";
-export {
-  type CoreRuntimeCleanupFailure,
-  type CoreRuntimeCleanupSupervisor,
+import {
   createCoreRuntimeCleanupSupervisor,
+  type CoreRuntimeCleanupSupervisor,
 } from "./core-runtime-cleanup";
-export {
-  type CoreResidualDiscordRequestRouterDoneOutcome,
-  CoreResidualDiscordRequestRouterDoneRejected,
-  CoreResidualDiscordRequestRouterDoneTimedOut,
-  CoreResidualDiscordRequestRouterStopRejected,
-  retainCoreResidualDiscordRequestRouter,
-  settleCoreResidualDiscordRequestRouterDone,
-  stopCoreResidualDiscordRequestRouter,
-  superviseCoreResidualDiscordRequestRouterDone,
-  superviseCoreRouterDone,
-} from "./residual-discord-router";
-export {
-  CoreEventBusCleanupFailed,
-  CoreEventBusSetupAndCleanupFailed,
-  CoreEventBusSetupFailed,
-  type CoreEventBusSetupOutcome,
-  adaptCoreEventBusCleanupResultToHost,
-  captureCoreEventBusCleanup,
-  createCoreEventBusDeliveryOptions,
-  createCoreEventBusFatalReporter,
-  createCoreEventBusLogger,
-  setupCoreEventBusResources,
-} from "./core-event-bus";
-export {
-  type AgentRunAcceptedRecoveryDecision,
-  type AgentRunCheckpointBlobRecoveryDecision,
-  joinAgentRunRecoveryHeads,
-  recoverAgentRunCheckpointBlobReferences,
-  removeFullyReconciledAgentRunTerminalHeads,
-  selectAgentRunAcceptedRecovery,
-} from "./agent-run-recovery";
+import { createRedisHealthPing } from "./redis-health-ping";
+import {
+  DiscordContextReportFailed,
+  type DiscordContextReportProvider,
+} from "@stanley2058/lilac-surface-discord/discord-context-command";
 
 export function resolveRequestCapabilityIdentity(input: {
   readonly requestClient: string;
@@ -328,26 +308,10 @@ export function resolveRequestCapabilityIdentity(input: {
 export type CoreRuntime = {
   start(): Promise<CoreRuntimeStartOutcome>;
   stop(priorPanic?: Panic | null, hardDeadlineAtMs?: number): Promise<void>;
-  getBlobStore(): BlobStore | null;
   recordUnhandledRejection(reason: Error): void;
 };
 
-class CoreRuntimeExternalFailure extends TaggedError("CoreRuntimeExternalFailure")<{
-  readonly operation: "reload-config" | "start-config-watcher";
-  readonly cause: unknown;
-  readonly message: string;
-}> {}
-
 export class CoreRuntimeCreateFailed extends TaggedError("CoreRuntimeCreateFailed")<{
-  readonly operation:
-    | "workflow-parser"
-    | "config"
-    | "blob-storage"
-    | "request-delivery"
-    | "durable-stores"
-    | "event-bus"
-    | "custom-commands"
-    | "mcp-registry";
   readonly cause:
     | Error
     | CoreBlobStoreCreateError
@@ -365,7 +329,6 @@ export type CoreRuntimeCreateOutcome =
   | { readonly kind: "panic"; readonly panic: Panic };
 
 export class CoreRuntimeStartFailed extends TaggedError("CoreRuntimeStartFailed")<{
-  readonly operation: "startup" | "blob-storage" | "heartbeat";
   readonly cause: unknown;
   readonly message: string;
 }> {}
@@ -376,6 +339,24 @@ export type CoreRuntimeStartOutcome =
       readonly result: ResultType<void, CoreRuntimeStartFailed>;
     }
   | { readonly kind: "panic"; readonly panic: Panic };
+
+function createFailed(
+  cause: CoreRuntimeCreateFailed["cause"],
+  message = cause.message,
+): CoreRuntimeCreateOutcome {
+  if (isPanic(cause)) return { kind: "panic", panic: cause };
+  return {
+    kind: "result",
+    result: Result.err(new CoreRuntimeCreateFailed({ cause, message })),
+  };
+}
+
+function startFailed(cause: Error | undefined, message: string): CoreRuntimeStartOutcome {
+  return {
+    kind: "result",
+    result: Result.err(new CoreRuntimeStartFailed({ cause, message })),
+  };
+}
 
 export type CoreRuntimeOptions = {
   /** The fs/bash tool root. Default: $LILAC_WORKSPACE_DIR or $DATA_DIR/workspace. */
@@ -396,7 +377,7 @@ function rebuildDiscordConversationThreads(
   const store = getStore();
   if (!store?.isDiscordRebuildPending()) return;
   materializer.markAllDirty();
-  void Promise.allSettled([materializer.flush()]).then(([settled]) => {
+  void Promise.allSettled([materializer.waitUntilIdle()]).then(([settled]) => {
     // A failed or interrupted rebuild stays pending, so the next start repeats it.
     if (
       settled?.status === "fulfilled" &&
@@ -445,6 +426,7 @@ export type CoreRuntimeStopPass = "none" | "full" | "residual-router";
 
 export const CORE_BLOB_STORE_CLEANUP_SLICE_MS = 1_000;
 const CORE_REQUEST_DELIVERY_MAINTENANCE_INTERVAL_MS = 60_000;
+const PUBLICATION_RETRY_STOP_DEADLINE_MS = 1_000;
 
 export function scheduleCoreBlobStoreClose(params: {
   readonly hardDeadlineAtMs: number;
@@ -489,6 +471,22 @@ export function resolveCoreGracefulDrainDeadlineMs(input: {
       input.configuredDrainDeadlineMs,
       input.hardDeadlineAtMs - CORE_BLOB_STORE_CLEANUP_SLICE_MS - input.nowMs,
     ),
+  );
+}
+
+export async function stopConversationThreadWorkers(input: {
+  readonly runCleanup: CoreRuntimeCleanupSupervisor["run"];
+  readonly labelPrefix: "" | "graceful.";
+  readonly periodicWorker: { stop(): Promise<void> } | null;
+  readonly summarizationWorker: { stop(): Promise<void> } | null;
+}): Promise<void> {
+  // The periodic worker waits for its summarization, which can take minutes unless its worker ends.
+  await input.runCleanup(
+    `${input.labelPrefix}conversationThreadSummarizationWorker.stop`,
+    async () => input.summarizationWorker?.stop(),
+  );
+  await input.runCleanup(`${input.labelPrefix}conversationThreadWorker.stop`, async () =>
+    input.periodicWorker?.stop(),
   );
 }
 
@@ -546,15 +544,8 @@ export async function startCoreMcpServices(
       try: () => options.registry.init(),
       catch: (error) => ({ restoreError: () => error }),
     });
-    const outcome = initialized.match<
-      | { readonly kind: "success" }
-      | { readonly kind: "failure"; readonly restoreError: () => unknown }
-    >({
-      ok: () => ({ kind: "success" }),
-      err: ({ restoreError }) => ({ kind: "failure", restoreError }),
-    });
-    if (outcome.kind === "failure") {
-      const error = outcome.restoreError();
+    if (initialized.isErr()) {
+      const error = initialized.error.restoreError();
       options.logger.error("MCP registry background initialization failed", {
         path: options.configPath,
         error: errorMessage(error),
@@ -574,13 +565,10 @@ function runtimeFsDenyPaths(): readonly string[] {
   const home = process.env.HOME;
   return [
     path.resolve(env.dataDir, "secret"),
+    requestedSecretsDir(env.dataDir),
     path.resolve(env.dataDir, "tool-results"),
     ...(home ? [path.join(home, ".ssh"), path.join(home, ".aws"), path.join(home, ".gnupg")] : []),
   ];
-}
-
-function fffCacheDir(): string {
-  return path.join(env.dataDir, ".cache", "fff");
 }
 
 export function openCoreDurableStoresInStartupOrder(input: {
@@ -633,16 +621,7 @@ export async function createCoreRuntime(
   const parser = checkWorkflowParser();
   if (parser.isErr()) {
     logger.error("Workflow parser is unavailable", { errorMessage: parser.error });
-    return {
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "workflow-parser",
-          cause: new Error(parser.error),
-          message: parser.error,
-        }),
-      ),
-    };
+    return createFailed(new Error(parser.error));
   }
 
   const loadedCoreConfig = (
@@ -656,32 +635,8 @@ export async function createCoreRuntime(
   ).mapError((captured) =>
     projectCapturedRuntimeError(captured, "Core config startup preparation failed"),
   );
-  const coreConfigSelection = loadedCoreConfig.match<
-    | {
-        readonly ok: true;
-        readonly config: Awaited<ReturnType<typeof getCoreConfig>>;
-      }
-    | { readonly ok: false; readonly error: Error | Panic }
-  >({
-    ok: (config) => ({ ok: true, config }),
-    err: (error) => ({ ok: false, error }),
-  });
-  if (!coreConfigSelection.ok) {
-    if (isPanic(coreConfigSelection.error)) {
-      return { kind: "panic", panic: coreConfigSelection.error };
-    }
-    return {
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "config",
-          cause: coreConfigSelection.error,
-          message: coreConfigSelection.error.message,
-        }),
-      ),
-    };
-  }
-  const initialCoreConfig = coreConfigSelection.config;
+  if (loadedCoreConfig.isErr()) return createFailed(loadedCoreConfig.error);
+  const initialCoreConfig = loadedCoreConfig.value;
   let currentCoreConfig = initialCoreConfig;
   const operatorTokenSha256 = process.env.LILAC_OPERATOR_TOKEN_SHA256;
   const nativeEnabled = initialCoreConfig.surface.native.enabled || Boolean(operatorTokenSha256);
@@ -713,26 +668,9 @@ export async function createCoreRuntime(
     dataDir: env.dataDir,
     logger: blobStorageLogger,
   });
-  const blobStoreCreation = createdBlobStore.match<
-    | { readonly ok: true; readonly store: BlobStore }
-    | { readonly ok: false; readonly error: CoreBlobStoreCreateError }
-  >({
-    ok: (store) => ({ ok: true, store }),
-    err: (error) => ({ ok: false, error }),
-  });
-  if (!blobStoreCreation.ok) {
-    return {
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "blob-storage",
-          cause: blobStoreCreation.error,
-          message: blobStoreCreation.error.message,
-        }),
-      ),
-    };
-  }
-  let blobStore: BlobStore | null = blobStoreCreation.store;
+  if (createdBlobStore.isErr()) return createFailed(createdBlobStore.error);
+  const initialBlobStore = createdBlobStore.value;
+  let blobStore: BlobStore | null = initialBlobStore;
   let requestDeliveryStore: ReturnType<typeof createCoreRequestDelivery>["store"] | null = null;
   let agentRunJournal: SqliteAgentRunJournal | null = null;
   let questionStore: SqliteQuestionStore | null = null;
@@ -861,7 +799,7 @@ export async function createCoreRuntime(
         await fs.mkdir(env.dataDir, { recursive: true });
         return createCoreRequestDelivery({
           dbPath: path.join(env.dataDir, "request-delivery.db"),
-          blobStore: blobStoreCreation.store,
+          blobStore: initialBlobStore,
           logger: requestDeliveryLogger,
           inputBlobRetained: (objectId) =>
             transcriptStore
@@ -878,36 +816,11 @@ export async function createCoreRuntime(
   ).mapError((captured) =>
     projectCapturedRuntimeError(captured, "Core request delivery store creation failed"),
   );
-  const requestDeliverySelection = requestDeliveryCreation.match<
-    | {
-        readonly ok: true;
-        readonly delivery: ReturnType<typeof createCoreRequestDelivery>;
-      }
-    | { readonly ok: false; readonly error: Error | Panic }
-  >({
-    ok: (delivery) => ({ ok: true, delivery }),
-    err: (error) => ({ ok: false, error }),
-  });
-  if (!requestDeliverySelection.ok) {
-    if (isPanic(requestDeliverySelection.error)) {
-      return finishCoreRuntimeCreateFailure({
-        kind: "panic",
-        panic: requestDeliverySelection.error,
-      });
-    }
-    return finishCoreRuntimeCreateFailure({
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "request-delivery",
-          cause: requestDeliverySelection.error,
-          message: requestDeliverySelection.error.message,
-        }),
-      ),
-    });
+  if (requestDeliveryCreation.isErr()) {
+    return finishCoreRuntimeCreateFailure(createFailed(requestDeliveryCreation.error));
   }
-  const requestDeliveryCoordinator = requestDeliverySelection.delivery.coordinator;
-  requestDeliveryStore = requestDeliverySelection.delivery.store;
+  const requestDeliveryCoordinator = requestDeliveryCreation.value.coordinator;
+  requestDeliveryStore = requestDeliveryCreation.value.store;
   const journalCreation = Result.try({
     try: () =>
       new SqliteAgentRunJournal({
@@ -915,13 +828,13 @@ export async function createCoreRuntime(
       }),
     catch: captureRuntimeError,
   });
-  const journalMigrationFailure = journalCreation.match({
+  const journalTooOld = journalCreation.match({
     ok: (journal) => {
       agentRunJournal = journal;
       return null;
     },
     err: (captured) => {
-      if (captured.kind === "error" && captured.error instanceof AgentRunJournalMigrationFailure) {
+      if (captured.kind === "error" && captured.error instanceof StoredSchemaTooOld) {
         return captured.error;
       }
       logger.warn("Agent run journal disabled for this boot", {
@@ -930,18 +843,9 @@ export async function createCoreRuntime(
       return null;
     },
   });
-  // Running without the journal would restart and prune the runs its unmigrated checkpoints hold.
-  if (journalMigrationFailure) {
-    return finishCoreRuntimeCreateFailure({
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "request-delivery",
-          cause: journalMigrationFailure,
-          message: journalMigrationFailure.message,
-        }),
-      ),
-    });
+  // Running without the journal would restart and prune the runs that its old checkpoints hold.
+  if (journalTooOld) {
+    return finishCoreRuntimeCreateFailure(createFailed(journalTooOld));
   }
   const jobServiceCreation = Result.try({
     try: () => {
@@ -957,30 +861,14 @@ export async function createCoreRuntime(
   }).mapError((captured) =>
     projectCapturedRuntimeError(captured, "Background job store creation failed"),
   );
-  const jobServiceError = jobServiceCreation.match({
-    ok: (service) => {
-      jobService = service;
-      // Runs before the agent runner so recovered requests see their jobs as lost.
-      service.reconcileAfterRestart();
-      return null;
-    },
-    err: (error) => error,
-  });
-  if (jobServiceError) {
-    if (isPanic(jobServiceError)) {
-      return finishCoreRuntimeCreateFailure({ kind: "panic", panic: jobServiceError });
-    }
-    return finishCoreRuntimeCreateFailure({
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "request-delivery",
-          cause: jobServiceError,
-          message: "Background job store creation failed",
-        }),
-      ),
-    });
+  if (jobServiceCreation.isErr()) {
+    return finishCoreRuntimeCreateFailure(
+      createFailed(jobServiceCreation.error, "Background job store creation failed"),
+    );
   }
+  jobService = jobServiceCreation.value;
+  // Runs before the agent runner so recovered requests see their jobs as lost.
+  jobService.reconcileAfterRestart();
   const questionStoreCreation = Result.try({
     try: () =>
       new SqliteQuestionStore({
@@ -990,28 +878,12 @@ export async function createCoreRuntime(
   }).mapError((captured) =>
     projectCapturedRuntimeError(captured, "Question store creation failed"),
   );
-  const questionStoreError = questionStoreCreation.match({
-    ok: (store) => {
-      questionStore = store;
-      return null;
-    },
-    err: (error) => error,
-  });
-  if (questionStoreError) {
-    if (isPanic(questionStoreError)) {
-      return finishCoreRuntimeCreateFailure({ kind: "panic", panic: questionStoreError });
-    }
-    return finishCoreRuntimeCreateFailure({
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "request-delivery",
-          cause: questionStoreError,
-          message: "Question store creation failed",
-        }),
-      ),
-    });
+  if (questionStoreCreation.isErr()) {
+    return finishCoreRuntimeCreateFailure(
+      createFailed(questionStoreCreation.error, "Question store creation failed"),
+    );
   }
+  questionStore = questionStoreCreation.value;
   const durableStoresCreated = Result.try({
     try: () => {
       const discordSearchDbPath = resolveDiscordSearchDbPath();
@@ -1053,43 +925,29 @@ export async function createCoreRuntime(
           });
         },
         openWorkflow: () => {
-          durableWorkflowStore = new DurableWorkflowStore(undefined, {
-            deferStartupRecovery: true,
-          });
+          durableWorkflowStore = new DurableWorkflowStore();
         },
       });
       transcriptStore?.initializeStartupRecovery();
-      durableWorkflowStore?.initializeStartupRecovery();
+      durableWorkflowStore?.releaseClaimsOfEndedProcess();
     },
     catch: captureRuntimeError,
   }).mapError((captured) =>
     projectCapturedRuntimeError(captured, "Core durable store preflight failed"),
   );
-  const durableStoreCreationFailure = durableStoresCreated.match<Error | Panic | null>({
-    ok: () => null,
-    err: (error) => error,
-  });
-  if (durableStoreCreationFailure) {
-    if (isPanic(durableStoreCreationFailure)) {
-      return finishCoreRuntimeCreateFailure({
-        kind: "panic",
-        panic: durableStoreCreationFailure,
-      });
-    }
-    return finishCoreRuntimeCreateFailure({
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "durable-stores",
-          cause: durableStoreCreationFailure,
-          message: durableStoreCreationFailure.message,
-        }),
-      ),
-    });
+  if (durableStoresCreated.isErr()) {
+    return finishCoreRuntimeCreateFailure(createFailed(durableStoresCreated.error));
   }
   const requestDeliveryPostCommitObserver = createRequestDeliveryPostCommitObserver({
     observeTransportCommit: (requestDeliveryId, streamId) =>
       requestDeliveryCoordinator.observeTransportCommit(requestDeliveryId, streamId),
+  });
+  const agentRunnerSubscriptionId = subId(subscriptionPrefix, "agent-runner");
+  const requestDeadLetters = createRequestDeadLetters({
+    store: requestDeliveryCreation.value.store,
+    coordinator: requestDeliveryCoordinator,
+    runnerSubscriptionId: agentRunnerSubscriptionId,
+    logger: requestDeliveryLogger,
   });
 
   const redisUrl = env.redisUrl;
@@ -1111,73 +969,30 @@ export async function createCoreRuntime(
       redisUrl,
       cwd,
       dataDir: env.dataDir,
-      evidenceBlobStore: blobStoreCreation.store,
+      evidenceBlobStore: initialBlobStore,
       logger,
       reportFatalError,
       postCommitObserver: requestDeliveryPostCommitObserver,
+      settleDeadLetter: requestDeadLetters.settle,
     });
   }
   if (eventBusSetup.kind === "panic") {
     return finishCoreRuntimeCreateFailure(eventBusSetup);
   }
-  const eventBusSetupError = eventBusSetup.result.match({
-    err: (error) => error,
-    ok: () => null,
-  });
-  if (eventBusSetupError) {
-    return finishCoreRuntimeCreateFailure({
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "event-bus",
-          cause: eventBusSetupError,
-          message: eventBusSetupError.message,
-        }),
-      ),
-    });
+  const eventBusResult = eventBusSetup.result;
+  if (eventBusResult.isErr()) {
+    return finishCoreRuntimeCreateFailure(createFailed(eventBusResult.error));
   }
-  const eventBusResources = eventBusSetup.result.match({
-    ok: (value) => value,
-    err: () => null,
-  });
-  if (!eventBusResources) {
-    const missingResources = new CoreEventBusSetupFailed({
-      operation: "create-lilac-bus",
-      cause: undefined,
-      message: "Core event bus setup returned no resources",
-    });
-    return finishCoreRuntimeCreateFailure({
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "event-bus",
-          cause: missingResources,
-          message: "Core event bus setup returned no resources",
-        }),
-      ),
-    });
-  }
+  const eventBusResources = eventBusResult.value;
   const { redis, raw, bus, canonicalWorkspaceRoot } = eventBusResources;
 
   const customCommandManager = new CustomCommandManager(env.dataDir);
   const customCommandsInitialized = await customCommandManager.init();
-  const customCommandFailure = customCommandsInitialized.match<
-    () => CoreRuntimeCreateOutcome | null
-  >({
-    ok: () => () => null,
-    err: (error) => () => ({
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "custom-commands",
-          cause: error,
-          message: error.message,
-        }),
-      ),
-    }),
-  })();
-  if (customCommandFailure) {
-    return finishCoreRuntimeCreateFailure(customCommandFailure, eventBusResources);
+  if (customCommandsInitialized.isErr()) {
+    return finishCoreRuntimeCreateFailure(
+      createFailed(customCommandsInitialized.error),
+      eventBusResources,
+    );
   }
   const customCommands = customCommandManager;
   const loadedCustomCommands = customCommands.list();
@@ -1218,7 +1033,6 @@ export async function createCoreRuntime(
   let telegramAdapter: TelegramAdapter | null = null;
   const discordEventSource = createDescriptorBoundSurfaceEventSource("discord", adapter);
   let discordSearchService: DiscordSearchService | null = null;
-  let conversationThreadService: ConversationThreadService | null = null;
   let conversationThreadMaterializer: ConversationThreadMaterializer | null = null;
 
   let started = false;
@@ -1309,26 +1123,13 @@ export async function createCoreRuntime(
       createAuthProvider: ({ server }) => mcpOAuthProviders.getProviderForDefinition(server),
     },
   });
-  let mcpRegistry: McpRegistry;
-  const mcpRegistryFailure = mcpRegistryCreated.match<() => CoreRuntimeCreateOutcome | null>({
-    ok: (value) => () => {
-      mcpRegistry = value;
-      return null;
-    },
-    err: (error) => () => ({
-      kind: "result",
-      result: Result.err(
-        new CoreRuntimeCreateFailed({
-          operation: "mcp-registry",
-          cause: error,
-          message: error.message,
-        }),
-      ),
-    }),
-  })();
-  if (mcpRegistryFailure) {
-    return finishCoreRuntimeCreateFailure(mcpRegistryFailure, eventBusResources);
+  if (mcpRegistryCreated.isErr()) {
+    return finishCoreRuntimeCreateFailure(
+      createFailed(mcpRegistryCreated.error),
+      eventBusResources,
+    );
   }
+  const mcpRegistry = mcpRegistryCreated.value;
   let surfaceRuntimeRegistry: SurfaceRuntimeRegistry | null = null;
   const isolateMemory = createIsolateMemoryCollector();
   let memorySampler: MemorySampler | null = null;
@@ -1337,44 +1138,21 @@ export async function createCoreRuntime(
   let mcpRegistryInitPromise: Promise<void> | null = null;
   let coreConfigWatcher: FSWatcher | null = null;
   let coreConfigValidationTimer: ReturnType<typeof setTimeout> | null = null;
-  let coreConfigValidationHadError = false;
-  let lastCoreConfigValidationError: string | null = null;
+  const coreConfigValidationLog = createCoreConfigValidationLog({
+    configPath: resolveCoreConfigPath,
+    logger,
+    readParserVersion: readCoreConfigParserVersion,
+  });
   let requestDeliveryMaintenanceTimer: ReturnType<typeof setInterval> | null = null;
   let requestDeliveryMaintenanceOperation: Promise<void> | null = null;
-  let retryingNativeSteers = false;
+  let requestPublicationRetry: RequestPublicationRetry | null = null;
 
-  function readRetainedNativeDeliveries(): readonly string[] | undefined {
-    if (nativeEnabled && !nativeInstallation) return undefined;
-    return readRetainedNativeSteerDeliveryIds(env.dataDir, nativeInstallation?.store).match({
-      ok: (ids) => ids,
-      err: (error) => {
-        logger.warn("Native steer delivery cleanup deferred", formatTaggedErrorForLog(error));
-        return undefined;
-      },
-    });
-  }
-
-  async function retryNativeSteers(runtime: NativeRuntime): Promise<void> {
-    const recovered = await recoverPreparedNativeSteers(
-      requestDeliveryCoordinator,
-      createLilacBusRequestDeliveryPublisher(bus),
-      () => started,
-    );
-    recovered.match({
-      err: (error) =>
-        logger.warn("Native steer publication retry deferred", formatTaggedErrorForLog(error)),
-      ok: ({ failures }) => {
-        if (failures[0])
-          logger.warn("Native steer publication retry deferred", {
-            error: failures[0].message,
-          });
-      },
-    });
-    if (!started) return;
-    const retried = await runtime.retrySteers();
-    retried.match({
-      ok: () => undefined,
-      err: (error) => logger.warn("Native steer retry deferred", { error: error.message }),
+  async function maintainMcpFiles(): Promise<void> {
+    const unfinished = requestDeliveryStore?.listUnfinishedRequestIds();
+    await unfinished?.match({
+      ok: (runningRequestIds) => sweepMcpFiles({ runningRequestIds }),
+      err: async (error) =>
+        logger.warn("Files of MCP tools were not swept", formatTaggedErrorForLog(error)),
     });
   }
 
@@ -1383,20 +1161,22 @@ export async function createCoreRuntime(
     const cycle = Promise.resolve().then(async () => {
       if (!started) return;
       const activeBlobStore = blobStore;
+      await sweepRequestedSecrets(env.dataDir);
       const nativeMaintenance = await nativeRuntime?.maintain();
       nativeMaintenance?.match({
         ok: () => undefined,
         err: (error) =>
           logger.warn("Native surface maintenance deferred", { error: error.message }),
       });
-      if (!started) return;
-      if (nativeRuntime) {
-        retryingNativeSteers = true;
-        await retryNativeSteers(nativeRuntime).finally(() => {
-          retryingNativeSteers = false;
-        });
-      }
-      if (!started) return;
+      await maintainMcpFiles();
+      const directSessionIds = nativeRuntime?.listDirectSessionIds().match({
+        ok: (ids) => ids,
+        err: (error) => {
+          logger.warn("Direct message transcript expiry deferred", formatTaggedErrorForLog(error));
+          return [];
+        },
+      });
+      transcriptStore?.applyRetention(Date.now(), directSessionIds);
       const [
         maintained,
         maintainedBlobs,
@@ -1404,9 +1184,7 @@ export async function createCoreRuntime(
         maintainedTranscriptBlobs,
         maintainedWorkflowArtifacts,
       ] = await Promise.all([
-        requestDeliveryCoordinator.maintain({
-          readRetainedDeliveryIds: readRetainedNativeDeliveries,
-        }),
+        requestDeliveryCoordinator.maintain(),
         activeBlobStore ? activeBlobStore.maintain() : Promise.resolve(null),
         resourceService?.maintain({ limit: 64 }) ?? Promise.resolve(null),
         activeBlobStore && transcriptStore
@@ -1478,6 +1256,11 @@ export async function createCoreRuntime(
           });
         },
       });
+      transcriptStore?.reclaimFreePages().match({
+        ok: () => undefined,
+        err: (error) =>
+          logger.warn("Core transcript space was not reclaimed", formatTaggedErrorForLog(error)),
+      });
     });
     const supervision = Promise.allSettled([cycle]).then(([settled]) => {
       if (settled.status !== "rejected") return;
@@ -1515,23 +1298,18 @@ export async function createCoreRuntime(
           const version = readCoreConfigVersionResult(
             Bun.YAML.parse(await fs.readFile(configPath, "utf8")),
           );
-          return version.match<number | "unknown">({
-            ok: (value) => value,
-            err: () => "unknown",
-          });
+          return version.unwrapOr("unknown");
         },
         catch: captureRuntimeError,
       })
     ).mapError((captured) =>
       projectCapturedRuntimeError(captured, "Core config version read failed"),
     );
-    return loaded.match<() => number | "unknown">({
-      ok: (value) => () => value,
-      err: (error) => () => {
-        if (isPanic(error)) throw error;
-        return "unknown";
-      },
-    })();
+    if (loaded.isErr()) {
+      if (isPanic(loaded.error)) throw loaded.error;
+      return "unknown";
+    }
+    return loaded.value;
   }
 
   let toolServer: {
@@ -1544,7 +1322,7 @@ export async function createCoreRuntime(
 
   const GRACEFUL_DRAIN_DEADLINE_MS = 3_000;
   const DEFAULT_HARD_SHUTDOWN_DEADLINE_MS = 5_000;
-  const REDIS_HEALTH_TIMEOUT_MS = 1_000;
+  const redisHealthPing = createRedisHealthPing(redis);
 
   async function probeRedisHealth(): Promise<{
     ok: boolean;
@@ -1552,33 +1330,19 @@ export async function createCoreRuntime(
     error?: string;
   }> {
     const startedAt = Date.now();
-    let timer: ReturnType<typeof setTimeout> | null = null;
     const pinged = (
-      await Result.tryPromise({
-        try: async () => {
-          const timeout = new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              reject(new Error(`redis ping timed out after ${REDIS_HEALTH_TIMEOUT_MS}ms`));
-            }, REDIS_HEALTH_TIMEOUT_MS);
-            timer.unref?.();
-          });
-          await Promise.race([redis.ping(), timeout]);
-        },
-        catch: captureRuntimeError,
-      })
+      await Result.tryPromise({ try: () => redisHealthPing.ping(), catch: captureRuntimeError })
     ).mapError((captured) => projectCapturedRuntimeError(captured, "Redis health probe failed"));
-    if (timer) clearTimeout(timer);
-    return pinged.match({
-      ok: () => () => ({ ok: true, durationMs: Date.now() - startedAt }),
-      err: (error) => () => {
-        if (isPanic(error)) throw error;
-        return {
-          ok: false,
-          durationMs: Date.now() - startedAt,
-          error: errorMessage(error),
-        };
-      },
-    })();
+    if (pinged.isErr()) {
+      const error = pinged.error;
+      if (isPanic(error)) throw error;
+      return {
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        error: errorMessage(error),
+      };
+    }
+    return { ok: true, durationMs: Date.now() - startedAt };
   }
 
   async function getRuntimeHealthReport(
@@ -1662,64 +1426,28 @@ export async function createCoreRuntime(
   }
 
   async function validateCoreConfigOnChange(reason: "watch"): Promise<void> {
-    const configPath = resolveCoreConfigPath();
-
     const loaded = (
       await Result.tryPromise({
         try: () => getCoreConfig({ forceReload: true }),
         catch: captureRuntimeError,
       })
     ).mapError((captured) => projectCapturedRuntimeError(captured, "Core config reload failed"));
-    await loaded.match({
-      ok: (config) => async () => {
-        activeTranscriptRetention = config.agent.transcriptRetention;
-        currentCoreConfig = config;
-        syncTelemetryConfig(config);
-        await nativeRuntime?.updateCatalog();
-        if (coreConfigValidationHadError) {
-          logger.info("core-config hot-reload validation recovered", {
-            reason,
-            path: configPath,
-            parserVersion: config.configVersion,
-          });
-        } else {
-          logger.info("core-config hot-reload validation succeeded", {
-            reason,
-            path: configPath,
-            parserVersion: config.configVersion,
-          });
-        }
-
-        coreConfigValidationHadError = false;
-        lastCoreConfigValidationError = null;
-        if (discordEnabled) await adapter.refreshCoreConfig();
-        await refreshTelegramCoreConfig(telegramAdapter, logger);
-        await toolServer?.reload();
-        conversationThreadMaterializer?.invalidate();
-      },
-      err: (error) => async () => {
-        if (isPanic(error)) throw error;
-        const failure = new CoreRuntimeExternalFailure({
-          operation: "reload-config",
-          cause: error,
-          message: "Core config reload failed",
-        });
-        const logError = formatTaggedErrorForLog(failure);
-        const msg = logError.errorMessage;
-        if (!coreConfigValidationHadError || lastCoreConfigValidationError !== msg) {
-          const parserVersion = await readCoreConfigParserVersion(configPath);
-          logger.warn("core-config hot-reload validation failed", {
-            reason,
-            path: configPath,
-            parserVersion,
-            error: msg,
-          });
-        }
-
-        coreConfigValidationHadError = true;
-        lastCoreConfigValidationError = msg;
-      },
-    })();
+    if (loaded.isErr()) {
+      const error = loaded.error;
+      if (isPanic(error)) throw error;
+      await coreConfigValidationLog.failed(reason, error);
+    } else {
+      const config = loaded.value;
+      activeTranscriptRetention = config.agent.transcriptRetention;
+      currentCoreConfig = config;
+      syncTelemetryConfig(config);
+      await nativeRuntime?.updateCatalog();
+      coreConfigValidationLog.succeeded(reason, config.configVersion);
+      if (discordEnabled) await adapter.refreshCoreConfig();
+      await refreshTelegramCoreConfig(telegramAdapter, logger);
+      await toolServer?.reload();
+      conversationThreadMaterializer?.invalidate();
+    }
   }
 
   function scheduleCoreConfigValidation(reason: "watch"): void {
@@ -1776,22 +1504,18 @@ export async function createCoreRuntime(
     ).mapError((captured) =>
       projectCapturedRuntimeError(captured, "Core config watcher startup failed"),
     );
-    startedWatcher.match({
-      ok: () => () => undefined,
-      err: (error) => () => {
-        if (isPanic(error)) throw error;
-        const failure = new CoreRuntimeExternalFailure({
-          operation: "start-config-watcher",
-          cause: error,
-          message: "Core config watcher startup failed",
-        });
-        logger.warn("Core config hot-reload validator disabled", {
-          path: configPath,
-          ...formatTaggedErrorForLog(failure),
-        });
-        coreConfigWatcher = null;
-      },
-    })();
+    if (startedWatcher.isErr()) {
+      if (isPanic(startedWatcher.error)) throw startedWatcher.error;
+      disableCoreConfigWatcher(configPath, startedWatcher.error);
+    }
+  }
+
+  function disableCoreConfigWatcher(configPath: string, error: Error): void {
+    logger.warn("Core config hot-reload validator disabled", {
+      path: configPath,
+      ...formatRuntimeErrorForLog(error, "Core config watcher startup failed"),
+    });
+    coreConfigWatcher = null;
   }
 
   function stopCoreConfigWatcher(): void {
@@ -1809,22 +1533,18 @@ export async function createCoreRuntime(
     fullCleanupPending = true;
     routerSubscriptionHealthy = true;
     conversationThreadSummarizationStopping = false;
+    // Core also starts without it, because each later call tries again.
+    void checkLocalRunner();
 
     const startup = (
       await Result.tryPromise({
         try: async (): Promise<CoreRuntimeStartOutcome> => {
           const activeBlobStore = blobStore;
           if (!activeBlobStore) {
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "blob-storage",
-                  cause: undefined,
-                  message: "Core runtime cannot restart after its blob store has closed",
-                }),
-              ),
-            };
+            return startFailed(
+              undefined,
+              "Core runtime cannot restart after its blob store has closed",
+            );
           }
           const startupConfig = initialCoreConfig;
           telegramAdapter ??= resolveTelegramAdapterForStartup({
@@ -1845,16 +1565,10 @@ export async function createCoreRuntime(
             !activeConversationThreadStore ||
             !discoveryService
           ) {
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "startup",
-                  cause: undefined,
-                  message: "Core runtime cannot restart after its durable stores have closed",
-                }),
-              ),
-            };
+            return startFailed(
+              undefined,
+              "Core runtime cannot restart after its durable stores have closed",
+            );
           }
           const recoveredArtifactPublications = await maintainWorkflowArtifactPublications({
             blobStore: activeBlobStore,
@@ -1874,46 +1588,35 @@ export async function createCoreRuntime(
             coordinator: requestDeliveryCoordinator,
             publisher: requestDeliveryPublisher,
           });
-          const preparedRecovery =
-            await requestDeliveryCoordinator.recoverPreparedPublications(requestDeliveryPublisher);
+          const preparedRecovery = await requestDeliveryCoordinator.recoverPreparedPublications(
+            requestDeliveryPublisher,
+            {
+              claimWait: {
+                timeoutMs: REQUEST_PUBLICATION_CLAIM_TTL_MS + 5_000,
+                now: () => performance.now(),
+                sleep: Bun.sleep,
+                onWait: (count) =>
+                  logger.info("Waiting for publication claims left by the previous process", {
+                    count,
+                  }),
+              },
+            },
+          );
           const preparedRecoveryFailure = preparedRecovery.match<Error | null>({
             err: (error) => error,
             ok: (summary) => summary.failures[0] ?? null,
           });
           if (preparedRecoveryFailure) {
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "startup",
-                  cause: preparedRecoveryFailure,
-                  message: "Core request publication recovery failed",
-                }),
-              ),
-            };
+            return startFailed(preparedRecoveryFailure, "Core request publication recovery failed");
           }
-          const initialRequestDeliveryMaintenance = await requestDeliveryCoordinator.maintain({
-            readRetainedDeliveryIds: readRetainedNativeDeliveries,
+          requestPublicationRetry = startRequestPublicationRetry({
+            coordinator: requestDeliveryCoordinator,
+            publisher: requestDeliveryPublisher,
+            logger: requestDeliveryLogger,
+            reportFatalPanic: reportFatalError,
           });
-          if (initialRequestDeliveryMaintenance.isErr()) {
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "startup",
-                  cause: initialRequestDeliveryMaintenance.error,
-                  message: "Core request delivery startup maintenance failed",
-                }),
-              ),
-            };
-          }
-          const initialMaintenanceFailure = initialRequestDeliveryMaintenance.value.failures[0];
-          if (initialMaintenanceFailure) {
-            logger.warn(
-              "Core request delivery startup maintenance completed with deletion failures",
-              formatTaggedErrorForLog(initialMaintenanceFailure),
-            );
-          }
+          // Expires idle threads before a new message can make them active again.
+          activeTranscriptStore.applyRetention();
           const initialTranscriptBlobMaintenance =
             await activeTranscriptStore.maintainCoreOwnedBlobs({
               blobStore: activeBlobStore,
@@ -1933,13 +1636,14 @@ export async function createCoreRuntime(
               );
             },
           });
-          startRequestDeliveryMaintenance();
           const discordRequestDelivery: DiscordRequestDeliveryPort = {
             async prepareAndPublish(input) {
               return (
                 await requestDeliveryCoordinator.prepareAndPublish(input, requestDeliveryPublisher)
               )
-                .map(() => undefined)
+                .map(({ status }) =>
+                  status === "already-published" ? ("already-handled" as const) : undefined,
+                )
                 .mapError(
                   (error) =>
                     new DiscordRequestDeliveryFailed({
@@ -1981,6 +1685,8 @@ export async function createCoreRuntime(
             path.join(env.dataDir, "tool-results"),
             activeBlobStore,
           );
+          await removeToolTemporaryFiles();
+          await maintainMcpFiles();
           const artifactStoreInit = await toolResultArtifacts.init();
           adaptToolResultArtifactStoreInitToHost(artifactStoreInit);
 
@@ -1997,26 +1703,10 @@ export async function createCoreRuntime(
           mcpRegistryInitPromise = registryInitPromise;
 
           const githubAppSecret = await readGithubAppSecretResult(env.dataDir);
-          let githubAppCredentialsAvailable = false;
-          const githubAppSecretError = githubAppSecret.match({
-            err: (error) => error,
-            ok: (value) => {
-              githubAppCredentialsAvailable = value !== null;
-              return null;
-            },
-          });
-          if (githubAppSecretError) {
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "startup",
-                  cause: githubAppSecretError,
-                  message: githubAppSecretError.message,
-                }),
-              ),
-            };
+          if (githubAppSecret.isErr()) {
+            return startFailed(githubAppSecret.error, githubAppSecret.error.message);
           }
+          const githubAppCredentialsAvailable = githubAppSecret.value !== null;
           resourceService = new CoreResourceService({
             store: activeTranscriptStore,
             blobStore: activeBlobStore,
@@ -2042,6 +1732,8 @@ export async function createCoreRuntime(
                 transcript: activeTranscriptStore,
                 resourceAccess: resourceService,
                 getConfig: () => currentCoreConfig,
+                resolveRunModel: resolveAgentRunModelResult,
+                configFiles: new ConfigFiles({ dataDir: env.dataDir }),
                 dataDir: env.dataDir,
                 workspaceRoot: canonicalWorkspaceRoot,
                 denyPaths: runtimeFsDenyPaths(),
@@ -2062,9 +1754,7 @@ export async function createCoreRuntime(
                   requestDeliveryStore!
                     .listOutputsForRequest(requestId)
                     .mapError(() => nativeFailure("sqlite", "Attachment history is unavailable")),
-                deliveryState: (id) => nativeDeliveryState(requestDeliveryStore!, id),
-                abandonPublishedSteer: (id) =>
-                  abandonPublishedNativeSteer(requestDeliveryCoordinator, id),
+                deliveryStore: requestDeliveryStore!,
                 reportFatalError,
                 warn: (message, error) => logger.warn(message, { error: error.message }),
                 publishableKey: env.native.clerkPublishableKey,
@@ -2110,31 +1800,9 @@ export async function createCoreRuntime(
             reportFatalError,
           });
           if (registryCreated.isErr()) {
-            const registryError = registryCreated.error;
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "startup",
-                  cause: registryError,
-                  message: registryError.message,
-                }),
-              ),
-            };
+            return startFailed(registryCreated.error, registryCreated.error.message);
           }
           const registry = registryCreated.value;
-          if (!registry) {
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "startup",
-                  cause: undefined,
-                  message: "Surface runtime composition returned no registry",
-                }),
-              ),
-            };
-          }
           surfaceRuntimeRegistry = registry;
           const surfaceAdapter =
             registry.entries().find((descriptor) => descriptor.platform === "discord")?.adapter ??
@@ -2151,18 +1819,6 @@ export async function createCoreRuntime(
             ok: () => undefined,
           });
           const workflowProgressPorts = createSurfaceWorkflowProgressPortMap(registry);
-          if (startupConfig.tools.fsBackend === "fff") {
-            void prewarmFffFinders({
-              basePaths: ["/data", "/data/workspace", "/app", cwd],
-              denyPaths: runtimeFsDenyPaths(),
-              cacheDir: fffCacheDir(),
-            }).then((results) => {
-              logger.debug("fff finder prewarm completed", {
-                results,
-              });
-            });
-          }
-
           await startCoreConfigWatcher();
 
           const discordSearchDbPath = resolveDiscordSearchDbPath();
@@ -2210,37 +1866,25 @@ export async function createCoreRuntime(
 
           requestMessageCache = createRequestMessageCache();
 
-          logger.debug("Request message cache initialized");
-
           stopWorkflowActionResolver = await startWorkflowActionResolver({
             bus: durableBus,
             store: activeDurableWorkflowStore,
+            ports: workflowProgressPorts,
             subscriptionId: subId(subscriptionPrefix, "workflow-actions"),
             surfaceProtocolResolver: registry.protocolResolver(),
+            reportFatalError,
           });
 
           // Subscribe durably before adapter.connect() so replies around startup replay.
           workflowWaitResolver = new WorkflowWaitResolver({
             bus: durableBus,
             store: activeDurableWorkflowStore,
-            subscriptionId: subId(subscriptionPrefix, "workflow-waits"),
-            confirmLegacyGroupSingleVersionRollout:
-              process.env.LILAC_CONFIRM_SINGLE_VERSION_WORKFLOW_WAIT_RESOLVER === "1",
           });
           await workflowWaitResolver.start();
 
           const activeQuestionStore = questionStore;
           if (!activeQuestionStore) {
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "startup",
-                  cause: undefined,
-                  message: "Question store is unavailable",
-                }),
-              ),
-            };
+            return startFailed(undefined, "Question store is unavailable");
           }
           questionService = new QuestionService({
             store: activeQuestionStore,
@@ -2248,21 +1892,8 @@ export async function createCoreRuntime(
             logger,
           });
           const questionsStarted = await questionService.start();
-          const questionStartError = questionsStarted.match({
-            ok: () => null,
-            err: (error) => error,
-          });
-          if (questionStartError) {
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "startup",
-                  cause: questionStartError,
-                  message: questionStartError.message,
-                }),
-              ),
-            };
+          if (questionsStarted.isErr()) {
+            return startFailed(questionsStarted.error, questionsStarted.error.message);
           }
 
           await connectAndValidateSurfaceAdapters({
@@ -2287,7 +1918,6 @@ export async function createCoreRuntime(
               if (!nativeRuntime)
                 return Result.err(
                   new ConversationThreadOperationFailed({
-                    operation: "summarize-thread",
                     message: "Native conversation storage is unavailable",
                   }),
                 );
@@ -2353,7 +1983,6 @@ export async function createCoreRuntime(
                 err: (error) => async () =>
                   Result.err(
                     new ConversationThreadOperationFailed({
-                      operation: "summarize-thread",
                       message: error.message,
                     }),
                   ),
@@ -2361,7 +1990,6 @@ export async function createCoreRuntime(
                   if (!message) {
                     return Result.err(
                       new ConversationThreadOperationFailed({
-                        operation: "summarize-thread",
                         message: `Surface message not found: ${ref.messageId}`,
                       }),
                     );
@@ -2408,9 +2036,7 @@ export async function createCoreRuntime(
             entityMapper: conversationThreadEntityMapper,
             attachmentHydrator: hydrateThreadAttachments,
           });
-          conversationThreadService = threadService;
           const captureSummarizationRuntimeOperation = async <T>(
-            operation: ConversationThreadSummarizationRuntimeOperation,
             effect: () => Promise<T>,
           ): Promise<ResultType<T, ConversationThreadSummarizationRuntimeError>> => {
             const captured = await Result.tryPromise({
@@ -2425,7 +2051,6 @@ export async function createCoreRuntime(
               rethrowPanic(cause);
               return Result.err(
                 new ConversationThreadSummarizationRuntimeError({
-                  operation,
                   cause,
                   message: errorMessage(cause),
                 }),
@@ -2434,9 +2059,7 @@ export async function createCoreRuntime(
             return captured.value;
           };
           const runInProcessSummarization = (input: ConversationThreadRunSummarizationInput = {}) =>
-            captureSummarizationRuntimeOperation("in-process", () =>
-              threadService.runSummarization(input),
-            );
+            captureSummarizationRuntimeOperation(() => threadService.runSummarization(input));
           stopConversationThreadSummarizationWorker = startConversationThreadSummarizationWorker({
             nativeDbPath: nativeConversationDbPath,
             telegramDbPath: telegramConversationMemory?.dbPath,
@@ -2446,7 +2069,7 @@ export async function createCoreRuntime(
             surfaceDbPath: discordSurfaceDbPath,
             adapter: surfaceAdapter,
           });
-          conversationThreadSummarizationRunner = {
+          const summarizationRunner: ConversationThreadSummarizationRunner = {
             async runSummarization(input) {
               if (conversationThreadSummarizationStopping) {
                 return Result.err(
@@ -2457,12 +2080,9 @@ export async function createCoreRuntime(
                 );
               }
               const trigger = input?.trigger ?? "manual";
-              const flushed = await captureSummarizationRuntimeOperation(
-                "materializer-flush",
-                async () => {
-                  await conversationThreadMaterializer?.flush();
-                },
-              );
+              const flushed = await captureSummarizationRuntimeOperation(async () => {
+                await conversationThreadMaterializer?.flush();
+              });
               const continueRun = () =>
                 input?.dryRun === true || !stopConversationThreadSummarizationWorker
                   ? runInProcessSummarization(input)
@@ -2477,9 +2097,7 @@ export async function createCoreRuntime(
                 );
               }
               if (trigger !== "periodic") return continueRun();
-              const config = await captureSummarizationRuntimeOperation("configuration", () =>
-                getCoreConfig(),
-              );
+              const config = await captureSummarizationRuntimeOperation(() => getCoreConfig());
               if (config.isErr()) return Result.err(config.error);
               const value = config.value;
               if (value.conversation.thread.summarization.enabled === true) {
@@ -2503,13 +2121,14 @@ export async function createCoreRuntime(
               });
             },
           };
+          conversationThreadSummarizationRunner = summarizationRunner;
           workflowProgressProjector = new WorkflowProgressProjector({
             bus: durableBus,
             store: activeDurableWorkflowStore,
             ports: workflowProgressPorts,
             subscriptionId: subId(subscriptionPrefix, "workflow-progress"),
             isTargetAuthorized: createTelegramWorkflowTargetAuthorizer(getCoreConfig),
-            reportFatalPanic: reportFatalError,
+            reportFatalError,
           });
           await workflowProgressProjector.start();
 
@@ -2528,6 +2147,7 @@ export async function createCoreRuntime(
             subscriptionId: subId(subscriptionPrefix, "workflow-live-parents"),
             blobStore: activeBlobStore,
             toolResultArtifacts,
+            reportFatalError,
           });
           await workflowLiveParentBridge.start();
 
@@ -2538,7 +2158,7 @@ export async function createCoreRuntime(
             toolResultArtifacts,
             getMaxActiveRuns: async () => (await getCoreConfig()).workflows.maxActiveRuns,
             onRunCreated: async (run) => {
-              adaptEventPublishResultToHost(
+              adaptToolResultToHost(
                 await durableBus.publish(lilacEventTypes.EvtWorkflowRunChanged, {
                   runId: run.runId,
                   revisionId: run.revisionId,
@@ -2548,7 +2168,7 @@ export async function createCoreRuntime(
               );
             },
             onRunCancelled: async (run, previousState) => {
-              adaptEventPublishResultToHost(
+              adaptToolResultToHost(
                 await durableBus.publish(lilacEventTypes.EvtWorkflowRunChanged, {
                   runId: run.runId,
                   revisionId: run.revisionId,
@@ -2558,7 +2178,7 @@ export async function createCoreRuntime(
                   ts: Date.now(),
                 }),
               );
-              adaptEventPublishResultToHost(
+              adaptToolResultToHost(
                 await durableBus.publish(lilacEventTypes.EvtWorkflowResultReady, {
                   runId: run.runId,
                   revisionId: run.revisionId,
@@ -2577,7 +2197,6 @@ export async function createCoreRuntime(
                 bus: durableBus,
                 blobStore: activeBlobStore,
                 resourceRegistry: resourceService,
-                attachmentCache: discordSearchStore?.attachmentCacheAccess(),
                 messageCache: discordSearchStore ?? undefined,
                 requestDelivery: discordRequestDelivery,
                 subscriptionId: subId(subscriptionPrefix, "router"),
@@ -2635,32 +2254,15 @@ export async function createCoreRuntime(
             });
           }
 
-          const conversationThreadToolService: ConversationThreadToolService | undefined =
-            conversationThreadService
-              ? (() => {
-                  const service = conversationThreadService;
-                  const summarizationRunner = conversationThreadSummarizationRunner;
-                  const toolService = createConversationThreadToolService(service);
-                  return {
-                    ...toolService,
-                    async runSummarization(input) {
-                      const result = await resolveConversationThreadSummarizationToolOperation(
-                        summarizationRunner
-                          ? summarizationRunner.runSummarization(input)
-                          : captureSummarizationRuntimeOperation("in-process", () =>
-                              service.runSummarization(input),
-                            ),
-                      );
-                      return result.match({
-                        ok: (value) => () => value,
-                        err: (error) => () => {
-                          throw new Error(error.message);
-                        },
-                      })();
-                    },
-                  };
-                })()
-              : undefined;
+          const conversationThreadToolService: ConversationThreadToolService = {
+            ...createConversationThreadToolService(threadService),
+            async runSummarization(input) {
+              const result = await resolveConversationThreadSummarizationToolOperation(
+                summarizationRunner.runSummarization(input),
+              );
+              return adaptToolResultToHost(result.mapError((error) => new Error(error.message)));
+            },
+          };
 
           nativeConversationPlanner = conversationThreadToolService;
 
@@ -2673,14 +2275,13 @@ export async function createCoreRuntime(
               surfaceAdapterResolver: registry.adapterResolver(),
               threadControl: registry.threadControlResolver(),
               subagentSnapshots: () => stopAgentRunner ?? undefined,
-              requestDeliveryKnown: (id) =>
-                requestDeliveryStore?.load(id).match({ ok: () => true, err: () => false }) ?? false,
               getConfig: () => getCoreConfig(),
               discovery: discoveryService ?? undefined,
               nativeSearch: nativeRuntime?.search,
               nativeAdapterForContext: nativeRuntime?.nativeAdapterForContext,
               resourceAccessForContext: nativeRuntime?.resourceAccessForContext,
               nativeAttachmentOutput: nativeRuntime?.attachmentOutput,
+              requestNativeSecret: nativeRuntime?.requestSecret,
               conversationThreads: conversationThreadToolService,
               transcriptStore: transcriptStore ?? undefined,
               resourceAccess: resourceService,
@@ -2719,28 +2320,6 @@ export async function createCoreRuntime(
             canonicalWorkspaceRoot,
             operatorTokenSha256: process.env.LILAC_OPERATOR_TOKEN_SHA256,
             authorizeControlRequest: (input) => requestControlAuthority.authorize(input),
-            resolveServerSafetyMode: async (context) => {
-              if (context.requestClient === "native" && context.sessionId && nativeInstallation) {
-                return nativeInstallation.store
-                  .getThreadRecord(context.sessionId.replace(/^native:/u, ""))
-                  .andThen((thread) => nativeInstallation!.store.getUser(thread.starterId))
-                  .match({
-                    ok: (user) =>
-                      user.toolMode === "full" ? ("trusted" as const) : ("restricted" as const),
-                    err: () => "restricted" as const,
-                  });
-              }
-              if (context.requestClient !== "discord" || !context.sessionId) return "restricted";
-              const config = await getCoreConfig();
-              const session = discordSurfaceStore?.getSession(context.sessionId);
-              if (!session) return "restricted";
-              return resolveSessionSafetyMode(
-                config,
-                context.sessionId,
-                session.parent_channel_id ?? undefined,
-                session.guild_id ?? undefined,
-              );
-            },
           });
 
           await toolServer.init();
@@ -2749,42 +2328,14 @@ export async function createCoreRuntime(
           let loadedJournalHeads: readonly AgentRunRecoveryHead[] = [];
           if (agentRunJournal) {
             const loadedJournal = agentRunJournal.loadRecoveryHeads();
-            const loadDecision = loadedJournal.match<
-              | {
-                  readonly kind: "loaded";
-                  readonly heads: readonly AgentRunRecoveryHead[];
-                }
-              | {
-                  readonly kind: "reset";
-                  readonly error: AgentRunJournalSqliteFailure;
-                }
-            >({
-              ok: ({ heads, resets }) => {
-                for (const reset of resets) {
-                  logger.warn("Agent run journal progress reset", {
-                    scope: reset.scope,
-                    ...(reset.runId ? { requestDeliveryId: reset.runId } : {}),
-                    reason: reset.reason,
-                    errorTag: reset.errorName,
-                  });
-                }
-                return { kind: "loaded", heads };
-              },
-              err: (error) => ({ kind: "reset", error }),
-            });
-            if (loadDecision.kind === "loaded") {
-              loadedJournalHeads = loadDecision.heads;
-            } else {
+            if (loadedJournal.isErr()) {
               logger.warn("Agent run journal recovery reset for this boot", {
-                ...formatTaggedErrorForLog(loadDecision.error),
+                ...formatTaggedErrorForLog(loadedJournal.error),
               });
-              const resetFailure = agentRunJournal.resetAll().match({
-                ok: () => null,
-                err: (error) => error,
-              });
-              if (resetFailure) {
+              const journalReset = agentRunJournal.resetAll();
+              if (journalReset.isErr()) {
                 logger.warn("Agent run journal disabled after reset failure", {
-                  ...formatTaggedErrorForLog(resetFailure),
+                  ...formatTaggedErrorForLog(journalReset.error),
                 });
                 const disabledJournal = agentRunJournal;
                 Result.try({
@@ -2793,6 +2344,16 @@ export async function createCoreRuntime(
                 });
                 agentRunJournal = null;
               }
+            } else {
+              for (const reset of loadedJournal.value.resets) {
+                logger.warn("Agent run journal progress reset", {
+                  scope: reset.scope,
+                  ...(reset.runId ? { requestDeliveryId: reset.runId } : {}),
+                  reason: reset.reason,
+                  errorTag: reset.errorName,
+                });
+              }
+              loadedJournalHeads = loadedJournal.value.heads;
             }
           }
 
@@ -2916,8 +2477,10 @@ export async function createCoreRuntime(
                   logger.warn("Native deferred sends delayed", formatTaggedErrorForLog(error)),
               });
             },
+            resubmitMissedInput: async (input) =>
+              (await stopRouter?.resubmitMissedInput(input)) ?? "deferred",
             ...(agentRunJournal ? { agentRunJournal } : {}),
-            subscriptionId: subId(subscriptionPrefix, "agent-runner"),
+            subscriptionId: agentRunnerSubscriptionId,
             reportFatalPanic: reportFatalError,
             pluginManager,
             customCommands,
@@ -2989,6 +2552,7 @@ export async function createCoreRuntime(
             },
           });
           stopAgentRunner = startedAgentRunner;
+          requestDeadLetters.attach(startedAgentRunner.endDeadLetteredRequest);
           await startSurfaceOutputs({
             registry,
             requestIngress: surfaceRequestIngressHandles,
@@ -3074,16 +2638,7 @@ export async function createCoreRuntime(
             },
           });
           if (acceptedRecoveryFailure) {
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "startup",
-                  cause: acceptedRecoveryFailure,
-                  message: "Core accepted request recovery failed",
-                }),
-              ),
-            };
+            return startFailed(acceptedRecoveryFailure, "Core accepted request recovery failed");
           }
           if (agentRunJournal && requestDeliveryStore) {
             const removedRunIds = removeFullyReconciledAgentRunTerminalHeads({
@@ -3108,7 +2663,6 @@ export async function createCoreRuntime(
             journalRecoveryJoin.recoverableRootParentRequestIds;
           await workflowLiveParentBridge.enableOrphanHandling({
             protectedParentRequestIds: recoverableRootParentRequestIds,
-            protectionMs: GRACEFUL_DRAIN_DEADLINE_MS,
           });
           const initialHeartbeatExternalState = {
             activeRequestIds: recoverableRootParentRequestIds,
@@ -3120,7 +2674,7 @@ export async function createCoreRuntime(
             dataDir: env.dataDir,
             blobStore: activeBlobStore,
             subscriptionId: subId(subscriptionPrefix, "workflow-engine"),
-            reportFatalPanic: reportFatalError,
+            reportFatalError,
             validateAgentSelection: async ({ profile, model, reasoning, options }) => {
               const cfg = await getCoreConfig();
               const resolved = resolveAgentRunModel({
@@ -3158,18 +2712,10 @@ export async function createCoreRuntime(
             bus: durableBus,
             subscriptionId: subId(subscriptionPrefix, "heartbeat"),
             initialExternalState: initialHeartbeatExternalState,
+            reportFatalError,
           });
           if (heartbeatStarted.isErr()) {
-            return {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "heartbeat",
-                  cause: heartbeatStarted.error,
-                  message: "Core runtime heartbeat startup failed",
-                }),
-              ),
-            };
+            return startFailed(heartbeatStarted.error, "Core runtime heartbeat startup failed");
           }
           stopHeartbeat = heartbeatStarted.value;
 
@@ -3186,6 +2732,23 @@ export async function createCoreRuntime(
           }
 
           if (nativeRuntime) nativeRuntimeResultToHost(await nativeRuntime.execution.kick());
+          // Deletes the records of ended requests. The native store must read them first, or it runs
+          // a request again that ended just before a crash.
+          const initialRequestDeliveryMaintenance = await requestDeliveryCoordinator.maintain();
+          if (initialRequestDeliveryMaintenance.isErr()) {
+            return startFailed(
+              initialRequestDeliveryMaintenance.error,
+              "Core request delivery startup maintenance failed",
+            );
+          }
+          const initialMaintenanceFailure = initialRequestDeliveryMaintenance.value.failures[0];
+          if (initialMaintenanceFailure) {
+            logger.warn(
+              "Core request delivery startup maintenance completed with deletion failures",
+              formatTaggedErrorForLog(initialMaintenanceFailure),
+            );
+          }
+          startRequestDeliveryMaintenance();
           startedAgentRunner.activate();
           if (nativeRuntime) {
             nativeRuntimeResultToHost(nativeRuntime.startIngress());
@@ -3210,34 +2773,21 @@ export async function createCoreRuntime(
     const outcome: CoreRuntimeStartOutcome = startup.match({
       ok: (value) => value,
       err: (error) =>
-        isPanic(error)
-          ? { kind: "panic", panic: error }
-          : {
-              kind: "result",
-              result: Result.err(
-                new CoreRuntimeStartFailed({
-                  operation: "startup",
-                  cause: error,
-                  message: error.message,
-                }),
-              ),
-            },
+        isPanic(error) ? { kind: "panic", panic: error } : startFailed(error, error.message),
     });
     if (outcome.kind === "panic") {
       logger.error("Core runtime start failed with Panic");
       await stop(outcome.panic);
       return outcome;
     }
-    return outcome.result.match({
-      ok: () => async () => outcome,
-      err: (error) => async () => {
-        logger.error("Core runtime start failed", {
-          ...formatTaggedErrorForLog(error),
-        });
-        await stop();
-        return outcome;
-      },
-    })();
+    const capturedResult = outcome.result;
+    if (capturedResult.isErr()) {
+      logger.error("Core runtime start failed", {
+        ...formatTaggedErrorForLog(capturedResult.error),
+      });
+      await stop();
+    }
+    return outcome;
   }
 
   async function stop(
@@ -3284,15 +2834,12 @@ export async function createCoreRuntime(
         })
       : null;
 
-    if (gracefulDrainRequired && gracefulAgentRunner && gracefulSurfaceRegistry) {
-      const agentRunner = gracefulAgentRunner;
-      const registry = gracefulSurfaceRegistry;
-
+    if (gracefulDrainRequired) {
       await stopIngressAndDrainSurfaces({
-        registry,
+        registry: gracefulSurfaceRegistry,
         stopAdapterIngress: async () => {
           await stopSurfaceAdapterIngress({
-            registry,
+            registry: gracefulSurfaceRegistry,
             handles: surfaceAdapterIngressHandles,
             runCleanup: safe,
             graceful: true,
@@ -3331,7 +2878,7 @@ export async function createCoreRuntime(
         },
         stopRequestIngress: async () => {
           await stopSurfaceRequestIngress({
-            registry,
+            registry: gracefulSurfaceRegistry,
             handles: surfaceRequestIngressHandles,
             runCleanup: safe,
             graceful: true,
@@ -3350,14 +2897,19 @@ export async function createCoreRuntime(
             clearInterval(requestDeliveryMaintenanceTimer);
             requestDeliveryMaintenanceTimer = null;
           }
-          // Join an in-flight steer publication during full cleanup, after the agent drain.
-          const gracefulMaintenanceOperation = retryingNativeSteers
-            ? null
-            : requestDeliveryMaintenanceOperation;
+          const gracefulMaintenanceOperation = requestDeliveryMaintenanceOperation;
           await safe(
             "graceful.requestDeliveryMaintenance.stop",
             gracefulMaintenanceOperation ? () => gracefulMaintenanceOperation : undefined,
           );
+          requestDeliveryMaintenanceOperation = null;
+          await safe(
+            "graceful.requestPublicationRetry.stop",
+            () =>
+              requestPublicationRetry?.stop({ deadlineMs: PUBLICATION_RETRY_STOP_DEADLINE_MS }) ??
+              Promise.resolve(),
+          );
+          requestPublicationRetry = null;
 
           const gracefulHeartbeat = stopHeartbeat;
           await cleanup.runOutcome(
@@ -3366,16 +2918,13 @@ export async function createCoreRuntime(
           );
           stopHeartbeat = null;
 
-          await safe(
-            "graceful.conversationThreadWorker.stop",
-            () => stopConversationThreadWorker?.stop() ?? Promise.resolve(),
-          );
+          await stopConversationThreadWorkers({
+            runCleanup: safe,
+            labelPrefix: "graceful.",
+            periodicWorker: stopConversationThreadWorker,
+            summarizationWorker: stopConversationThreadSummarizationWorker,
+          });
           stopConversationThreadWorker = null;
-
-          await safe(
-            "graceful.conversationThreadSummarizationWorker.stop",
-            () => stopConversationThreadSummarizationWorker?.stop() ?? Promise.resolve(),
-          );
           stopConversationThreadSummarizationWorker = null;
           conversationThreadSummarizationRunner = null;
         },
@@ -3385,17 +2934,13 @@ export async function createCoreRuntime(
           configuredDrainDeadlineMs: GRACEFUL_DRAIN_DEADLINE_MS,
         }),
         runCleanup: safe,
-        agentRunner,
+        agentRunner: gracefulAgentRunner,
         relays: surfaceRelayHandles,
       });
     }
     const registry = surfaceRuntimeRegistry;
     if (stopPass === "full") {
       // Stop in reverse order.
-      await safe(
-        "native.publications.stop",
-        () => nativeRuntime?.stopPublications() ?? Promise.resolve(),
-      );
       await safe(
         "agentRunner.stop",
         () =>
@@ -3413,14 +2958,12 @@ export async function createCoreRuntime(
       );
       workflowLiveParentBridge = null;
       workflowSubagentDispatcher = null;
-      await safe(
-        "conversationThreadWorker.stop",
-        () => stopConversationThreadWorker?.stop() ?? Promise.resolve(),
-      );
-      await safe(
-        "conversationThreadSummarizationWorker.stop",
-        () => stopConversationThreadSummarizationWorker?.stop() ?? Promise.resolve(),
-      );
+      await stopConversationThreadWorkers({
+        runCleanup: safe,
+        labelPrefix: "",
+        periodicWorker: stopConversationThreadWorker,
+        summarizationWorker: stopConversationThreadSummarizationWorker,
+      });
       conversationThreadSummarizationRunner = null;
       const heartbeat = stopHeartbeat;
       await cleanup.runOutcome(
@@ -3521,6 +3064,14 @@ export async function createCoreRuntime(
         maintenanceOperation ? () => maintenanceOperation : undefined,
       );
       requestDeliveryMaintenanceOperation = null;
+      await safe(
+        "requestPublicationRetry.stop",
+        () =>
+          requestPublicationRetry?.stop({ deadlineMs: PUBLICATION_RETRY_STOP_DEADLINE_MS }) ??
+          Promise.resolve(),
+      );
+      requestPublicationRetry = null;
+      await safe("redisHealthPing.close", async () => redisHealthPing.close());
       await safe("bus.close", async () => {
         adaptCoreEventBusCleanupResultToHost(await captureCoreEventBusCleanup({ redis, raw, bus }));
       });
@@ -3529,6 +3080,7 @@ export async function createCoreRuntime(
         resourceService = null;
       });
       await blobStoreClose?.closeNow();
+      await safe("temporaryFiles.remove", () => removeToolTemporaryFiles());
       await safe("mcpOAuthCallback.stop", () => mcpOAuthCallback.stop());
       await safe("mcpRegistry.shutdown", () => mcpRegistry.shutdown());
       await safe(
@@ -3578,7 +3130,6 @@ export async function createCoreRuntime(
         conversationThreadSearchPool = null;
         conversationThreadStore?.close();
         conversationThreadStore = null;
-        conversationThreadService = null;
       });
       await safe("nativeInstallation.close", async () => {
         nativeInstallation?.database.close();
@@ -3607,12 +3158,10 @@ export async function createCoreRuntime(
 
     runtimeFullyStarted = false;
 
-    if (cleanup.failures.length > 0) {
-      for (const failure of cleanup.failures) {
-        logger.error(
-          `Core runtime cleanup failed [${failure.label}]${failure.panic ? " (panic)" : ""}: ${failure.error}`,
-        );
-      }
+    for (const failure of cleanup.failures) {
+      logger.error(
+        `Core runtime cleanup failed [${failure.label}]${failure.panic ? " (panic)" : ""}: ${failure.error}`,
+      );
     }
 
     cleanup.finish();
@@ -3624,7 +3173,6 @@ export async function createCoreRuntime(
     result: Result.ok({
       start,
       stop,
-      getBlobStore: () => blobStore,
       recordUnhandledRejection(reason: Error) {
         toolServer?.recordUnhandledRejection(reason);
       },

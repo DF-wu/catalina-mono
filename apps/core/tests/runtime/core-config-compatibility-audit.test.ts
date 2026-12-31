@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import {
   parseCoreConfigResult,
-  resolveModelSlot,
-  resolveModelSlotPlan,
+  resolveModelSlotResult,
+  resolveModelPlanResult,
   type JSONValue,
 } from "@stanley2058/lilac-utils";
 
@@ -60,7 +60,7 @@ for (const configVersion of [1, 2, 3] as const) {
       }).unwrap();
 
       // A slot may use an opted-out alias in every version.
-      expect(resolveModelSlot(cfg, "main").spec).toBe("openai/manual-fixture");
+      expect(resolveModelSlotResult(cfg, "main").unwrap().spec).toBe("openai/manual-fixture");
       expect(subagentModelSelectionIssue(cfg, { model: "manual" })).toBe(
         configVersion === 3
           ? undefined
@@ -91,7 +91,12 @@ for (const configVersion of [1, 2, 3] as const) {
         },
         { onUnknownKey: (path) => warnings.push(path.join(".")) },
       ).unwrap();
-      const plan = resolveModelSlotPlan(cfg, "main");
+      const plan = resolveModelPlanResult(cfg, {
+        head: cfg.models.main,
+        fallback: cfg.models.main.fallback,
+        headSource: "models.main.model",
+        fallbackSource: "models.main.fallback",
+      }).unwrap();
       expect(plan.head.spec).toBe("openai/head-fixture");
       expect(plan.fallbacks.map((model) => model.spec)).toEqual(
         configVersion === 1 ? [] : ["openai/slot-fixture"],
@@ -117,7 +122,7 @@ for (const configVersion of [1, 2, 3] as const) {
             main: { model: "openrouter/anthropic/claude-sonnet-4.6", options },
           },
         }).unwrap();
-        const resolved = resolveModelSlot(cfg, "main");
+        const resolved = resolveModelSlotResult(cfg, "main").unwrap();
         expect(resolved.anthropicPromptCache).toBe(resolvedOverride);
         expect(shouldEnableAnthropicPromptCache(resolved)).toBe(cache === "legacy");
         const request = {

@@ -1,8 +1,8 @@
 import type { Logger } from "@stanley2058/simple-module-logger";
 import { Result } from "better-result";
 
-import { captureError } from "../shared/error-capture";
-import type { IsolateMemoryCollector } from "../shared/isolate-memory";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
+import type { IsolateMemoryCollector } from "@stanley2058/lilac-utils/isolate-memory";
 
 const DEFAULT_SAMPLE_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_PEAK_INTERVAL_MS = 30_000;

@@ -1,8 +1,12 @@
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { expect, test } from "bun:test";
 import type { NativeThread } from "@stanley2058/lilac-client-protocol";
-import { createNativeIntegrationFixture, nativeFixtureTextResponse } from "./integration-fixture";
-import { seedNativeWorkflowRun } from "./workflow-fixture";
+import {
+  createNativeIntegrationFixture,
+  nativeFixtureTextResponse,
+  nativePrompt,
+} from "./integration-fixture";
+import { seedNativeWorkflowRun } from "../../../../../packages/workflow/tests/workflow-fixture";
 
 function fixtureModel(mode: "sync" | "deferred") {
   return new MockLanguageModelV4({
@@ -81,16 +85,7 @@ async function parkedFixture(mode: "sync" | "deferred") {
     ownerStatus: await statusStream(owner),
     readerStatus: await statusStream(reader),
     thread,
-    ask: () =>
-      owner.inputs.submit({
-        threadId: thread.id,
-        text: "Ask me",
-        mode: "prompt",
-        commandId: crypto.randomUUID(),
-        historyGeneration: 0,
-        attachmentIds: [],
-        skillIds: [],
-      }),
+    ask: () => owner.inputs.submit(nativePrompt(thread.id, "Ask me")),
     async close() {
       await Promise.all(iterators.map((iterator) => iterator.return?.()));
       await fixture.close();

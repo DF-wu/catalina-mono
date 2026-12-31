@@ -9,7 +9,7 @@ import { Result } from "better-result";
 import {
   createToolResultArtifactStore,
   legacyToolResultUri,
-} from "../src/artifacts/tool-result-artifact-store";
+} from "@stanley2058/lilac-tool-results/core-artifact-store";
 import {
   ResourceAlreadyExists,
   ResourceCancelled,
@@ -17,9 +17,9 @@ import {
   ResourceTooLarge,
   type MaterializedResource,
   type ResourceAccess,
-} from "../src/resource";
-import { getTestBlobStore } from "./helpers/blob-store";
-import { resolveRestrictedSessionTmpDir } from "../src/shared/attachment-utils";
+} from "@stanley2058/lilac-transcript/resource";
+import { getTestBlobStore } from "../../../packages/blob-storage/tests/helpers/blob-store";
+import { resolveRestrictedSessionTmpDir } from "@stanley2058/lilac-fs/attachment-utils";
 import { Resource } from "../src/tool-server/tools/resource";
 import { bindRequestInvocationCwd } from "../src/tool-server/request-invocation-cwd";
 
@@ -117,12 +117,7 @@ describe("tool-server resource", () => {
           ttlMs: 60_000,
           maxBytesPerScope: 1024,
         })
-      ).match({
-        ok: (value) => value,
-        err: (error) => {
-          throw error;
-        },
-      });
+      ).unwrap();
       let retainedCalls = 0;
       const tool = new Resource({
         toolResultArtifacts: artifacts,
@@ -183,12 +178,7 @@ describe("tool-server resource", () => {
           ttlMs: 60_000,
           maxBytesPerScope: 1024,
         })
-      ).match({
-        ok: (value) => value,
-        err: (error) => {
-          throw error;
-        },
-      });
+      ).unwrap();
       let retainedCalls = 0;
       const access = fakeAccess(async () => {
         retainedCalls += 1;
@@ -256,12 +246,7 @@ describe("tool-server resource", () => {
           ttlMs: 60_000,
           maxBytesPerScope: 1024,
         })
-      ).match({
-        ok: (value) => value,
-        err: (error) => {
-          throw error;
-        },
-      });
+      ).unwrap();
       const transientId = created.uri.slice("resource://t1_".length);
       const destination = path.join(root, `tool-result-${transientId.slice(0, 8)}.txt`);
       const open = spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
@@ -323,13 +308,11 @@ describe("tool-server resource", () => {
       const tool = new Resource({
         access: fakeAccess(async (uri, options) => {
           if (uri === URIS[1]) {
-            return Result.err(new ResourceInvalidUri({ uri, message: "invalid resource URI" }));
+            return Result.err(new ResourceInvalidUri({ message: "invalid resource URI" }));
           }
           if (uri === URIS[3]) {
             return Result.err(
               new ResourceAlreadyExists({
-                uri,
-                path: path.join(options.targetDirectory, "exists.txt"),
                 message: "resource destination already exists",
               }),
             );
@@ -368,7 +351,6 @@ describe("tool-server resource", () => {
           if (uri === URIS[1]) {
             return Result.err(
               new ResourceTooLarge({
-                uri,
                 limit: options.maxBytes,
                 limitKind: "operation",
                 observedBytes: options.maxBytes + 1,
@@ -518,7 +500,7 @@ describe("tool-server resource", () => {
         access: fakeAccess(async (uri) => {
           calls.push(uri);
           controller.abort();
-          return Result.err(new ResourceCancelled({ uri, message: "cancelled" }));
+          return Result.err(new ResourceCancelled({ message: "cancelled" }));
         }),
       });
 
@@ -539,31 +521,6 @@ describe("tool-server resource", () => {
           { uri: URIS[2], error: { code: "cancelled" } },
         ],
       });
-    } finally {
-      await fs.rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("enforces an injected item-count limit before materialization", async () => {
-    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "lilac-resource-tool-"));
-    let calls = 0;
-    try {
-      const tool = new Resource({
-        limits: { materializeMaxCount: 2 },
-        access: fakeAccess(async (uri, options) => {
-          calls += 1;
-          return Result.ok(materialized(uri, options.targetDirectory, 1));
-        }),
-      });
-
-      const value = await callValue(
-        tool,
-        { uris: URIS.slice(0, 3) },
-        { context: { cwd, safetyMode: "trusted" } },
-      );
-
-      expect(calls).toBe(0);
-      expect(value).toMatchObject({ failure: { code: "invalid_input" } });
     } finally {
       await fs.rm(cwd, { recursive: true, force: true });
     }

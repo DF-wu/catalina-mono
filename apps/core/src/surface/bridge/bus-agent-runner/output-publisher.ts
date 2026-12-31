@@ -1,6 +1,8 @@
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
 import {
   type EventPublishContractInvalid,
   type EventPublishTransportFailed,
+  isEventBusUnavailable,
   lilacEventTypes,
   type AdapterPlatform,
   type LilacBus,
@@ -8,7 +10,7 @@ import {
 } from "@stanley2058/lilac-event-bus";
 import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
 
-import { captureRuntimeError } from "../../../runtime/error-format";
+import { captureRuntimeError } from "@stanley2058/lilac-utils/runtime-error-format";
 
 export const AGENT_OUTPUT_FLUSH_INTERVAL_MS = 40;
 export const AGENT_OUTPUT_FLUSH_BYTES = 4 * 1024;
@@ -32,6 +34,8 @@ export class AgentOutputPublishFailed extends TaggedError("AgentOutputPublishFai
   readonly label: string;
   readonly eventType: string;
   readonly errorTag: EventPublishError["_tag"];
+  /** The same publication can still succeed later. */
+  readonly unavailable: boolean;
   readonly message: string;
 }> {}
 
@@ -46,21 +50,11 @@ function toAgentOutputPublishResult(
           label,
           eventType: error.eventType,
           errorTag: error._tag,
+          unavailable: isEventBusUnavailable(error),
           message: error.message,
         }),
     )
     .map(() => undefined);
-}
-
-export function adaptAgentOutputPublishResultToHost(
-  result: ResultType<void, AgentOutputPublishFailed>,
-): void {
-  result.match({
-    ok: () => () => undefined,
-    err: (error) => () => {
-      throw error;
-    },
-  })();
 }
 
 export type AgentOutputFlushScheduler = (callback: () => void, delayMs: number) => () => void;
@@ -90,6 +84,7 @@ export function createAgentOutputPublisher(params: {
   let publicationTail: Promise<ResultType<void, never>> = Promise.resolve(Result.ok(undefined));
   let reportedPanic: Panic | null = null;
   let finalReplayDeadline: number | undefined;
+  let textSeq = 0;
 
   const enqueue = (
     label: string,
@@ -103,10 +98,9 @@ export function createAgentOutputPublisher(params: {
     const publication = run();
     const settle = async (): Promise<ResultType<void, never>> => {
       const result = await publication;
-      result.match({
-        ok: () => () => undefined,
-        err: (error) => () => params.onError?.(label, error),
-      })();
+      if (result.isErr()) {
+        params.onError?.(label, result.error);
+      }
       return Result.ok(undefined);
     };
     const settlement = settle();
@@ -132,7 +126,7 @@ export function createAgentOutputPublisher(params: {
     label: string,
     publish: () => Promise<ResultType<void, AgentOutputPublishFailed>>,
   ): Promise<void> => {
-    adaptAgentOutputPublishResultToHost(await enqueue(label, publish));
+    adaptToolResultToHost(await enqueue(label, publish));
   };
 
   const clearScheduledFlush = (): void => {
@@ -147,10 +141,12 @@ export function createAgentOutputPublisher(params: {
     if (!output) return;
 
     if (output.type === "text") {
+      textSeq += 1;
+      const data = { ...output.data, seq: textSeq };
       void enqueue("text delta", async () => {
         return toAgentOutputPublishResult(
           "text delta",
-          await params.bus.publish(lilacEventTypes.EvtAgentOutputDeltaText, output.data, {
+          await params.bus.publish(lilacEventTypes.EvtAgentOutputDeltaText, data, {
             headers: params.headers,
           }),
         );

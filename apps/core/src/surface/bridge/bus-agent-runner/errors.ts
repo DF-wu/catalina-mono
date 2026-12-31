@@ -1,4 +1,4 @@
-import { captureError } from "../../../shared/error-capture";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
 import {
   extractAiErrorLogDetails,
@@ -6,15 +6,20 @@ import {
   isRecord,
   opaqueErrorMessage,
 } from "@stanley2058/lilac-utils";
-import { type DeliveryDisposition } from "@stanley2058/lilac-event-bus";
+import {
+  EventPublishTransportFailed,
+  isEventBusUnavailable,
+  type DeliveryDisposition,
+} from "@stanley2058/lilac-event-bus";
 import { AgentIdleTimeoutError } from "@stanley2058/lilac-agent";
 import {
   type RequestIdentityAliasTargetOccupied,
   type RequestIdentitySourceMissing,
   type RequestMessageCacheAdmissionError,
 } from "../../../tool-server/request-message-cache";
-import { AuthenticatedRequestProjectionInvalid } from "../../authenticated-request";
+import { AuthenticatedRequestProjectionInvalid } from "@stanley2058/lilac-surface-contracts/authenticated-request";
 import { formatUnknownErrorForDisplay } from "./error-display";
+import { AgentOutputPublishFailed } from "./output-publisher";
 
 export function rethrowBusAgentRunnerPanic(
   cause: unknown,
@@ -28,14 +33,12 @@ export function rethrowBusAgentRunnerPanic(
 export class BusAgentRunnerRequestHeadersInvalid extends TaggedError(
   "BusAgentRunnerRequestHeadersInvalid",
 )<{
-  readonly missing: readonly ("request_id" | "session_id")[];
   readonly message: string;
 }> {}
 
 export class BusAgentRunnerQueueAttemptRouteInvalid extends TaggedError(
   "BusAgentRunnerQueueAttemptRouteInvalid",
 )<{
-  readonly eventId: string;
   readonly message: string;
 }> {}
 
@@ -55,15 +58,19 @@ export class BusAgentRunnerAuthenticationProjectionInvalid extends TaggedError(
     | AuthenticatedRequestProjectionInvalid
     | RequestMessageCacheAdmissionError
     | RequestIdentitySourceMissing
-    | RequestIdentityAliasTargetOccupied
-    | AuthenticatedRequestProjectionInvalid;
+    | RequestIdentityAliasTargetOccupied;
   readonly message: string;
 }> {}
 
 export class BusAgentRunnerOperationFailed extends TaggedError("BusAgentRunnerOperationFailed")<{
-  readonly operation: string;
   readonly cause: unknown;
-  readonly failureKind: "idle-timeout" | "pre-agent-cancelled" | "shutdown-draining" | "other";
+  readonly failureKind:
+    | "idle-timeout"
+    | "pre-agent-cancelled"
+    | "shutdown-draining"
+    | "event-bus-unavailable"
+    | "other";
+  readonly outputTransportFailed?: boolean;
   readonly displayMessage: string;
   readonly details?: ReturnType<typeof extractAiErrorLogDetails>;
   readonly causeTag?: string;
@@ -93,11 +100,17 @@ export async function captureBusAgentRunnerOperation<T>(
     if (cause instanceof AgentIdleTimeoutError) failureKind = "idle-timeout";
     if (cause instanceof PreAgentRunCancelledError) failureKind = "pre-agent-cancelled";
     if (cause instanceof ShutdownDrainingAbort) failureKind = "shutdown-draining";
+    if (cause instanceof AgentOutputPublishFailed && cause.unavailable)
+      failureKind = "event-bus-unavailable";
+    if (cause instanceof EventPublishTransportFailed && isEventBusUnavailable(cause))
+      failureKind = "event-bus-unavailable";
     return Result.err(
       new BusAgentRunnerOperationFailed({
-        operation,
         cause,
         failureKind,
+        outputTransportFailed:
+          cause instanceof AgentOutputPublishFailed &&
+          cause.errorTag === "EventPublishTransportFailed",
         displayMessage: formatUnknownErrorForDisplay(cause),
         details: projection.details,
         ...(projection.causeTag ? { causeTag: projection.causeTag } : {}),
@@ -115,6 +128,11 @@ export function signalBusAgentRunnerHostFailure(
   failure: Error | BusAgentRunnerOperationFailed,
 ): never {
   throw failure instanceof BusAgentRunnerOperationFailed ? failure.cause : failure;
+}
+
+export function unwrapOrSignalHostFailure<T, E extends Error>(result: ResultType<T, E>): T {
+  if (result.isErr()) return signalBusAgentRunnerHostFailure(result.error);
+  return result.value;
 }
 
 export type BusAgentRunnerErrorProjection = {
@@ -194,14 +212,8 @@ export function busAgentRunnerDeliveryDisposition(
     case "BusAgentRunnerRecoveryStopped":
       return "stop";
     case "BusAgentRunnerIntakeFailed":
-      return "park-pending";
+      return "retry";
   }
-}
-
-export async function rethrowBusAgentRunnerCleanupDefect(
-  cleanup: () => void | Promise<void>,
-): Promise<void> {
-  await cleanup();
 }
 
 export type BusAgentRunnerTerminalCleanup = {
@@ -236,7 +248,7 @@ export function startBusAgentRunnerTerminalCleanup(
   cleanups: readonly BusAgentRunnerTerminalCleanup[],
 ): BusAgentRunnerTerminalCleanupBatch {
   const operations = cleanups.map((cleanup) => {
-    const operation = rethrowBusAgentRunnerCleanupDefect(cleanup.run);
+    const operation = (async () => cleanup.run())();
     return { label: cleanup.label, operation };
   });
   const completion = Promise.allSettled(operations.map(({ operation }) => operation)).then(

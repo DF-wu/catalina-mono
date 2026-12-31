@@ -1,22 +1,9 @@
 import { type ModelMessage } from "ai";
 import { openAIMessagePhase } from "@stanley2058/lilac-utils";
+import { withBlankLineBetweenTextParts } from "@stanley2058/lilac-transcript/assistant-text-history";
 import { clampReasoningDetail } from "../relay-output-reducer";
-import { resolveReplyDeliveryFromFinalText } from "../reply-directive";
+import { resolveReplyDeliveryFromFinalText } from "@stanley2058/lilac-surface-contracts/reply-directive";
 import { REASONING_DETAIL_MAX_CHARS } from "./output-publisher";
-
-export function withBlankLineBetweenTextParts(params: {
-  accumulatedText: string;
-  delta: string;
-  partChanged: boolean;
-}): string {
-  if (!params.partChanged) return params.delta;
-  if (params.accumulatedText.length === 0) return params.delta;
-  if (params.delta.length === 0) return params.delta;
-  if (/^\s/u.test(params.delta)) return params.delta;
-  if (/\n\s*\n\s*$/u.test(params.accumulatedText)) return params.delta;
-  if (/\n\s*$/u.test(params.accumulatedText)) return `\n${params.delta}`;
-  return `\n\n${params.delta}`;
-}
 
 export type AssistantTextPartBoundaryState = {
   lastTextPartId: string | null;
@@ -118,8 +105,33 @@ export function removeSilentAssistantTurnMessages(input: {
 
 export type ReasoningChunkState = {
   chunks: Map<string, string>;
+  /** Published text of the chunks past the limit, which later deltas cannot change. */
+  clamped: Map<string, string>;
+  lastSnapshot: string | null;
   seq: number;
 };
+
+export function createReasoningChunkState(): ReasoningChunkState {
+  return { chunks: new Map(), clamped: new Map(), lastSnapshot: null, seq: 0 };
+}
+
+export function resetReasoningChunks(state: ReasoningChunkState): void {
+  state.chunks.clear();
+  state.clamped.clear();
+  state.lastSnapshot = null;
+  state.seq += 1;
+}
+
+function publishedReasoning(state: ReasoningChunkState, chunkId: string, chunk: string): string {
+  const known = state.clamped.get(chunkId);
+  if (known !== undefined) return known;
+  if (chunk.length <= REASONING_DETAIL_MAX_CHARS) return chunk;
+  // The relay trims before it measures, so a raw cut can lose its truncation marker; publish
+  // the relay's own clamped form once the chunk is past the limit.
+  const clamped = clampReasoningDetail(chunk);
+  if (chunk.trim().length > REASONING_DETAIL_MAX_CHARS) state.clamped.set(chunkId, clamped);
+  return clamped;
+}
 
 export function consumeReasoningChunkEvent(
   state: ReasoningChunkState,
@@ -133,6 +145,7 @@ export function consumeReasoningChunkEvent(
 } {
   if (event.type === "end") {
     state.chunks.delete(event.chunkId);
+    state.clamped.delete(event.chunkId);
     return { publishStart: false, snapshot: null };
   }
 
@@ -140,6 +153,7 @@ export function consumeReasoningChunkEvent(
     if (!state.chunks.has(event.chunkId)) {
       state.chunks.set(event.chunkId, "");
     }
+    state.lastSnapshot = null;
     return { publishStart: true, snapshot: null };
   }
 
@@ -150,14 +164,9 @@ export function consumeReasoningChunkEvent(
     return { publishStart, snapshot: null };
   }
 
+  const snapshot = publishedReasoning(state, event.chunkId, chunk);
+  if (snapshot === state.lastSnapshot) return { publishStart, snapshot: null };
+  state.lastSnapshot = snapshot;
   state.seq += 1;
-  return {
-    publishStart,
-    // The relay trims before it measures, so a raw cut can lose its truncation marker; publish
-    // the relay's own clamped form once the chunk is past the limit.
-    snapshot: {
-      delta: chunk.length > REASONING_DETAIL_MAX_CHARS ? clampReasoningDetail(chunk) : chunk,
-      seq: state.seq,
-    },
-  };
+  return { publishStart, snapshot: { delta: snapshot, seq: state.seq } };
 }

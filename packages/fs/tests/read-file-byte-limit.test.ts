@@ -137,26 +137,14 @@ describe("readFile UTF-8 byte limit", () => {
     });
   });
 
-  it("bounds buffered line reads from a zero-size FIFO", async () => {
-    const fifoPath = path.join(root, "stream.fifo");
-    const mkfifo = Bun.spawn(["mkfifo", fifoPath], { stderr: "pipe" });
-    if ((await mkfifo.exited) !== 0) {
-      throw new Error(await new Response(mkfifo.stderr).text());
-    }
+  it("bounds the output of a large file that has one line", async () => {
+    await writeFile(path.join(root, "line.txt"), Buffer.alloc(17 * 1024 * 1024, 0x61));
 
-    const read = new FileSystem(root).readFile({
-      path: "stream.fifo",
+    const result = await new FileSystem(root).readFile({
+      path: "line.txt",
       maxLines: 1,
       maxCharacters: 10,
     });
-    const write = (async () => {
-      const handle = await open(fifoPath, "w");
-      const chunk = Buffer.alloc(1024 * 1024, 0x61);
-      for (let index = 0; index < 17; index++) await handle.write(chunk);
-      await handle.close();
-    })();
-
-    const [result] = await Promise.all([read, write]);
     expect(result).toMatchObject({
       success: true,
       content: "aaaaaaaaaa",

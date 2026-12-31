@@ -26,7 +26,6 @@ Language: [`English (primary / canonical)`](../README.md) · [`Traditional Chine
 | [`safari-ime-draft-loss.md`](./safari-ime-draft-loss.md) | Safari/Zhuyin draft loss: root cause, native reproduction, transaction regression, and verification limits |
 | [`native-discord-mirror.md`](./native-discord-mirror.md) | Optional Native conversation recording, Discord child routing, and delivery limits |
 | [`heartbeat.md`](./heartbeat.md) | Proactive follow-ups: setup, legacy inbox migration, supported destinations, delivery verification, and scheduling limits |
-| [`native-surface-verification.md`](./native-surface-verification.md) | Historical verification record for the former standalone native client; current console setup is in `native-surface.md` |
 | [`telegram-surface.md`](./telegram-surface.md) | BotFather, allowlists, groups, forum topics, workflows, conversation memory, verification, and limitations |
 | [`telegram-feature-parity.md`](./telegram-feature-parity.md) | Telegram versus Discord capability matrix: what the router rewrite aligned, every remaining gap with its reason and the change needed, and Telegram-only strengths |
 | [`github-reply-permalinks.md`](./github-reply-permalinks.md) | GitHub issue/PR body and comment reply permalink contract (accepted upstream in PR #35) |
@@ -61,7 +60,7 @@ Language: [`English (primary / canonical)`](../README.md) · [`Traditional Chine
 | [`../CHANGELOG.md`](../CHANGELOG.md) | Change outcomes, historical feature baseline, PR/commit references, and links to durable guides |
 | [`repository-maintenance-2026-12-02.md`](./repository-maintenance-2026-12-02.md) | Complete PR index, consolidated historical-report status, published retention tags, and verified branch cleanup |
 | [`../AGENTS.md`](../AGENTS.md) | Repository commands, test rules, and TypeScript conventions |
-| [`../DEVELOPMENT.md#remote-runner`](../DEVELOPMENT.md#remote-runner) | Native Rust runner used by Core SSH tools: builds, toolchain, and parity tests |
+| [`../DEVELOPMENT.md#runner`](../DEVELOPMENT.md#runner) | Build and test the Rust runner for local and SSH tools |
 | [`agents/issue-tracker.md`](./agents/issue-tracker.md) | How open and deferred work is tracked in local Markdown files and when issue documents are removed |
 
 > [!NOTE]

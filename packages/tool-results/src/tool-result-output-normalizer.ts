@@ -3,11 +3,7 @@ import type { ToolModelMessage } from "ai";
 import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
 import { stripVTControlCharacters } from "node:util";
 
-import type {
-  CreatedToolResultArtifact,
-  ToolResultArtifactError,
-  ToolResultArtifactStore,
-} from "./tool-result-artifact-store";
+import type { ToolResultArtifactStore } from "./tool-result-artifact-store";
 
 const GENERATED_OVERFLOW_REFERENCE =
   /^\[tool result overflow\]\nThe tool completed, but its output exceeded the inline limit\.\n(?:Complete captured output: tool-result:\/\/[0-9a-f-]{36}\nUse grep with this URI as path to search the complete output, or use read with this URI and start: \{ "type": "offset", "offset": 0 \}\. Reuse nextStart unchanged while more content remains\. Do not re-run the original tool\.|The complete output could not be retained\. Narrow the request or re-run the tool\.)$/u;
@@ -55,14 +51,12 @@ export type ToolResultOutputNormalizerConfig = {
   maxInlineBytes: number;
   artifactTtlMs: number;
   maxArtifactBytesPerScope: number;
-  maxArtifactBytes?: number;
 };
 
 export type LegacyToolResultOutputNormalizerConfig = {
   maxPreviewBytes: number;
   artifactTtlMs: number;
   artifactMaxBytesPerSession: number;
-  maxArtifactBytes?: number;
 };
 
 export type ToolResultOutputNormalizerOwner = ({ scopeId: string } | { sessionId: string }) & {
@@ -87,24 +81,8 @@ function utf8Bytes(value: string): number {
 }
 
 function removeUnsafeControls(value: string): string {
-  const withoutTerminalControls = stripVTControlCharacters(value);
-  const withoutUnsafeControls = Array.from(withoutTerminalControls)
-    .filter((character) => {
-      const code = character.codePointAt(0) ?? 0;
-      return code === 0x09 || code === 0x0a || code >= 0x20;
-    })
-    .join("");
-  return withoutUnsafeControls
-    .replace(
-      /\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASS|KEY|CREDENTIALS)[A-Z0-9_]*)=([^\s]+)/giu,
-      "$1=<redacted>",
-    )
-    .replace(/(['"]?\s*authorization\s*:\s*)([^'"\n]+)(['"]?)/giu, "$1<redacted>$3")
-    .replace(/(https?:\/\/)([^\s/:@]+):([^\s@]+)@/giu, "$1<redacted>:<redacted>@")
-    .replace(
-      /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,})\b/gu,
-      "<redacted>",
-    );
+  // oxlint-disable-next-line no-control-regex
+  return stripVTControlCharacters(value).replace(/[\0-\x08\x0b-\x1f]/g, "");
 }
 
 function buildOverflowReference(uri?: string): string {
@@ -121,7 +99,6 @@ function resolveConfig(
     maxInlineBytes: config.maxPreviewBytes,
     artifactTtlMs: config.artifactTtlMs,
     maxArtifactBytesPerScope: config.artifactMaxBytesPerSession,
-    ...(config.maxArtifactBytes === undefined ? {} : { maxArtifactBytes: config.maxArtifactBytes }),
   };
 }
 
@@ -136,19 +113,15 @@ function serializeOutput(
     try: () => JSON.stringify(value, null, 2),
     catch: (cause) => ({ cause }),
   });
-  const outcome = captured.match<
-    { readonly value: string | undefined } | { readonly cause: unknown }
-  >({
-    ok: (value) => ({ value }),
-    err: ({ cause }) => ({ cause }),
-  });
-  if ("value" in outcome) return Result.ok(outcome.value);
-  if (Panic.is(outcome.cause)) throw outcome.cause;
-  return Result.err(
-    new ToolResultOutputSerializationFailed({
-      message: "Tool result output is not JSON-serializable",
-    }),
-  );
+  if (captured.isErr()) {
+    if (Panic.is(captured.error.cause)) throw captured.error.cause;
+    return Result.err(
+      new ToolResultOutputSerializationFailed({
+        message: "Tool result output is not JSON-serializable",
+      }),
+    );
+  }
+  return Result.ok(captured.value);
 }
 
 export function createOverflowReferenceNormalizer(
@@ -158,22 +131,18 @@ export function createOverflowReferenceNormalizer(
 
   function prepareCapturedText(value: string): string {
     if (GENERATED_OVERFLOW_REFERENCE.test(value)) return value;
-    value = removeUnsafeControls(value);
-    if (params.sanitize) value = removeUnsafeControls(params.sanitize(value));
-    return value;
+    const withoutControls = removeUnsafeControls(value);
+    return params.sanitize?.(withoutControls) ?? withoutControls;
   }
 
-  async function normalizeCapturedText(
+  async function spillPreparedText(
     value: string,
     context: Parameters<NormalizeToolResultOutputFn>[1],
     spill: boolean,
-    config = resolveConfig(params.getOutputConfig()),
+    config: ToolResultOutputNormalizerConfig,
   ): Promise<string> {
-    if (GENERATED_OVERFLOW_REFERENCE.test(value)) return value;
-    value = prepareCapturedText(value);
-    if (!spill) return value;
+    if (!spill || GENERATED_OVERFLOW_REFERENCE.test(value)) return value;
 
-    let uri: string | undefined;
     const artifact = await params.artifacts?.create({
       scopeId: ownerScopeId(params.owner),
       requestId: params.owner.requestId,
@@ -181,26 +150,17 @@ export function createOverflowReferenceNormalizer(
       content: value,
       ttlMs: config.artifactTtlMs,
       maxBytesPerScope: config.maxArtifactBytesPerScope,
-      ...(config.maxArtifactBytes === undefined
-        ? {}
-        : { maxArtifactBytes: config.maxArtifactBytes }),
     });
-    if (artifact) {
-      const outcome = artifact.match<
-        { value: CreatedToolResultArtifact } | { error: ToolResultArtifactError }
-      >({
-        ok: (value) => ({ value }),
-        err: (error) => ({ error }),
-      });
-      if ("value" in outcome) {
-        uri = outcome.value.uri;
-      } else {
+    const uri = artifact?.match({
+      ok: (created) => created.uri,
+      err: (error) => {
         logger.warn("tool.artifact.write_failed", {
           toolName: context.toolName,
-          errorTag: outcome.error._tag,
+          errorTag: error._tag,
         });
-      }
-    }
+        return undefined;
+      },
+    });
 
     logger.info("tool.result.overflow", {
       toolName: context.toolName,
@@ -266,6 +226,12 @@ export function createOverflowReferenceNormalizer(
     return itemIndex === undefined ? `${outputIndex}` : `${outputIndex}:${itemIndex}`;
   }
 
+  function preparedTexts(measured: readonly MeasuredText[]): ReadonlyMap<string, string> {
+    return new Map(
+      measured.map((item) => [measuredTextKey(item.outputIndex, item.itemIndex), item.value]),
+    );
+  }
+
   function selectSpills(measured: readonly MeasuredText[], maxInlineBytes: number): Set<string> {
     let inlineBytes = measured.reduce((sum, item) => sum + item.bytes, 0);
     const selected = new Set<string>();
@@ -291,19 +257,32 @@ export function createOverflowReferenceNormalizer(
     output: ToolResultOutput,
     context: Parameters<NormalizeToolResultOutputFn>[1],
     outputIndex: number,
+    prepared: ReadonlyMap<string, string>,
     selected: ReadonlySet<string>,
     config: ToolResultOutputNormalizerConfig,
   ): Promise<ToolResultOutput> {
     const spillOutput = selected.has(measuredTextKey(outputIndex));
+    const preparedText = (text: string, itemIndex?: number): string =>
+      prepared.get(measuredTextKey(outputIndex, itemIndex)) ?? prepareCapturedText(text);
 
     if (output.type === "text" || output.type === "error-text") {
-      const value = await normalizeCapturedText(output.value, context, spillOutput, config);
+      const value = await spillPreparedText(
+        preparedText(output.value),
+        context,
+        spillOutput,
+        config,
+      );
       return { ...output, value };
     }
 
     if (output.type === "execution-denied") {
       if (!output.reason) return output;
-      const reason = await normalizeCapturedText(output.reason, context, spillOutput, config);
+      const reason = await spillPreparedText(
+        preparedText(output.reason),
+        context,
+        spillOutput,
+        config,
+      );
       return { ...output, reason };
     }
 
@@ -313,15 +292,15 @@ export function createOverflowReferenceNormalizer(
         output.type === "error-json"
           ? { ...output, type: "error-text", value: UNSERIALIZABLE_JSON_OUTPUT }
           : { ...output, type: "text", value: UNSERIALIZABLE_JSON_OUTPUT };
-      const serializedOutcome = serialized.match<
-        { readonly ok: true; readonly value: string | undefined } | { readonly ok: false }
-      >({
-        err: () => ({ ok: false }),
-        ok: (value) => ({ ok: true, value }),
-      });
-      if (!serializedOutcome.ok || serializedOutcome.value === undefined) return unserializable();
+      if (serialized.isErr()) return unserializable();
+      if (serialized.value === undefined) return unserializable();
       if (!spillOutput) return output;
-      const value = await normalizeCapturedText(serializedOutcome.value, context, true, config);
+      const value = await spillPreparedText(
+        prepareCapturedText(serialized.value),
+        context,
+        true,
+        config,
+      );
       return output.type === "error-json"
         ? { ...output, type: "error-text", value }
         : { ...output, type: "text", value };
@@ -331,8 +310,8 @@ export function createOverflowReferenceNormalizer(
       const value = await Promise.all(
         output.value.map(async (item, itemIndex) => {
           if (item.type !== "text") return item;
-          const text = await normalizeCapturedText(
-            item.text,
+          const text = await spillPreparedText(
+            preparedText(item.text, itemIndex),
             context,
             selected.has(measuredTextKey(outputIndex, itemIndex)),
             config,
@@ -353,6 +332,7 @@ export function createOverflowReferenceNormalizer(
       output,
       context,
       0,
+      preparedTexts(measured),
       selectSpills(measured, config.maxInlineBytes),
       config,
     );
@@ -368,6 +348,7 @@ export function createOverflowReferenceNormalizer(
         ? []
         : measureOutput(entry.output, outputIndex),
     );
+    const prepared = preparedTexts(measured);
     const selected = selectSpills(measured, config.maxInlineBytes);
 
     return await Promise.all(
@@ -380,7 +361,14 @@ export function createOverflowReferenceNormalizer(
         if (!outputSelected && normalizeUnspilled !== normalize) {
           return await normalizeUnspilled(entry.output, entry.context);
         }
-        return await normalizeOutput(entry.output, entry.context, outputIndex, selected, config);
+        return await normalizeOutput(
+          entry.output,
+          entry.context,
+          outputIndex,
+          prepared,
+          selected,
+          config,
+        );
       }),
     );
   };

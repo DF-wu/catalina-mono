@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { Panic, Result } from "better-result";
 import { GrammyError } from "grammy";
 
-import { captureError } from "../../../src/shared/error-capture";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import { projectTelegramError } from "../../../src/surface/telegram/telegram-error-projection";
 
 describe("Telegram error projection", () => {

@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { Result } from "better-result";
 import type { DisplayMessage, NativeQuestion } from "@stanley2058/lilac-client-protocol";
-import type { SqliteTranscriptStore } from "../../../src/transcript/transcript-store";
-import { NativeStore } from "../../../src/surface/native/store";
+import type { SqliteTranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
+import { NativeStore } from "@stanley2058/lilac-native-store/store";
 import {
   directMessageHistory,
   longArticles,
@@ -538,7 +538,7 @@ function seedQuestionThread(store: NativeStore, transcript: SqliteTranscriptStor
     thread.id,
     0,
     "Check with me before you deploy the preview.",
-    "These cards show settled questions. Send `ask me` for live ones.",
+    "These cards show settled questions. Send `ask me`, `ask me for a secret`, or `ask me for a login` for live ones.",
   );
   const question = (id: string, respondentId: string, view: NativeQuestion["view"]) => {
     store

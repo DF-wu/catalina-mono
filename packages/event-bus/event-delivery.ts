@@ -22,11 +22,7 @@ export class EventHandlerFailed extends TaggedError("EventHandlerFailed")<{
   readonly message: string;
 }> {}
 
-export class EventDeadLetterFailed extends TaggedError("EventDeadLetterFailed")<{
-  readonly message: string;
-}> {}
-
-export type EventDeliveryError = EventContractInvalid | EventHandlerFailed | EventDeadLetterFailed;
+export type EventDeliveryError = EventContractInvalid | EventHandlerFailed;
 
 export class EventPublishContractInvalid extends TaggedError("EventPublishContractInvalid")<{
   readonly eventType: string;
@@ -36,20 +32,17 @@ export class EventPublishContractInvalid extends TaggedError("EventPublishContra
 export class EventPublishTransportFailed extends TaggedError("EventPublishTransportFailed")<{
   readonly cause: unknown;
   readonly eventType: string;
-  readonly topic: string;
   readonly message: string;
+  /** The request is stored and may still be published. The same delivery ID never makes a second one. */
+  readonly pending?: true;
 }> {}
 
 export class EventTopicOperationUnsupported extends TaggedError("EventTopicOperationUnsupported")<{
-  readonly operation: "watermark" | "trim" | "retire-consumer-group";
-  readonly topic: string;
   readonly message: string;
 }> {}
 
 export class EventTopicOperationFailed extends TaggedError("EventTopicOperationFailed")<{
   readonly cause: unknown;
-  readonly operation: "watermark" | "trim" | "retire-consumer-group";
-  readonly topic: string;
   readonly message: string;
 }> {}
 
@@ -58,12 +51,13 @@ export class EventBusCloseFailed extends TaggedError("EventBusCloseFailed")<{
   readonly message: string;
 }> {}
 
-export function applyEventDeliveryPolicy(error: EventDeliveryError): DeliveryDisposition {
+export function applyEventDeliveryPolicy(
+  error: EventDeliveryError,
+): "dead-letter" | "park-pending" {
   switch (error._tag) {
     case "EventContractInvalid":
       return "dead-letter";
     case "EventHandlerFailed":
-    case "EventDeadLetterFailed":
       return "park-pending";
   }
 }
@@ -134,15 +128,12 @@ export type RawDeliveryDependencies = {
 
 export class EventDeliveryStartFailed extends TaggedError("EventDeliveryStartFailed")<{
   readonly cause: unknown;
-  readonly topic: string;
   readonly message: string;
 }> {}
 
 export class EventDeliveryTransportFailed extends TaggedError("EventDeliveryTransportFailed")<{
   readonly cause: unknown;
   readonly operation: "read" | "ack" | "cleanup";
-  readonly topic: string;
-  readonly cursor?: Cursor;
   readonly message: string;
 }> {}
 
@@ -150,21 +141,16 @@ export class EventPostCommitObservationFailed extends TaggedError(
   "EventPostCommitObservationFailed",
 )<{
   readonly cause: unknown;
-  readonly topic: string;
-  readonly cursor: Cursor;
   readonly message: string;
 }> {}
 
 export class EventDeliveryStopped extends TaggedError("EventDeliveryStopped")<{
   readonly reason: "requested" | "tail-cannot-park" | "dead-letter-failed";
-  readonly topic: string;
-  readonly cursor: Cursor;
   readonly message: string;
 }> {}
 
 export class EventDeliveryStopFailed extends TaggedError("EventDeliveryStopFailed")<{
   readonly cause: unknown;
-  readonly topic: string;
   readonly message: string;
 }> {}
 
@@ -177,8 +163,6 @@ export class EventRequestPublicationConfirmationFailed extends TaggedError(
   "EventRequestPublicationConfirmationFailed",
 )<{
   readonly cause: unknown;
-  readonly requestDeliveryId: string;
-  readonly expectedStreamId: string;
   readonly message: string;
 }> {}
 
@@ -192,31 +176,18 @@ export class EventRequestPublicationClaimFailed extends TaggedError(
   "EventRequestPublicationClaimFailed",
 )<{
   readonly cause: unknown;
-  readonly operation: "abandon" | "acquire";
-  readonly requestDeliveryId: string;
   readonly message: string;
 }> {}
 
 export class EventRequestPublicationClaimUnsupported extends TaggedError(
   "EventRequestPublicationClaimUnsupported",
 )<{
-  readonly operation: "abandon" | "acquire" | "publish";
   readonly message: string;
 }> {}
 
 export class EventRequestPublicationClaimFenced extends TaggedError(
   "EventRequestPublicationClaimFenced",
 )<{
-  readonly requestDeliveryId: string;
-  readonly message: string;
-}> {}
-
-export class EventOutputStreamExpiryUnavailable extends TaggedError(
-  "EventOutputStreamExpiryUnavailable",
-)<{
-  readonly reason: "unsupported" | "transport-unavailable" | "expiry-uncertain";
-  readonly requestId: string;
-  readonly topic: string;
   readonly message: string;
 }> {}
 
@@ -229,7 +200,5 @@ export class EventFetchTransportFailed extends TaggedError("EventFetchTransportF
 export class EventFetchContractInvalid extends TaggedError("EventFetchContractInvalid")<{
   readonly topic: string;
   readonly cursor: Cursor;
-  readonly contractError: EventContractInvalid;
-  readonly evidence?: EventTransportEvidence;
   readonly message: string;
 }> {}

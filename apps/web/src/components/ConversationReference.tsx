@@ -24,6 +24,7 @@ import { attempt, IconButton } from "./ui";
 import { toast } from "./ui/toast";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "./ui/hover-card";
 import { SkeletonLines } from "./ui/skeleton";
+import { useVisibleOnline } from "./use-visible-online";
 
 // The preview renders messages, whose own links render these badges.
 const ReferencePreview = lazy(() => import("./ReferencePreview"));
@@ -133,7 +134,9 @@ export function ReferenceActions({
 }) {
   return (
     <ContextMenu>
-      <ContextMenuTrigger render={<span className="inline" />}>{children}</ContextMenuTrigger>
+      <ContextMenuTrigger render={<span className="inline min-w-0 max-w-full" />}>
+        {children}
+      </ContextMenuTrigger>
       <ContextMenuContent>
         <CopyReferenceItem target={target} />
         <ContextMenuItem render={<a href={referenceHref(target)} />}>
@@ -154,7 +157,8 @@ export function ReferenceActions({
 export function ConversationBadge({ target }: { target: ConversationReference }) {
   const workspace = useOptionalWorkspace();
   const viewer = useFileViewer();
-  const query = useQuery(referenceOptions(workspace?.client, target));
+  const { ref, enabled } = useVisibleOnline(workspace?.client);
+  const query = useQuery({ ...referenceOptions(workspace?.client, target), enabled });
   const snippet = query.error ? undefined : query.data?.snippet;
   const title = (!query.error && query.data?.title) || target.sessionId;
   const sourceUrl =
@@ -166,9 +170,12 @@ export function ConversationBadge({ target }: { target: ConversationReference })
     <HoverCard>
       <ReferenceActions target={target} sourceUrl={sourceUrl}>
         <HoverCardTrigger
+          ref={ref}
           delay={300}
           render={
             <Button
+              nativeButton={false}
+              role="link"
               variant="reference"
               className="no-underline hover:no-underline inline-flex max-w-full h-auto gap-1 px-2 rounded-sm [font-weight:inherit]"
               render={<a href={referenceHref(target)} />}

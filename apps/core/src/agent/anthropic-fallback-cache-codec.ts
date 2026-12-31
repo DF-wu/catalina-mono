@@ -20,31 +20,12 @@ export type AnthropicFallbackCacheRecord =
       readonly cachedAt: number;
     };
 
-export class AnthropicFallbackCacheMalformedSerialization extends TaggedError(
-  "AnthropicFallbackCacheMalformedSerialization",
-)<{
+export class AnthropicFallbackCacheInvalid extends TaggedError("AnthropicFallbackCacheInvalid")<{
   readonly message: string;
 }> {}
 
-export class AnthropicFallbackCacheUnsupportedVersion extends TaggedError(
-  "AnthropicFallbackCacheUnsupportedVersion",
-)<{
-  readonly message: string;
-}> {}
-
-export class AnthropicFallbackCacheCorruptFields extends TaggedError(
-  "AnthropicFallbackCacheCorruptFields",
-)<{
-  readonly message: string;
-}> {}
-
-export type AnthropicFallbackCacheDecodeError =
-  | AnthropicFallbackCacheMalformedSerialization
-  | AnthropicFallbackCacheUnsupportedVersion
-  | AnthropicFallbackCacheCorruptFields;
-
-function corrupt(message: string): AnthropicFallbackCacheCorruptFields {
-  return new AnthropicFallbackCacheCorruptFields({ message });
+function invalid(message: string): AnthropicFallbackCacheInvalid {
+  return new AnthropicFallbackCacheInvalid({ message });
 }
 
 export function decodeAnthropicFallbackCacheRecord(serialized: string): ResultType<
@@ -52,35 +33,21 @@ export function decodeAnthropicFallbackCacheRecord(serialized: string): ResultTy
     readonly value: AnthropicFallbackCacheRecord;
     readonly provenance: "current";
   },
-  AnthropicFallbackCacheDecodeError
+  AnthropicFallbackCacheInvalid
 > {
   const parsedResult = Result.try({
     try: (): unknown => JSON.parse(serialized),
-    catch: () =>
-      new AnthropicFallbackCacheMalformedSerialization({
-        message: "Anthropic fallback cache index is not valid JSON",
-      }),
+    catch: () => invalid("Anthropic fallback cache index is not valid JSON"),
   });
-  const parsedOutcome = parsedResult.match<
-    | { readonly kind: "success"; readonly parsed: unknown }
-    | { readonly kind: "failure"; readonly error: AnthropicFallbackCacheMalformedSerialization }
-  >({
-    ok: (parsed) => ({ kind: "success", parsed }),
-    err: (error) => ({ kind: "failure", error }),
-  });
-  if (parsedOutcome.kind === "failure") return Result.err(parsedOutcome.error);
-  const { parsed } = parsedOutcome;
+  if (parsedResult.isErr()) return Result.err(parsedResult.error);
+  const parsed = parsedResult.value;
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return Result.err(corrupt("Anthropic fallback cache index must be an object"));
+    return Result.err(invalid("Anthropic fallback cache index must be an object"));
   }
   const record = parsed as Record<string, unknown>;
   if (record["version"] !== 1) {
-    return Result.err(
-      new AnthropicFallbackCacheUnsupportedVersion({
-        message: "Anthropic fallback cache index version is unsupported",
-      }),
-    );
+    return Result.err(invalid("Anthropic fallback cache index version is unsupported"));
   }
   if (
     typeof record["cachedAt"] !== "number" ||
@@ -91,13 +58,13 @@ export function decodeAnthropicFallbackCacheRecord(serialized: string): ResultTy
     record["byteLength"] < 0 ||
     (record["mediaType"] !== undefined && typeof record["mediaType"] !== "string")
   ) {
-    return Result.err(corrupt("Anthropic fallback cache index metadata is invalid"));
+    return Result.err(invalid("Anthropic fallback cache index metadata is invalid"));
   }
 
   if (record["status"] === "oversize-image") {
     const expectedKeys = new Set(["version", "status", "mediaType", "byteLength", "cachedAt"]);
     if (Object.keys(record).some((key) => !expectedKeys.has(key))) {
-      return Result.err(corrupt("Anthropic fallback oversize cache index has unknown fields"));
+      return Result.err(invalid("Anthropic fallback oversize cache index has unknown fields"));
     }
     return Result.ok({
       value: {
@@ -112,7 +79,7 @@ export function decodeAnthropicFallbackCacheRecord(serialized: string): ResultTy
   }
 
   if (record["status"] !== "ok") {
-    return Result.err(corrupt("Anthropic fallback cache index status is invalid"));
+    return Result.err(invalid("Anthropic fallback cache index status is invalid"));
   }
   const expectedKeys = new Set([
     "version",
@@ -123,7 +90,7 @@ export function decodeAnthropicFallbackCacheRecord(serialized: string): ResultTy
     "blob",
   ]);
   if (Object.keys(record).some((key) => !expectedKeys.has(key))) {
-    return Result.err(corrupt("Anthropic fallback cache index has unknown fields"));
+    return Result.err(invalid("Anthropic fallback cache index has unknown fields"));
   }
   const decodedBlob = blobRefV1Schema.safeParse(record["blob"]);
   if (
@@ -131,7 +98,7 @@ export function decodeAnthropicFallbackCacheRecord(serialized: string): ResultTy
     decodedBlob.data.byteLength !== record["byteLength"] ||
     decodedBlob.data.expiresAt !== record["cachedAt"] + ANTHROPIC_FALLBACK_CACHE_TTL_MS
   ) {
-    return Result.err(corrupt("Anthropic fallback index reference is invalid"));
+    return Result.err(invalid("Anthropic fallback index reference is invalid"));
   }
   return Result.ok({
     value: {
@@ -145,63 +112,3 @@ export function decodeAnthropicFallbackCacheRecord(serialized: string): ResultTy
     provenance: "current",
   });
 }
-
-const fixtureCachedAt = 1_000;
-const fixtureBlob = {
-  version: 1,
-  objectId: `b1_${"1".repeat(32)}`,
-  sha256: "0".repeat(64),
-  byteLength: 3,
-  expiresAt: fixtureCachedAt + ANTHROPIC_FALLBACK_CACHE_TTL_MS,
-} as const;
-const fixtureCurrent = JSON.stringify({
-  version: 1,
-  status: "ok",
-  mediaType: "application/pdf",
-  byteLength: 3,
-  cachedAt: fixtureCachedAt,
-  blob: fixtureBlob,
-});
-
-export const anthropicFallbackCacheCodecCases = {
-  current: { input: fixtureCurrent, outcome: "ok", provenance: "current" },
-  legacy: {
-    input: JSON.stringify({
-      status: "ok",
-      mediaType: "application/pdf",
-      byteLength: 3,
-      cachedAt: fixtureCachedAt,
-    }),
-    outcome: "error",
-  },
-  "missing-defaulted": {
-    input: JSON.stringify({
-      version: 1,
-      status: "ok",
-      cachedAt: fixtureCachedAt,
-      blob: fixtureBlob,
-    }),
-    outcome: "error",
-  },
-  "unsupported-version": {
-    input: JSON.stringify({
-      version: 2,
-      status: "ok",
-      byteLength: 3,
-      cachedAt: fixtureCachedAt,
-      blob: fixtureBlob,
-    }),
-    outcome: "error",
-  },
-  "malformed-serialization": { input: "{", outcome: "error" },
-  "corrupt-fields": {
-    input: JSON.stringify({
-      version: 1,
-      status: "ok",
-      byteLength: 3,
-      cachedAt: fixtureCachedAt,
-      blob: { ...fixtureBlob, expiresAt: fixtureBlob.expiresAt + 1 },
-    }),
-    outcome: "error",
-  },
-} as const;

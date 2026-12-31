@@ -38,9 +38,6 @@ export const storedResourcePartV1Schema = z.strictObject({
 
 export type StoredResourcePartV1 = z.output<typeof storedResourcePartV1Schema>;
 
-export const busResourcePartV1Schema = storedResourcePartV1Schema;
-export type BusResourcePartV1 = StoredResourcePartV1;
-
 const toolCallPartSchema = z.strictObject({
   type: z.literal("tool-call"),
   toolCallId: nonemptyStringSchema,

@@ -49,10 +49,9 @@ type ToolArgs = z.infer<typeof toolArgsSchema>;
 /** Native labels carry JSON arguments; older labels carry arguments already formatted by Core. */
 export function decodeToolLabelArgs(args: string): ToolArgs | undefined {
   if (!args.startsWith("{")) return undefined;
-  const value = Result.try({ try: () => JSON.parse(args), catch: () => undefined }).match({
-    ok: (value) => value,
-    err: () => undefined,
-  });
+  const value = Result.try({ try: () => JSON.parse(args), catch: () => undefined }).unwrapOr(
+    undefined,
+  );
   const parsed = toolArgsSchema.safeParse(value);
   return parsed.success ? parsed.data : undefined;
 }
@@ -251,13 +250,12 @@ export function activityRowTitle(part: ActivityPart): string {
  * hands the line back to Thinking.
  */
 export function liveActivityPart(
-  parts: readonly ActivityPart[],
-  isWork: (part: ActivityPart) => boolean,
+  work: readonly ActivityPart[],
+  tail: ActivityPart | undefined,
 ): ActivityPart | undefined {
-  const running = parts.findLast((part) => isWork(part) && part.data.state === "running");
+  const running = work.findLast((part) => part.data.state === "running");
   if (running) return running;
-  const last = parts.at(-1);
-  return last && isWork(last) && last.data.state !== "failed" ? last : undefined;
+  return tail && work.at(-1) === tail && tail.data.state !== "failed" ? tail : undefined;
 }
 
 export function liveActivityLabel(part: ActivityPart): string {

@@ -7,24 +7,27 @@ import {
 } from "@stanley2058/lilac-utils";
 import { Panic, Result, type Result as ResultType } from "better-result";
 
-import { ConversationThreadOperationFailed } from "../../conversation/thread-service";
-import type { CustomCommandManager } from "../../custom-commands/manager";
-import { toReplyChainMessage } from "../bridge/request-composition/reply-chain";
-import type { TranscriptStore } from "../../transcript/transcript-store";
-import type { DurableWorkflowStore } from "../../workflow/durable-workflow-store";
-import type { WorkflowProgressTarget } from "../../workflow/workflow-domain";
-import { shouldSuppressRouterForWorkflowReply } from "../../workflow/workflow-router-suppression";
-import type { SurfaceAdapter, SurfaceAdapterEventSource } from "../adapter";
+import { ConversationThreadOperationFailed } from "@stanley2058/lilac-conversation-memory/thread-service";
+import type { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
+import { toReplyChainMessage } from "@stanley2058/lilac-surface-discord/request-composition/reply-chain";
+import type { TranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
+import type { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import type { WorkflowProgressTarget } from "@stanley2058/lilac-workflow/workflow-domain";
+import { shouldSuppressRouterForWorkflowReply } from "@stanley2058/lilac-workflow/workflow-router-suppression";
+import type {
+  SurfaceAdapter,
+  SurfaceAdapterEventSource,
+} from "@stanley2058/lilac-surface-contracts/adapter";
 import { bridgeAdapterToBus } from "../bridge/publish-to-bus";
 import { bridgeBusToAdapter } from "../bridge/subscribe-from-bus";
 import {
   createDescriptorBoundSurfaceAdapter,
   createDescriptorBoundSurfaceEventSource,
-} from "../produced-ref-guard";
-import type { SurfaceRuntimeDescriptor } from "../runtime-descriptor";
+} from "@stanley2058/lilac-surface-contracts/produced-ref-guard";
+import type { SurfaceRuntimeDescriptor } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 import { TelegramAdapter } from "./telegram-adapter";
 import { isTelegramChatAllowed } from "./telegram-guards";
-import { tryParseTelegramSessionId } from "./telegram-ids";
+import { tryParseTelegramSessionId } from "@stanley2058/lilac-surface-contracts/telegram/telegram-ids";
 import { startTelegramRequestRouter } from "./telegram-request-router";
 import {
   createTelegramRelayPolicy,
@@ -168,7 +171,6 @@ export async function hydrateTelegramConversationAttachments(input: {
   if (!input.adapter) {
     return Result.err(
       new ConversationThreadOperationFailed({
-        operation: "summarize-thread",
         message: "Telegram conversation storage is unavailable",
       }),
     );
@@ -186,7 +188,6 @@ export async function hydrateTelegramConversationAttachments(input: {
     err: (error) =>
       Result.err(
         new ConversationThreadOperationFailed({
-          operation: "summarize-thread",
           message: error.message,
         }),
       ),
@@ -195,7 +196,6 @@ export async function hydrateTelegramConversationAttachments(input: {
         ? Result.ok({ ref, attachments: toReplyChainMessage(message).attachments })
         : Result.err(
             new ConversationThreadOperationFailed({
-              operation: "summarize-thread",
               message: `Surface message not found: ${input.ref.messageId}`,
             }),
           ),
@@ -277,7 +277,6 @@ export function createTelegramSurfaceRuntimeEntry(
           eventSource: telegram.eventSource,
           platform: "telegram",
           bus: deps.bus,
-          subscriptionId: id,
           transcriptStore: deps.getTranscriptStore(),
         });
         deps.logger.debug("Telegram adapter ingress started", { subscriptionId: id });
@@ -304,6 +303,7 @@ export function createTelegramSurfaceRuntimeEntry(
               bus: deps.bus,
               platform: "telegram",
               policy,
+              reportFatalError: deps.reportFatalError,
               subscriptionId: id,
               transcriptStore: deps.getTranscriptStore(),
             });

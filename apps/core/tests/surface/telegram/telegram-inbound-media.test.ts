@@ -7,7 +7,7 @@ import {
   type ResolvedSurfaceAttachment,
   type SurfaceAttachmentRef,
   type SurfaceAttachmentResolver,
-} from "../../../src/surface/adapter";
+} from "@stanley2058/lilac-surface-contracts/adapter";
 import {
   appendTelegramMediaToUserContent,
   createTelegramInboundMediaBudget,
@@ -17,7 +17,7 @@ import {
   type TelegramBusUserContentPart,
   type TelegramInboundMediaRef,
 } from "../../../src/surface/telegram/telegram-inbound-media";
-import { getTestBlobStore } from "../../helpers/blob-store";
+import { getTestBlobStore } from "../../../../../packages/blob-storage/tests/helpers/blob-store";
 import { toTelegramRawEnvelope } from "../../../src/surface/telegram/telegram-raw";
 import { makeMessage } from "./telegram-fixtures";
 

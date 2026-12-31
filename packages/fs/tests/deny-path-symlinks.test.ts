@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { FileSystem, prewarmFffFinders } from "../src";
+import { FileSystem } from "../src";
 
 describe("filesystem deny paths through symlinks", () => {
   let baseDir: string;
@@ -56,11 +56,9 @@ describe("filesystem deny paths through symlinks", () => {
 
     const globResult = await fileSystem.glob({ patterns: ["**/*"], baseDir: aliasDir });
     const grepResult = await fileSystem.grep({ pattern: "secret", baseDir: aliasDir });
-    const fuzzyResult = await fileSystem.fuzzySearchFiles({ query: "secret", baseDir: aliasDir });
 
     expect(globResult.error).toContain("Access denied");
     expect(grepResult.error).toContain("Access denied");
-    expect(fuzzyResult.error).toContain("Access denied");
   });
 
   it("blocks grep when a selected file aliases a denied target", async () => {
@@ -72,18 +70,6 @@ describe("filesystem deny paths through symlinks", () => {
 
     expect(result.error).toContain("Access denied");
     expect(result.results).toEqual([]);
-  });
-
-  it("does not prewarm an FFF finder through an alias into a denied directory", async () => {
-    const aliasDir = path.join(baseDir, "prewarm-alias");
-    await symlink(protectedDir, aliasDir);
-
-    const [result] = await prewarmFffFinders({
-      basePaths: [aliasDir],
-      denyPaths: [protectedDir],
-    });
-
-    expect(result).toEqual({ basePath: aliasDir, ok: false, skipped: "deny-path" });
   });
 
   it("blocks writes and edits through an alias into a denied directory", async () => {
@@ -122,24 +108,6 @@ describe("filesystem deny paths through symlinks", () => {
     expect(editResult.success ? undefined : editResult.error.code).toBe("PERMISSION");
     expect(hashlineResult.success).toBe(false);
     expect(hashlineResult.success ? undefined : hashlineResult.error.code).toBe("PERMISSION");
-    expect(await Bun.file(protectedFile).text()).toBe("secret\n");
-  });
-
-  it("blocks deletes through denied parent aliases without following final symlinks", async () => {
-    const aliasDir = path.join(baseDir, "delete-alias");
-    await symlink(protectedDir, aliasDir);
-    const allowedFileAlias = path.join(baseDir, "allowed-file-alias");
-    await symlink(protectedFile, allowedFileAlias);
-    const fileSystem = new FileSystem(baseDir, { denyPaths: [protectedDir] });
-
-    const deniedResult = await fileSystem.deleteFile({
-      path: path.join(aliasDir, "secret.txt"),
-    });
-    const allowedResult = await fileSystem.deleteFile({ path: allowedFileAlias });
-
-    expect(deniedResult.success).toBe(false);
-    expect(deniedResult.error).toContain("Access denied");
-    expect(allowedResult.success).toBe(true);
     expect(await Bun.file(protectedFile).text()).toBe("secret\n");
   });
 });

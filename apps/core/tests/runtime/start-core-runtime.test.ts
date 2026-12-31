@@ -16,7 +16,6 @@ function createRuntime(startResult: ReturnType<CoreRuntime["start"]>): CoreRunti
   return {
     start: () => startResult,
     stop: async () => undefined,
-    getBlobStore: () => null,
     recordUnhandledRejection: () => undefined,
   };
 }
@@ -86,9 +85,8 @@ describe("startCoreRuntime", () => {
     if (result.isOk()) expect(result.value).toBe(runtime);
   });
 
-  it("preserves runtime creation failures and their operation", async () => {
+  it("preserves runtime creation failures", async () => {
     const cause = new CoreRuntimeCreateFailed({
-      operation: "durable-stores",
       cause: new Error("schema migration required"),
       message: "schema migration required",
     });
@@ -101,13 +99,11 @@ describe("startCoreRuntime", () => {
     expect(result.isErr()).toBe(true);
     if (result.isErr()) {
       expect(result.error).toBe(cause);
-      expect(result.error).toMatchObject({ operation: "durable-stores" });
     }
   });
 
-  it("preserves runtime start failures and their operation", async () => {
+  it("preserves runtime start failures", async () => {
     const cause = new CoreRuntimeStartFailed({
-      operation: "heartbeat",
       cause: new Error("Redis unavailable"),
       message: "Redis unavailable",
     });
@@ -121,7 +117,6 @@ describe("startCoreRuntime", () => {
     expect(result.isErr()).toBe(true);
     if (result.isErr()) {
       expect(result.error).toBe(cause);
-      expect(result.error).toMatchObject({ operation: "heartbeat" });
     }
   });
 });

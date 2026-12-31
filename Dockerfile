@@ -198,6 +198,19 @@ COPY packages/event-bus/package.json packages/event-bus/package.json
 COPY packages/fs/package.json packages/fs/package.json
 COPY packages/plugin-runtime/package.json packages/plugin-runtime/package.json
 COPY packages/tool-results/package.json packages/tool-results/package.json
+COPY packages/mcp/package.json packages/mcp/package.json
+COPY packages/surface-contracts/package.json packages/surface-contracts/package.json
+COPY packages/workflow/package.json packages/workflow/package.json
+COPY packages/transcript/package.json packages/transcript/package.json
+COPY packages/request-delivery/package.json packages/request-delivery/package.json
+COPY packages/execution/package.json packages/execution/package.json
+COPY packages/discord-store/package.json packages/discord-store/package.json
+COPY packages/native-store/package.json packages/native-store/package.json
+COPY packages/conversation-memory/package.json packages/conversation-memory/package.json
+COPY packages/web-tools/package.json packages/web-tools/package.json
+COPY packages/surface-github/package.json packages/surface-github/package.json
+COPY packages/surface-discord/package.json packages/surface-discord/package.json
+COPY packages/surface-native/package.json packages/surface-native/package.json
 COPY packages/utils/package.json packages/utils/package.json
 COPY patches patches
 
@@ -218,15 +231,14 @@ COPY apps/tool-bridge/build.ts apps/tool-bridge/launcher.ts apps/tool-bridge/cli
      apps/tool-bridge/build-artifacts.ts apps/tool-bridge/invocation-runtime.ts \
      apps/tool-bridge/wire-codecs.ts apps/tool-bridge/native-launcher.go \
      apps/tool-bridge/tsconfig.json apps/tool-bridge/
-COPY apps/core/tsconfig.json apps/core/
-COPY apps/core/src/tool-server/client-arguments.ts apps/core/src/tool-server/client-protocol.ts \
-     apps/core/src/tool-server/
-COPY packages/plugin-runtime/types.ts packages/plugin-runtime/tsconfig.json packages/plugin-runtime/
+COPY packages/plugin-runtime/tool-server-client-arguments.ts \
+     packages/plugin-runtime/tool-server-client-protocol.ts packages/plugin-runtime/types.ts \
+     packages/plugin-runtime/tsconfig.json packages/plugin-runtime/
 COPY packages/utils/build-info.ts packages/utils/find-root.ts packages/utils/runtime-utils.ts \
      packages/utils/tsconfig.json packages/utils/
 RUN (cd apps/tool-bridge && bun build.ts --worker-only)
 
-# The native runner Core uploads to SSH hosts. Linux targets link with rust-lld and macOS targets
+# The native runner that Core starts here and uploads to SSH hosts. Linux targets link with rust-lld and macOS targets
 # with zig, so one Linux builder produces all four binaries.
 FROM rust:1.100-slim-trixie AS remote-runner
 ARG ZIG_VERSION=0.17.1
@@ -248,7 +260,7 @@ RUN ZIG_PLATFORM="$(uname -m)-linux" \
   && rm /tmp/zig.tar.xz
 COPY --from=tools /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /build
-COPY apps/remote-runner/Cargo.toml apps/remote-runner/Cargo.lock apps/remote-runner/index.ts \
+COPY apps/remote-runner/Cargo.toml apps/remote-runner/Cargo.lock apps/remote-runner/binaries.ts \
      apps/remote-runner/
 COPY apps/remote-runner/src apps/remote-runner/src
 COPY scripts/build-remote-runner.ts scripts/
@@ -260,8 +272,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # share a Debian release, so the library finds the glibc it was linked with.
 FROM rust:1.100-slim-trixie AS workflow-parser
 WORKDIR /build
-COPY apps/core/native/workflow-parser/Cargo.toml apps/core/native/workflow-parser/Cargo.lock ./
-COPY apps/core/native/workflow-parser/src src
+COPY packages/workflow/native/workflow-parser/Cargo.toml packages/workflow/native/workflow-parser/Cargo.lock ./
+COPY packages/workflow/native/workflow-parser/src src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     cargo build --release --locked \
@@ -303,14 +315,28 @@ COPY packages/coding-tools packages/coding-tools
 COPY packages/event-bus packages/event-bus
 COPY packages/fs packages/fs
 COPY packages/plugin-runtime packages/plugin-runtime
-COPY apps/remote-runner/index.ts apps/remote-runner/package.json apps/remote-runner/
+COPY apps/remote-runner/binaries.ts apps/remote-runner/index.ts apps/remote-runner/package.json apps/remote-runner/
+COPY apps/remote-runner/client apps/remote-runner/client
 COPY packages/tool-results packages/tool-results
+COPY packages/mcp packages/mcp
+COPY packages/surface-contracts packages/surface-contracts
+COPY packages/workflow packages/workflow
+COPY packages/transcript packages/transcript
+COPY packages/request-delivery packages/request-delivery
+COPY packages/execution packages/execution
+COPY packages/discord-store packages/discord-store
+COPY packages/native-store packages/native-store
+COPY packages/conversation-memory packages/conversation-memory
+COPY packages/web-tools packages/web-tools
+COPY packages/surface-github packages/surface-github
+COPY packages/surface-discord packages/surface-discord
+COPY packages/surface-native packages/surface-native
 COPY packages/utils packages/utils
 COPY --from=web /app/apps/web/dist /app/apps/web/dist
 COPY --from=native-launcher /build/tools /app/apps/tool-bridge/dist/tools
 COPY --from=tool-worker /app/apps/tool-bridge/dist/ /app/apps/tool-bridge/dist/
 COPY --from=remote-runner /build/apps/remote-runner/dist/ /app/apps/remote-runner/dist/
-COPY --from=workflow-parser /build/dist/ /app/apps/core/native/workflow-parser/dist/
+COPY --from=workflow-parser /build/dist/ /app/packages/workflow/native/workflow-parser/dist/
 
 # Keep the launcher and resident worker outside the lilac-writable application build tree.
 COPY --from=native-launcher --chmod=0755 /build/tools /usr/local/bin/tools

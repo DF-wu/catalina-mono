@@ -2,29 +2,33 @@ import type { LilacBus } from "@stanley2058/lilac-event-bus";
 import type { BlobStore } from "@stanley2058/lilac-blob-storage";
 import type { CoreConfig } from "@stanley2058/lilac-utils";
 
-import type { TranscriptStore } from "../transcript/transcript-store";
-import type { SurfaceAdapter, SurfaceAdapterEventSource } from "../surface/adapter";
+import type { TranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
+import type {
+  SurfaceAdapter,
+  SurfaceAdapterEventSource,
+} from "@stanley2058/lilac-surface-contracts/adapter";
 import { bridgeAdapterToBus } from "../surface/bridge/publish-to-bus";
 import { bridgeBusToAdapter } from "../surface/bridge/subscribe-from-bus";
 import {
   createDiscordRelayPolicy,
   createDiscordSurfaceRuntimeDescriptor,
-} from "../surface/discord/discord-runtime-descriptor";
-import type { DiscordQuestionAnswerSource } from "../surface/discord/discord-question-port";
-import type { DiscordRouterView } from "../surface/discord/discord-relay";
+} from "@stanley2058/lilac-surface-discord/discord-runtime-descriptor";
+import type { DiscordQuestionAnswerSource } from "@stanley2058/lilac-surface-discord/discord-question-port";
+import type { DiscordRouterView } from "@stanley2058/lilac-discord-store/discord-relay";
 import {
   createConfiguredGithubSurfaceRuntimeDescriptor,
   createGithubRelayPolicy,
-} from "../surface/github/github-runtime-descriptor";
+} from "@stanley2058/lilac-surface-github/github-runtime-descriptor";
+import { subagentMessages } from "@stanley2058/lilac-surface-native/subagents";
 import {
   SurfaceRuntimeRegistry,
   type SurfaceRuntimeHealthPort,
   type SurfaceRuntimeDescriptor,
-} from "../surface/runtime-descriptor";
+} from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 import {
   startGithubWebhookServer,
   type GithubPublishedRequestLookup,
-} from "../github/webhook/github-webhook-server";
+} from "@stanley2058/lilac-surface-github/webhook/github-webhook-server";
 import {
   createTelegramSurfaceRuntimeEntry,
   type TelegramSurfaceRuntimeInput,
@@ -68,6 +72,7 @@ export function composeBuiltinSurfaceRuntimes(input: ComposeBuiltinSurfaceRuntim
           createDiscordSurfaceRuntimeDescriptor({
             adapter: input.discordAdapter,
             getConfig: input.getConfig,
+            projectDisplayMessages: subagentMessages,
             ...(input.discordQuestionAnswers
               ? { questionAnswers: input.discordQuestionAnswers }
               : {}),
@@ -77,17 +82,13 @@ export function composeBuiltinSurfaceRuntimes(input: ComposeBuiltinSurfaceRuntim
             transcriptStore: input.getTranscriptStore,
             adapterIngress: {
               start: async () => {
-                const id = subscriptionId("adapter-to-bus");
                 const handle = await bridgeAdapterToBus({
                   eventSource: input.descriptorBoundDiscordEventSource,
                   platform: "discord",
                   bus: input.bus,
-                  subscriptionId: id,
                   transcriptStore: input.getTranscriptStore(),
                 });
-                input.logger.debug("bridgeAdapterToBus started", {
-                  subscriptionId: id,
-                });
+                input.logger.debug("bridgeAdapterToBus started", { platform: "discord" });
                 return { platform: "discord", stop: () => handle.stop() };
               },
             },
@@ -107,6 +108,7 @@ export function composeBuiltinSurfaceRuntimes(input: ComposeBuiltinSurfaceRuntim
                       policy,
                       subscriptionId: id,
                       transcriptStore: input.getTranscriptStore(),
+                      reportFatalError: input.reportFatalError,
                     });
                     input.logger.debug("bridgeBusToAdapter started", {
                       subscriptionId: id,
@@ -149,6 +151,7 @@ export function composeBuiltinSurfaceRuntimes(input: ComposeBuiltinSurfaceRuntim
                 policy,
                 subscriptionId: id,
                 transcriptStore: input.getTranscriptStore(),
+                reportFatalError: input.reportFatalError,
               });
               input.logger.debug("GitHub output relay started", {
                 subscriptionId: id,

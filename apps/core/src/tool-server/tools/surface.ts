@@ -1,6 +1,6 @@
-import { isMarkedGithubAgentComment } from "../../github/github-comment-marker";
-import type { DiscordSearchService } from "../../surface/store/discord-search-store";
-import { captureError } from "../../shared/error-capture";
+import { isMarkedGithubAgentComment } from "@stanley2058/lilac-surface-github/github-comment-marker";
+import type { DiscordSearchService } from "@stanley2058/lilac-discord-store/discord-search-store";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import { z } from "zod";
 import fs from "node:fs/promises";
 import { basename } from "node:path";
@@ -13,21 +13,25 @@ import {
   type ServerToolResult,
 } from "@stanley2058/lilac-plugin-runtime";
 
-import { defineServerTool, type ServerTool, type ServerToolCallOptions } from "../types";
+import {
+  DefinedServerTool,
+  defineServerTool,
+  type ServerTool,
+} from "@stanley2058/lilac-surface-contracts/server-tool";
 
-import { isAdapterPlatform } from "../../shared/is-adapter-platform";
+import { isAdapterPlatform } from "@stanley2058/lilac-event-bus/is-adapter-platform";
 import {
   hasCacheBurstProvider,
   SurfacePermissionDenied,
   type SurfaceAdapter,
   type SurfaceOperationError,
   type SurfaceOperationResult,
-} from "../../surface/adapter";
+} from "@stanley2058/lilac-surface-contracts/adapter";
 import type {
   ResolvedSurfaceAdapter,
   SurfaceAdapterResolver,
-} from "../../surface/runtime-descriptor";
-import { SurfaceToolTargetInvalid } from "../../surface/protocol";
+} from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import { SurfaceToolTargetInvalid } from "@stanley2058/lilac-surface-contracts/protocol";
 import type {
   MsgRef,
   RegisteredSurfacePlatform,
@@ -36,40 +40,43 @@ import type {
   SurfaceAttachment,
   SurfaceMessage,
   SurfaceReactionSummary,
-} from "../../surface/types";
+} from "@stanley2058/lilac-surface-contracts/types";
 import {
   getBuiltinSurfaceProtocol,
   inferBuiltinSurfaceToolRequestTarget,
-} from "../../surface/builtin-surface-protocols";
-import type { RequestContext } from "../types";
-import { discordSkippedReply } from "../../tools/skip-reply";
-import type { RecentAgentWriteSnapshot, TranscriptStore } from "../../transcript/transcript-store";
-import { isHeartbeatSessionId } from "../../transcript/heartbeat-handoff";
-import { preserveToolPanic } from "../../tools/tool-result-adapters";
+} from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
+import type { RequestContext } from "@stanley2058/lilac-surface-contracts/server-tool";
+import { discordSkippedReply } from "@stanley2058/lilac-surface-discord/skip-reply";
+import type {
+  RecentAgentWriteSnapshot,
+  TranscriptStore,
+} from "@stanley2058/lilac-transcript/transcript-store";
+import { isHeartbeatSessionId } from "@stanley2058/lilac-transcript/heartbeat-handoff";
+import { preserveToolPanic } from "@stanley2058/lilac-utils/tool-result-adapters";
 
-import type { DiscordChannelScope } from "../../surface/discord/discord-allowlist";
+import type { DiscordChannelScope } from "@stanley2058/lilac-surface-contracts/discord/discord-allowlist";
 import {
   bestEffortAliasForDiscordChannelId,
   resolveDiscordChannelScope,
   shouldAllowDiscordChannel as checkDiscordChannelAllowed,
-} from "../../surface/discord/discord-tool-targets";
+} from "@stanley2058/lilac-surface-contracts/discord/discord-tool-targets";
 import {
   formatToolPathForRequestContext,
   inferMimeTypeFromFilename,
   resolveToolPathForRequestContextResult,
-} from "../../shared/attachment-utils";
+} from "@stanley2058/lilac-fs/attachment-utils";
+import type { DiscordAttachmentMeta } from "@stanley2058/lilac-discord-store/discord-attachment";
 import { isTelegramChatAllowed } from "../../surface/telegram/telegram-guards";
-import { tryParseTelegramSessionId } from "../../surface/telegram/telegram-ids";
-import type { DiscordAttachmentMeta } from "../../surface/discord/discord-attachment";
+import { tryParseTelegramSessionId } from "@stanley2058/lilac-surface-contracts/telegram/telegram-ids";
 import {
   projectDiscordMessage,
   getDiscordMessageKind,
-} from "../../surface/discord/discord-message-projection";
+} from "@stanley2058/lilac-discord-store/discord-message-projection";
 import {
   resolveDiscordReferencedMessage,
   resolveDiscordReferencedMessages,
   surfaceMessageKey,
-} from "../../surface/discord/discord-reference-enrichment";
+} from "@stanley2058/lilac-surface-discord/discord-reference-enrichment";
 
 function surfaceFailure(kind: ServerToolFailure["kind"], message: string): ServerToolFailure {
   return serverToolFailure({
@@ -121,10 +128,7 @@ function captureSurfaceFailure(cause: unknown): SurfaceCapturedFailure {
   return { cause: new Error(message, { cause }), code };
 }
 
-function surfaceExternalFailure(
-  failure: SurfaceCapturedFailure,
-  signal?: AbortSignal,
-): ServerToolFailure {
+function surfaceExternalFailure(failure: SurfaceCapturedFailure): ServerToolFailure {
   const { cause, code } = failure;
   if (Panic.is(cause)) preserveToolPanic(cause);
   const decodedFailure = surfaceFailureSchema.safeParse(cause);
@@ -133,7 +137,7 @@ function surfaceExternalFailure(
   const normalized = message.toLowerCase();
   let category: ServerToolFailure["kind"] = "unavailable";
   switch (true) {
-    case signal?.aborted || /\babort(?:ed)?\b/.test(normalized):
+    case /\babort(?:ed)?\b/.test(normalized):
       category = "cancelled";
       break;
     case /\b(?:timeout|timed out)\b/.test(normalized):
@@ -246,7 +250,7 @@ function createSurfaceMessageRef<P extends RegisteredSurfacePlatform>(
 const surfaceClientSchema = z
   .enum(["discord", "github", "native", "whatsapp", "slack", "telegram", "web"])
   .describe(
-    "Recognized surface wire client/platform. Execution requires a registered adapter. Explicit --client selects the target surface; otherwise the request context supplies the default.",
+    "Target surface platform (e.g. 'discord', 'native', 'github'). Defaults to the current request surface; execution requires a registered adapter.",
   );
 
 type SurfaceClient = z.infer<typeof surfaceClientSchema>;
@@ -320,7 +324,7 @@ function shouldAllowDiscordChannel(
 const DEFAULT_OUTBOUND_MAX_FILE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_OUTBOUND_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 
-export async function loadLocalAttachments(params: {
+async function loadLocalAttachments(params: {
   cwd: string;
   paths: string[];
   filenames?: string[];
@@ -891,11 +895,8 @@ const messagesListInputSchema = baseInputSchema.extend({
   order: MESSAGE_LIST_ORDER_SCHEMA.optional().describe(
     "Optional sort order for returned messages (default: ts_desc).",
   ),
-  includeRaw: z.coerce
-    .boolean()
-    .optional()
-    .describe("Include raw platform payloads (default: false)."),
-  includeAttachments: z.coerce
+  includeRaw: z.boolean().optional().describe("Include raw platform payloads (default: false)."),
+  includeAttachments: z
     .boolean()
     .optional()
     .describe(
@@ -918,10 +919,7 @@ const messagesReadInputSchema = baseInputSchema.extend({
     .describe(
       "Target message id. If omitted, may default to the origin message when requestId encodes it (e.g. 'discord:<sessionId>:<messageId>' or 'github:<OWNER/REPO#N>:<triggerId>').",
     ),
-  includeRaw: z.coerce
-    .boolean()
-    .optional()
-    .describe("Include raw platform payloads (default: false)."),
+  includeRaw: z.boolean().optional().describe("Include raw platform payloads (default: false)."),
 });
 
 const optionalNonEmptyStringListInputSchema = z
@@ -940,15 +938,15 @@ const messagesSendInputSchema = baseInputSchema.extend({
     .describe(
       "Target session/channel. If omitted, defaults to the current request session (LILAC_SESSION_ID, or inferred from requestId when available).",
     ),
-  text: z.string().min(1),
-  replyToMessageId: z.string().min(1).optional(),
+  text: z.string().min(1).describe("Message body text."),
+  replyToMessageId: z.string().min(1).optional().describe("Optional message ID to reply to."),
   triggerRun: z
     .boolean()
     .optional()
     .describe(
       "Native only. Defaults to false: queue the message without running the destination agent. Set triggerRun=true explicitly to request a destination run, subject to the deployment cross-thread execution setting. Heartbeat always queues.",
     ),
-  silent: z.coerce
+  silent: z
     .boolean()
     .optional()
     .describe("Disable all notifications for this message (mentions + reply ping)."),
@@ -956,16 +954,16 @@ const messagesSendInputSchema = baseInputSchema.extend({
     .enum(["embed", "plain"])
     .default("plain")
     .describe(
-      "Discord message style. 'plain' (default) sends regular message content; 'embed' puts the text in an embed.",
+      "Discord message style: 'plain' (default) sends regular message content; 'embed' puts text in an embed.",
     ),
   paths: optionalNonEmptyStringListInputSchema.describe(
-    "Local file paths to attach (resolved relative to request cwd)",
+    "Local file path(s) to attach (relative to request cwd; restricted sessions are limited to their private /tmp directory; resource:// URIs are not supported here—use attachment.add_files for current-reply resources).",
   ),
   filenames: optionalNonEmptyStringListInputSchema.describe(
-    "Optional filenames for each attachment",
+    "Optional override filename(s), positionally matched to paths.",
   ),
   mimeTypes: optionalNonEmptyStringListInputSchema.describe(
-    "Optional mime types for each attachment",
+    "Optional override MIME type(s), positionally matched to paths.",
   ),
 });
 
@@ -977,8 +975,8 @@ const messagesEditInputSchema = baseInputSchema.extend({
     .describe(
       "Target session/channel. If omitted, defaults to the current request session (LILAC_SESSION_ID, or inferred from requestId when available).",
     ),
-  messageId: z.string().min(1),
-  text: z.string().min(1),
+  messageId: z.string().min(1).describe("ID of the message to edit."),
+  text: z.string().min(1).describe("Replacement message body text."),
 });
 
 const messagesDeleteInputSchema = baseInputSchema.extend({
@@ -989,7 +987,7 @@ const messagesDeleteInputSchema = baseInputSchema.extend({
     .describe(
       "Target session/channel. If omitted, defaults to the current request session (LILAC_SESSION_ID, or inferred from requestId when available).",
     ),
-  messageId: z.string().min(1),
+  messageId: z.string().min(1).describe("ID of the message to delete."),
 });
 
 const reactionsListInputSchema = baseInputSchema.extend({
@@ -1047,9 +1045,8 @@ const reactionsRemoveInputSchema = baseInputSchema.extend({
   reaction: z.string().min(1).describe("Reaction emoji (e.g. 👍, ✅, :custom_emoji:)"),
 });
 
-export class Surface implements ServerTool {
-  id = "surface";
-  private readonly tool: ServerTool;
+export class Surface extends DefinedServerTool {
+  protected readonly tool: ServerTool;
 
   constructor(
     private readonly params: {
@@ -1064,13 +1061,14 @@ export class Surface implements ServerTool {
       >;
     },
   ) {
+    super();
     this.tool = defineServerTool({
-      id: this.id,
+      id: "surface",
       callables: ({ callable }) => ({
         "surface.help": callable({
           name: "Surface Help",
           description:
-            "Explain conversation link parsing, cross-surface retrieval, surface terminology, and sessionId formats.",
+            "Explain surface terminology, sessionId/alias formats, conversation URL parsing, and cross-surface retrieval rules.",
           inputSchema: helpInputSchema,
           validation: "zod",
           run: (input, opts) => this.callHelp(input, opts?.context),
@@ -1078,7 +1076,7 @@ export class Surface implements ServerTool {
         "surface.activities.recentAgentWrites": callable({
           name: "Surface Activities Recent Agent Writes",
           description:
-            "List recent visible writes produced by the agent, with session ids, message ids, and thin previews.",
+            "List recent visible messages written by the agent across sessions, with session IDs, message IDs, and short previews.",
           inputSchema: activitiesRecentAgentWritesInputSchema,
           validation: "zod",
           run: (input, opts) => this.callActivitiesRecentAgentWrites(input, opts?.context),
@@ -1086,7 +1084,7 @@ export class Surface implements ServerTool {
         "surface.sessions.list": callable({
           name: "Surface Sessions List",
           description:
-            "List sessions through the selected registered adapter. The adapter may return an explicit unsupported result.",
+            "List sessions or channels through the selected surface adapter (adapters without listing return unsupported).",
           inputSchema: sessionsListInputSchema,
           validation: "zod",
           run: (input, opts) => this.callSessionsList(input, opts?.context),
@@ -1094,21 +1092,23 @@ export class Surface implements ServerTool {
         "surface.sessions.listParticipants": callable({
           name: "Surface Sessions List Participants",
           description:
-            "List current participants through the selected registered adapter. Discord uses thread members or guild members; other adapters may return unsupported.",
+            "List current participants in a session (Discord thread or guild members; other adapters may return unsupported).",
           inputSchema: sessionsListParticipantsInputSchema,
           validation: "zod",
           run: (input, opts) => this.callSessionsListParticipants(input, opts?.context),
         }),
         "surface.messages.list": callable({
           name: "Surface Messages List",
-          description: "List messages for a session.",
+          description:
+            "List messages in a session with cursor pagination and attachment hints (newest-first by default; prefer the Level 1 context tool for normal conversation lookup).",
           inputSchema: messagesListInputSchema,
           validation: "zod",
           run: (input, opts) => this.callMessagesList(input, opts?.context),
         }),
         "surface.messages.read": callable({
           name: "Surface Messages Read",
-          description: "Read a message by id.",
+          description:
+            "Read one message by ID, including full attachment metadata, referenced message, and skipped-reply reason if present.",
           inputSchema: messagesReadInputSchema,
           validation: "zod",
           run: (input, opts) => this.callMessagesRead(input, opts?.context),
@@ -1116,7 +1116,7 @@ export class Surface implements ServerTool {
         "surface.messages.send": callable({
           name: "Surface Messages Send",
           description:
-            "Send a message to a session. Native sends default to triggerRun=false and queue until the sender finishes and the destination is idle. Set triggerRun=true only when you want the destination agent to respond.",
+            "Send a message (and optional local file attachments; restricted sessions are limited to their private /tmp directory) to a surface session. Native sends default to triggerRun=false and queue until the sender finishes and destination is idle. Use orchestrate send to steer/message agent threads, or attachment.add_files to attach files to your current reply.",
           inputSchema: messagesSendInputSchema,
           validation: "zod",
           primaryPositional: "text",
@@ -1124,68 +1124,50 @@ export class Surface implements ServerTool {
         }),
         "surface.messages.edit": callable({
           name: "Surface Messages Edit",
-          description: "Edit a message.",
+          description:
+            "Edit an existing message by ID. Restricted sessions may edit only bot-authored messages.",
           inputSchema: messagesEditInputSchema,
           validation: "zod",
           run: (input, opts) => this.callMessagesEdit(input, opts?.context),
         }),
         "surface.messages.delete": callable({
           name: "Surface Messages Delete",
-          description: "Delete a message.",
+          description:
+            "Delete an existing message by ID. Restricted sessions may delete only bot-authored messages.",
           inputSchema: messagesDeleteInputSchema,
           validation: "zod",
           run: (input, opts) => this.callMessagesDelete(input, opts?.context),
         }),
         "surface.reactions.list": callable({
           name: "Surface Reactions List",
-          description: "List reactions for a message (emoji + count).",
+          description: "List reaction emoji and counts on a message.",
           inputSchema: reactionsListInputSchema,
           validation: "zod",
           run: (input, opts) => this.callReactionsList(input, opts?.context),
         }),
         "surface.reactions.listDetailed": callable({
           name: "Surface Reactions List Detailed",
-          description: "List reactions for a message with per-user details.",
+          description: "List reactions on a message with per-user details.",
           inputSchema: reactionsListDetailedInputSchema,
           validation: "zod",
           run: (input, opts) => this.callReactionsListDetailed(input, opts?.context),
         }),
         "surface.reactions.add": callable({
           name: "Surface Reactions Add",
-          description: "Add a reaction to a message.",
+          description: "Add an emoji reaction to a message.",
           inputSchema: reactionsAddInputSchema,
           validation: "zod",
           run: (input, opts) => this.callReactionsAdd(input, opts?.context),
         }),
         "surface.reactions.remove": callable({
           name: "Surface Reactions Remove",
-          description: "Remove a reaction from a message.",
+          description: "Remove an emoji reaction from a message.",
           inputSchema: reactionsRemoveInputSchema,
           validation: "zod",
           run: (input, opts) => this.callReactionsRemove(input, opts?.context),
         }),
       }),
     });
-  }
-
-  async init(): Promise<void> {
-    await this.tool.init();
-  }
-
-  async destroy(): Promise<void> {
-    await this.tool.destroy();
-  }
-
-  async list() {
-    return await this.tool.list();
-  }
-
-  async call(
-    callableId: string,
-    input: Record<string, unknown>,
-    opts?: ServerToolCallOptions,
-  ): Promise<ServerToolResult> {
-    return await this.tool.call(callableId, input, opts);
   }
 
   private async callHelp(
@@ -1503,10 +1485,7 @@ export class Surface implements ServerTool {
         for (const row of rows) {
           let nativeText: string | undefined;
           if (row.client === "native") {
-            const native = this.resolveAdapter("native", ctx).match({
-              ok: (value) => value,
-              err: () => null,
-            });
+            const native = this.resolveAdapter("native", ctx).unwrapOr(null);
             if (!native) continue;
             const message = (
               await native.adapter.readMsg(
@@ -1515,7 +1494,7 @@ export class Surface implements ServerTool {
                   row.messageId,
                 ),
               )
-            ).match({ ok: (value) => value, err: () => null });
+            ).unwrapOr(null);
             if (!message) continue;
             nativeText = message.text;
           }
@@ -1540,7 +1519,7 @@ export class Surface implements ServerTool {
               cfg,
               ...scope,
             });
-            const include = allowed.match({ ok: (value) => value, err: () => false });
+            const include = allowed.unwrapOr(false);
             if (!include) {
               continue;
             }
@@ -1632,7 +1611,7 @@ export class Surface implements ServerTool {
                 guildId,
                 parentChannelId,
               });
-              const include = allowed.match({ ok: (value) => value, err: () => false });
+              const include = allowed.unwrapOr(false);
               if (!include) continue;
             }
 
@@ -1722,6 +1701,7 @@ export class Surface implements ServerTool {
           }).then((result) => result.mapError((failure) => surfaceExternalFailure(failure))),
         );
       }
+      const readStartedAt = Date.now();
       const messages = yield* surfaceOperationResult(
         await target.resolved.adapter.listMsg(target.sessionRef, {
           limit: input.limit ?? 50,
@@ -1768,7 +1748,7 @@ export class Surface implements ServerTool {
         }
       }
 
-      discordSearch?.observeToolMessages(target.sessionRef, filtered);
+      discordSearch?.observeToolMessages(target.sessionRef, filtered, readStartedAt);
       return Result.ok(
         buildMessagesListOutput({
           session: target.sessionRef,
@@ -1816,9 +1796,10 @@ export class Surface implements ServerTool {
           }).then((result) => result.mapError((failure) => surfaceExternalFailure(failure))),
         );
       }
+      const readStartedAt = Date.now();
       const msg = yield* surfaceOperationResult(await target.resolved.adapter.readMsg(msgRef));
       if (!msg) {
-        discordSearch?.observeToolMessages(target.sessionRef, []);
+        discordSearch?.observeToolMessages(target.sessionRef, [], readStartedAt);
         return Result.ok(
           buildMessagesReadOutput({
             session: target.sessionRef,
@@ -1848,7 +1829,7 @@ export class Surface implements ServerTool {
           );
         }
       }
-      discordSearch?.observeToolMessages(target.sessionRef, [msg]);
+      discordSearch?.observeToolMessages(target.sessionRef, [msg], readStartedAt);
       let referenced =
         target.resolved.platform === "discord" && target.cfg
           ? yield* Result.await(

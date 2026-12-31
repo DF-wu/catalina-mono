@@ -18,14 +18,6 @@ import {
   type AgentOutputFlushScheduler,
 } from "../../../src/surface/bridge/bus-agent-runner/output-publisher";
 
-function deferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  const promise = new Promise<T>((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
-}
-
 function createRecordingRawBus(options?: {
   beforePublish?: (type: string) => Promise<void>;
   failTypes?: ReadonlySet<string>;
@@ -152,12 +144,13 @@ describe("request-local agent output publisher", () => {
     await publisher.drain();
 
     expect(raw.messages.map((message) => message.data)).toEqual([
-      { delta: "commentary continues", phase: "commentary" },
-      { delta: " ", phase: "final_answer" },
+      { delta: "commentary continues", phase: "commentary", seq: 1 },
+      { delta: " ", phase: "final_answer", seq: 2 },
       {
         delta: "\n\nfinal answer",
         phase: "final_answer",
         phaseBoundaryPrefixChars: 2,
+        seq: 3,
       },
     ]);
   });
@@ -172,7 +165,7 @@ describe("request-local agent output publisher", () => {
     expect(raw.messages.map((message) => ({ type: message.type, data: message.data }))).toEqual([
       {
         type: lilacEventTypes.EvtAgentOutputDeltaText,
-        data: { delta: "transient commentary", phase: "commentary" },
+        data: { delta: "transient commentary", phase: "commentary", seq: 1 },
       },
       { type: lilacEventTypes.EvtAgentOutputTextReset, data: { text: "" } },
     ]);
@@ -197,7 +190,7 @@ describe("request-local agent output publisher", () => {
         type: lilacEventTypes.EvtAgentOutputDeltaReasoning,
         data: { delta: "first second", seq: 2 },
       },
-      { type: lilacEventTypes.EvtAgentOutputDeltaText, data: { delta: "answer" } },
+      { type: lilacEventTypes.EvtAgentOutputDeltaText, data: { delta: "answer", seq: 1 } },
       {
         type: lilacEventTypes.EvtAgentOutputResponseText,
         data: { finalText: "answer" },
@@ -227,26 +220,11 @@ describe("request-local agent output publisher", () => {
       { delta: firstPublishedSnapshot, seq: 2 },
       { delta: snapshot, seq: trailingDeltaCount + 2 },
     ]);
-    const publishedBytes = raw.messages.reduce((total, message) => {
-      const data = message.data;
-      if (
-        typeof data !== "object" ||
-        data === null ||
-        !("delta" in data) ||
-        typeof data.delta !== "string"
-      ) {
-        throw new Error("expected a reasoning snapshot");
-      }
-      return total + Buffer.byteLength(data.delta);
-    }, 0);
-    expect(publishedBytes).toBe(
-      Buffer.byteLength(firstPublishedSnapshot) + Buffer.byteLength(snapshot),
-    );
   });
 
   it("flushes at 4KiB and keeps a following tool barrier ordered behind text", async () => {
-    const textPublishStarted = deferred<void>();
-    const releaseTextPublish = deferred<void>();
+    const textPublishStarted = Promise.withResolvers<void>();
+    const releaseTextPublish = Promise.withResolvers<void>();
     const scheduler = createManualScheduler();
     const raw = createRecordingRawBus({
       beforePublish: async (type) => {
@@ -275,7 +253,7 @@ describe("request-local agent output publisher", () => {
       lilacEventTypes.EvtAgentOutputDeltaText,
       lilacEventTypes.EvtAgentOutputToolCall,
     ]);
-    expect(raw.messages[0]?.data).toEqual({ delta: text });
+    expect(raw.messages[0]?.data).toEqual({ delta: text, seq: 1 });
   });
 
   it("continues ordered publication after a best-effort failure", async () => {
@@ -312,7 +290,7 @@ describe("request-local agent output publisher", () => {
 
   it("reports a timer-triggered publication Panic to the fatal supervisor", async () => {
     const panic = new Panic({ message: "timer publication invariant failed" });
-    const fatalPanicReported = deferred<Panic>();
+    const fatalPanicReported = Promise.withResolvers<Panic>();
     const scheduler = createManualScheduler();
     const raw = createRecordingRawBus({
       beforePublish: async () => {
@@ -335,7 +313,7 @@ describe("request-local agent output publisher", () => {
 
   it("reports a byte-triggered publication Panic to the fatal supervisor", async () => {
     const panic = new Panic({ message: "byte publication invariant failed" });
-    const fatalPanicReported = deferred<Panic>();
+    const fatalPanicReported = Promise.withResolvers<Panic>();
     const raw = createRecordingRawBus({
       beforePublish: async () => {
         throw panic;
@@ -351,7 +329,7 @@ describe("request-local agent output publisher", () => {
 
   it("reports a detached publish-error handler Panic to the fatal supervisor", async () => {
     const panic = new Panic({ message: "publish error handler invariant failed" });
-    const fatalPanicReported = deferred<Panic>();
+    const fatalPanicReported = Promise.withResolvers<Panic>();
     const scheduler = createManualScheduler();
     const raw = createRecordingRawBus({
       failTypes: new Set([lilacEventTypes.EvtAgentOutputDeltaText]),

@@ -5,14 +5,14 @@ import {
   TavilyWebSearchProvider,
   resolveWebSearchProvider,
   webSearchInputSchema,
-} from "../../src/tool-server/tools/web-search";
+} from "@stanley2058/lilac-web-tools/web-search";
 import {
   buildOpenAIWebSearchInstructions,
   collectOpenAIWebSearchResults,
   decodeOpenAIWebSearchResponse,
   normalizeCitedUrl,
   stripCitationMarkers,
-} from "../../src/tool-server/tools/web-search/openai-web-search-provider";
+} from "@stanley2058/lilac-web-tools/web-search/openai-web-search-provider";
 
 const servers: Array<{ stop(force?: boolean): void }> = [];
 

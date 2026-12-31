@@ -8,11 +8,11 @@ import type { Message, Update } from "grammy/types";
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils/core-config/v2";
 import type { CoreConfig } from "@stanley2058/lilac-utils";
 
-import { hasSurfaceAttachmentResolver } from "../../../src/surface/adapter";
+import { hasSurfaceAttachmentResolver } from "@stanley2058/lilac-surface-contracts/adapter";
 import { TelegramAdapter } from "../../../src/surface/telegram/telegram-adapter";
 import { composeTelegramMessages } from "../../../src/surface/telegram/telegram-request-router-composition";
-import type { AdapterEvent } from "../../../src/surface/events";
-import { getTestBlobStore } from "../../helpers/blob-store";
+import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
+import { getTestBlobStore } from "../../../../../packages/blob-storage/tests/helpers/blob-store";
 import { FakeBotApiServer } from "./fake-bot-api-server";
 import { makeMessage } from "./telegram-fixtures";
 

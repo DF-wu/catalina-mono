@@ -6,7 +6,7 @@ import path from "node:path";
 import {
   createLilacBus,
   lilacEventTypes,
-  parseCmdRequestMessageData,
+  cmdRequestMessageDataSchema,
   type Message,
 } from "@stanley2058/lilac-event-bus";
 import { Result, type Result as ResultType } from "better-result";
@@ -14,13 +14,13 @@ import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils/core-conf
 import type { CoreConfig } from "@stanley2058/lilac-utils";
 import type { Message as TelegramMessage, Update } from "grammy/types";
 
-import { CustomCommandManager } from "../../../src/custom-commands/manager";
+import { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
 import { bridgeAdapterToBus } from "../../../src/surface/bridge/publish-to-bus";
-import { parseSurfaceMetadataLine } from "../../../src/surface/bridge/surface-metadata";
+import { parseSurfaceMetadataLine } from "@stanley2058/lilac-surface-contracts/surface-metadata";
 import { TelegramAdapter } from "../../../src/surface/telegram/telegram-adapter";
 import { startTelegramRequestRouter } from "../../../src/surface/telegram/telegram-request-router";
-import { createInMemoryDeliveryBus } from "../../helpers/in-memory-delivery-bus";
-import { getTestBlobStore } from "../../helpers/blob-store";
+import { createInMemoryDeliveryBus } from "../../../../../packages/event-bus/tests/helpers/in-memory-delivery-bus";
+import { getTestBlobStore } from "../../../../../packages/blob-storage/tests/helpers/blob-store";
 import { FakeBotApiServer } from "./fake-bot-api-server";
 import {
   BOT_USER_ID,
@@ -136,7 +136,6 @@ async function startChain(cfg: CoreConfig = testConfig(), customCommands?: Custo
     eventSource: created,
     platform: "telegram",
     bus,
-    subscriptionId: "e2e-bridge",
   });
   stopRouter = await startTelegramRequestRouter({
     adapter: created,
@@ -259,7 +258,7 @@ describe("a telegram message reaches the router as a telegram message", () => {
     server.enqueueMessage(privateMessage({ message_id: 35, text: "who am I talking to?" }));
     const msg = await waitForRequest(requests);
 
-    const [message] = parseCmdRequestMessageData(msg.data).messages;
+    const [message] = cmdRequestMessageDataSchema.parse(msg.data).messages;
     expect(message?.role).toBe("user");
     const header =
       typeof message?.content === "string" ? parseSurfaceMetadataLine(message.content) : null;

@@ -15,12 +15,12 @@ test("standalone bridge supplies current configuration through its runtime callb
       `
 import { expect, mock } from "bun:test";
 import { writeFile } from "node:fs/promises";
-import * as core from "@stanley2058/lilac-core";
+import * as core from "@stanley2058/lilac-core/tool-server/host";
 import { getCoreConfig } from "@stanley2058/lilac-utils";
 
 const createPluginManager = core.createCoreToolPluginManager;
 let loadConfig;
-mock.module("@stanley2058/lilac-core", () => ({
+mock.module("@stanley2058/lilac-core/tool-server/host", () => ({
   ...core,
   createCoreToolPluginManager: (params) => {
     loadConfig = params.runtime.getConfig;

@@ -1,11 +1,12 @@
-import { TemporaryTranscriptStore } from "../../helpers/migrated-native-dbs";
+import { TemporaryTranscriptStore } from "../../../../../packages/transcript/tests/helpers/migrated-transcript-db";
 import {
   createFreshOnlyLineage,
   type RunCorePrimaryLineage,
-} from "../../../src/shared/core-primary-lineage";
+} from "@stanley2058/lilac-event-bus/run-primary-lineage";
 import { generatedMessageMetadata } from "@stanley2058/lilac-agent";
 import { describe, expect, it, jest } from "bun:test";
 import {
+  buildCoreLineageManifestV2,
   createLilacBus,
   EventPublishTransportFailed,
   lilacEventTypes,
@@ -18,74 +19,67 @@ import { MockLanguageModelV4 } from "ai/test";
 import { Panic, Result, TaggedError } from "better-result";
 import {
   AiSdkPiAgent,
-  buildSyntheticToolCallId,
   createAgentRunIdleWatchdog,
   hashCanonicalMessagesV1,
   RetryBackoffAborted,
 } from "@stanley2058/lilac-agent";
 import {
-  applyCompleteLevel1Tools,
   assertWorkflowDispatchPolicy,
-  BusAgentRunnerIntakeFailed,
-  BusAgentRunnerRequestHeadersInvalid,
-  BusAgentRunnerQueueAttemptRouteInvalid,
-  busAgentRunnerDeliveryDisposition,
   buildCustomCommandFailureFinalText,
-  customCommandExecutionErrorText,
-  completeLevel1ToolMapping,
-  degradeCorePrimaryLineageForMutation,
   formatBusAgentRunnerDrainFailureForLog,
-  formatClaudeLifecycleLogFields,
   formatAutoCompactionToolDisplay,
   buildDeferredSubagentResultMessages,
-  hasDeferredSubagentResult,
   planDeferredSubagentBoundary,
   persistHeartbeatSurfaceHandoffs,
-  corePrimaryLineageHasCompactionCheckpoint,
   isActiveRuntimeModelCompatible,
   refreshSelectedLevel1Tools,
   resolveAgentRunModel,
   resolveAgentRunModelFallbacks,
-  selectNextNativeModelFallback,
   shouldQueueIncompatibleActiveRuntimeModel,
   shouldLogLevel1ToolCompletionAtInfo,
-  shouldUsePersistentCoreClaudeRuntime,
-  startBusAgentRunnerTerminalCleanup,
   selectPersistedTranscriptMessages,
   selectedLevel1ToolNames,
   resolveCompactionCheckpointMeta,
-  resolveCorePrimaryTranscriptProviderState,
   resolveCoreStableNamedContinuation,
-  resolveModelViewMediaTarget,
-  resolveStoredResourceProviderTarget,
   projectTranscriptMessagesForPersistence,
   toIdleRetryDecision,
-  WORKFLOW_REQUEST_CLAIM_HEARTBEAT_MS,
-  validateCorePrimaryLineageAtRunnerIntake,
-  type BusAgentRunnerTerminalCleanup,
 } from "../../../src/surface/bridge/bus-agent-runner";
 import {
-  CustomCommandExecuteMissingError,
-  CustomCommandExecuteRejectedError,
-  CustomCommandExecuteThrownError,
-  CustomCommandImportError,
-  CustomCommandResultInvalidError,
-  type CustomCommandExecutionError,
-} from "../../../src/custom-commands/manager";
-import { createStoredMessageIdentityProjectionV1 } from "../../../src/transcript/stored-message-materialization";
+  applyCompleteLevel1Tools,
+  formatClaudeLifecycleLogFields,
+  shouldUsePersistentCoreClaudeRuntime,
+} from "../../../src/agent/claude-composition";
+import {
+  BusAgentRunnerIntakeFailed,
+  BusAgentRunnerRequestHeadersInvalid,
+  BusAgentRunnerQueueAttemptRouteInvalid,
+  busAgentRunnerDeliveryDisposition,
+  startBusAgentRunnerTerminalCleanup,
+  type BusAgentRunnerTerminalCleanup,
+} from "../../../src/surface/bridge/bus-agent-runner/errors";
+import {
+  degradeCorePrimaryLineageForMutation,
+  corePrimaryLineageHasCompactionCheckpoint,
+  resolveCorePrimaryTranscriptProviderState,
+  validateCorePrimaryLineageAtRunnerIntake,
+} from "../../../src/surface/bridge/bus-agent-runner/lineage";
+import {
+  selectNextNativeModelFallback,
+  resolveModelViewMediaTarget,
+  resolveStoredResourceProviderTarget,
+} from "../../../src/agent/agent-composition";
+import { createStoredMessageIdentityProjectionV1 } from "@stanley2058/lilac-transcript/stored-message-materialization";
 import { createAgentOutputActivityPublisher } from "../../../src/shared/agent-output-activity";
 import {
   parseSubagentMetaFromRaw,
   parseWorkflowRequestHintFromRaw,
 } from "../../../src/surface/bridge/bus-agent-runner/raw";
 import {
-  buildCoreLineageManifestV2,
   level1TestToolset,
   level1TextStep,
   level1ToolCallStep,
   level1OfferedToolNames,
   createInMemoryRawBus,
-  deferred,
   TEST_BLOB_STORE,
   temporaryTranscriptStore,
   readGeneratedPayload,
@@ -132,7 +126,6 @@ describe("Claude lifecycle logging", () => {
     const failure = new EventPublishTransportFailed({
       cause,
       eventType: "evt.request.lifecycle.changed",
-      topic: "evt.request",
       message: `publish failed token=${secret}`,
     });
     const chunks: string[] = [];
@@ -253,9 +246,8 @@ describe("runner Level 1 catalog selection", () => {
     ]);
   });
 
-  it("passes Claude the exact complete tools and deferred metadata with complete authority", () => {
+  it("gives the agent the complete tools and authority over all of them", () => {
     const toolset = level1TestToolset();
-    const mapping = completeLevel1ToolMapping(toolset);
     const applied: { tools?: ToolSet; names?: ReadonlySet<string> } = {};
 
     applyCompleteLevel1Tools(
@@ -270,9 +262,6 @@ describe("runner Level 1 catalog selection", () => {
       toolset,
     );
 
-    expect(mapping.tools).toBe(toolset.tools);
-    expect(mapping.catalogMetadata).toBe(toolset.catalogMetadata);
-    expect(Object.keys(mapping.catalogMetadata)).toEqual(["deferred_tool"]);
     expect(applied.tools).toBe(toolset.tools);
     expect([...(applied.names ?? [])]).toEqual(["builtin", "find_tools", "deferred_tool"]);
   });
@@ -327,50 +316,6 @@ describe("deferred subagent result", () => {
     expect(JSON.stringify(messages)).not.toContain("synthetic-child-request");
   });
 
-  it("deduplicates a recovered legacy child-request result while emitting only the run ID form", () => {
-    const completion = {
-      runId: "wfrun:subagent:recovered-run",
-      parentToolCallId: "delegate-call",
-      childRequestId: "sub:legacy-child-request",
-      profile: "explore" as const,
-      sessionName: "recovered-audit",
-      status: "resolved" as const,
-      ok: true,
-      finalText: "recovered",
-    };
-    const legacyToolCallId = buildSyntheticToolCallId({
-      prefix: "subagent_result",
-      seed: completion.childRequestId,
-    });
-    const checkpointMessages: ModelMessage[] = [
-      {
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: legacyToolCallId,
-            toolName: "subagent_result",
-            output: { type: "json", value: { status: "resolved" } },
-          },
-        ],
-      },
-    ];
-
-    expect(hasDeferredSubagentResult(checkpointMessages, completion)).toBe(true);
-
-    const emitted = buildDeferredSubagentResultMessages(completion);
-    expect(generatedMessageMetadata(emitted[0]!)?.id).toBe(completion.runId);
-    expect(hasDeferredSubagentResult(emitted, completion)).toBe(true);
-
-    const upgrade = planDeferredSubagentBoundary({
-      canonicalMessages: checkpointMessages,
-      modelInputMessages: [],
-      completions: [completion],
-    });
-    expect(upgrade.append).toEqual(emitted);
-    expect(upgrade.forceNextTurn).toBe(true);
-  });
-
   it("keeps appended results pending until they appear in a model input", () => {
     const completion = {
       runId: "wfrun:subagent:boundary-run",
@@ -410,7 +355,6 @@ describe("deferred subagent result", () => {
     expect(consumed.consumedRunIds).toEqual([completion.runId]);
     expect(consumed.forceNextTurn).toBe(false);
   });
-
   it("recognizes consumption after provider tool-call ID normalization", () => {
     const completion = {
       runId: "wfrun:subagent:normalized-run",
@@ -596,7 +540,7 @@ describe("subagent model selection", () => {
         ],
         canonicalMessages: messages,
       },
-    ]);
+    ]).unwrap();
     const staleStore = {
       saveRequestTranscript() {
         return Result.ok(undefined);
@@ -672,7 +616,7 @@ describe("subagent model selection", () => {
         atoms: manifest.segments[0]!.atoms,
         canonicalMessages: transformedMessages,
       },
-    ]);
+    ]).unwrap();
     expect(
       validateCorePrimaryLineageAtRunnerIntake({
         requestClient: "discord",
@@ -716,24 +660,11 @@ describe("subagent model selection", () => {
   });
 
   it("enables persistent Claude only for Discord primary or stable named ownership", () => {
-    const manifest = buildCoreLineageManifestV2([
-      {
-        atoms: [
-          {
-            kind: "synthetic",
-            source: "test",
-            messageDigest: "11".repeat(32),
-          },
-        ],
-        canonicalMessages: [{ role: "user", content: "hello" }],
-      },
-    ]);
     expect(
       shouldUsePersistentCoreClaudeRuntime({
         runProfile: "primary",
         requestClient: "discord",
         stableNamedContinuation: null,
-        corePrimaryLineage: manifest,
       }),
     ).toBe(true);
     expect(
@@ -741,7 +672,6 @@ describe("subagent model selection", () => {
         runProfile: "primary",
         requestClient: "github",
         stableNamedContinuation: null,
-        corePrimaryLineage: manifest,
       }),
     ).toBe(false);
   });
@@ -770,7 +700,7 @@ describe("subagent model selection", () => {
         },
         canonicalMessages: [{ role: "assistant", content: "request output" }],
       },
-    ]);
+    ]).unwrap();
     expect(
       resolveCorePrimaryTranscriptProviderState({
         targetFamily: "claude-code",
@@ -783,7 +713,7 @@ describe("subagent model selection", () => {
         atoms: [{ kind: "synthetic", source: "test", messageDigest: "22".repeat(32) }],
         canonicalMessages: [{ role: "assistant", content: "unknown provider" }],
       },
-    ]);
+    ]).unwrap();
     expect(
       resolveCorePrimaryTranscriptProviderState({
         targetFamily: "claude-code",
@@ -803,16 +733,13 @@ describe("subagent model selection", () => {
     expect(crossFamily("claude-code")).toBe(true);
   });
 
-  it("marks queue, follow-up, steering, recovery, and synthetic transforms fresh-only", () => {
+  it("marks queue, recovery, compaction, and synthetic transforms fresh-only", () => {
     for (const reason of [
       "queued-request-coalesced",
       "queued-buffer-absorbed-into-steering",
-      "follow-up-transform",
-      "steering-transform",
       "restart-recovery-checkpoint",
       "compaction-checkpoint-transform",
       "synthetic-thread-search-insertion",
-      "deferred-result-insertion",
     ]) {
       expect(degradeCorePrimaryLineageForMutation(reason)).toEqual({
         state: "fresh-only",
@@ -1413,12 +1340,6 @@ describe("agent run activity", () => {
   });
 });
 
-describe("workflow request claim pacing", () => {
-  it("refreshes at one third of the engine's 30s stale-owner threshold", () => {
-    expect(WORKFLOW_REQUEST_CLAIM_HEARTBEAT_MS).toBe(10_000);
-  });
-});
-
 describe("selectPersistedTranscriptMessages", () => {
   const finalMessages = [
     { role: "user", content: "compacted summary" },
@@ -1548,7 +1469,6 @@ describe("selectPersistedTranscriptMessages", () => {
     for (const completedCompactionCount of [1, 3]) {
       expect(
         resolveCompactionCheckpointMeta({
-          runSucceeded: true,
           isPrimary: true,
           isCancelled: false,
           shouldSkipSurfaceReply: false,
@@ -1558,15 +1478,13 @@ describe("selectPersistedTranscriptMessages", () => {
     }
   });
 
-  it("does not mark failed, cancelled, skipped, uncompacted, or non-primary runs", () => {
+  it("does not mark cancelled, skipped, uncompacted, or non-primary runs", () => {
     const base = {
-      runSucceeded: true,
       isPrimary: true,
       isCancelled: false,
       shouldSkipSurfaceReply: false,
       completedCompactionCount: 1,
     };
-    expect(resolveCompactionCheckpointMeta({ ...base, runSucceeded: false })).toBeUndefined();
     expect(resolveCompactionCheckpointMeta({ ...base, isCancelled: true })).toBeUndefined();
     expect(
       resolveCompactionCheckpointMeta({
@@ -1593,7 +1511,7 @@ describe("selectPersistedTranscriptMessages", () => {
         ],
         canonicalMessages: messages,
       },
-    ]);
+    ]).unwrap();
 
     expect(corePrimaryLineageHasCompactionCheckpoint(lineage)).toBe(true);
     expect(
@@ -1608,7 +1526,6 @@ describe("selectPersistedTranscriptMessages", () => {
 describe("bus agent runner delivery policy", () => {
   it("dead-letters missing required request headers", () => {
     const error = new BusAgentRunnerRequestHeadersInvalid({
-      missing: ["session_id"],
       message: "missing session id",
     });
 
@@ -1617,19 +1534,18 @@ describe("bus agent runner delivery policy", () => {
 
   it("dead-letters a redelivered queue attempt with a conflicting route", () => {
     const error = new BusAgentRunnerQueueAttemptRouteInvalid({
-      eventId: "pel-route-mismatch",
       message: "route mismatch",
     });
     expect(busAgentRunnerDeliveryDisposition(error)).toBe("dead-letter");
   });
 
-  it("parks expected intake failures", () => {
+  it("retries expected intake failures", () => {
     const error = new BusAgentRunnerIntakeFailed({
       cause: new Error("lifecycle publish unavailable"),
       message: "request intake failed",
     });
 
-    expect(busAgentRunnerDeliveryDisposition(error)).toBe("park-pending");
+    expect(busAgentRunnerDeliveryDisposition(error)).toBe("retry");
   });
 
   it("uploads and reserves provider file bytes before transcript persistence", async () => {
@@ -1681,7 +1597,7 @@ describe("bus agent runner delivery policy", () => {
           ? stored[0].content[0].output.value[0]
           : undefined;
     if (blobPart?.type !== "blob") throw new Error("expected stored provider file blob");
-    expect(transcriptStore.getCoreOwnedBlob({ ownerId: blobPart.blob.objectId }).status).toBe("ok");
+    expect(transcriptStore.readCoreOwnedBlob(blobPart.blob.objectId).unwrap()).not.toBeNull();
   });
 });
 
@@ -1761,7 +1677,7 @@ describe("bus agent runner terminal cleanup", () => {
     ] as const;
     const started: BusAgentRunnerTerminalCleanup["label"][] = [];
     const failures = labels.map(cause);
-    const cleanupGates = labels.map(() => deferred<void>());
+    const cleanupGates = labels.map(() => Promise.withResolvers<void>());
     const cleanupBatch = startBusAgentRunnerTerminalCleanup(
       labels.map((label, index) => ({
         label,
@@ -1818,42 +1734,6 @@ describe("formatAutoCompactionToolDisplay", () => {
 });
 
 describe("custom command failures", () => {
-  it.each([
-    new CustomCommandImportError({
-      commandName: "fixture",
-      entrypointPath: "/fixture/index.ts",
-      cause: new Error("import cause"),
-      message: "safe import failure",
-    }),
-    new CustomCommandExecuteMissingError({
-      commandName: "fixture",
-      entrypointPath: "/fixture/index.ts",
-      message: "safe missing execute failure",
-    }),
-    new CustomCommandExecuteThrownError({
-      commandName: "fixture",
-      entrypointPath: "/fixture/index.ts",
-      cause: new Error("throw cause"),
-      message: "safe synchronous failure",
-    }),
-    new CustomCommandExecuteRejectedError({
-      commandName: "fixture",
-      entrypointPath: "/fixture/index.ts",
-      cause: new Error("rejection cause"),
-      message: "safe rejection failure",
-    }),
-    new CustomCommandResultInvalidError({
-      commandName: "fixture",
-      entrypointPath: "/fixture/index.ts",
-      message: "safe malformed result failure",
-    }),
-  ] satisfies readonly CustomCommandExecutionError[])(
-    "maps $._tag to its compatibility error text",
-    (error) => {
-      expect(customCommandExecutionErrorText(error)).toBe(error.message);
-    },
-  );
-
   it("builds persisted finalText from the bounded normalized error", () => {
     const finalText = buildCustomCommandFailureFinalText({
       commandText: "/fixture",

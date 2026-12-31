@@ -1,13 +1,13 @@
 import type { Logger } from "@stanley2058/simple-module-logger";
-import { Result, TaggedError } from "better-result";
-import { formatTaggedErrorForLog } from "@stanley2058/lilac-utils";
+import { Result } from "better-result";
 
-import { captureError } from "../shared/error-capture.js";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import {
   captureRuntimeError,
+  formatRuntimeErrorForLog,
   projectCapturedRuntimeError,
   safeRuntimeErrorText,
-} from "./error-format";
+} from "@stanley2058/lilac-utils/runtime-error-format";
 
 export type ProcessSignal = "SIGINT" | "SIGTERM";
 
@@ -32,11 +32,6 @@ export type ProcessHandlers = {
 
 const DEFAULT_EXIT_TIMEOUT_MS = 5_000;
 
-class ProcessShutdownFailed extends TaggedError("ProcessShutdownFailed")<{
-  readonly cause: unknown;
-  readonly message: string;
-}> {}
-
 export function createProcessHandlers(params: ProcessHandlerParams): ProcessHandlers {
   const exit = params.exit ?? ((code: number) => process.exit(code));
   const getExitCode = params.getExitCode ?? (() => process.exitCode);
@@ -51,6 +46,10 @@ export function createProcessHandlers(params: ProcessHandlerParams): ProcessHand
   let fatalShutdownStarted = false;
   let forceExitTimer: ReturnType<typeof setTimeout> | null = null;
   let shutdownDeadlineAtMs: number | null = null;
+
+  function logFailure(message: string, error: Error, context: { trigger?: string } = {}): void {
+    params.logger.error(message, { ...context, ...formatRuntimeErrorForLog(error, message) });
+  }
 
   function clearForceExitTimer() {
     if (!forceExitTimer) return;
@@ -90,13 +89,7 @@ export function createProcessHandlers(params: ProcessHandlerParams): ProcessHand
     stopped.match({
       ok: () => undefined,
       err: (error) => {
-        const failure = new ProcessShutdownFailed({
-          cause: error,
-          message: "Process shutdown failed",
-        });
-        params.logger.error("Shutdown failed", {
-          ...formatTaggedErrorForLog(failure),
-        });
+        logFailure("Shutdown failed", error);
         setExitCode(1);
       },
     });
@@ -107,12 +100,12 @@ export function createProcessHandlers(params: ProcessHandlerParams): ProcessHand
   }
 
   async function handleFatal(trigger: string, error: Error): Promise<void> {
-    const errorMessage = safeRuntimeErrorText(error, "Opaque fatal process error");
+    const failure = formatRuntimeErrorForLog(error, "Opaque fatal process error");
     setExitCode(1);
     if (fatalShutdownStarted || shuttingDown) {
       params.logger.error("Fatal process error during shutdown; exiting immediately", {
         trigger,
-        error: errorMessage,
+        ...failure,
       });
       clearForceExitTimer();
       exit(1);
@@ -121,7 +114,7 @@ export function createProcessHandlers(params: ProcessHandlerParams): ProcessHand
     fatalShutdownStarted = true;
     params.logger.error("Fatal process error", {
       trigger,
-      error: errorMessage,
+      ...failure,
     });
     scheduleForceExit(trigger);
 
@@ -133,19 +126,8 @@ export function createProcessHandlers(params: ProcessHandlerParams): ProcessHand
     ).mapError((captured) =>
       projectCapturedRuntimeError(captured, "Opaque fatal shutdown failure"),
     );
-    const stopFailure = stopped.match({
-      ok: () => null,
-      err: (failure) => failure,
-    });
-    if (stopFailure) {
-      const failure = new ProcessShutdownFailed({
-        cause: stopFailure,
-        message: "Fatal shutdown handler failed",
-      });
-      params.logger.error("Fatal shutdown handler failed", {
-        trigger,
-        ...formatTaggedErrorForLog(failure),
-      });
+    if (stopped.isErr()) {
+      logFailure("Fatal shutdown handler failed", stopped.error, { trigger });
       clearForceExitTimer();
       exit(1);
     }

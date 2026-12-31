@@ -3,7 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 
 import { cloneDefaultWorkingIndicators } from "../working-indicators";
-import { parseFriendlyByteSize, parseFriendlyDurationMs } from "../friendly-units";
+import { preprocessByteSize, preprocessDurationMs } from "../friendly-units";
 
 import {
   coreConfigInputSchemaV1,
@@ -20,13 +20,12 @@ import {
   webFetchModeSchema,
 } from "./v1";
 import { collectUnknownConfigKeyPaths } from "./unknown-keys";
+import { defaultNativeSurfaceConfig, discordOutputPreviewDelayMs } from "./types";
 import { openaiWebSearchSchema, webExtractConfigValueSchemaV2 } from "./openai-web-search";
-import { cloneDefaultTelegramSurface, telegramSurfaceSchema } from "./telegram-surface";
-import { defaultNativeSurfaceConfig } from "./types";
+import { telegramSurfaceSchema } from "./telegram-surface";
 import { configUi } from "./ui-meta";
 
 import type {
-  ConfigParser,
   CoreConfigParseOptions,
   CoreConfigVersion,
   JSONObject,
@@ -36,6 +35,7 @@ import type {
 } from "./types";
 import {
   DEFAULT_DISCORD_ATTACHMENT_CACHE_TTL_MS,
+  DEFAULT_DISCORD_OUTPUT_PREVIEW_DELAY_SECONDS,
   DEFAULT_TRANSCRIPT_RETENTION_MAX_AGE_MS,
   DEFAULT_TRANSCRIPT_RETENTION_MAX_REQUESTS,
   type RetentionLimit,
@@ -80,6 +80,7 @@ const blobStorageSchemaV2 = z.discriminatedUnion("kind", [
       endpoint: z
         .url()
         .superRefine((value, ctx) => {
+          if (!URL.canParse(value)) return;
           const endpoint = new URL(value);
           if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") {
             ctx.addIssue({ code: "custom", message: "endpoint must use http or https" });
@@ -129,7 +130,7 @@ const pluginsSchemaV2 = z
         "Plugin-specific values keyed by plugin ID. Each plugin owns its settings and validation; arbitrary values are accepted here.",
       ),
   })
-  .default({ disabled: [], config: {} });
+  .prefault({});
 
 const reasoningDisplaySchema = z.enum(["none", "simple", "detailed"]).default("detailed");
 
@@ -185,7 +186,7 @@ export const profileLevel1Schema = z.object({
   tools: profileNamesSchema
     .meta(configUi({ kind: "toolName" }))
     .describe(
-      "Allowed direct tool names. `*` includes every globally enabled tool contribution. Examples: bash, read, glob, grep, fuzzy_search.",
+      "Allowed direct tool names. `*` includes every globally enabled tool contribution. Examples: bash, read, grep.",
     ),
   plugins: profileNamesSchema
     .meta(configUi({ kind: "toolPlugin" }))
@@ -208,6 +209,7 @@ export const profileLevel2Schema = z.object({
 const EXPLORE_PROFILE_DEFAULT: SubagentProfileConfigV2 = {
   modelSlot: "main",
   level1: {
+    // The retired names stay so that delegation still accepts profiles that list them.
     tools: ["bash", "read", "glob", "grep", "fuzzy_search"],
     plugins: ["builtin-local-tools"],
   },
@@ -420,10 +422,7 @@ const modelCapabilitySchemaV2 = z
         "Capability overrides keyed by provider/model. Deep-merge selected fields onto upstream metadata, or use inherit to select another base. Arrays replace base arrays. Without a base, provide a standalone definition with limit.context.",
       ),
   })
-  .default({
-    forceUnknownProviders: ["openai-compatible"],
-    overrides: {},
-  });
+  .prefault({});
 
 const subagentsSchemaV2 = z.object({
   enabled: z.boolean().default(true).describe("Enable delegated child agents. Defaults to true."),
@@ -462,11 +461,7 @@ const subagentsSchemaV2 = z.object({
           "Legacy self role, mapped to the full permission profile. Per-profile model fields are ignored by the current runtime.",
         ),
     })
-    .default({
-      explore: EXPLORE_PROFILE_DEFAULT,
-      general: GENERAL_PROFILE_DEFAULT,
-      self: SELF_PROFILE_DEFAULT,
-    })
+    .prefault({})
     .describe(
       "Legacy role profiles mapped to permission profiles: explore becomes restricted, self becomes full, and general keeps its name. Per-profile model fields are ignored by the current runtime. Version 3 configures permissions directly.",
     ),
@@ -502,12 +497,7 @@ const discordMarkdownTableRenderSchema = z
         'When a table cannot fit maxWidth, `list` renders wrapped row/key-value text in a code block; `passthrough` preserves the original Markdown table.\n\nDefault: `"list"`.',
       ),
   })
-  .default({
-    enabled: true,
-    style: "unicode",
-    maxWidth: 50,
-    fallbackMode: "list",
-  });
+  .prefault({});
 
 const discordMarkdownMathRenderSchema = z
   .object({
@@ -531,44 +521,51 @@ const discordMarkdownMathRenderSchema = z
         'When math cannot render within maxWidth, `source` displays the math source as code; `passthrough` preserves the original content.\n\nDefault: `"source"`.',
       ),
   })
-  .default({
-    enabled: false,
-    maxWidth: 50,
-    fallbackMode: "source",
-  });
+  .prefault({});
 
-const positiveDurationMsSchema = z.preprocess(parseFriendlyDurationMs, z.number().int().positive());
-const retentionDurationSchema = z.union([z.literal("unlimited"), positiveDurationMsSchema]);
+const positiveDurationMsSchema = z.preprocess(preprocessDurationMs, z.number().int().positive());
+const retentionDurationSchema = z.union([z.literal("unlimited"), positiveDurationMsSchema], {
+  error: (issue) =>
+    issue.code === "invalid_union" ? issue.errors.at(-1)?.at(0)?.message : undefined,
+});
 
 const retentionCountSchema = z.union([z.number().int().positive(), z.literal("unlimited")]);
+
+// Timers overflow after 24 days, and a day already hides the preview of every run.
+const discordOutputPreviewDelaySecondsSchema = z.number().nonnegative().max(86_400);
+const discordOutputPreviewDelaySchema = z.union([
+  discordOutputPreviewDelaySecondsSchema,
+  z
+    .tuple([discordOutputPreviewDelaySecondsSchema, discordOutputPreviewDelaySecondsSchema])
+    .refine(([withCommentary, withoutCommentary]) => withCommentary <= withoutCommentary, {
+      message: "the delay with commentary must not exceed the delay without it",
+    }),
+]);
 
 const discordAttachmentCacheSchema = z
   .object({
     ttl: retentionDurationSchema
       .default(DEFAULT_DISCORD_ATTACHMENT_CACHE_TTL_MS)
       .describe(
-        "Lifetime for newly cached Discord attachments. Default: 30d. Set `unlimited` to create cache objects without expiry. Accepts positive milliseconds or a duration such as `7d`. Units: ms, s, m, h, d, w, mo; mo is 30 days.",
+        "Compatibility field, ignored. Discord attachments are stored as managed resources without a cache lifetime. Accepts positive milliseconds, a duration such as `7d`, or `unlimited`.",
       ),
   })
-  .default({ ttl: DEFAULT_DISCORD_ATTACHMENT_CACHE_TTL_MS });
+  .prefault({});
 
 const transcriptRetentionSchema = z
   .object({
     maxAge: retentionDurationSchema
       .default(DEFAULT_TRANSCRIPT_RETENTION_MAX_AGE_MS)
       .describe(
-        "Maximum age of completed request transcripts. Default: 180d. Set `unlimited` to disable the age limit independently of maxRequests. Accepts positive milliseconds or a duration such as `7d`. Units: ms, s, m, h, d, w, mo; mo is 30 days.",
+        "Maximum age of completed request transcripts. Default: 30d. A native thread keeps all of its transcripts until its newest one reaches this age. In a DM, the transcript of each turn is deleted at this age. Later runs then see only the messages of a deleted turn, without its tool calls. Set `unlimited` to disable the age limit independently of maxRequests. Accepts positive milliseconds or a duration such as `7d`. Units: ms, s, m, h, d, w, mo; mo is 30 days.",
       ),
     maxRequests: retentionCountSchema
       .default(DEFAULT_TRANSCRIPT_RETENTION_MAX_REQUESTS)
       .describe(
-        "Maximum retained completed requests. Default: 10000. Accepts a positive integer or `unlimited`; the age limit still applies independently.",
+        "Maximum retained completed requests. Default: 10000. Requests that a native thread or a newer request still uses are exempt from this limit and do not count. Accepts a positive integer or `unlimited`; the age limit still applies independently.",
       ),
   })
-  .default({
-    maxAge: DEFAULT_TRANSCRIPT_RETENTION_MAX_AGE_MS,
-    maxRequests: DEFAULT_TRANSCRIPT_RETENTION_MAX_REQUESTS,
-  });
+  .prefault({});
 
 const discordSurfaceSchema = z
   .object({
@@ -621,7 +618,7 @@ const discordSurfaceSchema = z
       .enum(["inline", "preview"])
       .default("preview")
       .describe(
-        '`inline` streams into the final reply embed. `preview` streams into a temporary preview, posts the full final reply, then deletes the preview.\n\nDefault: `"preview"`.',
+        '`inline` streams into the final reply embed. `preview` streams longer runs into a temporary silent preview, posts the full final reply, then deletes the preview. `outputPreviewDelay` sets when the preview appears.\n\nDefault: `"preview"`.',
       ),
     outputPreviewModeFinalStyle: z
       .enum(["embed", "plain"])
@@ -635,6 +632,11 @@ const discordSurfaceSchema = z
       .describe(
         "Grouping for preview/plain final output. `flat` replies with the first answer chunk and sends later chunks directly. `reply-chain` reposts commentary and final answer as a reply chain. Defaults to flat.",
       ),
+    outputPreviewDelay: discordOutputPreviewDelaySchema
+      .default(DEFAULT_DISCORD_OUTPUT_PREVIEW_DELAY_SECONDS)
+      .describe(
+        "Seconds after the request before preview mode shows its preview. A run that ends sooner posts only the final reply. Use `[withCommentary, withoutCommentary]` to show runs with commentary earlier; the first number must not be larger than the second. Use one number for all runs, or `0` to show the preview at once.\n\nDefault: `[60, 90]`.",
+      ),
     outputNotification: z
       .boolean()
       .default(true)
@@ -642,7 +644,7 @@ const discordSurfaceSchema = z
         "Allow reply pings and @user mention notifications when true. False suppresses output notifications by default.\n\nDefault: `true`.",
       ),
     attachmentCache: discordAttachmentCacheSchema.describe(
-      "Retention for downloaded Discord ingress attachments. Existing cached data is reused within the configured lifetime.",
+      "Compatibility section, ignored since Discord attachments are stored as managed resources.",
     ),
     workingIndicators: z
       .array(z.string().trim().min(1))
@@ -658,31 +660,10 @@ const discordSurfaceSchema = z
       "Discord Markdown math rendering and fallback behavior.",
     ),
   })
-  .default({
-    tokenEnv: "DISCORD_TOKEN",
-    allowedChannelIds: [],
-    allowedGuildIds: [],
-    botName: "lilac",
-    outputMode: "preview",
-    outputPreviewModeFinalStyle: "plain",
-    outputPreviewModeFinalText: "flat",
-    outputNotification: true,
-    attachmentCache: { ttl: DEFAULT_DISCORD_ATTACHMENT_CACHE_TTL_MS },
-    markdownTableRender: {
-      enabled: true,
-      style: "unicode",
-      maxWidth: 50,
-      fallbackMode: "list",
-    },
-    markdownMathRender: {
-      enabled: false,
-      maxWidth: 50,
-      fallbackMode: "source",
-    },
-  });
+  .prefault({});
 
-const byteSizeSchema = z.preprocess(parseFriendlyByteSize, z.number().int().positive());
-const durationMsSchema = z.preprocess(parseFriendlyDurationMs, z.number().int().positive());
+const byteSizeSchema = z.preprocess(preprocessByteSize, z.number().int().positive());
+const durationMsSchema = z.preprocess(preprocessDurationMs, z.number().int().positive());
 
 const webConfigSchemaV2 = z
   .preprocess(
@@ -699,9 +680,7 @@ const webConfigSchemaV2 = z
             "Fetch strategy: `auto`, direct `fetch`, `browser`, `extract`, or `provider-only`. Default: auto. Provider modes use the configured extraction providers.",
           ),
         })
-        .default({
-          mode: "auto",
-        })
+        .prefault({})
         .describe("Web page retrieval strategy."),
       firecrawl: z
         .object({
@@ -730,21 +709,16 @@ const webConfigSchemaV2 = z
         ),
     }),
   )
-  .default({
-    extract: {
-      providers: ["tavily"],
-    },
-    fetch: {
-      mode: "auto",
-    },
-  });
+  .prefault({});
 
 const toolsSchema = z
   .object({
     fsBackend: z
       .enum(["fff", "node-rg"])
       .default("fff")
-      .describe("Filesystem search backend: `fff` or `node-rg`. Version 2 and 3 default to fff."),
+      .describe(
+        "Compatibility setting, ignored since the fuzzy_search tool was retired. `grep` always uses ripgrep.",
+      ),
     web: webConfigSchemaV2.describe("Web fetching and extraction providers."),
     inspect: z
       .object({
@@ -757,9 +731,7 @@ const toolsSchema = z
             'Model reference in `provider/model` format or an alias from `models.def`. For example, `openai/gpt-4o`.\n\nDefault: `"google/gemini-3.5-flash"`.',
           ),
       })
-      .default({
-        model: "google/gemini-3.5-flash",
-      })
+      .prefault({})
       .describe(
         "Compatibility settings, ignored because content.inspect is retired. Rejected in configuration version 3.",
       ),
@@ -770,9 +742,7 @@ const toolsSchema = z
           .default(true)
           .describe("Use hashline-based file editing. Defaults to true."),
       })
-      .default({
-        hashline: true,
-      })
+      .prefault({})
       .describe("File-editing tool behavior."),
     output: z
       .object({
@@ -792,11 +762,7 @@ const toolsSchema = z
             "Per-session retained tool-artifact byte budget. Default: 50MiB. Accepts a positive byte count or a unit string such as `40KiB`. Units: B, KB, MB, GB, KiB, MiB, GiB.",
           ),
       })
-      .default({
-        maxPreviewBytes: 40 * 1024,
-        artifactTtl: 7 * 24 * 60 * 60 * 1000,
-        artifactMaxBytesPerSession: 50 * 1024 * 1024,
-      })
+      .prefault({})
       .describe("Bounded tool previews and retained overflow artifacts."),
     historicalResultPruning: z
       .object({
@@ -821,11 +787,7 @@ const toolsSchema = z
             "Minimum prunable tool-result tokens before pruning is worthwhile. Defaults to 20000; accepts zero.",
           ),
       })
-      .default({
-        enabled: false,
-        protectTokens: 40_000,
-        minimumTokens: 20_000,
-      })
+      .prefault({})
       .describe(
         "Prune older tool results from model context while protecting recent results. Disabled by default.",
       ),
@@ -841,7 +803,7 @@ const toolsSchema = z
             "Compatibility field, ignored. The batch tool is retired; models issue ordinary tool calls directly.",
           ),
       })
-      .default({ maxCalls: 8 })
+      .prefault({})
       .describe("Compatibility section, ignored since the batch tool was retired."),
     media: z
       .object({
@@ -856,58 +818,10 @@ const toolsSchema = z
             "Maximum total inline media bytes. Default: 20MiB. Accepts a positive byte count or a unit string such as `40KiB`. Units: B, KB, MB, GB, KiB, MiB, GiB.",
           ),
       })
-      .default({
-        maxInlineBytesPerPart: 10 * 1024 * 1024,
-        maxInlineBytesTotal: 20 * 1024 * 1024,
-      })
+      .prefault({})
       .describe("Inline media byte budgets for model input."),
   })
-  .default({
-    fsBackend: "fff",
-    web: {
-      extract: {
-        providers: ["tavily"],
-      },
-      fetch: {
-        mode: "auto",
-      },
-    },
-    inspect: {
-      model: "google/gemini-3.5-flash",
-    },
-    editFile: {
-      hashline: true,
-    },
-    output: {
-      maxPreviewBytes: 40 * 1024,
-      artifactTtl: 7 * 24 * 60 * 60 * 1000,
-      artifactMaxBytesPerSession: 50 * 1024 * 1024,
-    },
-    historicalResultPruning: {
-      enabled: false,
-      protectTokens: 40_000,
-      minimumTokens: 20_000,
-    },
-    batch: { maxCalls: 8 },
-    media: {
-      maxInlineBytesPerPart: 10 * 1024 * 1024,
-      maxInlineBytesTotal: 20 * 1024 * 1024,
-    },
-  });
-
-const jevDecisionProbabilitiesV2 = {
-  recallMinProbability: 0,
-  durableSubjectMinProbability: 0.6,
-  casualMaxProbability: 0.6,
-  relevanceMinProbability: 0.2,
-};
-
-const lunaDecisionProbabilitiesV2 = {
-  recallMinProbability: 0,
-  durableSubjectMinProbability: 0.5,
-  casualMaxProbability: 0.3,
-  relevanceMinProbability: 0.1,
-};
+  .prefault({});
 
 const decisionProbabilityOverridesSchemaV2 = z.object({
   recallMinProbability: z
@@ -944,81 +858,50 @@ const decisionProbabilityOverridesSchemaV2 = z.object({
     ),
 });
 
-const decisionAutoInjectDefaultsV2 = {
-  model: ["typesafe/jev-1.13.0"],
-  limit: 3,
-  candidateLimit: 40,
-  semanticFallback: true,
-  jev: jevDecisionProbabilitiesV2,
-  luna: lunaDecisionProbabilitiesV2,
-};
+const DEFAULT_DECISION_MODELS = ["typesafe/jev-1.13.0"];
 
-const decisionAutoInjectSchemaV2 = decisionProbabilityOverridesSchemaV2
-  .extend({
-    model: z
-      .union([z.string().trim().min(1), z.array(z.string().trim().min(1)).min(1)])
-      .meta(configUi({ kind: "model" }))
-      .transform((model) => (typeof model === "string" ? [model] : model))
-      .default(decisionAutoInjectDefaultsV2.model)
-      .describe(
-        "Decision model or non-empty model list. Text uses the first model; images use the first OpenAI entry when present. This is not a retry chain. TypeSafe uses TYPESAFE_AI_API_KEY / TYPESAFE_AI_BASE_URL; OpenAI uses OPENAI_API_KEY / OPENAI_BASE_URL.",
-      ),
-    limit: z
-      .number()
-      .int()
-      .positive()
-      .max(10)
-      .default(decisionAutoInjectDefaultsV2.limit)
-      .describe(
-        "Maximum thread titles injected by decision recall. Default: 3; allowed range: 1 to 10.",
-      ),
-    candidateLimit: z
-      .number()
-      .int()
-      .positive()
-      .max(50)
-      .default(decisionAutoInjectDefaultsV2.candidateLimit)
-      .describe(
-        "Maximum candidates considered by decision recall. Default: 40; allowed range: 1 to 50.",
-      ),
-    semanticFallback: z
-      .boolean()
-      .default(decisionAutoInjectDefaultsV2.semanticFallback)
-      .describe("Include semantic candidates in decision recall when enabled. Defaults to true."),
-    jev: decisionProbabilityOverridesSchemaV2
-      .optional()
-      .describe(
-        "TypeSafe JEV probability thresholds. Defaults: recall 0, durable subject 0.6, casual maximum 0.6, relevance 0.2.",
-      ),
-    luna: decisionProbabilityOverridesSchemaV2
-      .optional()
-      .describe(
-        "OpenAI Luna probability thresholds. Defaults: recall 0, durable subject 0.5, casual maximum 0.3, relevance 0.1.",
-      ),
-  })
-  .transform(
-    ({
-      jev,
-      luna,
-      recallMinProbability,
-      durableSubjectMinProbability,
-      casualMaxProbability,
-      relevanceMinProbability,
-      ...options
-    }) => {
-      const legacy = {
-        ...(recallMinProbability !== undefined ? { recallMinProbability } : {}),
-        ...(durableSubjectMinProbability !== undefined ? { durableSubjectMinProbability } : {}),
-        ...(casualMaxProbability !== undefined ? { casualMaxProbability } : {}),
-        ...(relevanceMinProbability !== undefined ? { relevanceMinProbability } : {}),
-      };
-      return {
-        ...options,
-        jev: { ...jevDecisionProbabilitiesV2, ...legacy, ...jev },
-        luna: { ...lunaDecisionProbabilitiesV2, ...legacy, ...luna },
-      };
-    },
-  );
+const decisionAutoInjectSchemaV2 = decisionProbabilityOverridesSchemaV2.extend({
+  model: z
+    .union([z.string().trim().min(1), z.array(z.string().trim().min(1)).min(1)])
+    .meta(configUi({ kind: "model" }))
+    .transform((model) => (typeof model === "string" ? [model] : model))
+    .default(DEFAULT_DECISION_MODELS)
+    .describe(
+      "Decision model or non-empty model list. Text uses the first model; images use the first OpenAI entry when present. This is not a retry chain. TypeSafe uses TYPESAFE_AI_API_KEY / TYPESAFE_AI_BASE_URL; OpenAI uses OPENAI_API_KEY / OPENAI_BASE_URL.",
+    ),
+  limit: z
+    .number()
+    .int()
+    .positive()
+    .max(10)
+    .default(3)
+    .describe(
+      "Maximum thread titles injected by decision recall. Default: 3; allowed range: 1 to 10.",
+    ),
+  candidateLimit: z
+    .number()
+    .int()
+    .positive()
+    .max(50)
+    .default(40)
+    .describe(
+      "Maximum candidates considered by decision recall. Default: 40; allowed range: 1 to 50.",
+    ),
+  semanticFallback: z
+    .boolean()
+    .default(true)
+    .describe("Include semantic candidates in decision recall when enabled. Defaults to true."),
+  jev: decisionProbabilityOverridesSchemaV2
+    .optional()
+    .describe(
+      "TypeSafe JEV probability thresholds. Defaults: recall 0, durable subject 0.6, casual maximum 0.6, relevance 0.2.",
+    ),
+  luna: decisionProbabilityOverridesSchemaV2
+    .optional()
+    .describe(
+      "OpenAI Luna probability thresholds. Defaults: recall 0, durable subject 0.5, casual maximum 0.3, relevance 0.1.",
+    ),
+});
 
 const conversationSchemaV2 = z
   .object({
@@ -1066,13 +949,7 @@ const conversationSchemaV2 = z
                 "Include MEMORY.md, USER.md, and optional ENTITIES.md as background-only disambiguation context. Defaults to false.",
               ),
           })
-          .default({
-            enabled: false,
-            model: "fast",
-            concurrency: 1,
-            batchSize: 32,
-            includePromptContext: false,
-          })
+          .prefault({})
           .describe("Background thread-summary generation. Disabled by default."),
         embedding: z
           .object({
@@ -1101,7 +978,7 @@ const conversationSchemaV2 = z
                 "Optional query encoder. Must share the document embedding model's vector space and dimensions. Omit to use the document model.",
               ),
           })
-          .default({ enabled: false, model: "openai/text-embedding-3-small" })
+          .prefault({})
           .describe(
             "Semantic thread-embedding generation. Summaries and lexical search remain usable without it.",
           ),
@@ -1211,23 +1088,13 @@ const conversationSchemaV2 = z
                 "Restrict Discord-origin recall of Discord threads to participants visible in the composed request/reply chain. Native candidates and native-origin cross-surface recall remain global. Defaults to false.",
               ),
           })
-          .default({
-            enabled: false,
-            minTextUnits: 10,
-            followUpMinTextUnits: 10,
-            limit: 3,
-            minScore: 0.1,
-            expansionMinConfidence: 0.65,
-            mode: "hybrid",
-            filterCurrentParticipants: false,
-          })
+          .prefault({})
           .describe(
             "Automatic injection of related thread title metadata before answers. Disabled by default.",
           ),
         autoInjectMode: z
           .enum(["llm", "decision", "jev"])
           .default("llm")
-          .transform((mode) => (mode === "jev" ? ("decision" as const) : mode))
           .describe(
             "Recall selection strategy: llm uses the search planner; decision uses classifier-based recall. Defaults to llm.",
           ),
@@ -1240,7 +1107,7 @@ const conversationSchemaV2 = z
           .optional()
           .describe("Legacy name for decisionAutoInject. Removed in configuration version 3."),
       })
-      .transform(({ jevAutoInject, decisionAutoInject, ...thread }) => ({
+      .transform((thread) => ({
         ...thread,
         autoInject: {
           ...thread.autoInject,
@@ -1249,65 +1116,20 @@ const conversationSchemaV2 = z
             : {
                 gate: {
                   mode: "shadow" as const,
-                  model: (decisionAutoInject ?? jevAutoInject ?? decisionAutoInjectDefaultsV2)
-                    .model,
+                  model:
+                    (thread.decisionAutoInject ?? thread.jevAutoInject)?.model ??
+                    DEFAULT_DECISION_MODELS,
                   skipMinProbability: 0.8,
                 },
               }),
         },
-        decisionAutoInject: decisionAutoInject ??
-          jevAutoInject ?? { ...decisionAutoInjectDefaultsV2 },
       }))
-      .default({
-        summarization: {
-          enabled: false,
-          model: "fast",
-          concurrency: 1,
-          batchSize: 32,
-          includePromptContext: false,
-        },
-        embedding: { enabled: false, model: "openai/text-embedding-3-small" },
-        autoInject: {
-          enabled: false,
-          minTextUnits: 10,
-          followUpMinTextUnits: 10,
-          limit: 3,
-          minScore: 0.1,
-          expansionMinConfidence: 0.65,
-          mode: "hybrid",
-          filterCurrentParticipants: false,
-        },
-        autoInjectMode: "llm",
-        decisionAutoInject: decisionAutoInjectDefaultsV2,
-      })
+      .prefault({})
       .describe(
         "Thread memory: summaries, semantic embeddings, and related-thread metadata injection.",
       ),
   })
-  .default({
-    thread: {
-      summarization: {
-        enabled: false,
-        model: "fast",
-        concurrency: 1,
-        batchSize: 32,
-        includePromptContext: false,
-      },
-      embedding: { enabled: false, model: "openai/text-embedding-3-small" },
-      autoInject: {
-        enabled: false,
-        minTextUnits: 10,
-        followUpMinTextUnits: 10,
-        limit: 3,
-        minScore: 0.1,
-        expansionMinConfidence: 0.65,
-        mode: "hybrid",
-        filterCurrentParticipants: false,
-      },
-      autoInjectMode: "llm",
-      decisionAutoInject: decisionAutoInjectDefaultsV2,
-    },
-  });
+  .prefault({});
 
 const workflowsSchemaV2 = z
   .object({
@@ -1320,7 +1142,7 @@ const workflowsSchemaV2 = z
         "Global admission cap across queued, running, blocked, and paused workflow runs. Defaults to 64; must be a positive integer.",
       ),
   })
-  .default({ maxActiveRuns: 64 });
+  .prefault({});
 
 const modelsSchemaV2 = z
   .object({
@@ -1393,9 +1215,7 @@ const modelsSchemaV2 = z
           "Ordered fallback models, each a model reference/alias or `{model, reasoning, options}`. A model-slot chain takes precedence over the selected alias chain. Automatic fallback stays within the head model's provider family and is disabled for a `claude-code` head.",
         ),
       })
-      .default({
-        model: "openrouter/openai/gpt-4o",
-      })
+      .prefault({})
       .describe(
         "Primary request model and optional reasoning, options, and fallback overrides. Defaults to openrouter/openai/gpt-4o.",
       ),
@@ -1424,9 +1244,7 @@ const modelsSchemaV2 = z
           "Ordered fallback models, each a model reference/alias or `{model, reasoning, options}`. A model-slot chain takes precedence over the selected alias chain. Automatic fallback stays within the head model's provider family and is disabled for a `claude-code` head.",
         ),
       })
-      .default({
-        model: "openrouter/openai/gpt-4o-mini",
-      })
+      .prefault({})
       .describe(
         "Lightweight model used by features such as the router gate. Defaults to openrouter/openai/gpt-4o-mini.",
       ),
@@ -1453,22 +1271,15 @@ const modelsSchemaV2 = z
       }
     }
   })
-  .default({
-    def: {},
-    main: { model: "openrouter/openai/gpt-4o" },
-    fast: { model: "openrouter/openai/gpt-4o-mini" },
-    capability: {
-      forceUnknownProviders: ["openai-compatible"],
-      overrides: {},
-    },
-  });
+  .prefault({});
 
 const nativeHttpUrlSchema = z.url().refine((value) => {
+  if (!URL.canParse(value)) return true;
   const url = new URL(value);
   return url.protocol === "http:" || url.protocol === "https:";
 }, "Expected an HTTP or HTTPS URL");
 const nativeOriginSchema = nativeHttpUrlSchema.refine(
-  (value) => new URL(value).origin === value,
+  (value) => !URL.canParse(value) || new URL(value).origin === value,
   "Expected an origin without a path or trailing slash",
 );
 
@@ -1655,44 +1466,11 @@ export const agentSchemaFieldsV2 = {
     "Independent age and count limits for completed request transcripts. Each can be unlimited.",
   ),
   subagents: subagentsSchemaV2
-    .default({
-      enabled: true,
-      maxDepth: 2,
-      profiles: {
-        explore: EXPLORE_PROFILE_DEFAULT,
-        general: GENERAL_PROFILE_DEFAULT,
-        self: SELF_PROFILE_DEFAULT,
-      },
-    })
+    .prefault({})
     .describe(
       "Delegated child-agent execution and permissions. Child idle timeout derives from agent.idleTimeoutMs.",
     ),
 };
-
-export const AGENT_DEFAULT_V2 = {
-  statsForNerds: false,
-  reasoningDisplay: "detailed",
-  idleTimeoutMs: 15 * 60 * 1000,
-  retry: {
-    enabled: true,
-    maxRetries: 3,
-    baseDelayMs: 2_000,
-    maxDelayMs: 30_000,
-  },
-  transcriptRetention: {
-    maxAge: DEFAULT_TRANSCRIPT_RETENTION_MAX_AGE_MS,
-    maxRequests: DEFAULT_TRANSCRIPT_RETENTION_MAX_REQUESTS,
-  },
-  subagents: {
-    enabled: true,
-    maxDepth: 2,
-    profiles: {
-      explore: EXPLORE_PROFILE_DEFAULT,
-      general: GENERAL_PROFILE_DEFAULT,
-      self: SELF_PROFILE_DEFAULT,
-    },
-  },
-} satisfies z.output<z.ZodObject<typeof agentSchemaFieldsV2>>;
 
 export const coreConfigInputSchemaV2 = z.object({
   configVersion: configVersionSchema.describe(
@@ -1735,7 +1513,7 @@ export const coreConfigInputSchemaV2 = z.object({
         "Surface-wide request routing, with per-session and Discord guild overrides.",
       ),
       discord: discordSurfaceSchema.describe(
-        "Discord credentials, ingress allowlists, attachment caching, and output rendering.",
+        "Discord credentials, ingress allowlists, and output rendering.",
       ),
       telegram: telegramSurfaceSchema.describe(
         "Telegram bot, chat/user allowlists, local history, and streamed output. Disabled by default.",
@@ -1744,54 +1522,12 @@ export const coreConfigInputSchemaV2 = z.object({
         "Autonomous heartbeat lane. Disabled by default; configure its model through `surface.router.sessionModes.__heartbeat__.model`.",
       ),
     })
-    // Lazy: a literal default object is built once at module load and handed
-    // out by reference, so every config would share the same nested arrays.
-    .default(() => ({
-      workingIndicators: cloneDefaultWorkingIndicators(),
-      native: defaultNativeSurfaceConfig(),
-      router: {
-        defaultMode: "mention" as const,
-        sessionModes: {},
-        activeDebounceMs: 3000,
-        activeGate: { enabled: false, timeoutMs: 2500 },
-      },
-      discord: {
-        tokenEnv: "DISCORD_TOKEN",
-        allowedChannelIds: [] as string[],
-        allowedGuildIds: [] as string[],
-        botName: "lilac",
-        outputMode: "preview" as const,
-        outputPreviewModeFinalStyle: "plain" as const,
-        outputPreviewModeFinalText: "flat" as const,
-        outputNotification: true,
-        attachmentCache: { ttl: DEFAULT_DISCORD_ATTACHMENT_CACHE_TTL_MS },
-        markdownTableRender: {
-          enabled: true,
-          style: "unicode" as const,
-          maxWidth: 50,
-          fallbackMode: "list" as const,
-        },
-        markdownMathRender: {
-          enabled: false,
-          maxWidth: 50,
-          fallbackMode: "source" as const,
-        },
-      },
-      telegram: cloneDefaultTelegramSurface(),
-      heartbeat: {
-        enabled: false,
-        cron: "*/30 * * * *",
-        quietAfterActivityMs: 5 * 60 * 1000,
-        retryBusyMs: 60 * 1000,
-        defaultOutputSession: undefined,
-        softQuietHours: undefined,
-      },
-    }))
+    .prefault({})
     .describe("Communication surfaces, request routing, and autonomous heartbeat settings."),
 
   agent: z
     .object(agentSchemaFieldsV2)
-    .default(AGENT_DEFAULT_V2)
+    .prefault({})
     .describe("Agent execution, retry, transcript retention, display, and delegation settings."),
 
   models: modelsSchemaV2.describe(
@@ -1830,10 +1566,6 @@ export function decodeCoreConfigV2(
       );
 }
 
-export function parseCoreConfigV2(raw: unknown): ParsedCoreConfigV2 {
-  return coreConfigInputSchemaV2.parse(raw);
-}
-
 type UniversalSubagentsConfig = UniversalCoreConfig["agent"]["subagents"];
 
 export function coreConfigV2ShapeToUniversal<
@@ -1858,10 +1590,20 @@ export function coreConfigV2ShapeToUniversal<
   // Zod default objects may be reused between parses. Isolate the decoded
   // config so runtime/test mutations cannot change a later parse's defaults.
   const isolated = structuredClone(parsed);
-  const { inspect: _removedInspect, ...tools } = isolated.tools;
+  const { inspect: _inspect, batch: _batch, fsBackend: _fsBackend, ...tools } = isolated.tools;
+  const {
+    autoInjectMode: _autoInjectMode,
+    decisionAutoInject: _decisionAutoInject,
+    jevAutoInject: _jevAutoInject,
+    ...thread
+  } = isolated.conversation.thread;
   const { artifactTtl, ...output } = tools.output;
   const { firecrawl, ...web } = isolated.tools.web;
-  const { attachmentCache, ...discord } = isolated.surface.discord;
+  const {
+    attachmentCache: _attachmentCache,
+    outputPreviewDelay,
+    ...discord
+  } = isolated.surface.discord;
   const { transcriptRetention, ...agent } = isolated.agent;
 
   const retentionLimit = (value: number | "unlimited"): RetentionLimit =>
@@ -1887,14 +1629,13 @@ export function coreConfigV2ShapeToUniversal<
         artifactTtlMs: artifactTtl,
       },
     },
+    conversation: { thread },
     surface: {
       ...isolated.surface,
       discord: {
         ...discord,
         workingIndicators: discord.workingIndicators ?? isolated.surface.workingIndicators,
-        attachmentCache: {
-          ttlMs: retentionLimit(attachmentCache.ttl),
-        },
+        outputPreviewDelayMs: discordOutputPreviewDelayMs(outputPreviewDelay),
       },
     },
     agent: {
@@ -1946,24 +1687,13 @@ function subagentsV2ToUniversal(
   };
 }
 
-function coreConfigV2ToUniversal(
-  parsed: ParsedCoreConfigV2,
-  raw: unknown,
-  options?: CoreConfigParseOptions,
-): UniversalCoreConfig {
-  return coreConfigV2ShapeToUniversal(parsed, raw, options, subagentsV2ToUniversal);
-}
-
 export function decodeCoreConfigV2ToUniversal(
   raw: unknown,
   options?: CoreConfigParseOptions,
 ): ResultType<UniversalCoreConfig, CoreConfigV2Invalid> {
-  const parsed = decodeCoreConfigV2(raw);
-  const continueDecode = parsed.match<() => ResultType<UniversalCoreConfig, CoreConfigV2Invalid>>({
-    ok: (value) => () => Result.ok(coreConfigV2ToUniversal(value, raw, options)),
-    err: (error) => () => Result.err(error),
-  });
-  return continueDecode();
+  return decodeCoreConfigV2(raw).map((parsed) =>
+    coreConfigV2ShapeToUniversal(parsed, raw, options, subagentsV2ToUniversal),
+  );
 }
 
 export function parseCoreConfigV2ToUniversal(
@@ -1971,20 +1701,6 @@ export function parseCoreConfigV2ToUniversal(
   options?: CoreConfigParseOptions,
 ): UniversalCoreConfig {
   const result = decodeCoreConfigV2ToUniversal(raw, options);
-  const resolved = result.match<
-    { readonly value: UniversalCoreConfig } | { readonly error: CoreConfigV2Invalid }
-  >({
-    ok: (value) => ({ value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw resolved.error.cause;
-  return resolved.value;
-}
-
-export class V2CoreConfigParser implements ConfigParser {
-  readonly version = V2_CORE_CONFIG_VERSION;
-
-  async parse(input: object, options?: CoreConfigParseOptions): Promise<UniversalCoreConfig> {
-    return parseCoreConfigV2ToUniversal(input, options);
-  }
+  if (result.isErr()) throw result.error.cause;
+  return result.value;
 }

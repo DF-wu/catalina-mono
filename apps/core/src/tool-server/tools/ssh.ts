@@ -1,4 +1,4 @@
-import { sshExecBash } from "../../ssh/ssh-exec";
+import { sshExecBash } from "@stanley2058/lilac-execution/ssh/ssh-exec";
 import { z } from "zod";
 import path from "node:path";
 import { Result, TaggedError, type Result as ResultType } from "better-result";
@@ -7,11 +7,19 @@ import {
   type ServerToolFailure,
   type ServerToolResult,
 } from "@stanley2058/lilac-plugin-runtime";
-import { defineServerTool, type ServerTool, type ServerToolCallOptions } from "../types";
+import {
+  DefinedServerTool,
+  defineServerTool,
+  type ServerTool,
+} from "@stanley2058/lilac-surface-contracts/server-tool";
 
-import { readConfiguredSshHosts, requireConfiguredSshHostResult } from "../../ssh/ssh-config";
+import {
+  readConfiguredSshHosts,
+  requireConfiguredSshHostResult,
+} from "@stanley2058/lilac-execution/ssh/ssh-config";
 
 const DEFAULT_SSH_TIMEOUT_MS = 10 * 60 * 1000;
+export const MAX_SSH_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const MAX_OUTPUT_CHARS = 200_000;
 
 function sshFailure(kind: ServerToolFailure["kind"], message: string): ServerToolFailure {
@@ -24,9 +32,11 @@ function sshFailure(kind: ServerToolFailure["kind"], message: string): ServerToo
 }
 
 async function requireSshHost(host: string): Promise<ResultType<void, ServerToolFailure>> {
-  return (await requireConfiguredSshHostResult(host)).mapError((error) =>
-    sshFailure(error._tag === "SshConfigReadError" ? "unavailable" : "not_found", error.message),
-  );
+  return (await requireConfiguredSshHostResult(host))
+    .map(() => undefined)
+    .mapError((error) =>
+      sshFailure(error._tag === "SshConfigReadError" ? "unavailable" : "not_found", error.message),
+    );
 }
 
 const sshProbeOutputSchema = z.strictObject({
@@ -67,16 +77,8 @@ export function decodeSshProbeOutput(
     try: (): unknown => JSON.parse(text),
     catch: () => new SshProbeOutputInvalid({ message: "SSH probe returned invalid JSON" }),
   });
-  const parsedOutcome = parsedResult.match<
-    | { readonly kind: "success"; readonly parsed: unknown }
-    | { readonly kind: "failure"; readonly error: SshProbeOutputInvalid }
-  >({
-    ok: (parsed) => ({ kind: "success", parsed }),
-    err: (error) => ({ kind: "failure", error }),
-  });
-  if (parsedOutcome.kind === "failure") return Result.err(parsedOutcome.error);
-  const { parsed } = parsedOutcome;
-  const decoded = sshProbeOutputSchema.safeParse(parsed);
+  if (parsedResult.isErr()) return Result.err(parsedResult.error);
+  const decoded = sshProbeOutputSchema.safeParse(parsedResult.value);
   if (decoded.success) return Result.ok(decoded.data);
   return Result.err(
     new SshProbeOutputInvalid({ message: "SSH probe returned an invalid response contract" }),
@@ -85,47 +87,26 @@ export function decodeSshProbeOutput(
 
 const emptyInputSchema = z.object({});
 
-const runInputSchema = z.object({
-  host: z
-    .string()
-    .min(1)
-    .describe("SSH host alias from ~/.ssh/config (or a valid ssh destination like user@host)."),
-  cmd: z.string().min(1).describe("Command to execute on the remote host."),
-  cwd: z
-    .string()
-    .optional()
-    .describe(
-      "Optional working directory on the remote host. If provided, the command runs after `cd`.",
-    ),
-  timeoutMs: z.coerce
-    .number()
-    .int()
-    .positive()
-    .max(24 * 60 * 60 * 1000)
-    .optional()
-    .describe("Timeout in ms (default: 10 minutes)."),
-});
-
-type RunInput = z.infer<typeof runInputSchema>;
-
 const probeInputSchema = z.object({
   host: z
     .string()
     .min(1)
-    .describe("SSH host alias from ~/.ssh/config. Use ssh.hosts to list configured aliases."),
+    .describe(
+      "Configured SSH host alias from ssh.hosts (discovered from LILAC_SSH_CONFIG_PATH or ~/.ssh/config by default; arbitrary user@host destinations are rejected).",
+    ),
   cwd: z
     .string()
     .optional()
     .describe(
-      "Optional working directory to probe (used for git context). Defaults to the remote default directory.",
+      "Optional remote working directory to probe (used for git context). Defaults to the remote home/default directory.",
     ),
   timeoutMs: z.coerce
     .number()
     .int()
     .positive()
-    .max(24 * 60 * 60 * 1000)
+    .max(MAX_SSH_TIMEOUT_MS)
     .optional()
-    .describe("Timeout in ms (default: 10 minutes)."),
+    .describe("Timeout in ms (default: 600000 / 10m, max: 86400000 / 24h)."),
 });
 
 type ProbeInput = z.infer<typeof probeInputSchema>;
@@ -138,22 +119,23 @@ async function loadProbeScript(): Promise<string> {
   return cachedProbeScript;
 }
 
-export class SSH implements ServerTool {
-  id = "ssh";
-  private readonly tool: ServerTool;
+export class SSH extends DefinedServerTool {
+  protected readonly tool: ServerTool;
 
   constructor() {
+    super();
     const catalog = async () => {
       const { hosts, readError } = await readConfiguredSshHosts();
       return { hidden: hosts.length === 0 && readError === undefined };
     };
 
     this.tool = defineServerTool({
-      id: this.id,
+      id: "ssh",
       callables: ({ callable }) => ({
         "ssh.hosts": callable({
           name: "SSH Hosts",
-          description: "List SSH host aliases discovered from ~/.ssh/config on this server.",
+          description:
+            "List configured SSH host aliases discovered from LILAC_SSH_CONFIG_PATH (default ~/.ssh/config). Remote bash and filesystem tools require separate access.",
           inputSchema: emptyInputSchema,
           validation: "zod",
           catalog,
@@ -167,19 +149,10 @@ export class SSH implements ServerTool {
             });
           },
         }),
-        "ssh.run": callable({
-          name: "SSH Run",
-          description:
-            "Run a command on a remote host over SSH (StrictHostKeyChecking=yes, BatchMode=yes, bash --noprofile --norc).",
-          inputSchema: runInputSchema,
-          validation: "zod",
-          catalog,
-          run: (input, opts) => this.callRun(input, opts?.signal),
-        }),
         "ssh.probe": callable({
           name: "SSH Probe",
           description:
-            "Probe remote host capabilities (expected tools + basic system and git context).",
+            "Run a fixed diagnostic script on a configured SSH host for OS/user info, git context, and installed developer tools. The probe may upload and start the lilac-remote runner on supported hosts.",
           inputSchema: probeInputSchema,
           validation: "zod",
           primaryPositional: "host",
@@ -190,79 +163,12 @@ export class SSH implements ServerTool {
     });
   }
 
-  async init(): Promise<void> {
-    await this.tool.init();
-  }
-
-  async destroy(): Promise<void> {
-    await this.tool.destroy();
-  }
-
-  async list() {
-    return await this.tool.list();
-  }
-
-  async call(
-    callableId: string,
-    input: Record<string, unknown>,
-    opts?: ServerToolCallOptions,
-  ): Promise<ServerToolResult> {
-    return await this.tool.call(callableId, input, opts);
-  }
-
-  private async callRun(
-    input: RunInput,
-    signal: AbortSignal | undefined,
-  ): Promise<ServerToolResult> {
-    const required = await requireSshHost(input.host);
-    const requirementFailure = required.match({
-      ok: () => undefined,
-      err: (failure) => failure,
-    });
-    if (requirementFailure) return Result.err(requirementFailure);
-    if (signal?.aborted) {
-      return Result.err(sshFailure("cancelled", "SSH command was cancelled"));
-    }
-
-    const result = await sshExecBash({
-      host: input.host,
-      cmd: input.cmd,
-      cwd: input.cwd,
-      timeoutMs: input.timeoutMs ?? DEFAULT_SSH_TIMEOUT_MS,
-      signal,
-      maxOutputChars: MAX_OUTPUT_CHARS,
-    });
-    if (result.timedOut) return Result.err(sshFailure("timeout", "SSH command timed out"));
-    if (result.aborted) return Result.err(sshFailure("cancelled", "SSH command was cancelled"));
-    return Result.ok({
-      ok:
-        result.exitCode === 0 &&
-        !result.errors?.stdoutRead &&
-        !result.errors?.stderrRead &&
-        !result.errors?.exitRead,
-      exitCode: result.exitCode,
-      durationMs: result.durationMs,
-      timedOut: result.timedOut,
-      target: { host: input.host, cwd: input.cwd, strictHostKeyChecking: true, batchMode: true },
-      stdout: result.stdout,
-      stderr: result.stderr,
-      truncated: result.capped,
-      transportError: result.transportError,
-      errors: {
-        stdoutRead: result.errors?.stdoutRead ? "stdout read failed" : undefined,
-        stderrRead: result.errors?.stderrRead ? "stderr read failed" : undefined,
-        exitRead: result.errors?.exitRead,
-      },
-    });
-  }
-
   private async callProbe(
     input: ProbeInput,
     signal: AbortSignal | undefined,
   ): Promise<ServerToolResult> {
     const required = await requireSshHost(input.host);
-    const failure = required.match({ ok: () => undefined, err: (error) => error });
-    if (failure) return Result.err(failure);
+    if (required.isErr()) return Result.err(required.error);
     const script = (await loadProbeScript()).replace(
       'CWD=""',
       `CWD=$(printf '%s' '${Buffer.from(input.cwd ?? "").toString("base64")}' | base64 -d)`,
@@ -276,7 +182,9 @@ export class SSH implements ServerTool {
     });
     if (result.timedOut) return Result.err(sshFailure("timeout", "SSH probe timed out"));
     if (result.aborted) return Result.err(sshFailure("cancelled", "SSH probe was cancelled"));
-    if (result.errors?.stdoutRead || result.errors?.stderrRead || result.errors?.exitRead)
+    const unavailable = result.errors?.start ?? result.errors?.connection;
+    if (unavailable) return Result.err(sshFailure("unavailable", unavailable));
+    if (result.errors?.stdoutRead || result.errors?.stderrRead)
       return Result.ok({ ok: false, errors: result.errors, parseError: undefined });
     if (result.exitCode !== 0)
       return Result.err(sshFailure("unavailable", result.stderr || "SSH probe failed"));

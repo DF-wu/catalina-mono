@@ -22,11 +22,12 @@ import {
   rethrowAgentPanic,
   type OpaqueAgentValue,
 } from "./failure-adapters";
-import { cloneAgentMessage as cloneQueuedMessageValue } from "./message-clone";
+import { cloneAgentMessage as cloneQueuedMessageValue, cloneMessage } from "./message-clone";
 import type { AgentToolCall } from "./tool-call";
 import type { ToolBatchExecutionFailed } from "./agent-tool-host";
 import type { AgentRecoveryRequired } from "./agent-adapter";
 export type { StepToolSnapshot, ExternalToolExecutionOutcome } from "./agent-tool-host";
+export { cloneMessage } from "./message-clone";
 export const LENGTH_RECOVERY_CONTINUE_TEXT =
   "Continue from the compacted context. Do not retry any tool call that was truncated unless it is still necessary.";
 export const LENGTH_RECOVERY_PROVIDER_OPTIONS = {
@@ -48,143 +49,35 @@ export type FollowUpMode = "one-at-a-time" | "all";
 
 export type SteeringQueueId = string;
 
-export type SteeringDeliveryKind = "queued" | "interrupt";
-
 export type SteeringDeliveryEntry = {
   readonly id: SteeringQueueId;
   readonly message: ModelMessage;
 };
 
-export type BeforeSteeringDeliveryContext = {
-  readonly deliveryKind: SteeringDeliveryKind;
-  readonly batch: readonly SteeringDeliveryEntry[];
-  /**
-   * Every selected steering entry retains its own message boundary; selected follow-ups may precede
-   * or merge into the first steering message.
-   */
-  readonly canonicalMessages: readonly ModelMessage[];
-  /** Aborted when the active run is cancelled or interrupted while the hook is pending. */
-  readonly abortSignal?: AbortSignal;
-};
-
-/** Must finish before a selected steering batch is consumed or delivered. */
-export type BeforeSteeringDeliveryHandler = (
-  context: BeforeSteeringDeliveryContext,
-) => void | Promise<void>;
-
 export type AsyncInterruptQueuedSteeringResult =
   | { status: "interrupted"; steeringIds: SteeringQueueId[] }
   | { status: "empty" }
-  | { status: "inactive" }
-  | { status: "failed"; steeringIds: SteeringQueueId[]; error: string };
-
-export type AgentStreamMetadata = { providerMetadata?: ModelMessage["providerOptions"] };
-
-export type AgentGeneratedFile = {
-  readonly base64: string;
-  readonly uint8Array: Uint8Array;
-  readonly mediaType: string;
-};
-
-export type AgentStreamData = AgentStreamMetadata &
-  (
-    | { type: "text-start"; id: string }
-    | { type: "text-end"; id: string }
-    | { type: "text-delta"; id: string; text: string }
-    | { type: "reasoning-start"; id: string }
-    | { type: "reasoning-end"; id: string }
-    | { type: "reasoning-delta"; id: string; text: string }
-    | {
-        type: "tool-input-start";
-        id: string;
-        toolName: string;
-        toolMetadata?: JSONObject;
-        providerExecuted?: boolean;
-        dynamic?: boolean;
-        title?: string;
-      }
-    | { type: "tool-input-end"; id: string }
-    | { type: "tool-input-delta"; id: string; delta: string }
-    | { type: "custom"; kind: `${string}.${string}` }
-    | { type: "source"; sourceType: "url"; id: string; url: string; title?: string }
-    | {
-        type: "source";
-        sourceType: "document";
-        id: string;
-        mediaType: string;
-        title: string;
-        filename?: string;
-      }
-    | { type: "file"; file: AgentGeneratedFile }
-    | { type: "reasoning-file"; file: AgentGeneratedFile }
-  );
+  | { status: "inactive" };
 
 export type AgentAssistantMessageEvent<_TOOLS extends ToolSet = ToolSet> =
-  | {
-      type: "text_start";
-      id: string;
-      raw: Extract<AgentStreamData, { type: "text-start" }>;
-    }
+  | { type: "text_start"; id: string; providerMetadata?: ModelMessage["providerOptions"] }
   | {
       type: "text_delta";
       id: string;
       delta: string;
-      raw: Extract<AgentStreamData, { type: "text-delta" }>;
+      providerMetadata?: ModelMessage["providerOptions"];
     }
-  | {
-      type: "text_end";
-      id: string;
-      raw: Extract<AgentStreamData, { type: "text-end" }>;
-    }
-  | {
-      type: "thinking_start";
-      id: string;
-      raw: Extract<AgentStreamData, { type: "reasoning-start" }>;
-    }
-  | {
-      type: "thinking_delta";
-      id: string;
-      delta: string;
-      raw: Extract<AgentStreamData, { type: "reasoning-delta" }>;
-    }
-  | {
-      type: "thinking_end";
-      id: string;
-      raw: Extract<AgentStreamData, { type: "reasoning-end" }>;
-    }
-  | {
-      type: "toolcall_start";
-      toolCallId: string;
-      toolName: string;
-      raw: Extract<AgentStreamData, { type: "tool-input-start" }>;
-    }
-  | {
-      type: "toolcall_delta";
-      toolCallId: string;
-      delta: string;
-      raw: Extract<AgentStreamData, { type: "tool-input-delta" }>;
-    }
-  | {
-      type: "toolcall_end";
-      toolCallId: string;
-      raw: Extract<AgentStreamData, { type: "tool-input-end" }>;
-    }
-  | {
-      type: "custom";
-      raw: Extract<AgentStreamData, { type: "custom" }>;
-    }
-  | {
-      type: "source";
-      raw: Extract<AgentStreamData, { type: "source" }>;
-    }
-  | {
-      type: "file";
-      raw: Extract<AgentStreamData, { type: "file" }>;
-    }
-  | {
-      type: "reasoning_file";
-      raw: Extract<AgentStreamData, { type: "reasoning-file" }>;
-    };
+  | { type: "text_end"; id: string }
+  | { type: "thinking_start"; id: string }
+  | { type: "thinking_delta"; id: string; delta: string }
+  | { type: "thinking_end"; id: string }
+  | { type: "toolcall_start"; toolCallId: string; toolName: string }
+  | { type: "toolcall_delta"; toolCallId: string; delta: string }
+  | { type: "toolcall_end"; toolCallId: string }
+  | { type: "custom" }
+  | { type: "source" }
+  | { type: "file" }
+  | { type: "reasoning_file" };
 
 export type TurnAbortReason = "cancel" | "interrupt" | "manual" | "recovery";
 
@@ -217,18 +110,10 @@ export type AgentEvent<TOOLS extends ToolSet = ToolSet> =
   | {
       type: "turn_retry";
       hadPartialOutput: boolean;
-      abandonedToolCallIds: string[];
     }
   | {
       type: "turn_warnings";
       warnings: CallWarning[];
-    }
-  /** A steering batch remained queued because its pre-delivery hook rejected. */
-  | {
-      type: "steering_delivery_failed";
-      deliveryKind: SteeringDeliveryKind;
-      steeringIds: SteeringQueueId[];
-      error: string;
     }
   /** A model request (turn) was aborted and will not emit `turn_end`. */
   | {
@@ -342,10 +227,6 @@ export type CanonicalModelCallPreflight = (
   context: TransformMessagesContext,
 ) => void | Promise<void>;
 
-export type BuildEphemeralOverlay = (
-  context: TransformMessagesContext,
-) => readonly ModelMessage[] | Promise<readonly ModelMessage[]>;
-
 export type DecorateRequestPayload = (
   payload: readonly ModelMessage[],
   context: TransformMessagesContext,
@@ -433,11 +314,9 @@ export type AgentOptions<TOOLS extends ToolSet> = {
   prepareFullModelView?: PrepareFullModelView;
   prepareFullBudgetView?: PrepareFullBudgetView;
   canonicalModelCallPreflight?: CanonicalModelCallPreflight;
-  buildEphemeralOverlay?: BuildEphemeralOverlay;
   decorateRequestPayload?: DecorateRequestPayload;
   turnErrorHandler?: TurnErrorHandler;
   turnBoundaryHandler?: TurnBoundaryHandler;
-  beforeSteeringDelivery?: BeforeSteeringDeliveryHandler;
   beforeStep?: BeforeStepHandler;
   /** Hand off replay-safe messages without requiring persistence to finish before later work. */
   recoveryCheckpointHandler?: RecoveryCheckpointHandler;
@@ -446,8 +325,6 @@ export type AgentOptions<TOOLS extends ToolSet> = {
   genericOutputNormalizerBypassTools?: ReadonlySet<string>;
   /** Trusted tool names excluded from the settled cohort's aggregate output budget. */
   aggregateOutputBudgetExemptTools?: ReadonlySet<string>;
-  /** When any of these tools are called, other tools in the same model turn are rejected. */
-  exclusiveToolNames?: ReadonlySet<string>;
   providerOptions?: {
     [x: string]: JSONObject;
   };
@@ -458,35 +335,7 @@ export type AgentOptions<TOOLS extends ToolSet> = {
   };
 };
 
-export function cloneMessage(message: AssistantModelMessage): AssistantModelMessage;
-export function cloneMessage(message: ToolModelMessage): ToolModelMessage;
-export function cloneMessage(message: ModelMessage): ModelMessage;
-export function cloneMessage(message: ModelMessage): ModelMessage {
-  if (message.role === "assistant") {
-    return {
-      ...message,
-      content: Array.isArray(message.content)
-        ? message.content.map((part) => Object.assign({}, part))
-        : message.content,
-    };
-  }
-  if (message.role === "tool") {
-    return {
-      ...message,
-      content: message.content.map((p) => ({ ...p })),
-    };
-  }
-  if (message.role === "user" && Array.isArray(message.content)) {
-    return {
-      ...message,
-      content: message.content.map((p) => ({ ...p })),
-    };
-  }
-  return { ...message };
-}
-
 export class AgentStateTransitionFailed extends TaggedError("AgentStateTransitionFailed")<{
-  readonly operation: string;
   readonly message: string;
 }> {}
 
@@ -520,14 +369,14 @@ export function cloneQueuedMessage(
   operation: "queue" | "deliver",
 ): ModelMessage {
   const cloned = cloneQueuedMessageValue(message);
-  const outcome = resultOutcome(cloned);
-  if (outcome.ok) return outcome.value;
-  return signalAgentStateHost(
-    new AgentStateTransitionFailed({
-      operation: `${operation} steering message`,
-      message: `Cannot ${operation} steering message: messages must be safely cloneable (${outcome.error.message})`,
-    }),
-  );
+  if (cloned.isErr()) {
+    return signalAgentStateHost(
+      new AgentStateTransitionFailed({
+        message: `Cannot ${operation} steering message: messages must be safely cloneable (${cloned.error.message})`,
+      }),
+    );
+  }
+  return cloned.value;
 }
 
 export function cloneAssistantMessage(message: AssistantModelMessage): AssistantModelMessage {
@@ -602,20 +451,9 @@ export type FollowUpQueueEntry = {
 };
 
 export type SteeringDeliverySelection = {
-  readonly deliveryKind: SteeringDeliveryKind;
   readonly steeringEntries: readonly SteeringDeliveryEntry[];
   readonly followUpEntries: readonly FollowUpQueueEntry[];
   readonly canonicalMessages: readonly ModelMessage[];
-};
-
-export type SteeringDeliveryHookResult =
-  | { readonly status: "prepared" }
-  | { readonly status: "failed"; readonly error: string };
-
-export type SteeringDeliveryPreparation = SteeringDeliverySelection & {
-  readonly settled: Promise<void>;
-  readonly settle: () => void;
-  hookStatus: "pending" | "prepared";
 };
 
 export type AwaitedSteeringInterruptRequest = {
@@ -629,13 +467,6 @@ export type IdleRecoveryRequest = {
   readonly resolve: (result: IdleRecoveryResult) => void;
   settled: boolean;
 };
-
-export function takeAll<T>(queue: T[]): T[] {
-  if (queue.length === 0) return [];
-  const out = queue.slice();
-  queue.length = 0;
-  return out;
-}
 
 export function makeUserMessage(input: string | ModelMessage): ModelMessage {
   if (typeof input === "string") {
@@ -794,6 +625,7 @@ export function cloneMessages(messages: readonly ModelMessage[]): ModelMessage[]
   return messages.map(cloneMessage);
 }
 
+/** The last exchange can hold local tool calls without a result. They have started, so the model must see them. */
 export function recoveryCheckpointForMessages(
   messages: readonly ModelMessage[],
 ): RecoveryCheckpoint {
@@ -811,7 +643,10 @@ export function recoveryCheckpointForMessages(
       completedToolCallIds.add(toolCallId);
   }
   const assistantContent = assistant.content.filter(
-    (part) => part.type !== "tool-call" || completedToolCallIds.has(part.toolCallId),
+    (part) =>
+      part.type !== "tool-call" ||
+      !part.providerExecuted ||
+      completedToolCallIds.has(part.toolCallId),
   );
   const suffixMessages: ModelMessage[] = [];
   if (assistantContent.length > 0) {
@@ -854,12 +689,12 @@ export function recoveryToolOutput(value: unknown): ToolResultOutput {
       };
     }
   }
-  const serialized = resultOutcome(
-    captureAgentOperation(() => JSON.stringify(value) ?? String(value)),
-  );
-  if (serialized.ok) return { type: "text", value: serialized.value };
-  rethrowAgentPanic(serialized.error);
-  return { type: "text", value: String(value) };
+  const serialized = captureAgentOperation(() => JSON.stringify(value) ?? String(value));
+  if (serialized.isErr()) {
+    rethrowAgentPanic(serialized.error);
+    return { type: "text", value: String(value) };
+  }
+  return { type: "text", value: serialized.value };
 }
 
 export function truncateToLastValidBoundary(messages: ModelMessage[]): {
@@ -910,8 +745,6 @@ export function truncateToLastValidBoundary(messages: ModelMessage[]): {
 }
 
 export type AiSdkPiAgentEvent<TOOLS extends ToolSet = ToolSet> = AgentEvent<TOOLS>;
-export type AiSdkPiAssistantMessageEvent<TOOLS extends ToolSet = ToolSet> =
-  AgentAssistantMessageEvent<TOOLS>;
 
 export function canonicalToolName(name: string): string {
   switch (name) {

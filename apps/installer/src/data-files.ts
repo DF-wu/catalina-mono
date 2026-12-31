@@ -161,49 +161,56 @@ async function runDataHelper(
   request: DataRequest,
 ): Promise<ResultType<{ code: number; stdout: string }, InstallerDataFailed>> {
   const mount = `type=bind,"source=${dataDir.replaceAll('"', '""')}",target=/data${request.action === "read" ? ",readonly" : ""}`;
-  return Result.tryPromise({
-    try: async () => {
-      const child = Bun.spawn(
-        [
-          "docker",
-          "run",
-          "--rm",
-          "--pull=never",
-          "--interactive",
-          "--user",
-          "0:0",
-          "--network",
-          "none",
-          "--read-only",
-          "--mount",
-          mount,
-          "--entrypoint",
-          "/usr/local/bin/bun",
-          image,
-          "--eval",
-          DATA_FILES_PROGRAM,
-          "--",
-          "/data",
-        ],
-        {
-          stdin: new Blob([JSON.stringify(request)]),
-          stdout: "pipe",
-          stderr: "pipe",
-          signal: AbortSignal.timeout(120_000),
-        },
-      );
-      const [code, stdout] = await Promise.all([
-        child.exited,
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-      ]);
-      return { code, stdout };
-    },
-    catch: () =>
+  const finished = await command(
+    [
+      "docker",
+      "run",
+      "--rm",
+      "--pull=never",
+      "--interactive",
+      "--user",
+      "0:0",
+      "--network",
+      "none",
+      "--read-only",
+      "--mount",
+      mount,
+      "--entrypoint",
+      "/usr/local/bin/bun",
+      image,
+      "--eval",
+      DATA_FILES_PROGRAM,
+      "--",
+      "/data",
+    ],
+    { stdin: new Blob([JSON.stringify(request)]), timeoutMs: 120_000 },
+  );
+  return finished.mapError(
+    (failure) =>
+      new InstallerDataFailed({
+        message: `Could not access Lilac data. ${failure.message} Check Docker access and the installed Core image.`,
+      }),
+  );
+}
+
+function readProtectedDataFile(
+  dataDir: string,
+  relativePath: string,
+  image: string,
+): Promise<ResultType<string | undefined, InstallerDataFailed>> {
+  return Result.gen(async function* () {
+    yield* Result.await(prepareDataImage(image));
+    const { code, stdout } = yield* Result.await(
+      runDataHelper(dataDir, image, { action: "read", relativePath }),
+    );
+    if (code === 0) return Result.ok(stdout);
+    if (code === 44) return Result.ok(undefined);
+    return Result.err(
       new InstallerDataFailed({
         message:
-          "Could not access Lilac data through Docker. Check Docker access and the installed Core image.",
+          "Could not read the existing Lilac data. Check Docker access to the data directory and the installed Core image.",
       }),
+    );
   });
 }
 
@@ -225,28 +232,11 @@ export async function readDataFileResult(
       return "protected" as const;
     },
   });
-  const decision = captured.match<
-    { kind: "found"; content: string } | { kind: "missing" | "protected" }
-  >({
-    ok: (content) => ({ kind: "found", content }),
-    err: (kind) => ({ kind }),
-  });
-  if (decision.kind === "found") return Result.ok(decision.content);
-  if (decision.kind === "missing") return Result.ok(undefined);
-  return Result.gen(async function* () {
-    yield* Result.await(prepareDataImage(image));
-    const { code, stdout } = yield* Result.await(
-      runDataHelper(dataDir, image, { action: "read", relativePath }),
-    );
-    if (code === 0) return Result.ok(stdout);
-    if (code === 44) return Result.ok(undefined);
-    return Result.err(
-      new InstallerDataFailed({
-        message:
-          "Could not read the existing Lilac data. Check Docker access to the data directory and the installed Core image.",
-      }),
-    );
-  });
+  if (captured.isErr()) {
+    if (captured.error === "missing") return Result.ok(undefined);
+    return readProtectedDataFile(dataDir, relativePath, image);
+  }
+  return Result.ok(captured.value);
 }
 
 export async function readSetupFiles(

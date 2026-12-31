@@ -12,12 +12,15 @@ import {
   nativeToolActivityDetail,
   nativeToolActivityLabel,
   nativeToolActivityResult,
-} from "../src/surface/bridge/bus-agent-runner/native-activity-result";
-import { summarizeToolFailure } from "../src/surface/bridge/bus-agent-runner/tool-failure-logging";
-import { activityPartData } from "../src/surface/native/output-projection";
-import { subagentMessages } from "../src/surface/native/subagents";
-import { renderSubagentDisplay, type ChildToolState } from "../src/tools/subagent";
-import { formatToolArgsForDisplayWithSpecs } from "../src/tools/tool-args-display";
+} from "@stanley2058/lilac-execution/native-activity-result";
+import { summarizeToolFailure } from "@stanley2058/lilac-execution/tool-failure-logging";
+import { activityPartData } from "@stanley2058/lilac-surface-native/output-projection";
+import { subagentMessages } from "@stanley2058/lilac-surface-native/subagents";
+import {
+  renderSubagentDisplay,
+  type ChildToolState,
+} from "@stanley2058/lilac-workflow/subagent-display";
+import { formatToolArgsForDisplayWithSpecs } from "@stanley2058/lilac-execution/tool-args-display";
 import { designWorkflowProgress } from "./design-workflow-progress";
 
 const ROOT_DIR = path.resolve(import.meta.dir, "../../..");
@@ -384,8 +387,9 @@ export const subagentActivities = ${JSON.stringify(subagents)} as const satisfie
 
 export const subagentTranscripts: Record<keyof typeof subagentActivities, { running: DisplayMessage[]; complete: DisplayMessage[] }> = ${JSON.stringify(transcripts)};
 
-type WorkflowCardContent = { text: string; format?: "markdown" | "html"; actions: Extract<DisplayPart, { type: "data-actions" }>["data"]["actions"]; attachments: []; workflow: WorkflowCard };
-export const workflowProgress = ${JSON.stringify(workflows)} as const satisfies Record<string, WorkflowCardContent & { transitions: Record<"paused" | "resumed" | "cancelled", WorkflowCardContent> }>;
+export type WorkflowCardContent = { text: string; format?: "markdown" | "html"; actions: Extract<DisplayPart, { type: "data-actions" }>["data"]["actions"]; attachments: []; workflow: WorkflowCard };
+export type WorkflowSample = WorkflowCardContent & { transitions: Partial<Record<"paused" | "resumed" | "cancelled", WorkflowCardContent>> };
+export const workflowProgress = ${JSON.stringify(workflows)} as const satisfies Record<string, WorkflowSample>;
 `;
   const formatted = Bun.spawnSync(["bunx", "oxfmt", "--stdin-filepath", OUTPUT_PATH], {
     cwd: ROOT_DIR,

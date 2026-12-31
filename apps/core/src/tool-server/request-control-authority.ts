@@ -1,6 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 
-import type { AuthenticatedSurfaceOrigin, SurfacePrincipal } from "../surface/types";
+import type {
+  AuthenticatedSurfaceOrigin,
+  SurfacePrincipal,
+} from "@stanley2058/lilac-surface-contracts/types";
 
 type SafetyMode = "trusted" | "restricted";
 
@@ -32,6 +35,8 @@ export const HEARTBEAT_LEVEL2_CALLABLES = [
   "surface.messages.list",
   "surface.messages.read",
   "surface.messages.send",
+  "ssh.hosts",
+  "ssh.probe",
 ] as const;
 
 export type RequestControlPolicy = RequestControlPolicyBase &

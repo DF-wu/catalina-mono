@@ -1,6 +1,5 @@
 import {
   memo,
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -54,19 +53,20 @@ import {
   type RailPreviewChunk,
 } from "../timeline-outline";
 import { readMotionDuration } from "../theme/motion";
+import { useEventCallback } from "../use-event-callback";
 import { useRecentContext } from "./RecentContext";
 import { IconButton } from "./ui";
 
 function useOutlineRevision(store: NativeThreadStore) {
-  const subscribe = useCallback((listener: () => void) => store.subscribe(listener), [store]);
-  const snapshot = useCallback(() => {
+  const subscribe = (listener: () => void) => store.subscribe(listener);
+  const snapshot = () => {
     const checkpoint = store.checkpoint;
     if (!checkpoint) return undefined;
     const last = store.at(store.size - 1);
     const end = last?.kind === "ready" ? last.position + 1 : (last?.endPosition ?? 0);
     const state = last?.kind === "ready" ? last.state : last?.kind;
     return `${checkpoint.historyGeneration}:${end}:${state ?? ""}`;
-  }, [store]);
+  };
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
@@ -78,11 +78,16 @@ export function useRailOutline(
 ) {
   const revision = useOutlineRevision(store);
   const generation = revision === undefined ? undefined : Number(revision.split(":")[0]);
+  const fetched = useRef<string | undefined>(undefined);
   const query = useInfiniteQuery({
     queryKey: ["thread-outline", threadId, generation],
     enabled: !!source?.online && generation !== undefined,
     initialPageParam: undefined as number | undefined,
-    queryFn: ({ pageParam, signal }) => source!.page(pageParam, signal),
+    queryFn: async ({ pageParam, signal }) => {
+      const page = await source!.page(pageParam, signal);
+      if (pageParam === undefined && !signal.aborted) fetched.current = revision;
+      return page;
+    },
     getNextPageParam: (last) => last.earlierBefore,
     staleTime: Infinity,
     // Turns can arrive while the rail is unmounted, and the revision check only sees later changes.
@@ -90,17 +95,20 @@ export function useRailOutline(
   });
   const { data } = query;
   const queries = useQueryClient();
-  // The last revision fetched while connected; one seen offline refetches once the connection returns.
-  const online = !!source?.online;
-  const fetched = useRef(online ? revision : undefined);
+  const loaded = !!data && !query.isFetching;
   useEffect(() => {
-    if (!source?.online || generation === undefined || fetched.current === revision) return;
-    fetched.current = revision;
+    // Wait for any page refetch to finish so it cannot overwrite a newer update.
+    if (!loaded || !source?.online || generation === undefined || fetched.current === revision)
+      return;
     // Turns change only at the newest end, so earlier pages the reader loaded stay as they are.
     const controller = new AbortController();
-    void refreshNewestOutlinePage(queries, source, threadId, generation, controller.signal);
+    void refreshNewestOutlinePage(queries, source, threadId, generation, controller.signal).then(
+      () => {
+        if (!controller.signal.aborted) fetched.current = revision;
+      },
+    );
     return () => controller.abort();
-  }, [source, threadId, generation, revision, queries]);
+  }, [loaded, source, threadId, generation, revision, queries]);
   const items = useMemo(() => {
     const pages = data?.pages.filter((page) => page.historyGeneration === generation) ?? [];
     const outline = mergeOutlinePages(pages);
@@ -109,7 +117,7 @@ export function useRailOutline(
   return {
     items,
     generation,
-    hasEarlier: query.hasNextPage,
+    hasEarlier: !!source?.online && query.hasNextPage,
     loadEarlier: query.fetchNextPage,
     loadingEarlier: query.isFetchingNextPage,
   };
@@ -169,14 +177,11 @@ export function useRailPreviews(
   items: readonly RailItem[],
   activeIndex: number | null,
 ) {
-  const local = useCallback(
-    (position: number): TurnPreview | undefined => {
-      const slot = store.at(slotIndexForPosition(store.size, (index) => store.at(index), position));
-      if (slot?.kind !== "ready") return undefined;
-      return { position, ...turnPreviewText(slot.messages) };
-    },
-    [store],
-  );
+  const local = (position: number): TurnPreview | undefined => {
+    const slot = store.at(slotIndexForPosition(store.size, (index) => store.at(index), position));
+    if (slot?.kind !== "ready") return undefined;
+    return { position, ...turnPreviewText(slot.messages) };
+  };
   const [own, neighbor] = useMemo(
     () => (activeIndex === null ? [] : railPreviewChunks(items, activeIndex)),
     [items, activeIndex],
@@ -193,10 +198,7 @@ export function useRailPreviews(
     ...previewOptions(source, threadId, generation, neighbor),
     enabled: needed(neighbor),
   });
-  return useCallback(
-    (position: number) => local(position) ?? data?.find((item) => item.position === position),
-    [local, data],
-  );
+  return (position: number) => local(position) ?? data?.find((item) => item.position === position);
 }
 
 export type TimelineRailProps = {
@@ -221,7 +223,21 @@ export type TimelineRailProps = {
  */
 type RailHold = { anchor: RailAnchor; offset: number; paged: boolean };
 
+const FINE_POINTER = "(pointer: fine)";
+const hasFinePointer = () => window.matchMedia(FINE_POINTER).matches;
+
+function subscribePointer(listener: () => void) {
+  const media = window.matchMedia(FINE_POINTER);
+  media.addEventListener("change", listener);
+  return () => media.removeEventListener("change", listener);
+}
+
 export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps) {
+  const visible = useSyncExternalStore(subscribePointer, hasFinePointer, () => false);
+  return visible ? <Rail {...props} /> : null;
+});
+
+function Rail(props: TimelineRailProps) {
   const { items, generation, hasEarlier, loadEarlier, loadingEarlier } = useRailOutline(
     props.source,
     props.threadId,
@@ -229,7 +245,7 @@ export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps)
   );
   const [layout, setLayout] = useState({ left: 12, persistent: false, hitStripWidth: 0 });
   const [current, setCurrent] = useState<number | null>(null);
-  const [railHeight, setRailHeight] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
   // Hover is kept by item, so prepending an older outline page leaves it on the same turn.
   const [activeAnchor, setActiveAnchor] = useState<RailAnchor>();
   const [hold, setHold] = useState<RailHold>();
@@ -247,7 +263,7 @@ export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps)
   const contextStart =
     recentContext?.historyGeneration === generation ? recentContext?.firstTurnPosition : null;
 
-  const visible = railVisibleCount(railHeight);
+  const visible = railVisibleCount(viewportHeight - props.insets.top - props.insets.bottom);
   const shown = Math.min(items.length, visible);
   const indexOf = useMemo(() => new Map(items.map((item, index) => [item.key, index])), [items]);
   const holdIndex = hold && railAnchorIndex(items, indexOf, hold.anchor);
@@ -263,15 +279,15 @@ export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps)
     holdRef.current = hold;
   }, [hold]);
 
-  const changeHold = useCallback((next: RailHold | undefined) => {
+  const changeHold = (next: RailHold | undefined) => {
     glideUntil.current = performance.now() + RAIL_GLIDE_MS;
     setHold(next);
-  }, []);
+  };
 
   const { viewport, visibleRange, onWheel } = props;
   // Scroll position drives the track transform and strip highlights directly, so scrolling rerenders
   // the rail only when the current item or the rounded window start changes.
-  const follow = useCallback(() => {
+  const follow = () => {
     const range = visibleRange();
     if (!range) return;
     const free = railTrackStart(railFocusIndex(items, range.focus), items.length, visible);
@@ -301,20 +317,23 @@ export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps)
         ? value
         : next,
     );
-  }, [items, visibleRange, visible, shown, heldStart, sliceStart, sliceEnd]);
+  };
 
+  const followLatest = useEventCallback(follow);
+  const hasRail = items.length >= RAIL_MIN_ITEMS;
   useEffect(() => {
-    if (!viewport) return;
+    if (!viewport || !hasRail) return;
     let frame = 0;
     const schedule = () => {
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(follow);
+      frame = requestAnimationFrame(followLatest);
     };
     const scrolled = () => {
       if (holdRef.current?.paged) changeHold(undefined);
       schedule();
     };
     const measure = () => {
+      setViewportHeight(viewport.clientHeight);
       const viewportWidth = viewport.getBoundingClientRect().width;
       const contentWidth =
         viewport.querySelector<HTMLElement>("[data-timeline-canvas]")?.getBoundingClientRect()
@@ -336,19 +355,23 @@ export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps)
     viewport.addEventListener("scroll", scrolled, { passive: true });
     const resize = new ResizeObserver(measure);
     resize.observe(viewport);
+    // The virtualizer sets the canvas height inside its row resize callback. Observing that
+    // ancestor's size would start another resize pass before the frame can finish.
+    const rows = new MutationObserver(schedule);
     const canvas = viewport.querySelector("[data-timeline-canvas]");
-    if (canvas) resize.observe(canvas);
+    if (canvas) rows.observe(canvas, { attributeFilter: ["style"] });
     return () => {
       cancelAnimationFrame(frame);
       viewport.removeEventListener("scroll", scrolled);
       resize.disconnect();
+      rows.disconnect();
     };
-  }, [viewport, follow, changeHold]);
+  }, [viewport, hasRail, followLatest, changeHold]);
 
   // Strips that enter the slice or the fisheye mount unhighlighted until the next pass.
   useLayoutEffect(() => {
     follow();
-  }, [follow, activeAnchor]);
+  }, [follow, activeAnchor, props.insets]);
 
   useEffect(() => {
     if (rest.start === 0 && current !== null && current < 4 && hasEarlier && !loadingEarlier)
@@ -377,27 +400,19 @@ export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps)
     if (activeIndex === 0 && hasEarlier && !loadingEarlier) void loadEarlier();
   }, [activeIndex, hasEarlier, loadingEarlier, loadEarlier]);
 
-  const bindRail = useCallback(
-    (node: HTMLDivElement | null) => {
-      if (!node) return;
-      const resize = new ResizeObserver(() => setRailHeight(node.clientHeight));
-      resize.observe(node);
-      const wheel = (event: WheelEvent) => {
-        if (!viewport || event.ctrlKey || event.deltaY === 0) return;
-        event.preventDefault();
-        if (holdRef.current) changeHold(undefined);
-        setActiveAnchor(undefined);
-        onWheel(event);
-        viewport.scrollBy({ top: event.deltaY * wheelUnit(event.deltaMode, viewport) });
-      };
-      node.addEventListener("wheel", wheel, { passive: false });
-      return () => {
-        resize.disconnect();
-        node.removeEventListener("wheel", wheel);
-      };
-    },
-    [viewport, onWheel, changeHold],
-  );
+  const bindRail = (node: HTMLDivElement | null) => {
+    if (!node) return;
+    const wheel = (event: WheelEvent) => {
+      if (!viewport || event.ctrlKey || event.deltaY === 0) return;
+      event.preventDefault();
+      if (holdRef.current) changeHold(undefined);
+      setActiveAnchor(undefined);
+      onWheel(event);
+      viewport.scrollBy({ top: event.deltaY * wheelUnit(event.deltaMode, viewport) });
+    };
+    node.addEventListener("wheel", wheel, { passive: false });
+    return () => node.removeEventListener("wheel", wheel);
+  };
 
   const windowStart = () => heldStart ?? followStart.current;
   // During a glide the pointer targets the tick under it, not the one arriving there.
@@ -453,7 +468,7 @@ export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps)
     }
   };
 
-  if (items.length < RAIL_MIN_ITEMS) return null;
+  if (!hasRail) return null;
   const strip = layout.hitStripWidth > 0;
   const start = heldStart ?? rest.start;
   // Keyboard focus can move past the window edge; the card then pins to the nearest tick.
@@ -469,7 +484,7 @@ export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps)
       data-ui="timeline-rail"
       data-persistent={layout.persistent || undefined}
       className={cn(
-        "group/rail pointer-events-none absolute left-0 z-4 hidden w-18 [@media(pointer:fine)]:block",
+        "group/rail pointer-events-none absolute left-0 z-4 w-18",
         layout.persistent
           ? "opacity-100"
           : "opacity-0 transition-opacity hover:opacity-100 focus-within:opacity-100",
@@ -537,7 +552,7 @@ export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps)
                 return (
                   <RailStrip
                     key={item.key}
-                    item={item}
+                    itemKey={item.key}
                     top={RAIL_ITEM_SPACING * index + 4}
                     // Strips beyond the fisheye share one tier, so a hover move rerenders only its neighbors.
                     distance={
@@ -579,7 +594,7 @@ export const TimelineRail = memo(function TimelineRail(props: TimelineRailProps)
       </div>
     </div>
   );
-});
+}
 
 const RAIL_GLIDE_MS = 220;
 
@@ -643,13 +658,13 @@ function railLabel(item: RailItem | undefined): string {
 }
 
 const RailStrip = memo(function RailStrip({
-  item,
+  itemKey,
   top,
   distance,
   context,
   strips,
 }: {
-  item: RailItem;
+  itemKey: string;
   top: number;
   distance: number | null;
   context: boolean;
@@ -673,8 +688,8 @@ const RailStrip = memo(function RailStrip({
       )}
       style={{ top }}
       ref={(node) => {
-        if (node) strips.current.set(item.key, node);
-        else strips.current.delete(item.key);
+        if (node) strips.current.set(itemKey, node);
+        else strips.current.delete(itemKey);
       }}
     >
       <span

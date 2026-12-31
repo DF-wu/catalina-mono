@@ -3,21 +3,22 @@ import { type ModelMessage } from "ai";
 import {
   consumeAssistantTextDelta,
   consumeReasoningChunkEvent,
-  type ReasoningChunkState,
+  createReasoningChunkState,
   createAssistantTextPartBoundaryState,
   markAssistantTextPartEnded,
   markAssistantTextPartStarted,
   removeSilentAssistantTurnMessages,
-  withBlankLineBetweenTextParts,
-} from "../../../src/surface/bridge/bus-agent-runner";
+  resetReasoningChunks,
+} from "../../../src/surface/bridge/bus-agent-runner/agent-event-projector";
 import { clampReasoningDetail } from "../../../src/surface/bridge/relay-output-reducer";
+import { withBlankLineBetweenTextParts } from "@stanley2058/lilac-transcript/assistant-text-history";
 import { useTestBlobStore } from "./bus-agent-runner-test-support";
 
 useTestBlobStore();
 
 describe("reasoning chunk streaming", () => {
   it("publishes accumulated snapshots before thinking_end without duplicating on end", () => {
-    const state = { chunks: new Map<string, string>(), seq: 0 };
+    const state = createReasoningChunkState();
 
     expect(
       consumeReasoningChunkEvent(state, {
@@ -60,25 +61,39 @@ describe("reasoning chunk streaming", () => {
 });
 
 describe("reasoning snapshot cap", () => {
-  it("caps published snapshots at the relay limit and keeps the full chunk", () => {
-    const state: ReasoningChunkState = { chunks: new Map(), seq: 0 };
+  it("publishes nothing more once a chunk is past the relay limit, and keeps the full chunk", () => {
+    const state = createReasoningChunkState();
     consumeReasoningChunkEvent(state, { type: "start", chunkId: "r" });
-    let snapshot: { delta: string; seq: number } | null = null;
-    for (let index = 0; index < 50; index += 1) {
-      snapshot = consumeReasoningChunkEvent(state, {
-        type: "delta",
-        chunkId: "r",
-        delta: "x".repeat(200),
-      }).snapshot;
-    }
+    const snapshots = Array.from(
+      { length: 50 },
+      () =>
+        consumeReasoningChunkEvent(state, {
+          type: "delta",
+          chunkId: "r",
+          delta: "x".repeat(200),
+        }).snapshot,
+    ).filter((snapshot) => snapshot !== null);
     expect(state.chunks.get("r")).toHaveLength(10_000);
-    expect(snapshot?.delta).toHaveLength(4_000);
-    expect(snapshot?.delta.endsWith("…")).toBe(true);
-    expect(snapshot?.seq).toBe(50);
+    expect(snapshots).toHaveLength(21);
+    expect(snapshots.at(-1)).toEqual({ delta: `${"x".repeat(3_999)}…`, seq: 21 });
+  });
+
+  it("publishes a long chunk again after another chunk or a retry replaced it", () => {
+    const state = createReasoningChunkState();
+    const long = "x".repeat(4_100);
+    const publish = (chunkId: string, delta: string) =>
+      consumeReasoningChunkEvent(state, { type: "delta", chunkId, delta }).snapshot?.delta;
+    const shown = `${"x".repeat(3_999)}…`;
+    expect(publish("a", long)).toBe(shown);
+    expect(publish("a", "more")).toBeUndefined();
+    expect(publish("b", "short")).toBe("short");
+    expect(publish("a", "more")).toBe(shown);
+    resetReasoningChunks(state);
+    expect(publish("a", long)).toBe(shown);
   });
 
   it("keeps the relay truncation marker when the cut lands on whitespace", () => {
-    const state: ReasoningChunkState = { chunks: new Map(), seq: 0 };
+    const state = createReasoningChunkState();
     const input = `${"a".repeat(4_000)} more reasoning`;
     const snapshot = consumeReasoningChunkEvent(state, {
       type: "delta",
@@ -92,26 +107,6 @@ describe("reasoning snapshot cap", () => {
 });
 
 describe("withBlankLineBetweenTextParts", () => {
-  it("extends an existing trailing newline to a blank line", () => {
-    const out = withBlankLineBetweenTextParts({
-      accumulatedText: "Part one.\n",
-      delta: "Part two.",
-      partChanged: true,
-    });
-
-    expect(out).toBe("\nPart two.");
-  });
-
-  it("does not duplicate existing blank-line separation", () => {
-    const out = withBlankLineBetweenTextParts({
-      accumulatedText: "Part one.\n\n",
-      delta: "Part two.",
-      partChanged: true,
-    });
-
-    expect(out).toBe("Part two.");
-  });
-
   it("keeps provider whitespace when delta already starts with whitespace", () => {
     const out = withBlankLineBetweenTextParts({
       accumulatedText: "Part one.",
@@ -132,16 +127,6 @@ describe("withBlankLineBetweenTextParts", () => {
     expect(out).toBe("Part two.");
   });
 
-  it("supports restart recovery boundaries with prior visible text", () => {
-    const out = withBlankLineBetweenTextParts({
-      accumulatedText: "Sure! Triggering now - see you on the other side.",
-      delta: "...and I'm back.",
-      partChanged: true,
-    });
-
-    expect(out).toBe("\n\n...and I'm back.");
-  });
-
   it("does not add separator when there is no prior visible text", () => {
     const out = withBlankLineBetweenTextParts({
       accumulatedText: "",
@@ -150,6 +135,34 @@ describe("withBlankLineBetweenTextParts", () => {
     });
 
     expect(out).toBe("Fresh reply.");
+  });
+
+  it("adds what is missing to a blank line for every mix of whitespace at the end", () => {
+    const pieces = ["\n", " ", "\t", "\r", "\u00a0", "\u2028", "\ufeff", "a"];
+    let texts = [""];
+    for (let length = 1; length <= 5; length += 1) {
+      texts = texts.flatMap((text) => pieces.map((piece) => text + piece));
+      const wrong = texts.filter((text) => {
+        const separator = /\n\s*\n\s*$/u.test(text) ? "" : /\n\s*$/u.test(text) ? "\n" : "\n\n";
+        const out = withBlankLineBetweenTextParts({
+          accumulatedText: text,
+          delta: "b",
+          partChanged: true,
+        });
+        return out !== `${separator}b`;
+      });
+      expect(wrong).toEqual([]);
+    }
+  });
+
+  it("joins a part to a text with a long run of empty lines", () => {
+    const run = "\n".repeat(4_000);
+    const join = (accumulatedText: string) =>
+      withBlankLineBetweenTextParts({ accumulatedText, delta: "b", partChanged: true });
+
+    expect(join("a\n")).toBe("\nb");
+    expect(join(`a${run}`)).toBe("b");
+    expect(join(`a${run}a`)).toBe("\n\nb");
   });
 });
 

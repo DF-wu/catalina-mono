@@ -18,7 +18,12 @@ import {
 } from "../../agent-adapter";
 import { createAgentEventChannel } from "../../agent-execution-events";
 import type { AgentExecutionHost } from "../../agent-execution-host";
-import { captureAgentPromise, captureAgentOperation, isAgentPanic } from "../../failure-adapters";
+import {
+  captureAgentPromise,
+  captureAgentOperation,
+  isAgentPanic,
+  type OpaqueAgentValue,
+} from "../../failure-adapters";
 import { resultOutcome, lengthRecoveryContinueMessage } from "../../agent-runtime-support";
 import { snapshotAgentMessage } from "../../message-clone";
 import { reportedModelUsage } from "../../reported-model-usage";
@@ -40,7 +45,6 @@ export type OpenAIResponsesAdapterOptions = {
   readonly transport: "auto" | "websocket";
   readonly connect: OpenAIResponsesConnect;
   readonly fallback?: AgentAdapter<AgentExecutionHost>;
-  readonly executionMode?: "single-agent" | "multi-agent";
   readonly nativeSteering?: boolean;
   readonly nativeToolSearch?: boolean;
   readonly requestCodec?: OpenAIRequestCodec;
@@ -90,14 +94,22 @@ function failure(
   return new AgentAdapterFailure({ reason, message, replaySafety });
 }
 
+function socketCleanupFailure(cause: OpaqueAgentValue): AgentAdapterFailure {
+  return new AgentAdapterFailure({
+    reason: "unavailable",
+    message: "OpenAI socket cleanup failed",
+    replaySafety: "reconcile",
+    cause,
+  });
+}
+
 export function supportsOpenAINativeSteering(
-  options: Pick<OpenAIResponsesAdapterOptions, "model" | "transport" | "executionMode">,
+  options: Pick<OpenAIResponsesAdapterOptions, "model" | "transport">,
   providerOptions: ReturnType<AgentExecutionHost["readState"]>["providerOptions"],
 ): boolean {
   const settings = providerOptions?.openai;
   return (
     options.model === "gpt-6-astra" &&
-    options.executionMode !== "multi-agent" &&
     !settings?.conversation &&
     !settings?.contextManagement &&
     !settings?.compactionTrigger
@@ -128,6 +140,8 @@ class OpenAIResponsesExecution implements AgentExecution {
   private readonly inputs: AgentInput[] = [];
   private submitting: SubmittedInput | undefined;
   private readonly responses = new Map<string, ParentResponse>();
+  /** Responses with a committed child. Late events can still name them. */
+  private readonly retired = new Set<string>();
   private readonly outputMetadata = new Map<
     string,
     { callId?: string; toolName?: string; phase?: "commentary" | "final_answer" }
@@ -141,6 +155,7 @@ class OpenAIResponsesExecution implements AgentExecution {
         prepared: AgentPreparedContext;
         request: OpenAIResponseRequest;
         continuationParentId?: string;
+        answered?: boolean;
       }
     | undefined;
   private socket: OpenAIResponsesSocket | undefined;
@@ -226,14 +241,17 @@ class OpenAIResponsesExecution implements AgentExecution {
     this.controller.abort();
     this.enqueue({ type: "abort" });
     if (!event) return;
-    const logged = resultOutcome(captureAgentOperation(() => this.diagnostics?.log(event)));
-    if (!logged.ok && isAgentPanic(logged.error))
-      this.controlDiagnosticFailure ??= new AgentAdapterFailure({
-        reason: "unavailable",
-        message: "Responses control diagnostics failed",
-        replaySafety: "reconcile",
-        cause: logged.error,
-      });
+    const logged = captureAgentOperation(() => this.diagnostics?.log(event));
+    if (logged.isErr()) {
+      if (isAgentPanic(logged.error)) {
+        this.controlDiagnosticFailure ??= new AgentAdapterFailure({
+          reason: "unavailable",
+          message: "Responses control diagnostics failed",
+          replaySafety: "reconcile",
+          cause: logged.error,
+        });
+      }
+    }
   }
   private get signal(): AbortSignal {
     const hostSignal = this.context.host.signal();
@@ -268,12 +286,12 @@ class OpenAIResponsesExecution implements AgentExecution {
     const result = resultOutcome(await captureAgentPromise(() => this.execute(signal)));
     const wasAborted = signal.aborted;
     this.closing = true;
-    const closed = resultOutcome(captureAgentOperation(() => this.socket?.close()));
+    const closed = captureAgentOperation(() => this.socket?.close());
     this.controller.abort();
     await Promise.all(this.hostWork);
     if (this.readerWork) await this.readerWork;
     signal.removeEventListener("abort", onAbort);
-    const flushed = resultOutcome(await captureAgentPromise(async () => this.diagnostics?.flush()));
+    const flushed = await captureAgentPromise(async () => this.diagnostics?.flush());
     let outcome = result.ok
       ? resultOutcome(result.value)
       : {
@@ -292,27 +310,24 @@ class OpenAIResponsesExecution implements AgentExecution {
       this.fail(outcome.error);
       return;
     }
-    if (!closed.ok && isAgentPanic(closed.error)) {
-      this.fail(
-        new AgentAdapterFailure({
-          reason: "unavailable",
-          message: "OpenAI socket cleanup failed",
-          replaySafety: "reconcile",
-          cause: closed.error,
-        }),
-      );
-      return;
+    if (closed.isErr()) {
+      if (isAgentPanic(closed.error)) {
+        this.fail(socketCleanupFailure(closed.error));
+        return;
+      }
     }
-    if (!flushed.ok && isAgentPanic(flushed.error)) {
-      this.fail(
-        new AgentAdapterFailure({
-          reason: "unavailable",
-          message: "Responses diagnostics cleanup failed",
-          replaySafety: "reconcile",
-          cause: flushed.error,
-        }),
-      );
-      return;
+    if (flushed.isErr()) {
+      if (isAgentPanic(flushed.error)) {
+        this.fail(
+          new AgentAdapterFailure({
+            reason: "unavailable",
+            message: "Responses diagnostics cleanup failed",
+            replaySafety: "reconcile",
+            cause: flushed.error,
+          }),
+        );
+        return;
+      }
     }
     if (!outcome.ok) {
       if (this.fallbackOutcome) {
@@ -326,15 +341,8 @@ class OpenAIResponsesExecution implements AgentExecution {
       this.fail(outcome.error);
       return;
     }
-    if (!closed.ok) {
-      this.fail(
-        new AgentAdapterFailure({
-          reason: "unavailable",
-          message: "OpenAI socket cleanup failed",
-          replaySafety: "reconcile",
-          cause: closed.error,
-        }),
-      );
+    if (closed.isErr()) {
+      this.fail(socketCleanupFailure(closed.error));
       return;
     }
     if (this.ended) return;
@@ -361,35 +369,36 @@ class OpenAIResponsesExecution implements AgentExecution {
       !(outcome.status === "failed" && isAgentPanic(outcome.error.cause))
     )
       outcome = { status: "failed", error: this.controlDiagnosticFailure };
-    const logged = resultOutcome(
-      captureAgentOperation(() =>
-        this.diagnostics?.log(
-          "execution.finished",
-          {
-            status: outcome.status,
-            transport: this.fallback ? "sse" : "websocket",
-            ...(outcome.status === "failed"
-              ? {
-                  reason: outcome.error.reason,
-                  replaySafety: outcome.error.replaySafety,
-                }
-              : {}),
-          },
-          outcome.status === "failed" ? "warn" : "debug",
-        ),
+    const logged = captureAgentOperation(() =>
+      this.diagnostics?.log(
+        "execution.finished",
+        {
+          status: outcome.status,
+          transport: this.fallback ? "sse" : "websocket",
+          ...(outcome.status === "failed"
+            ? {
+                reason: outcome.error.reason,
+                replaySafety: outcome.error.replaySafety,
+              }
+            : {}),
+        },
+        outcome.status === "failed" ? "warn" : "debug",
       ),
     );
     const originalPanic = outcome.status === "failed" && isAgentPanic(outcome.error.cause);
-    if (!logged.ok && isAgentPanic(logged.error) && !originalPanic)
-      outcome = {
-        status: "failed",
-        error: new AgentAdapterFailure({
-          reason: "unavailable",
-          message: "Responses terminal diagnostics failed",
-          replaySafety: "reconcile",
-          cause: logged.error,
-        }),
-      };
+    if (logged.isErr()) {
+      if (isAgentPanic(logged.error) && !originalPanic) {
+        outcome = {
+          status: "failed",
+          error: new AgentAdapterFailure({
+            reason: "unavailable",
+            message: "Responses terminal diagnostics failed",
+            replaySafety: "reconcile",
+            cause: logged.error,
+          }),
+        };
+      }
+    }
     this.returnQueued();
     if (this.submitting)
       this.emit({ type: "delivery", status: "unresolved", inputIds: [this.submitting.input.id] });
@@ -420,8 +429,8 @@ class OpenAIResponsesExecution implements AgentExecution {
     let boundary = await this.context.host.controlBoundary();
     while (boundary === "again") boundary = await this.context.host.controlBoundary();
     if (boundary === "stop") return Result.ok(undefined);
-    const connected = resultOutcome(await this.options.connect(signal, this.diagnostics));
-    if (!connected.ok) {
+    const connected = await this.options.connect(signal, this.diagnostics);
+    if (connected.isErr()) {
       if (connected.error.preventTransportFallback) return Result.err(connected.error);
       if (this.options.transport === "auto" && this.options.fallback && !signal.aborted)
         return await this.runFallback(connected.error);
@@ -429,17 +438,28 @@ class OpenAIResponsesExecution implements AgentExecution {
     }
     this.socket = connected.value;
     this.readerWork = this.observeSocket();
-    const initial = resultOutcome(await this.explicitRequest(signal));
-    if (!initial.ok) return Result.err(initial.error);
+    const initial = await this.explicitRequest(signal);
+    if (initial.isErr()) return Result.err(initial.error);
     while (!signal.aborted) {
       const task = await this.next();
       if (task.type === "abort") break;
-      if (task.type === "failure") return Result.err(task.error);
-      const result = resultOutcome(await this.handleTask(task, signal));
-      if (!result.ok) return Result.err(result.error);
+      if (task.type === "failure") {
+        if (this.canRepeatOverSse(task.error)) return await this.runFallback(task.error);
+        return Result.err(task.error);
+      }
+      const result = await this.handleTask(task, signal);
+      if (result.isErr()) return Result.err(result.error);
       if (result.value === "complete") return Result.ok(undefined);
     }
     return Result.ok(undefined);
+  }
+  /** The provider refused the size of the message, so it has not read the request. */
+  private canRepeatOverSse(error: AgentAdapterFailure): boolean {
+    if (this.options.transport !== "auto" || !this.options.fallback) return false;
+    if (this.signal.aborted || !this.pendingRequest || this.pendingRequest.answered) return false;
+    // The host does not own a steering input that the provider has accepted.
+    if (this.submitting) return false;
+    return error.messageTooLarge === true;
   }
   private async runFallback(
     connectionError: AgentAdapterFailure,
@@ -456,8 +476,8 @@ class OpenAIResponsesExecution implements AgentExecution {
     );
     this.returnQueued();
     this.fallback = this.options.fallback!.createExecution(this.context);
-    const started = resultOutcome(this.fallback.start());
-    if (!started.ok) return Result.err(started.error);
+    const started = this.fallback.start();
+    if (started.isErr()) return Result.err(started.error);
     for await (const event of this.fallback.events) {
       if (event.type === "terminal") {
         this.fallbackOutcome = event.outcome;
@@ -468,17 +488,18 @@ class OpenAIResponsesExecution implements AgentExecution {
     return Result.err(failure("Fallback execution ended without a terminal event"));
   }
   private async observeSocket(): Promise<void> {
-    const outcome = resultOutcome(await captureAgentPromise(() => this.readSocket()));
-    if (outcome.ok) return;
-    this.enqueue({
-      type: "failure",
-      error: new AgentAdapterFailure({
-        reason: "unavailable",
-        message: "OpenAI event reader failed",
-        replaySafety: "reconcile",
-        cause: outcome.error,
-      }),
-    });
+    const outcome = await captureAgentPromise(() => this.readSocket());
+    if (outcome.isErr()) {
+      this.enqueue({
+        type: "failure",
+        error: new AgentAdapterFailure({
+          reason: "unavailable",
+          message: "OpenAI event reader failed",
+          replaySafety: "reconcile",
+          cause: outcome.error,
+        }),
+      });
+    }
   }
   private async readSocket(): Promise<void> {
     for await (const value of this.socket!.events) {
@@ -487,8 +508,9 @@ class OpenAIResponsesExecution implements AgentExecution {
         this.enqueue({ type: "failure", error: frame.error });
         return;
       }
-      const parsed = resultOutcome(openAIResponseCodec.decode(frame.value));
-      if (!parsed.ok) {
+      if (this.pendingRequest) this.pendingRequest.answered = true;
+      const parsed = openAIResponseCodec.decode(frame.value);
+      if (parsed.isErr()) {
         this.enqueue({ type: "failure", error: parsed.error });
         return;
       }
@@ -500,23 +522,18 @@ class OpenAIResponsesExecution implements AgentExecution {
   private async explicitRequest(
     signal: AbortSignal,
   ): Promise<ResultType<void, AgentAdapterFailure>> {
-    const prepared = resultOutcome(
-      await this.context.host.prepareContext({
-        attemptId: this.attemptId,
-        messages: this.history,
-        projectToolContext:
-          this.options.nativeToolSearch === true &&
-          supportsNativeToolSearch(
-            this.options.model,
-            this.context.host.readState().providerOptions,
-          )
-            ? prepareToolLoadingContext
-            : undefined,
-        step: this.responses.size + 1,
-        signal,
-      }),
-    );
-    if (!prepared.ok) return Result.err(prepared.error);
+    const prepared = await this.context.host.prepareContext({
+      attemptId: this.attemptId,
+      messages: this.history,
+      projectToolContext:
+        this.options.nativeToolSearch === true &&
+        supportsNativeToolSearch(this.options.model, this.context.host.readState().providerOptions)
+          ? prepareToolLoadingContext
+          : undefined,
+      step: this.retired.size + this.responses.size + 1,
+      signal,
+    });
+    if (prepared.isErr()) return Result.err(prepared.error);
     this.history = prepared.value.canonicalMessages.map(snapshotAgentMessage);
     this.committedLength = this.history.length;
     this.boundaryDeliveryRequired = false;
@@ -527,32 +544,32 @@ class OpenAIResponsesExecution implements AgentExecution {
       { sendKind: "explicit", adapterTransport: "openai-responses" },
     );
     const state = this.context.host.readState();
-    const encoded = resultOutcome(
-      await (this.options.requestCodec ?? openAIRequestCodec).request({
-        model: this.options.model,
-        context: prepared.value,
-        providerOptions: state.providerOptions,
-        reasoning: state.reasoning,
-      }),
-    );
-    if (!encoded.ok) return Result.err(encoded.error);
-    const optimized = resultOutcome(await this.continuationRequest(encoded.value));
-    if (!optimized.ok) return Result.err(optimized.error);
+    const encoded = await (this.options.requestCodec ?? openAIRequestCodec).request({
+      model: this.options.model,
+      context: prepared.value,
+      providerOptions: state.providerOptions,
+      reasoning: state.reasoning,
+    });
+    if (encoded.isErr()) return Result.err(encoded.error);
+    const optimized = await this.continuationRequest(encoded.value);
+    if (optimized.isErr()) return Result.err(optimized.error);
     this.pendingRequest = { prepared: prepared.value, request: encoded.value };
     if (this.current?.complete?.calls.length) this.current.continuationSent = true;
-    this.context.host.recordModelView(
-      prepared.value.messages,
-      prepared.value.step,
-      prepared.value.canonicalMessages,
-      {
-        sendKind: "explicit",
-        adapterTransport: "openai-responses",
-        usedPreviousResponseId: optimized.value.previous_response_id != null,
-        sentItemCount: optimized.value.input.length,
-      },
-    );
+    const recordWireRequest = (request: OpenAIResponseRequest) =>
+      this.context.host.recordModelView(
+        prepared.value.messages,
+        prepared.value.step,
+        prepared.value.canonicalMessages,
+        {
+          sendKind: "explicit",
+          adapterTransport: "openai-responses",
+          usedPreviousResponseId: request.previous_response_id != null,
+          sentItemCount: request.input.length,
+        },
+      );
+    recordWireRequest(optimized.value);
     this.context.host.publish({ type: "model_request_sent" });
-    return this.socket!.send(optimized.value);
+    return this.socket!.send(optimized.value, recordWireRequest);
   }
   private async continuationRequest(
     request: OpenAIResponseRequest,
@@ -570,15 +587,13 @@ class OpenAIResponsesExecution implements AgentExecution {
       ...parent.prepared,
       messages: [...parent.prepared.messages, ...parent.complete.messages],
     };
-    const prefix = resultOutcome(
-      await (this.options.requestCodec ?? openAIRequestCodec).request({
-        model: this.options.model,
-        context: prefixContext,
-        providerOptions: state.providerOptions,
-        reasoning: state.reasoning,
-      }),
-    );
-    if (!prefix.ok) return Result.err(prefix.error);
+    const prefix = await (this.options.requestCodec ?? openAIRequestCodec).request({
+      model: this.options.model,
+      context: prefixContext,
+      providerOptions: state.providerOptions,
+      reasoning: state.reasoning,
+    });
+    if (prefix.isErr()) return Result.err(prefix.error);
     if (
       !sameSettings(parent.request, request) ||
       !isDeepStrictEqual(prefix.value.input, request.input.slice(0, prefix.value.input.length))
@@ -750,10 +765,8 @@ class OpenAIResponsesExecution implements AgentExecution {
     );
     const output =
       pendingTool < 0 ? parent.completedItems : parent.completedItems.slice(0, pendingTool);
-    const projected = resultOutcome(
-      openAIResponseCodec.project({ id: parent.id, status: "in_progress", output }),
-    );
-    if (!projected.ok) return Result.err(projected.error);
+    const projected = openAIResponseCodec.project({ id: parent.id, status: "in_progress", output });
+    if (projected.isErr()) return Result.err(projected.error);
     this.emit({
       type: "history-checkpoint",
       messages: [...this.history, ...projected.value.messages],
@@ -764,26 +777,22 @@ class OpenAIResponsesExecution implements AgentExecution {
     if (this.pendingRequest || this.boundaryDeliveryRequired) return Result.ok(undefined);
     while (!this.submitting && this.current && this.inputs.length > 0) {
       const input = this.inputs.shift()!;
-      const encoded = resultOutcome(
-        await (this.options.requestCodec ?? openAIRequestCodec).steer(input.messages),
-      );
-      if (!encoded.ok) {
+      const encoded = await (this.options.requestCodec ?? openAIRequestCodec).steer(input.messages);
+      if (encoded.isErr()) {
         this.returnToBoundary(input.id, "input_encoding");
         return Result.ok(undefined);
       }
       const parent = this.current;
       // The preflight must prove that an automatic response may inherit this request's authority.
-      const prepared = resultOutcome(
-        await this.context.host.prepareContinuation({
-          attemptId: this.attemptId,
-          scopeId: parent.prepared.scopeId,
-          projectToolContext: parent.prepared.nativeToolSearch
-            ? prepareToolLoadingContext
-            : undefined,
-          signal,
-        }),
-      );
-      if (!prepared.ok) {
+      const prepared = await this.context.host.prepareContinuation({
+        attemptId: this.attemptId,
+        scopeId: parent.prepared.scopeId,
+        projectToolContext: parent.prepared.nativeToolSearch
+          ? prepareToolLoadingContext
+          : undefined,
+        signal,
+      });
+      if (prepared.isErr()) {
         this.returnToBoundary(input.id, "continuation_preflight");
         return Result.ok(undefined);
       }
@@ -829,7 +838,7 @@ class OpenAIResponsesExecution implements AgentExecution {
     response: OpenAIResponse,
     signal: AbortSignal,
   ): Promise<ResultType<"continue" | "complete", AgentAdapterFailure>> {
-    if (this.responses.has(response.id))
+    if (this.responses.has(response.id) || this.retired.has(response.id))
       return Result.err(failure("OpenAI repeated a response creation"));
     const pending = this.submitting;
     let prepared = this.pendingRequest?.prepared;
@@ -842,17 +851,15 @@ class OpenAIResponsesExecution implements AgentExecution {
         return Result.err(failure("OpenAI successor preceded its complete parent exchange"));
       prepared = pending.prepared;
       request = parent.request;
-      const begun = resultOutcome(
-        await this.context.host.beginContinuation({
-          attemptId: this.attemptId,
-          scopeId: prepared.scopeId,
-          signal,
-        }),
-      );
-      if (!begun.ok) return Result.err(begun.error);
+      const begun = await this.context.host.beginContinuation({
+        attemptId: this.attemptId,
+        scopeId: prepared.scopeId,
+        signal,
+      });
+      if (begun.isErr()) return Result.err(begun.error);
       this.history.push(...pending.input.messages.map(snapshotAgentMessage));
-      const accepted = resultOutcome(await this.commit([pending.input.id]));
-      if (!accepted.ok) return Result.err(accepted.error);
+      const accepted = await this.commit([pending.input.id]);
+      if (accepted.isErr()) return Result.err(accepted.error);
       this.submitting = undefined;
       const inheritedMessages = [
         ...parent.prepared.messages,
@@ -866,28 +873,24 @@ class OpenAIResponsesExecution implements AgentExecution {
         canonicalMessages: this.history.map(snapshotAgentMessage),
       };
       const state = this.context.host.readState();
-      const inherited = resultOutcome(
-        await (this.options.requestCodec ?? openAIRequestCodec).request({
-          model: this.options.model,
-          context: prepared,
-          providerOptions: state.providerOptions,
-          reasoning: state.reasoning,
-        }),
-      );
-      if (!inherited.ok) return Result.err(inherited.error);
+      const inherited = await (this.options.requestCodec ?? openAIRequestCodec).request({
+        model: this.options.model,
+        context: prepared,
+        providerOptions: state.providerOptions,
+        reasoning: state.reasoning,
+      });
+      if (inherited.isErr()) return Result.err(inherited.error);
       request = inherited.value;
     }
     if (!pending && this.pendingRequest?.continuationParentId && prepared) {
       if (response.previousResponseId !== this.pendingRequest.continuationParentId)
         return Result.err(failure("OpenAI tool continuation references the wrong parent"));
-      const begun = resultOutcome(
-        await this.context.host.beginContinuation({
-          attemptId: this.attemptId,
-          scopeId: prepared.scopeId,
-          signal,
-        }),
-      );
-      if (!begun.ok) return Result.err(begun.error);
+      const begun = await this.context.host.beginContinuation({
+        attemptId: this.attemptId,
+        scopeId: prepared.scopeId,
+        signal,
+      });
+      if (begun.isErr()) return Result.err(begun.error);
     }
     if (!prepared || !request) return Result.err(failure("OpenAI created an unexpected response"));
     this.pendingRequest = undefined;
@@ -904,8 +907,8 @@ class OpenAIResponsesExecution implements AgentExecution {
     };
     this.responses.set(response.id, parent);
     this.current = parent;
-    const steered = resultOutcome(await this.pumpSteer(signal));
-    if (!steered.ok) return Result.err(steered.error);
+    const steered = await this.pumpSteer(signal);
+    if (steered.isErr()) return Result.err(steered.error);
     return Result.ok("continue");
   }
   private async finished(
@@ -913,11 +916,11 @@ class OpenAIResponsesExecution implements AgentExecution {
     signal: AbortSignal,
   ): Promise<ResultType<"continue" | "complete", AgentAdapterFailure>> {
     const parent = this.responses.get(response.id);
-    if (parent?.response) return Result.ok("continue");
+    if (parent?.response || this.retired.has(response.id)) return Result.ok("continue");
     if (!parent || parent !== this.current)
       return Result.err(failure("OpenAI completed an unknown or inactive response"));
-    const projected = resultOutcome(openAIResponseCodec.project(response));
-    if (!projected.ok) return Result.err(projected.error);
+    const projected = openAIResponseCodec.project(response);
+    if (projected.isErr()) return Result.err(projected.error);
     if (
       response.output.some((item) => item.type === "tool_search_call") &&
       !parent.prepared.nativeToolSearch
@@ -954,49 +957,41 @@ class OpenAIResponsesExecution implements AgentExecution {
       reportedUsage: reportedModelUsage(response.usage),
     });
   }
-  private checkpointTool(parent: ParentResponse, result: AgentToolResult): void {
-    if (this.ended || this.closing || this.controller.signal.aborted) return;
-    parent.settledResults.push(result);
-    const settled = new Set(parent.settledResults.map((entry) => entry.callId));
-    const messages = parent.complete!.messages.map((message): ModelMessage => {
-      if (message.role !== "assistant" || typeof message.content === "string") return message;
-      return {
-        ...message,
-        content: message.content.filter(
-          (part) => part.type !== "tool-call" || settled.has(part.toolCallId),
-        ),
-      };
-    });
+  private checkpointTools(parent: ParentResponse): number {
     const results = parent.settledResults.map((entry) => entry.message);
-    this.emit({ type: "history-checkpoint", messages: [...this.history, ...messages, ...results] });
+    return this.emit({
+      type: "history-checkpoint",
+      messages: [...this.history, ...parent.complete!.messages, ...results],
+    });
   }
   private async executeParentTools(parent: ParentResponse, signal: AbortSignal): Promise<void> {
-    const captured = resultOutcome(
-      await captureAgentPromise(() =>
-        this.context.host.executeTools({
-          attemptId: this.attemptId,
-          scopeId: parent.prepared.scopeId,
-          calls: parent.complete!.calls,
-          signal,
-          onSettled: (result, outcome) => {
-            const isSearch = parent.response?.output.some(
-              (item) => item.type === "tool_search_call" && item.call_id === result.callId,
-            );
-            const loaded = resultOutcome(
-              isSearch
-                ? loadSearchResult(result, parent.prepared.deferredTools ?? [], outcome)
-                : Result.ok(result),
-            );
-            if (!loaded.ok) {
-              this.enqueue({ type: "failure", error: loaded.error });
-              return;
-            }
-            this.checkpointTool(parent, loaded.value);
-          },
-        }),
-      ),
-    );
-    if (!captured.ok) {
+    const sequence = this.checkpointTools(parent);
+    const captured = await captureAgentPromise(async () => {
+      const stored = await this.context.host.awaitEvent({ attemptId: this.attemptId, sequence });
+      if (stored.isErr()) return Result.err(stored.error);
+      return this.context.host.executeTools({
+        attemptId: this.attemptId,
+        scopeId: parent.prepared.scopeId,
+        calls: parent.complete!.calls,
+        signal,
+        onSettled: (result, outcome) => {
+          const isSearch = parent.response?.output.some(
+            (item) => item.type === "tool_search_call" && item.call_id === result.callId,
+          );
+          const loaded = isSearch
+            ? loadSearchResult(result, parent.prepared.deferredTools ?? [], outcome)
+            : Result.ok(result);
+          if (loaded.isErr()) {
+            this.enqueue({ type: "failure", error: loaded.error });
+            return;
+          }
+          if (this.ended || this.closing || this.controller.signal.aborted) return;
+          parent.settledResults.push(loaded.value);
+          this.checkpointTools(parent);
+        },
+      });
+    });
+    if (captured.isErr()) {
       this.enqueue({
         type: "failure",
         error: new AgentAdapterFailure({
@@ -1017,8 +1012,8 @@ class OpenAIResponsesExecution implements AgentExecution {
     const parent = this.responses.get(task.parentId);
     if (!parent || parent.toolsSettled)
       return Result.err(failure("Tool result references an inactive OpenAI response"));
-    const result = resultOutcome(task.result);
-    if (!result.ok) return Result.err(result.error);
+    const result = task.result;
+    if (result.isErr()) return Result.err(result.error);
     parent.results = result.value.map(
       (entry) => parent.settledResults.find((settled) => settled.callId === entry.callId) ?? entry,
     );
@@ -1031,12 +1026,17 @@ class OpenAIResponsesExecution implements AgentExecution {
       messages: this.history.slice(this.committedLength).map(snapshotAgentMessage),
       inputIds,
     });
-    const result = resultOutcome(
-      await this.context.host.awaitEvent({ attemptId: this.attemptId, sequence }),
-    );
-    if (!result.ok) return Result.err(result.error);
+    const result = await this.context.host.awaitEvent({ attemptId: this.attemptId, sequence });
+    if (result.isErr()) return Result.err(result.error);
     this.committedLength = this.history.length;
     return Result.ok(undefined);
+  }
+  private retireAncestors(committed: ParentResponse): void {
+    for (const id of this.responses.keys()) {
+      if (id === committed.id) continue;
+      this.responses.delete(id);
+      this.retired.add(id);
+    }
   }
   private async advance(
     parent: ParentResponse,
@@ -1047,9 +1047,10 @@ class OpenAIResponsesExecution implements AgentExecution {
       this.history.push(...parent.complete.messages.map(snapshotAgentMessage));
       for (const result of parent.results ?? [])
         this.history.push(snapshotAgentMessage(result.message));
-      const committed = resultOutcome(await this.commit([]));
-      if (!committed.ok) return Result.err(committed.error);
+      const committed = await this.commit([]);
+      if (committed.isErr()) return Result.err(committed.error);
       parent.committed = true;
+      this.retireAncestors(parent);
       const usage = parent.response!.usage;
       if (usage)
         this.emit({
@@ -1061,8 +1062,8 @@ class OpenAIResponsesExecution implements AgentExecution {
         });
     }
     if (parent.continuationSent) return Result.ok("continue");
-    const steered = resultOutcome(await this.pumpSteer(signal));
-    if (!steered.ok) return Result.err(steered.error);
+    const steered = await this.pumpSteer(signal);
+    if (steered.isErr()) return Result.err(steered.error);
     if (parent.complete.calls.length > 0 && !parent.continuationSent) {
       if (this.submitting && !this.submitting.steerId) return Result.ok("continue");
       if (this.submitting) return await this.continueTools(parent, signal);
@@ -1078,42 +1079,36 @@ class OpenAIResponsesExecution implements AgentExecution {
     signal: AbortSignal,
   ): Promise<ResultType<"continue" | "complete", AgentAdapterFailure>> {
     if (parent.prepared.nativeToolSearch) {
-      const refreshed = resultOutcome(
-        await this.context.host.prepareContinuation({
-          attemptId: this.attemptId,
-          scopeId: parent.prepared.scopeId,
-          signal,
-          projectToolContext: prepareToolLoadingContext,
-        }),
-      );
-      if (!refreshed.ok) return Result.err(refreshed.error);
+      const refreshed = await this.context.host.prepareContinuation({
+        attemptId: this.attemptId,
+        scopeId: parent.prepared.scopeId,
+        signal,
+        projectToolContext: prepareToolLoadingContext,
+      });
+      if (refreshed.isErr()) return Result.err(refreshed.error);
       this.submitting = { ...this.submitting!, prepared: refreshed.value };
     }
     const results = (parent.results ?? []).map((result) => result.message);
-    const encoded = resultOutcome(
-      await (this.options.requestCodec ?? openAIRequestCodec).messages(results, {
-        nativeToolSearch: parent.prepared.nativeToolSearch,
-        outputSchemaToolNames: parent.prepared.tools
-          .filter((tool) => tool.outputSchemaJson !== undefined)
-          .map((tool) => tool.name),
-      }),
-    );
-    if (!encoded.ok) return Result.err(encoded.error);
+    const encoded = await (this.options.requestCodec ?? openAIRequestCodec).messages(results, {
+      nativeToolSearch: parent.prepared.nativeToolSearch,
+      outputSchemaToolNames: parent.prepared.tools
+        .filter((tool) => tool.outputSchemaJson !== undefined)
+        .map((tool) => tool.name),
+    });
+    if (encoded.isErr()) return Result.err(encoded.error);
     const prepared = {
       ...this.submitting!.prepared,
       messages: [...parent.prepared.messages, ...parent.complete!.messages, ...results],
       canonicalMessages: this.history.map(snapshotAgentMessage),
     };
     const state = this.context.host.readState();
-    const inherited = resultOutcome(
-      await (this.options.requestCodec ?? openAIRequestCodec).request({
-        model: this.options.model,
-        context: prepared,
-        providerOptions: state.providerOptions,
-        reasoning: state.reasoning,
-      }),
-    );
-    if (!inherited.ok) return Result.err(inherited.error);
+    const inherited = await (this.options.requestCodec ?? openAIRequestCodec).request({
+      model: this.options.model,
+      context: prepared,
+      providerOptions: state.providerOptions,
+      reasoning: state.reasoning,
+    });
+    if (inherited.isErr()) return Result.err(inherited.error);
     parent.continuationSent = true;
     this.pendingRequest = { prepared, request: inherited.value, continuationParentId: parent.id };
     this.context.host.recordModelView(
@@ -1151,20 +1146,18 @@ class OpenAIResponsesExecution implements AgentExecution {
       if (action === "break") return Result.ok("complete");
       return (await this.explicitRequest(signal)).map(() => "continue" as const);
     }
-    const boundary = resultOutcome(
-      await this.context.host.boundary({
-        attemptId: this.attemptId,
-        finishReason: parent.complete!.finishReason,
-        modelInputMessages: parent.prepared.messages,
-        executedToolCallCount: (parent.results ?? []).reduce(
-          (count, result) => count + (result.executedCallCount ?? 1),
-          0,
-        ),
-        naturallyRequiresContinuation: parent.complete!.calls.length > 0,
-        signal,
-      }),
-    );
-    if (!boundary.ok) return Result.err(boundary.error);
+    const boundary = await this.context.host.boundary({
+      attemptId: this.attemptId,
+      finishReason: parent.complete!.finishReason,
+      modelInputMessages: parent.prepared.messages,
+      executedToolCallCount: (parent.results ?? []).reduce(
+        (count, result) => count + (result.executedCallCount ?? 1),
+        0,
+      ),
+      naturallyRequiresContinuation: parent.complete!.calls.length > 0,
+      signal,
+    });
+    if (boundary.isErr()) return Result.err(boundary.error);
     this.history = boundary.value.messages.map(snapshotAgentMessage);
     this.committedLength = this.history.length;
     if (boundary.value.action === "complete") return Result.ok("complete");

@@ -15,6 +15,9 @@ pub struct FsError {
 
 impl FsError {
     pub fn from_io(error: &io::Error, syscall: &str, path: &Path) -> Self {
+        if path.as_os_str().as_encoded_bytes().contains(&0) {
+            return Self::null_byte(path);
+        }
         let (code, description) = describe(error);
         Self {
             code: code.to_string(),
@@ -22,13 +25,34 @@ impl FsError {
         }
     }
 
+    /// No system call takes such a path, so the error has no errno.
+    fn null_byte(path: &Path) -> Self {
+        let path = serde_json::Value::from(path.to_string_lossy());
+        Self::other(
+            "ERR_INVALID_ARG_VALUE",
+            format!(
+                "The argument 'path' must be a string, Uint8Array, or URL without null bytes. \
+                 Received {path}"
+            ),
+        )
+    }
+
     /// Node reports failed reads without a path, for example `EISDIR: illegal operation on a
     /// directory, read`.
     pub fn from_read(error: &io::Error) -> Self {
+        Self::from_descriptor(error, "read")
+    }
+
+    /// Node reports failed writes without a path too.
+    pub fn from_write(error: &io::Error) -> Self {
+        Self::from_descriptor(error, "write")
+    }
+
+    fn from_descriptor(error: &io::Error, syscall: &str) -> Self {
         let (code, description) = describe(error);
         Self {
             code: code.to_string(),
-            message: format!("{code}: {description}, read"),
+            message: format!("{code}: {description}, {syscall}"),
         }
     }
 
@@ -38,6 +62,10 @@ impl FsError {
             message: message.into(),
         }
     }
+}
+
+pub fn errno_name(error: &io::Error) -> &'static str {
+    describe(error).0
 }
 
 fn describe(error: &io::Error) -> (&'static str, &'static str) {
@@ -72,17 +100,18 @@ fn describe(error: &io::Error) -> (&'static str, &'static str) {
         Errno::EFBIG => ("EFBIG", "file too large"),
         Errno::ENODEV => ("ENODEV", "no such device"),
         Errno::ENXIO => ("ENXIO", "no such device or address"),
+        Errno::ENOMEM => ("ENOMEM", "not enough memory"),
+        Errno::EAGAIN => ("EAGAIN", "resource temporarily unavailable"),
+        Errno::ETIMEDOUT => ("ETIMEDOUT", "connection timed out"),
+        Errno::ENOTCONN => ("ENOTCONN", "socket is not connected"),
+        Errno::EOPNOTSUPP => ("ENOTSUP", "operation not supported on socket"),
+        Errno::EOVERFLOW => ("EOVERFLOW", "value too large for defined data type"),
+        Errno::EBADF => ("EBADF", "bad file descriptor"),
+        Errno::EDQUOT => ("EDQUOT", "disk quota exceeded"),
+        Errno::ESTALE => ("ESTALE", "stale file handle"),
+        #[cfg(target_os = "linux")]
+        Errno::ENODATA => ("ENODATA", "no data available"),
+        Errno::EMLINK => ("EMLINK", "too many links"),
         _ => ("UNKNOWN", "unknown error"),
     }
-}
-
-/// Matches `isSkippableTraversalError` in `packages/fs`.
-pub fn is_skippable(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error().map(Errno::from_raw),
-        Some(Errno::EACCES | Errno::EPERM | Errno::ENOENT | Errno::ENOTDIR)
-    ) || matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-    )
 }

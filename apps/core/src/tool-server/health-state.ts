@@ -1,4 +1,4 @@
-import { captureError } from "../shared/error-capture";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import { Result } from "better-result";
 import type { Logger } from "@stanley2058/simple-module-logger";
 import type { ToolPluginStatus } from "@stanley2058/lilac-plugin-runtime";
@@ -804,8 +804,7 @@ export function createToolServerHealthState(options: ToolServerHealthStateOption
         try: runWatchdog,
         catch: captureError,
       });
-      const failure = watched.match({ ok: () => null, err: ({ cause }) => cause });
-      if (failure) reportWatchdogDefect(failure);
+      if (watched.isErr()) reportWatchdogDefect(watched.error.cause);
     }
   }
 

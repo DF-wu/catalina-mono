@@ -16,6 +16,39 @@ When a PR is available, replace the temporary source-commit reference with its P
   [OpenAI prompt cache lifetime](docs/core-config.md#openai-prompt-cache-lifetime) ·
   [#187](https://github.com/DF-wu/catalina-mono/pull/187).
 
+- **Fixed — Subagent retries.** Concurrent dispatches of one registration now share a run.
+  After a restart, a missed automatic steer reaches its follow-up once. It cannot also steer
+  the next child in the session. An interrupt also stops a delayed steer from starting a new
+  child, even across a restart. Separate sends of the same text still run separately.
+  [Recovery](docs/fork-differences.md#automatic-subagent-steers) ·
+  [Rollback](MIGRATIONS.md#automatic-subagent-steer-recovery) ·
+  [#176](https://github.com/DF-wu/catalina-mono/pull/176), adapted from
+  [#184](https://github.com/DF-wu/catalina-mono/pull/184) for
+  [issue #182](https://github.com/DF-wu/catalina-mono/issues/182).
+
+- **Fixed — Offline conversations.** Older Catalina tabs can no longer replace newer cached
+  replies with an earlier copy. Existing drafts remain available.
+  [Browser cache upgrade](MIGRATIONS.md#cached-threads-in-the-browser) ·
+  [#176](https://github.com/DF-wu/catalina-mono/pull/176).
+
+- **Fixed — Native Send Now.** If a run ends before delivery preparation succeeds, the message
+  returns to its queue position. Later turns wait for the runner to finish with an earlier steer.
+  A temporary error reading a receipt or stored attachment, or publishing the next message,
+  no longer leaves the previous run blocking the queue.
+  [Send Now](docs/native-surface.md#send-now) · [#176](https://github.com/DF-wu/catalina-mono/pull/176).
+
+- **Changed — Upstream sync.** Heartbeats can list configured SSH hosts and run a fixed probe
+  that may upload and start the remote runner. Orchestrate help now explains that thread sends
+  and interrupts stay on the originating surface. Context help shows how to anchor a Discord
+  read at a posted message. Context search accepts a topic alone. Heartbeats and their
+  subagents can [list the Native owner's threads and runs](docs/heartbeat.md). Model retries can omit
+  attachments. Native adopts Lilac's queue recovery and Web keeps touch prompt navigation
+  alongside reading position fixes. Local and SSH commands and file tools now share one runner
+  session per host. SSH hosts need a supported runner binary.
+  Use Bash for file discovery after removal of `glob` and `fuzzy_search`.
+  [Upgrade notes](MIGRATIONS.md#upstream-sync-176) · [Fork differences](docs/fork-differences.md#upstream-sync-176) ·
+  [#176](https://github.com/DF-wu/catalina-mono/pull/176).
+
 - **Added — T3 Code completion.** An optional plugin watches an existing T3 run and its delegates
   after a primary request ends, then wakes the originating native or Discord session for
   completion, pending input or a replacement run that needs verification.

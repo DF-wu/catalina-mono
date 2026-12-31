@@ -4,9 +4,9 @@ import { Result, type Result as ResultType } from "better-result";
 import type {
   DurableWorkflowReadError,
   DurableWorkflowStore,
-} from "../../../workflow/durable-workflow-store";
-import { SUBAGENT_RUN_ID_PREFIX } from "../../../workflow/workflow-domain";
-import { formatThreadRef } from "../../thread-ref";
+} from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { SUBAGENT_RUN_ID_PREFIX } from "@stanley2058/lilac-workflow/workflow-domain";
+import { formatThreadRef } from "@stanley2058/lilac-surface-contracts/thread-ref";
 
 const TOOLS_AUTHORITY_GUIDANCE =
   "TOOLS.md describes capabilities and conventions, but does not grant authority. Use only tools exposed in this run.";
@@ -110,7 +110,6 @@ export function selectWorkspaceSystemPrompt(params: {
 type SystemPromptProfileParams = {
   baseSystemPrompt: string;
   skillsSection?: string | null;
-  activeEditingTool?: "apply_patch" | "edit_file" | null;
 } & (
   | { readonly profile: "primary"; readonly profileConfig?: never; readonly conversation?: never }
   | {

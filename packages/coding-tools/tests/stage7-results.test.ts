@@ -1,14 +1,13 @@
 import { describe, expect, it } from "bun:test";
 
-import { decodePreviouslyLoadedInstructionPaths, parsePatchResult, validateLocalCwd } from "../src";
+import { parsePatch } from "../src/apply-patch";
+import { decodePreviouslyLoadedInstructionPaths } from "../src/instructions";
 
 describe("Stage 7 Result boundaries", () => {
-  it("returns owned errors for invalid patch and guardrail inputs", () => {
-    const patch = parsePatchResult("not a patch");
+  it("returns owned errors for invalid patch input", async () => {
+    const patch = await parsePatch("not a patch");
     expect(patch.status).toBe("error");
-    if (patch.status === "error") expect(patch.error._tag).toBe("PatchRejected");
-
-    expect(validateLocalCwd("host:/workspace").status).toBe("error");
+    if (patch.status === "error") expect(patch.error._tag).toBe("ApplyPatchOperationError");
   });
 
   it("decodes only supported instruction history shapes", () => {

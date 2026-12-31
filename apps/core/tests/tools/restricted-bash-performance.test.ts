@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Bash, defineCommand, DefenseInDepthBox, SecurityViolationError } from "just-bash";
 
-import { PageContent } from "../../src/tool-server/tools/web/page-content";
+import { PageContent } from "../../../../packages/web-tools/src/web/page-content";
 
 test("restricted bash preserves native performance getters in nested HTTP tools", async () => {
   const originalPerformance = globalThis.performance;
@@ -9,10 +9,12 @@ test("restricted bash preserves native performance getters in nested HTTP tools"
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch() {
-      const parsed = page.parse("<html><body>heartbeat page</body></html>", "https://example.com", {
-        preprocessor: "none",
-      });
+    async fetch() {
+      const parsed = await page.parse(
+        "<html><body>heartbeat page</body></html>",
+        "https://example.com",
+        { preprocessor: "none" },
+      );
       return Response.json({
         text: parsed.text,
         timeOrigin: performance.timeOrigin,

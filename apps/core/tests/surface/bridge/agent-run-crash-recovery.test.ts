@@ -20,22 +20,20 @@ import {
   outReqTopic,
   type StoredMessageV1,
 } from "@stanley2058/lilac-event-bus";
-import { TemporaryTranscriptStore } from "../../helpers/migrated-native-dbs";
+import { TemporaryTranscriptStore } from "../../../../../packages/transcript/tests/helpers/migrated-transcript-db";
 import { scriptedModelConfig } from "./bus-agent-runner-test-support";
 import { jsonSchema, tool, type ModelMessage, type ToolSet } from "ai";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { Result, type Result as ResultType } from "better-result";
 
-import { createInMemoryDeliveryBus } from "../../helpers/in-memory-delivery-bus";
+import { createInMemoryDeliveryBus } from "../../../../../packages/event-bus/tests/helpers/in-memory-delivery-bus";
 import {
   SqliteAgentRunJournal,
   createAgentRunCheckpoint,
   type AgentRunJournal,
-} from "../../../src/surface/bridge/agent-run-journal";
-import {
-  startBusAgentRunner,
-  type NativeRunnerLifecycle,
-} from "../../../src/surface/bridge/bus-agent-runner";
+} from "@stanley2058/lilac-request-delivery/agent-run-journal";
+import { startBusAgentRunner } from "../../../src/surface/bridge/bus-agent-runner";
+import type { NativeRunnerLifecycle } from "@stanley2058/lilac-surface-native/runner-port";
 import {
   RequestDeliveryCoordinator,
   SqliteRequestDeliveryStore,
@@ -43,12 +41,12 @@ import {
   createCoreRequestDeliveryAdmission,
   type AcceptedRequestDelivery,
   type CoreAcceptedRequestWork,
-} from "../../../src/surface/bridge/request-delivery";
+} from "@stanley2058/lilac-request-delivery";
 import type { BuiltLevel1Toolset, CoreToolPluginManager } from "../../../src/plugins";
 import {
   createStoredMessageIdentityProjectionV1,
   projectStoredMessagesV1,
-} from "../../../src/transcript/stored-message-materialization";
+} from "@stanley2058/lilac-transcript/stored-message-materialization";
 import {
   joinAgentRunRecoveryHeads,
   removeFullyReconciledAgentRunTerminalHeads,
@@ -58,10 +56,10 @@ import {
 import {
   TranscriptStoreSqliteDriverFailure,
   type TranscriptStore,
-} from "../../../src/transcript/transcript-store";
+} from "@stanley2058/lilac-transcript/transcript-store";
 
-import { McpImageCheckpointRegistry } from "../../../src/mcp/image-checkpoint";
-import { persistBlobBackedAgentRunCheckpoint } from "../../../src/surface/bridge/agent-run-checkpoint-persistence";
+import { McpImageCheckpointRegistry } from "@stanley2058/lilac-request-delivery/image-checkpoint";
+import { persistBlobBackedAgentRunCheckpoint } from "@stanley2058/lilac-request-delivery/agent-run-checkpoint-persistence";
 
 const directories: string[] = [];
 
@@ -69,17 +67,8 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true })));
 });
 
-function value<T, E extends Error>(result: ResultType<T, E>): T {
-  return result.match({
-    ok: (resultValue) => resultValue,
-    err: (error) => {
-      throw error;
-    },
-  });
-}
-
 async function resultValue<T, E extends Error>(result: Promise<ResultType<T, E>>): Promise<T> {
-  return value(await result);
+  return (await result).unwrap();
 }
 
 function zeroUsage() {
@@ -210,23 +199,23 @@ function acceptWork(
     headers,
     data,
   };
-  value(
-    store.prepare({
+  store
+    .prepare({
       requestDeliveryId,
       requestId,
       envelope: { headers, data },
       inputHandles: [],
       createdAt: acceptedAt,
-    }),
-  );
-  return value(
-    store.accept({
+    })
+    .unwrap();
+  return store
+    .accept({
       requestDeliveryId,
       work,
       inputReferences: [],
       acceptedAt,
-    }),
-  ).record;
+    })
+    .unwrap().record;
 }
 
 function checkpoint(
@@ -237,13 +226,10 @@ function checkpoint(
     typeof createAgentRunCheckpoint
   >[0]["retainedRequestDeliveries"] = [],
 ) {
-  const opened = value(journal.openRun(accepted.work));
-  return value(
-    journal.writeCheckpoint(
-      opened,
-      createAgentRunCheckpoint({ messages, retainedRequestDeliveries }),
-    ),
-  );
+  const opened = journal.openRun(accepted.work).unwrap();
+  return journal
+    .writeCheckpoint(opened, createAgentRunCheckpoint({ messages, retainedRequestDeliveries }))
+    .unwrap();
 }
 
 async function fixture() {
@@ -275,7 +261,7 @@ async function waitForTerminal(
 ): Promise<void> {
   const allTerminal = () =>
     requestDeliveryIds.every(
-      (requestDeliveryId) => value(store.load(requestDeliveryId)).state === "terminal",
+      (requestDeliveryId) => store.load(requestDeliveryId).unwrap().state === "terminal",
     );
   if (allTerminal()) return;
   const settled = Promise.withResolvers<void>();
@@ -291,7 +277,7 @@ async function waitForTerminal(
         `Recovered requests did not become terminal: ${JSON.stringify(
           requestDeliveryIds.map((requestDeliveryId) => ({
             requestDeliveryId,
-            state: value(store.load(requestDeliveryId)).state,
+            state: store.load(requestDeliveryId).unwrap().state,
           })),
         )}`,
       ),
@@ -321,7 +307,7 @@ async function reconstruct(input: {
     codecs: coreRequestDeliveryCodecs,
   });
   const journal = new SqliteAgentRunJournal({ dbPath: input.dbPath });
-  const recovery = value(journal.loadRecoveryHeads());
+  const recovery = journal.loadRecoveryHeads().unwrap();
   const recoveryJoin = joinAgentRunRecoveryHeads({
     heads: recovery.heads,
     requestDeliveryStore: store,
@@ -399,7 +385,7 @@ async function reconstruct(input: {
       });
     },
   });
-  const recovered = value(
+  const recovered = (
     await delivery.recoverAccepted(
       (record) => {
         const decision = selectAgentRunAcceptedRecovery(recoveryJoin, record.requestDeliveryId);
@@ -424,8 +410,8 @@ async function reconstruct(input: {
         prepareTerminalRecovery: (record) =>
           Promise.resolve(runner.discardPausedRecoveredDelivery(record.requestDeliveryId)),
       },
-    ),
-  );
+    )
+  ).unwrap();
   expect(recovered.failures).toEqual([]);
   removeFullyReconciledAgentRunTerminalHeads({
     heads: recoveryJoin.heads,
@@ -567,17 +553,17 @@ describe("agent run hard-crash recovery", () => {
           ],
         },
       ];
-      value(
+      (
         await persistBlobBackedAgentRunCheckpoint({
           journal: first.journal,
-          handle: value(first.journal.openRun(accepted.work)),
+          handle: first.journal.openRun(accepted.work).unwrap(),
           messages,
           mcpImages: registry,
           blobStore: first.blobStore,
           identityProjection: createStoredMessageIdentityProjectionV1(),
           retainedRequestDeliveries: [],
-        }),
-      );
+        })
+      ).unwrap();
       first.journal.close();
       first.store.close();
       if (!survives) await rm(localPath);
@@ -629,7 +615,7 @@ describe("agent run hard-crash recovery", () => {
         blobStore: initial.blobStore,
         transcriptStore: transcripts,
         beforeActivate: async (bus) => {
-          value(
+          (
             await bus.subscribeTopic(
               "evt.request",
               { mode: "tail", offset: { type: "now" } },
@@ -639,9 +625,9 @@ describe("agent run hard-crash recovery", () => {
                 return Result.ok(undefined);
               },
               () => "dead-letter",
-            ),
-          );
-          value(
+            )
+          ).unwrap();
+          (
             await bus.subscribeTopic(
               outReqTopic(accepted.requestId),
               { mode: "tail", offset: { type: "now" } },
@@ -651,8 +637,8 @@ describe("agent run hard-crash recovery", () => {
                 return Result.ok(undefined);
               },
               () => "dead-letter",
-            ),
-          );
+            )
+          ).unwrap();
         },
       });
       try {
@@ -662,12 +648,12 @@ describe("agent run hard-crash recovery", () => {
         expect(finalTexts).toHaveLength(1);
         expect(finalTexts[0]).toContain("Error:");
         expect(finalTexts[0]).toContain("Transcript storage is full");
-        expect(value(run.store.load(accepted.requestDeliveryId))).toMatchObject({
+        expect(run.store.load(accepted.requestDeliveryId).unwrap()).toMatchObject({
           state: "terminal",
           outcome: { kind: "failed" },
         });
         expect(
-          value(transcripts.getRequestTranscript({ requestId: accepted.requestId })),
+          transcripts.getRequestTranscript({ requestId: accepted.requestId }).unwrap(),
         ).toBeNull();
       } finally {
         await closeRecovered(run);
@@ -711,15 +697,15 @@ describe("agent run hard-crash recovery", () => {
         messages: [{ role: "user" as const, content: text }],
         raw: { requiresActive: true },
       };
-      value(
-        failed.store.prepare({
+      failed.store
+        .prepare({
           requestDeliveryId,
           requestId: owner.requestId,
           envelope: { headers: owner.work.headers, data },
           inputHandles: [],
           createdAt: Date.now(),
-        }),
-      );
+        })
+        .unwrap();
       await resultValue(
         failed.bus.publish(lilacEventTypes.CmdRequestMessage, data, {
           headers: owner.work.headers,
@@ -744,11 +730,14 @@ describe("agent run hard-crash recovery", () => {
     });
     socket.created("native-successor", "native-parent");
     await waitForRecoveryState(() =>
-      value(failed.journal.loadRecoveryHeads()).heads.some((head) =>
-        head.checkpoint?.retainedRequestDeliveries.some(
-          (delivery) => delivery.requestDeliveryId === committedId,
+      failed.journal
+        .loadRecoveryHeads()
+        .unwrap()
+        .heads.some((head) =>
+          head.checkpoint?.retainedRequestDeliveries.some(
+            (delivery) => delivery.requestDeliveryId === committedId,
+          ),
         ),
-      ),
     );
     const pendingId = await publishControl("native pending correction");
     expect((await socket.outgoing.next()).value).toMatchObject({ type: "response.steer" });
@@ -770,11 +759,12 @@ describe("agent run hard-crash recovery", () => {
     expect(failed.order).toContain(`surface:${owner.requestId}`);
     expect(failed.order).not.toContain(`terminal:${owner.requestId}`);
     for (const id of [owner.requestDeliveryId, committedId, pendingId]) {
-      expect(value(failed.store.load(id)).state).toBe("accepted");
+      expect(failed.store.load(id).unwrap().state).toBe("accepted");
     }
-    const head = value(failed.journal.loadRecoveryHeads()).heads.find(
-      (entry) => entry.handle.runId === owner.requestDeliveryId,
-    );
+    const head = failed.journal
+      .loadRecoveryHeads()
+      .unwrap()
+      .heads.find((entry) => entry.handle.runId === owner.requestDeliveryId);
     expect(head?.state).not.toBe("terminal");
     expect(
       head?.checkpoint?.retainedRequestDeliveries.map((entry) => entry.requestDeliveryId),
@@ -849,10 +839,10 @@ describe("agent run hard-crash recovery", () => {
       });
       try {
         await waitForTerminal(run.store, [accepted.requestDeliveryId]);
-        expect(value(run.store.load(accepted.requestDeliveryId))).toMatchObject({
+        expect(run.store.load(accepted.requestDeliveryId).unwrap()).toMatchObject({
           outcome: { kind: outcome },
         });
-        const saved = value(transcripts.getRequestTranscript({ requestId }));
+        const saved = transcripts.getRequestTranscript({ requestId }).unwrap();
         expect(saved?.messages.slice(0, 2)).toEqual([summary, opening]);
       } finally {
         await closeRecovered(run);
@@ -889,33 +879,31 @@ describe("agent run hard-crash recovery", () => {
     records.push(beforeToolResult);
     checkpoint(first.journal, beforeToolResult, [{ role: "user", content: "repeat tool effect" }]);
 
-    const completedToolMessages = value(
-      projectStoredMessagesV1([
-        { role: "user", content: "completed tool checkpoint" },
-        {
-          role: "assistant",
-          content: [
-            {
-              type: "tool-call",
-              toolCallId: "completed-tool",
-              toolName: "builtin",
-              input: {},
-            },
-          ],
-        },
-        {
-          role: "tool",
-          content: [
-            {
-              type: "tool-result",
-              toolCallId: "completed-tool",
-              toolName: "builtin",
-              output: { type: "text", value: "durable effect result" },
-            },
-          ],
-        },
-      ]),
-    );
+    const completedToolMessages = projectStoredMessagesV1([
+      { role: "user", content: "completed tool checkpoint" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "completed-tool",
+            toolName: "builtin",
+            input: {},
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "completed-tool",
+            toolName: "builtin",
+            output: { type: "text", value: "durable effect result" },
+          },
+        ],
+      },
+    ]).unwrap();
     const afterToolResult = acceptWork(first.store, { label: "completed-tool-result" }, 5);
     records.push(afterToolResult);
     checkpoint(first.journal, afterToolResult, completedToolMessages);
@@ -947,11 +935,11 @@ describe("agent run hard-crash recovery", () => {
     const terminalHandle = checkpoint(first.journal, terminal, [
       { role: "user", content: "must not rerun" },
     ]);
-    value(
-      first.journal.markTerminal(terminalHandle, {
+    first.journal
+      .markTerminal(terminalHandle, {
         outcome: { kind: "completed" },
-      }),
-    );
+      })
+      .unwrap();
 
     first.journal.close();
     first.store.close();
@@ -1056,9 +1044,9 @@ describe("agent run hard-crash recovery", () => {
       postControl.requestDeliveryId,
     ]);
     expect(messagesFor(run, "post-control prompt")).toContain("steering already durable");
-    expect(value(run.store.load(postControl.requestDeliveryId)).state).toBe("terminal");
+    expect(run.store.load(postControl.requestDeliveryId).unwrap().state).toBe("terminal");
     expect(messagesFor(run, "pre-control prompt")).toContain("steering reapplied after crash");
-    expect(value(run.store.load(preControl.requestDeliveryId)).state).toBe("terminal");
+    expect(run.store.load(preControl.requestDeliveryId).unwrap().state).toBe("terminal");
 
     await closeRecovered(run);
     await resultValue(first.blobStore.close({ deadlineAtMs: Date.now() + 1_000 }));
@@ -1099,30 +1087,30 @@ describe("agent run hard-crash recovery", () => {
         [{ role: "user", content: `terminal checkpoint ${index}` }],
         retainedRequestDeliveries,
       );
-      value(
-        first.journal.markTerminal(handle, {
+      first.journal
+        .markTerminal(handle, {
           outcome: { kind: "completed", code: "owner-completed" },
           finalReplayDeadline: 99,
-        }),
-      );
-      value(
-        first.store.terminalize({
+        })
+        .unwrap();
+      first.store
+        .terminalize({
           requestDeliveryId: owner.requestDeliveryId,
           outcome: { kind: "completed", code: "owner-completed" },
           terminalAt: 20,
           transportCommitRequired: false,
           finalReplayDeadline: 99,
-        }),
-      );
+        })
+        .unwrap();
       for (const control of controls.slice(0, terminalizedControlCount)) {
-        value(
-          first.store.terminalize({
+        first.store
+          .terminalize({
             requestDeliveryId: control.requestDeliveryId,
             outcome: { kind: "completed", code: "retained-control-applied" },
             terminalAt: 21,
             transportCommitRequired: false,
-          }),
-        );
+          })
+          .unwrap();
       }
       requestDeliveryIds.push(
         owner.requestDeliveryId,
@@ -1139,7 +1127,7 @@ describe("agent run hard-crash recovery", () => {
     });
     await waitForTerminal(run.store, requestDeliveryIds);
     for (const label of ownerLabels) expect(messagesFor(run, label)).toBe("[]");
-    expect(value(run.journal.loadRecoveryHeads()).heads).toEqual([]);
+    expect(run.journal.loadRecoveryHeads().unwrap().heads).toEqual([]);
 
     await closeRecovered(run);
     await resultValue(first.blobStore.close({ deadlineAtMs: Date.now() + 1_000 }));

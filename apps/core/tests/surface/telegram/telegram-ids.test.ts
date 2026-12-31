@@ -9,7 +9,7 @@ import {
   telegramSessionRef,
   threadIdOf,
   tryParseTelegramSessionId,
-} from "../../../src/surface/telegram/telegram-ids";
+} from "@stanley2058/lilac-surface-contracts/telegram/telegram-ids";
 
 describe("telegram session ids", () => {
   it("formats a plain chat as the bare chat id", () => {

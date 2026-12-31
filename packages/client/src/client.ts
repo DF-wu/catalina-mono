@@ -4,7 +4,6 @@ import type {
   BootstrapInput,
   BootstrapReply,
   CatalogEvent,
-  Hydration,
   NativeInput,
   NativeInputReceipt,
   NativeThread,
@@ -28,6 +27,10 @@ import { createNativeRPC, reconnectDelay, type NativeRPC } from "./transport.ts"
 export type ClientFailure = {
   kind: "auth" | "forbidden" | "conflict" | "network" | "rejected";
   message: string;
+  /** Core answered that it cannot serve this request now, so the connection still works. */
+  unavailable?: boolean;
+  /** Core does not have what the request names. */
+  missing?: boolean;
 };
 export type CommandOutcome =
   | { kind: "accepted"; receipt: NativeInputReceipt }
@@ -40,7 +43,6 @@ export type ClientEvent =
   | { kind: "removed"; threadId: string }
   | { kind: "input"; threadId: string; receipt: NativeInputReceipt }
   | { kind: "catalog" }
-  | { kind: "checkpoint"; threadId: string; checkpoint: ReplayCheckpoint }
   | { kind: "error"; error: ClientFailure };
 export type NativeClientOptions = {
   scope: CacheScope;
@@ -60,8 +62,10 @@ export type NativeClientOptions = {
 };
 
 const OFFLINE_RETRY_LIMIT = 3;
-const HYDRATION_CONFLICT_RETRIES = 3;
+const STALE_HISTORY_RETRIES = 3;
 const CHECKPOINT_WAIT_MS = 10_000;
+const STREAM_FAILURES_BEFORE_NOTICE = 3;
+const CATALOG_STREAM = "__catalog";
 
 function sameRevision(a: ReplayCheckpoint, b: ReplayCheckpoint): boolean {
   return (
@@ -91,6 +95,18 @@ function checkpointAfter(
   });
 }
 
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const settle = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", settle);
+      resolve();
+    };
+    const timer = setTimeout(settle, ms);
+    signal.addEventListener("abort", settle, { once: true });
+  });
+}
+
 function captureFailure(error: unknown): ClientFailure {
   if (error instanceof ORPCError) {
     switch (error.code) {
@@ -101,9 +117,13 @@ function captureFailure(error: unknown): ClientFailure {
         return { kind: "forbidden", message: error.message };
       case "CONFLICT":
         return { kind: "conflict", message: error.message };
+      case "BAD_REQUEST":
       case "INVALID_INPUT":
-      case "NOT_FOUND":
         return { kind: "rejected", message: error.message };
+      case "NOT_FOUND":
+        return { kind: "rejected", message: error.message, missing: true };
+      case "NOT_READY":
+        return { kind: "network", message: error.message, unavailable: true };
       default:
         return { kind: "network", message: error.message };
     }
@@ -220,7 +240,6 @@ export class NativeClient {
     const store = new NativeThreadStore(() => this.trimStores());
     store.subscribe(({ patch }) => {
       if (!patch || this.stopped || this.stores.get(threadId) !== store) return;
-      this.emit({ kind: "checkpoint", threadId, checkpoint: patch.checkpoint });
       this.pendingCachePatches.set(
         threadId,
         mergeCachePatches(this.pendingCachePatches.get(threadId), patch),
@@ -367,13 +386,13 @@ export class NativeClient {
     await this.connect();
   }
   reconnect(): void {
+    this.attempt = 0;
     this.restartConnection(false);
   }
   private restartConnection(httpFallback: boolean): void {
     if (this.stopped) return;
     clearTimeout(this.reconnectTimer);
     clearTimeout(this.bootstrapTimer);
-    this.attempt = 0;
     this.connectionLifetime.abort();
     const streams = [...this.streamTasks];
     this.abortStreams();
@@ -416,8 +435,7 @@ export class NativeClient {
       catch: captureFailure,
     });
     if (this.stopped || attempt !== this.connectionAttempt) return false;
-    const error = prepared.match({ ok: () => undefined, err: (error) => error });
-    if (error) {
+    if (prepared.isErr()) {
       this.disconnected();
       return false;
     }
@@ -440,8 +458,10 @@ export class NativeClient {
     if (this.bootstrapPending || !this.connection) return;
     if (this.activeTransport === "websocket" && this.socket?.readyState !== WebSocket.OPEN) return;
     clearTimeout(this.connectionDeadline);
-    this.attempt = 0;
     this.offlineRetries = 0;
+    // A watch queued on a connecting socket can be overtaken by writes from an open
+    // listener. Start it here before a read receipt can invalidate the bootstrap cursor.
+    if (!this.streams.has(CATALOG_STREAM)) this.watchCatalog();
     this.emit({ kind: "connection", state: "online" });
   }
   private open(): void {
@@ -454,7 +474,7 @@ export class NativeClient {
       return;
     }
     const opened = Result.try({ try: this.options.openSocket, catch: captureFailure });
-    const socket = opened.match({ ok: (value) => value, err: () => undefined });
+    const socket = opened.unwrapOr(undefined);
     if (!socket) {
       this.disconnected();
       return;
@@ -516,19 +536,17 @@ export class NativeClient {
     });
     if (generation !== this.generation || this.stopped || sequence !== this.bootstrapSequence)
       return;
-    const outcome = captured.match<{ reply: BootstrapReply } | { error: ClientFailure }>({
-      ok: (reply) => ({ reply }),
-      err: (error) => ({ error }),
-    });
-    if ("error" in outcome) {
-      if (outcome.error.kind === "forbidden") {
+    if (captured.isErr()) {
+      if (captured.error.kind === "forbidden") {
         await this.logout();
         return;
       }
-      await this.failure(outcome.error);
+      // Nothing works without this reply, so a refusal is tried again as after an outage.
+      const { kind, message } = captured.error;
+      await this.failure({ kind: kind === "rejected" ? "network" : kind, message });
       return;
     }
-    const reply = outcome.reply;
+    const reply = captured.value;
     this.credentialRetry = false;
     if (
       reply.installationId !== this.options.scope.installationId ||
@@ -549,7 +567,13 @@ export class NativeClient {
     if (reply.catalog.kind === "catalog")
       this.catalogs.put(this.options.scope, reply.catalog.catalog);
     if (threadId && reply.selectedThreadUnavailable) await this.revoke(threadId);
-    if (threadId && reply.selectedThread && threadEpoch === this.threadEpochs.get(threadId))
+    // A stream that is still open sends these changes itself, and its next ones start where it is.
+    if (
+      threadId &&
+      reply.selectedThread &&
+      threadEpoch === this.threadEpochs.get(threadId) &&
+      !this.streams.has(threadId)
+    )
       this.thread(threadId).replay(reply.selectedThread);
     this.bootstrapPending = false;
     if (
@@ -561,7 +585,6 @@ export class NativeClient {
       return;
     this.connected();
     this.emit({ kind: "bootstrap", bootstrap: reply });
-    this.watchCatalog();
     if (
       this.selectedThreadId &&
       (!reply.selectedThreadUnavailable || this.selectedThreadId !== threadId)
@@ -570,8 +593,8 @@ export class NativeClient {
     for (const observed of this.observedStreams.values())
       void this.startObservedStream(observed.target);
   }
-  // Automatic transport fallback restarts the connection and resets the backoff, so a separate
-  // count bounds retries while the device has no network.
+  // The host can reset the backoff with `reconnect()`, so a separate count bounds retries while the
+  // device has no network.
   private retryPaused(): boolean {
     if (!this.options.networkUnavailable?.()) return false;
     if (++this.offlineRetries <= OFFLINE_RETRY_LIMIT) return false;
@@ -585,7 +608,7 @@ export class NativeClient {
       () => {
         if (this.stopped) return;
         if (this.transport === "auto" && this.activeTransport === "http-sse") {
-          this.reconnect();
+          this.restartConnection(false);
           return;
         }
         void this.bootstrap();
@@ -637,17 +660,21 @@ export class NativeClient {
     threadId: string,
     controller: AbortController,
     target: DisplayStreamTarget,
+    failures = 0,
   ): Promise<void> {
+    let synced = false;
+    let delivered = false;
     const captured = await Result.tryPromise({
       try: async () => {
         const iterator = await rpc.streams.watch(
           { target, checkpoint: this.thread(threadId).checkpoint },
           { signal: controller.signal },
         );
-        let synced = false;
         for await (const event of iterator) {
           if (controller.signal.aborted) return;
-          await this.threadEvent(threadId, event, target);
+          if (!delivered) this.attempt = 0;
+          delivered = true;
+          await this.threadEvent(threadId, event, target, controller.signal);
           // Live updates are replays too, so only a connection's first one retries failed history.
           if (synced || controller.signal.aborted || event.kind !== "replay") continue;
           synced = true;
@@ -657,9 +684,16 @@ export class NativeClient {
       catch: captureFailure,
     });
     if (controller.signal.aborted) return;
-    if (this.streams.get(threadId) === controller) this.streams.delete(threadId);
     const error = captured.match({ ok: () => undefined, err: (failure) => failure });
-    if (error?.kind === "forbidden" || error?.kind === "rejected") {
+    if (error?.unavailable) {
+      const count = synced ? 1 : failures + 1;
+      if (count === STREAM_FAILURES_BEFORE_NOTICE) this.emit({ kind: "error", error });
+      await pause(reconnectDelay(count - 1), controller.signal);
+      if (controller.signal.aborted) return;
+      return this.consumeThread(rpc, threadId, controller, target, count);
+    }
+    if (this.streams.get(threadId) === controller) this.streams.delete(threadId);
+    if (error?.kind === "forbidden" || error?.missing) {
       this.streamFailures.set(threadId, error.message);
       await this.revoke(threadId);
       return;
@@ -674,6 +708,7 @@ export class NativeClient {
     threadId: string,
     event: ThreadEvent,
     target: DisplayStreamTarget,
+    signal: AbortSignal,
   ): Promise<void> {
     const store = this.thread(threadId);
     switch (event.kind) {
@@ -710,13 +745,14 @@ export class NativeClient {
     const generation = this.generation;
     const threadEpoch = this.threadEpochs.get(threadId);
     const captured = await Result.tryPromise({
-      try: () => this.connection!.streams.sync({ target }),
+      try: () => this.connection!.streams.sync({ target }, { signal }),
       catch: captureFailure,
     });
     if (
       generation !== this.generation ||
       threadEpoch !== this.threadEpochs.get(threadId) ||
-      this.stopped
+      this.stopped ||
+      signal.aborted
     )
       return;
     captured.match({
@@ -728,9 +764,8 @@ export class NativeClient {
   }
   private watchCatalog(): void {
     if (!this.connection || !this.catalogCursor) return;
-    this.stopStream("__catalog");
     const controller = new AbortController();
-    this.streams.set("__catalog", controller);
+    this.streams.set(CATALOG_STREAM, controller);
     this.trackStream(this.consumeCatalog(this.connection, this.catalogCursor, controller));
   }
   private async consumeCatalog(
@@ -738,20 +773,23 @@ export class NativeClient {
     cursor: string,
     controller: AbortController,
   ): Promise<void> {
+    let delivered = false;
     const captured = await Result.tryPromise({
       try: async () => {
         const iterator = await rpc.bootstrap.watch({ cursor }, { signal: controller.signal });
         for await (const event of iterator) {
           if (controller.signal.aborted) return;
+          if (!delivered) this.attempt = 0;
+          delivered = true;
           await this.catalogEvent(event);
         }
       },
       catch: captureFailure,
     });
     if (controller.signal.aborted) return;
-    const error = captured.match({ ok: () => undefined, err: (failure) => failure });
-    if (error) {
-      await this.failure(error);
+    this.streams.delete(CATALOG_STREAM);
+    if (captured.isErr()) {
+      await this.failure(captured.error);
       return;
     }
     if (!this.stopped) this.retryBootstrap();
@@ -772,12 +810,17 @@ export class NativeClient {
         const generation = this.generation;
         const rpc = this.connection;
         if (!rpc) return;
+        // The cursor has passed this event, so a renewed stream would not repeat an aborted read.
+        const signal = this.connectionLifetime.signal;
         const captured = await Result.tryPromise({
           try: () =>
-            rpc.catalogs.get({ revision: this.catalogs.get(this.options.scope)?.revision }),
+            rpc.catalogs.get(
+              { revision: this.catalogs.get(this.options.scope)?.revision },
+              { signal },
+            ),
           catch: captureFailure,
         });
-        if (generation !== this.generation || this.stopped) return;
+        if (generation !== this.generation || this.stopped || signal.aborted) return;
         captured.match({
           ok: (reply) => {
             if (reply.kind === "catalog") this.catalogs.put(this.options.scope, reply.catalog);
@@ -829,14 +872,11 @@ export class NativeClient {
       threadEpoch !== this.threadEpochs.get(threadId) ||
       this.stopped ||
       controller.signal.aborted;
-    // A cached thread can ask before its sync arrives, and a live one can change mid-request. Core
-    // rejects both as a conflict, and the same request succeeds once the newer checkpoint is here.
-    const request = async (
-      at: ReplayCheckpoint,
-      retries: number,
-    ): Promise<Result<Hydration, ClientFailure>> => {
-      const captured = await Result.tryPromise({
-        try: () =>
+    const done = (async () => {
+      const captured = await this.requestHistory(store, checkpoint, {
+        signal: controller.signal,
+        superseded: () => superseded() || !store.get(slotId),
+        send: (at) =>
           rpc.streams.hydrate(
             {
               target,
@@ -849,21 +889,7 @@ export class NativeClient {
             },
             { signal: controller.signal },
           ),
-        catch: captureFailure,
       });
-      return captured.tryRecoverAsync(async (error) => {
-        if (error.kind !== "conflict" || retries === 0 || superseded()) return Result.err(error);
-        // Fetching a sync here could pass the open watch's cursor. Its next delta would then not fit,
-        // and the resync that follows drops loaded history.
-        await checkpointAfter(store, at, controller.signal);
-        const current = store.checkpoint;
-        if (superseded() || !current || !store.get(slotId) || sameRevision(current, at))
-          return Result.err(error);
-        return request(current, retries - 1);
-      });
-    };
-    const done = (async () => {
-      const captured = await request(checkpoint, HYDRATION_CONFLICT_RETRIES);
       if (this.historyRequests.get(key)?.controller === controller)
         this.historyRequests.delete(key);
       if (superseded()) return;
@@ -882,6 +908,35 @@ export class NativeClient {
     });
     return done;
   }
+  /**
+   * A cached thread can ask before its sync arrives, and a live one can change mid-request. Core
+   * rejects both as a conflict, and the same request succeeds once the newer checkpoint is here.
+   */
+  private async requestHistory<T>(
+    store: NativeThreadStore,
+    at: ReplayCheckpoint,
+    request: {
+      signal: AbortSignal;
+      superseded: () => boolean;
+      send: (at: ReplayCheckpoint) => Promise<T>;
+    },
+    retries = STALE_HISTORY_RETRIES,
+  ): Promise<Result<T, ClientFailure>> {
+    const captured = await Result.tryPromise({
+      try: () => request.send(at),
+      catch: captureFailure,
+    });
+    return captured.tryRecoverAsync(async (error) => {
+      if (error.kind !== "conflict" || retries === 0 || request.superseded())
+        return Result.err(error);
+      // Fetching a sync here could pass the open watch's cursor. Its next delta would then not fit,
+      // and the resync that follows drops loaded history.
+      await checkpointAfter(store, at, request.signal);
+      const current = store.checkpoint;
+      if (request.superseded() || !current || sameRevision(current, at)) return Result.err(error);
+      return this.requestHistory(store, current, request, retries - 1);
+    });
+  }
   async loadTurnPage(threadId: string, slotId: string): Promise<void> {
     return this.loadStreamTurnPage({ kind: "thread", threadId }, slotId);
   }
@@ -897,23 +952,29 @@ export class NativeClient {
     const turnId = stored.slot.turnId;
     const generation = this.generation;
     const threadEpoch = this.threadEpochs.get(threadId);
-    const captured = await Result.tryPromise({
-      try: () =>
+    const superseded = () => {
+      const current = store.get(slotId);
+      return (
+        generation !== this.generation ||
+        threadEpoch !== this.threadEpochs.get(threadId) ||
+        this.stopped ||
+        current?.kind !== "ready" ||
+        current.partsCursor !== cursor
+      );
+    };
+    const captured = await this.requestHistory(store, checkpoint, {
+      signal: this.connectionLifetime.signal,
+      superseded,
+      send: (at) =>
         rpc.streams.turnPage({
           target,
           turnId,
           cursor,
-          historyGeneration: checkpoint.historyGeneration,
-          projectionRevision: checkpoint.projectionRevision,
+          historyGeneration: at.historyGeneration,
+          projectionRevision: at.projectionRevision,
         }),
-      catch: captureFailure,
     });
-    if (
-      generation !== this.generation ||
-      threadEpoch !== this.threadEpochs.get(threadId) ||
-      this.stopped
-    )
-      return;
+    if (superseded()) return;
     captured.match({
       ok: (page) => {
         store.turnPage(slotId, cursor, page);
@@ -979,7 +1040,7 @@ export class NativeClient {
     const watched = [...this.streams.keys()];
     this.abortStreams();
     for (const key of watched) {
-      if (key === "__catalog") {
+      if (key === CATALOG_STREAM) {
         this.watchCatalog();
         continue;
       }
@@ -1019,26 +1080,23 @@ export class NativeClient {
       this.stopped
     )
       return { kind: "uncertain", commandId: input.commandId };
-    const outcome = captured.match<{ receipt: NativeInputReceipt } | { error: ClientFailure }>({
-      ok: (value) => ({ receipt: value }),
-      err: (error) => ({ error }),
-    });
-    if ("receipt" in outcome) {
+    if (captured.isErr()) {
+      if (captured.error.kind === "network")
+        return { kind: "uncertain", commandId: input.commandId };
       this.pending.delete(input.commandId);
-      this.receipts.set(input.commandId, {
-        input: structuredClone(input),
-        receipt: outcome.receipt,
-      });
-      if (this.receipts.size > 256) {
-        const oldest = this.receipts.keys().next().value;
-        if (oldest) this.receipts.delete(oldest);
-      }
-      return { kind: "accepted", receipt: outcome.receipt };
+      if (captured.error.kind === "auth") await this.logout();
+      return { kind: "rejected", error: captured.error };
     }
-    if (outcome.error.kind === "network") return { kind: "uncertain", commandId: input.commandId };
     this.pending.delete(input.commandId);
-    if (outcome.error.kind === "auth") await this.logout();
-    return { kind: "rejected", error: outcome.error };
+    this.receipts.set(input.commandId, {
+      input: structuredClone(input),
+      receipt: captured.value,
+    });
+    if (this.receipts.size > 256) {
+      const oldest = this.receipts.keys().next().value;
+      if (oldest) this.receipts.delete(oldest);
+    }
+    return { kind: "accepted", receipt: captured.value };
   }
   async retry(commandId: string): Promise<CommandOutcome> {
     const input = this.pending.get(commandId);

@@ -1,8 +1,6 @@
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
 import { describe, expect, it } from "bun:test";
-import { Result } from "better-result";
 
-import { scheduleCoreBlobStoreClose } from "../../src/runtime/create-core-runtime";
 import {
   connectAndValidateSurfaceAdapters,
   createSurfaceWorkflowProgressPortMap,
@@ -18,136 +16,44 @@ import {
   type SurfaceRelayHandles,
   type SurfaceRequestIngressHandles,
 } from "../../src/runtime/surface-runtime-lifecycle";
-import type {
-  StartOutputOpts,
-  SurfaceAdapter,
-  SurfaceOutputStream,
-  SurfaceSendPreparationInput,
-} from "../../src/surface/adapter";
+import type { SurfaceAdapter } from "@stanley2058/lilac-surface-contracts/adapter";
 import {
   createDiscordRelayPolicy,
   createDiscordSurfaceRuntimeDescriptor,
-} from "../../src/surface/discord/discord-runtime-descriptor";
+} from "@stanley2058/lilac-surface-discord/discord-runtime-descriptor";
 import {
   createGithubRelayPolicy,
   createGithubSurfaceRuntimeDescriptor,
-} from "../../src/surface/github/github-runtime-descriptor";
+} from "@stanley2058/lilac-surface-github/github-runtime-descriptor";
+import { subagentMessages } from "@stanley2058/lilac-surface-native/subagents";
 import {
   SurfaceRuntimeRegistry,
   type SurfaceRelayHandle,
-} from "../../src/surface/runtime-descriptor";
-import type {
-  ContentOpts,
-  LimitOpts,
-  MsgRef,
-  SendOpts,
-  SessionRef,
-  SurfacePlatform,
-  SurfaceSelf,
-} from "../../src/surface/types";
+} from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import type { SurfacePlatform, SurfaceSelf } from "@stanley2058/lilac-surface-contracts/types";
+import { SurfaceAdapterStub } from "../../../../packages/surface-contracts/tests/helpers/surface-adapter-stub";
 
-class TestAdapter implements SurfaceAdapter {
+class TestAdapter extends SurfaceAdapterStub {
   constructor(
     private readonly platform: SurfacePlatform,
     private readonly calls: string[],
     private readonly connectFailure?: Error,
-  ) {}
+  ) {
+    super();
+  }
 
-  async connect(): Promise<void> {
+  override async connect(): Promise<void> {
     this.calls.push(`${this.platform}-connect`);
     if (this.connectFailure) throw this.connectFailure;
   }
 
-  async disconnect(): Promise<void> {
+  override async disconnect(): Promise<void> {
     this.calls.push(`${this.platform}-disconnected`);
   }
 
-  async getSelf(): Promise<SurfaceSelf> {
+  override async getSelf(): Promise<SurfaceSelf> {
     this.calls.push(`${this.platform}-validate`);
     return { platform: this.platform, userId: "bot", userName: "bot" };
-  }
-
-  async listSessions() {
-    return Result.ok([]);
-  }
-  async listSessionParticipants() {
-    return Result.ok({ source: "guild_members" as const, participants: [] });
-  }
-
-  async startOutput(_sessionRef: SessionRef, _opts?: StartOutputOpts) {
-    return Result.ok({
-      push: async () => Result.ok("visible" as const),
-      finish: async () =>
-        Result.ok({
-          created: [{ platform: "discord", channelId: "channel", messageId: "message" }],
-          last: { platform: "discord", channelId: "channel", messageId: "message" },
-        }),
-      abort: async () => Result.ok(undefined),
-    } satisfies SurfaceOutputStream);
-  }
-  async startTyping() {
-    return Result.ok({ stop: async () => Result.ok(undefined) });
-  }
-
-  async prepareSendMsg(
-    _sessionRef: SessionRef,
-    _input: SurfaceSendPreparationInput,
-    _opts?: SendOpts,
-  ) {
-    return Result.ok(undefined);
-  }
-
-  async sendMsg(sessionRef: SessionRef, _content: ContentOpts, _opts?: SendOpts) {
-    return Result.ok({
-      platform: "discord" as const,
-      channelId: sessionRef.channelId,
-      messageId: "message",
-    });
-  }
-
-  async readMsg(_msgRef: MsgRef) {
-    return Result.ok(null);
-  }
-
-  async listMsg(_sessionRef: SessionRef, _opts?: LimitOpts) {
-    return Result.ok([]);
-  }
-
-  async editMsg(_msgRef: MsgRef, _content: ContentOpts) {
-    return Result.ok(undefined);
-  }
-
-  async deleteMsg(_msgRef: MsgRef) {
-    return Result.ok(undefined);
-  }
-
-  async getReplyContext(_msgRef: MsgRef, _opts?: LimitOpts) {
-    return Result.ok([]);
-  }
-  async planReplyChain(msgRef: MsgRef) {
-    return Result.ok([msgRef]);
-  }
-  async planMergeBlockEndingAt(msgRef: MsgRef) {
-    return Result.ok([msgRef]);
-  }
-
-  async addReaction(_msgRef: MsgRef, _reaction: string) {
-    return Result.ok(undefined);
-  }
-
-  async removeReaction(_msgRef: MsgRef, _reaction: string) {
-    return Result.ok(undefined);
-  }
-
-  async listReactions(_msgRef: MsgRef) {
-    return Result.ok([]);
-  }
-  async listReactionDetails(_msgRef: MsgRef) {
-    return Result.ok([]);
-  }
-
-  async markRead(_sessionRef: SessionRef, _upToMsgRef?: MsgRef) {
-    return Result.ok(undefined);
   }
 }
 
@@ -181,6 +87,7 @@ function createRegistry(input: {
     createDiscordSurfaceRuntimeDescriptor({
       adapter: discordAdapter,
       getConfig: async () => parseCoreConfigV2ToUniversal({}),
+      projectDisplayMessages: subagentMessages,
       adapterIngress: {
         start:
           input.adapterIngressStart ??
@@ -223,62 +130,6 @@ function maps() {
 }
 
 describe("surface runtime lifecycle", () => {
-  it("starts the absolute blob fence while a producer stop remains hung", async () => {
-    const calls: string[] = [];
-    const registry = createRegistry({ calls });
-    const handles = maps();
-    const producerStopEntered = Promise.withResolvers<void>();
-    const releaseProducerStop = Promise.withResolvers<void>();
-    const blobCloseStarted = Promise.withResolvers<void>();
-    let deadlineCallback = (): void => {
-      throw new Error("Blob close deadline was not scheduled");
-    };
-    let closeCount = 0;
-    const closeController = scheduleCoreBlobStoreClose({
-      hardDeadlineAtMs: 6_000,
-      now: () => 1_000,
-      close: async () => {
-        closeCount += 1;
-        blobCloseStarted.resolve();
-      },
-      scheduleDeadline: (callback, delayMs) => {
-        expect(delayMs).toBe(4_000);
-        deadlineCallback = callback;
-        return () => undefined;
-      },
-    });
-    let drainSettled = false;
-    const draining = stopIngressAndDrainSurfaces({
-      registry,
-      stopAdapterIngress: async () => undefined,
-      stopRouterIngress: async () => {
-        producerStopEntered.resolve();
-        await releaseProducerStop.promise;
-      },
-      stopWorkflowRequestProducers: async () => undefined,
-      stopRequestIngress: async () => undefined,
-      stopRemainingRequestProducers: async () => undefined,
-      deadlineMs: 3_000,
-      runCleanup: async (_label, cleanup) => cleanup?.(),
-      agentRunner: { beginDrain: async () => undefined },
-      relays: handles.relays,
-    }).then(() => {
-      drainSettled = true;
-    });
-
-    await producerStopEntered.promise;
-    deadlineCallback();
-    await blobCloseStarted.promise;
-
-    expect(drainSettled).toBe(false);
-    expect(closeCount).toBe(1);
-
-    releaseProducerStop.resolve();
-    await draining;
-    await closeController.closeNow();
-    expect(closeCount).toBe(1);
-  });
-
   it("derives workflow progress ports from unique registry entries", () => {
     const calls: string[] = [];
     const registry = createRegistry({

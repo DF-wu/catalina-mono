@@ -36,7 +36,7 @@ export const DEFAULT_BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 // Map prevents Object.prototype lookups (e.g. "constructor", "toString").
-const BUILTIN_TOOL_ARG_KEYS = new Map<string, ReadonlySet<string>>([
+export const BUILTIN_TOOL_ARG_KEYS = new Map<string, ReadonlySet<string>>([
   [
     "bash",
     new Set([
@@ -97,7 +97,7 @@ const BUILTIN_TOOL_ARG_KEYS = new Map<string, ReadonlySet<string>>([
   ],
   [
     "orchestrate",
-    // Earlier transcripts hold calls with the read, list, and search arguments context took over.
+    // Earlier transcripts hold calls with commandId and the read, list, and search arguments context took over.
     new Set([
       "action",
       "ref",
@@ -223,13 +223,6 @@ const ALLOWED_TRANSPORTS: ReadonlySet<string> = new Set([
   "sse",
   "websocket",
   "auto",
-]);
-
-const ALLOWED_PROFILE_FAMILIES: ReadonlySet<string> = new Set([
-  "anthropic",
-  "openai",
-  "google",
-  "other",
 ]);
 
 const ALLOWED_SOURCES: ReadonlySet<string> = new Set([
@@ -366,7 +359,6 @@ export type TranscriptMessageShape = {
 export type TranscriptShapeTarget = {
   readonly provider?: string;
   readonly transport?: string;
-  readonly profileFamily?: string;
   readonly routed?: boolean;
 };
 
@@ -417,14 +409,9 @@ function sanitizeTarget(raw: TranscriptShapeTarget | undefined): TranscriptShape
   }
   const transport =
     raw.transport && ALLOWED_TRANSPORTS.has(raw.transport) ? raw.transport : undefined;
-  const profileFamily =
-    raw.profileFamily && ALLOWED_PROFILE_FAMILIES.has(raw.profileFamily)
-      ? raw.profileFamily
-      : undefined;
   return {
     ...(provider ? { provider } : {}),
     ...(transport ? { transport } : {}),
-    ...(profileFamily ? { profileFamily } : {}),
     ...(raw.routed !== undefined ? { routed: raw.routed } : {}),
   };
 }
@@ -1040,7 +1027,7 @@ function summarizeMessageList(
 
 function detectAnomalies(
   shapes: readonly TranscriptMessageShape[],
-  targetFamily?: string,
+  targetProvider?: string,
 ): readonly string[] {
   const anomalies: string[] = [];
   const push = (entry: string): void => {
@@ -1078,8 +1065,9 @@ function detectAnomalies(
       }
       if (
         part.type === "reasoning" &&
-        targetFamily === "anthropic" &&
-        part.hasSignature === false
+        targetProvider === "anthropic" &&
+        part.hasSignature !== true &&
+        !part.providerOptions?.anthropic?.includes("redactedData")
       ) {
         push(`missing_anthropic_signature:msg=${i}`);
       }
@@ -1240,7 +1228,7 @@ export function buildTranscriptShapeSnapshot(
   const referencedParamPath = sanitizeParamPath(input.errorDetails?.providerParam);
   const errorCategory = classifyProviderErrorCategory(input.errorDetails, input.rawErrorMessage);
 
-  const anomalies = detectAnomalies(post.shapes, target.profileFamily);
+  const anomalies = detectAnomalies(post.shapes, target.provider);
   const window = selectWindow(post.shapes, referencedMessageIndices);
 
   return {

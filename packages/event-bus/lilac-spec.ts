@@ -65,7 +65,6 @@ export const requestOriginSchema = z.strictObject({
   kind: z.literal("heartbeat"),
   reason: z.enum(["interval", "retry"]),
 });
-export type RequestOrigin = z.output<typeof requestOriginSchema>;
 
 const cmdRequestMessageDataShapeSchema = z.strictObject({
   requestDeliveryId: z.uuid(),
@@ -78,10 +77,11 @@ const cmdRequestMessageDataShapeSchema = z.strictObject({
   raw: z.unknown().optional(),
 });
 
-function findManagedInlineData(value: unknown): PropertyKey[] | null {
+/** Text in the other fields may look like a data URL. Their schemas already refuse binary content. */
+function findManagedInlineData(data: { readonly raw?: unknown }): PropertyKey[] | null {
   const seen = new WeakSet<object>();
   const pending: Array<{ readonly value: unknown; readonly path: PropertyKey[] }> = [
-    { value, path: [] },
+    { value: data.raw, path: ["raw"] },
   ];
   while (pending.length > 0) {
     const entry = pending.pop();
@@ -93,7 +93,7 @@ function findManagedInlineData(value: unknown): PropertyKey[] | null {
     ) {
       return entry.path;
     }
-    if (typeof entry.value === "string" && /^data:[^,]*,/iu.test(entry.value)) {
+    if (typeof entry.value === "string" && /^data:[^,\s]*;base64,/iu.test(entry.value)) {
       return entry.path;
     }
     if (entry.value instanceof URL && entry.value.protocol === "data:") return entry.path;
@@ -138,17 +138,12 @@ export const cmdRequestMessageDataSchema = cmdRequestMessageDataShapeSchema.supe
 );
 export type CmdRequestMessageData = z.output<typeof cmdRequestMessageDataSchema>;
 
-export function parseCmdRequestMessageData(value: unknown): CmdRequestMessageData {
-  return cmdRequestMessageDataSchema.parse(value);
-}
-
 export const cmdSurfaceOutputReanchorDataSchema = z.strictObject({
   inheritReplyTo: z.boolean(),
   mode: z.enum(["steer", "interrupt"]).optional(),
   /** Override reply target when inheritReplyTo=false; omit for top-level. */
   replyTo: surfaceMsgRefSchema.optional(),
 });
-export type CmdSurfaceOutputReanchorData = z.output<typeof cmdSurfaceOutputReanchorDataSchema>;
 
 const adapterMessageDataShape = {
   platform: adapterPlatformSchema,
@@ -164,7 +159,6 @@ const adapterMessageDataShape = {
 export const evtAdapterMessageCreatedDataSchema = z.strictObject(adapterMessageDataShape);
 export type EvtAdapterMessageCreatedData = z.output<typeof evtAdapterMessageCreatedDataSchema>;
 export const evtAdapterMessageUpdatedDataSchema = z.strictObject(adapterMessageDataShape);
-export type EvtAdapterMessageUpdatedData = z.output<typeof evtAdapterMessageUpdatedDataSchema>;
 
 export const evtAdapterMessageDeletedDataSchema = z.strictObject({
   platform: adapterPlatformSchema,
@@ -190,7 +184,6 @@ const adapterReactionDataShape = {
 export const evtAdapterReactionAddedDataSchema = z.strictObject(adapterReactionDataShape);
 export type EvtAdapterReactionAddedData = z.output<typeof evtAdapterReactionAddedDataSchema>;
 export const evtAdapterReactionRemovedDataSchema = z.strictObject(adapterReactionDataShape);
-export type EvtAdapterReactionRemovedData = z.output<typeof evtAdapterReactionRemovedDataSchema>;
 
 export const evtAdapterActionInvokedDataSchema = z.strictObject({
   actionId: nonemptyStringSchema,
@@ -206,26 +199,18 @@ export const evtWorkflowWaitResolverBarrierDataSchema = z.strictObject({
   barrierId: nonemptyStringSchema,
   ts: finiteNumberSchema,
 });
-export type EvtWorkflowWaitResolverBarrierData = z.output<
-  typeof evtWorkflowWaitResolverBarrierDataSchema
->;
 
 export const evtRequestLifecycleChangedDataSchema = z.strictObject({
   state: requestLifecycleStateSchema,
   detail: z.string().optional(),
   ts: finiteNumberSchema.optional(),
 });
-export type EvtRequestLifecycleChangedData = z.output<typeof evtRequestLifecycleChangedDataSchema>;
 
 export const evtRequestReplyDataSchema = z.strictObject({});
-export type EvtRequestReplyData = z.output<typeof evtRequestReplyDataSchema>;
 
 export const evtSurfaceOutputMessageCreatedDataSchema = z.strictObject({
   msgRef: surfaceMsgRefSchema,
 });
-export type EvtSurfaceOutputMessageCreatedData = z.output<
-  typeof evtSurfaceOutputMessageCreatedDataSchema
->;
 
 export const workflowRunEventStateSchema = z.enum([
   "queued",
@@ -236,7 +221,6 @@ export const workflowRunEventStateSchema = z.enum([
   "failed",
   "cancelled",
 ]);
-export type WorkflowRunEventState = z.output<typeof workflowRunEventStateSchema>;
 
 export const workflowOperationEventStateSchema = z.enum([
   "queued",
@@ -248,7 +232,6 @@ export const workflowOperationEventStateSchema = z.enum([
   "cancelled",
   "timed_out",
 ]);
-export type WorkflowOperationEventState = z.output<typeof workflowOperationEventStateSchema>;
 
 export const evtWorkflowRunChangedDataSchema = z.strictObject({
   runId: nonemptyStringSchema,
@@ -258,7 +241,6 @@ export const evtWorkflowRunChangedDataSchema = z.strictObject({
   detail: z.string().optional(),
   ts: finiteNumberSchema,
 });
-export type EvtWorkflowRunChangedData = z.output<typeof evtWorkflowRunChangedDataSchema>;
 
 export const evtWorkflowOperationChangedDataSchema = z.strictObject({
   runId: nonemptyStringSchema,
@@ -271,9 +253,6 @@ export const evtWorkflowOperationChangedDataSchema = z.strictObject({
   label: z.string().optional(),
   ts: finiteNumberSchema,
 });
-export type EvtWorkflowOperationChangedData = z.output<
-  typeof evtWorkflowOperationChangedDataSchema
->;
 
 export const evtWorkflowProgressRequestedDataSchema = z.strictObject({
   runId: nonemptyStringSchema,
@@ -281,9 +260,6 @@ export const evtWorkflowProgressRequestedDataSchema = z.strictObject({
   reason: z.enum(["created", "state_changed", "operation_changed", "usage_changed", "reconcile"]),
   ts: finiteNumberSchema,
 });
-export type EvtWorkflowProgressRequestedData = z.output<
-  typeof evtWorkflowProgressRequestedDataSchema
->;
 
 export const evtWorkflowUsageChangedDataSchema = z.strictObject({
   runId: nonemptyStringSchema,
@@ -298,7 +274,6 @@ export const evtWorkflowUsageChangedDataSchema = z.strictObject({
   }),
   ts: finiteNumberSchema,
 });
-export type EvtWorkflowUsageChangedData = z.output<typeof evtWorkflowUsageChangedDataSchema>;
 
 export const evtWorkflowResultReadyDataSchema = z.strictObject({
   runId: nonemptyStringSchema,
@@ -308,7 +283,6 @@ export const evtWorkflowResultReadyDataSchema = z.strictObject({
   resultArtifactId: nonemptyStringSchema.optional(),
   ts: finiteNumberSchema,
 });
-export type EvtWorkflowResultReadyData = z.output<typeof evtWorkflowResultReadyDataSchema>;
 
 export const cmdAgentCreateDataSchema = z
   .strictObject({
@@ -326,9 +300,6 @@ export const evtAgentOutputDeltaReasoningDataSchema = z.strictObject({
   delta: z.string(),
   seq: finiteNumberSchema.optional(),
 });
-export type EvtAgentOutputDeltaReasoningData = z.output<
-  typeof evtAgentOutputDeltaReasoningDataSchema
->;
 
 const agentOutputPhaseSchema = z.enum(["commentary", "final_answer"]);
 export const evtAgentOutputDeltaTextDataSchema = z.strictObject({
@@ -339,7 +310,6 @@ export const evtAgentOutputDeltaTextDataSchema = z.strictObject({
   phaseBoundaryPrefixChars: finiteNumberSchema.optional(),
   seq: finiteNumberSchema.optional(),
 });
-export type EvtAgentOutputDeltaTextData = z.output<typeof evtAgentOutputDeltaTextDataSchema>;
 
 export const evtAgentOutputTextResetDataSchema = z.strictObject({
   /** Withdraw the current Discord preview after a completed skip, keeping the request open. */
@@ -348,7 +318,6 @@ export const evtAgentOutputTextResetDataSchema = z.strictObject({
   text: z.string(),
   phase: agentOutputPhaseSchema.optional(),
 });
-export type EvtAgentOutputTextResetData = z.output<typeof evtAgentOutputTextResetDataSchema>;
 
 export const evtAgentOutputResponseTextDataSchema = z.strictObject({
   finalText: z.string(),
@@ -363,7 +332,6 @@ export const evtAgentOutputResponseTextDataSchema = z.strictObject({
     })
     .optional(),
 });
-export type EvtAgentOutputResponseTextData = z.output<typeof evtAgentOutputResponseTextDataSchema>;
 
 export const evtAgentOutputResponseBinaryDataSchema = z.strictObject({
   blob: blobHandleV1Schema,
@@ -375,7 +343,6 @@ export type EvtAgentOutputResponseBinaryData = z.output<
 >;
 
 export const toolCallStatusSchema = z.enum(["start", "update", "end"]);
-export type ToolCallStatus = z.output<typeof toolCallStatusSchema>;
 
 export const evtAgentOutputToolCallDataSchema = z.strictObject({
   toolCallId: nonemptyStringSchema,
@@ -386,12 +353,10 @@ export const evtAgentOutputToolCallDataSchema = z.strictObject({
   /** Present when `status === "end" && ok === false`. */
   error: z.string().optional(),
 });
-export type EvtAgentOutputToolCallData = z.output<typeof evtAgentOutputToolCallDataSchema>;
 
 export const evtAgentOutputActivityDataSchema = z.strictObject({
   source: z.enum(["model", "tool", "subagent"]),
 });
-export type EvtAgentOutputActivityData = z.output<typeof evtAgentOutputActivityDataSchema>;
 
 export const LILAC_EVENTS = defineLilacEvents({
   CmdRequestMessage: {
@@ -593,9 +558,3 @@ export type LilacEventTypesForTopic<TTopic extends LilacTopic> = {
 export type LilacDataForType<TType extends LilacEventType> = LilacEventSpec[TType]["data"];
 
 export type LilacTopicForType<TType extends LilacEventType> = LilacEventSpec[TType]["topic"];
-
-export type LilacKeyForType<TType extends LilacEventType> = LilacEventSpec[TType] extends {
-  key: infer K;
-}
-  ? K
-  : never;

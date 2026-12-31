@@ -17,8 +17,8 @@ it("copies the newly built runner when CARGO_TARGET_DIR points elsewhere", async
       path.join(fixture, "scripts/build-remote-runner.ts"),
     );
     await copyFile(
-      new URL("../apps/remote-runner/index.ts", import.meta.url),
-      path.join(runner, "index.ts"),
+      new URL("../apps/remote-runner/binaries.ts", import.meta.url),
+      path.join(runner, "binaries.ts"),
     );
     await writeFile(localArtifact, "stale artifact");
     const cargo = path.join(fixture, "bin/cargo");
@@ -78,8 +78,8 @@ it.skipIf(process.platform === "darwin")(
         path.join(fixture, "scripts/build-remote-runner.ts"),
       );
       await copyFile(
-        new URL("../apps/remote-runner/index.ts", import.meta.url),
-        path.join(runner, "index.ts"),
+        new URL("../apps/remote-runner/binaries.ts", import.meta.url),
+        path.join(runner, "binaries.ts"),
       );
       const cargo = path.join(fixture, "bin/cargo");
       await writeFile(

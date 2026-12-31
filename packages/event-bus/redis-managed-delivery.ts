@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import type Redis from "ioredis";
+import { type Redis, ReplyError } from "ioredis";
 import { Panic } from "better-result";
+import { settlePromiseResult } from "@stanley2058/lilac-utils";
 
 import type { EventDeadLetterReason } from "./event-dead-letter";
 import {
@@ -10,6 +11,7 @@ import {
   BEGIN_TERMINAL_SCRIPT,
   CLAIM_RECOVERABLE_SCRIPT,
   COMMIT_SCRIPT,
+  END_LEASES_SCRIPT,
   FINALIZE_TERMINAL_SCRIPT,
   HEARTBEAT_SCRIPT,
   PARK_SCRIPT,
@@ -32,7 +34,7 @@ import {
   type DecodedRecoveryResponse,
 } from "./redis-managed-delivery/responses";
 
-export const MANAGED_REDIS_DELIVERY_VERSION = 2 as const;
+const MANAGED_REDIS_DELIVERY_VERSION = 2 as const;
 export const MANAGED_REDIS_LEASE_MS = 60_000 as const;
 export const MANAGED_REDIS_HEARTBEAT_MS = 15_000 as const;
 export const MANAGED_REDIS_MAX_ATTEMPTS = 5 as const;
@@ -109,7 +111,9 @@ export type ManagedHeartbeatResult =
   | { readonly status: "extended"; readonly lease: ManagedLease }
   | { readonly status: "stale" };
 
-export type ManagedCommitResult = { readonly status: "committed" } | { readonly status: "stale" };
+export type ManagedCommitResult =
+  | { readonly status: "committed"; readonly drained?: true }
+  | { readonly status: "stale" };
 
 export type ManagedRetryResult =
   | { readonly status: "scheduled"; readonly dueAt: number }
@@ -124,6 +128,8 @@ export type ManagedParkResult = { readonly status: "parked" } | { readonly statu
 
 export type ManagedRecoveryResult =
   | { readonly status: "none" }
+  /** Ordered delivery only: the oldest entry is not due yet, so nothing newer may be read. */
+  | { readonly status: "waiting"; readonly delayMs: number }
   | { readonly status: "claimed"; readonly id: string; readonly claim: ManagedClaim }
   | {
       readonly status: "exhausted";
@@ -327,6 +333,7 @@ function assertTerminalMaterial(material: ManagedTerminalMaterial): void {
 }
 
 export class RedisManagedDelivery {
+  private scriptDigests: Map<string, string> | undefined = new Map();
   private readonly groupId: string;
   private readonly statePrefix: string;
   private readonly dueKey: string;
@@ -340,6 +347,7 @@ export class RedisManagedDelivery {
     private readonly physicalGroup: string,
     private readonly consumerId: string,
     private readonly ownerId: string,
+    private readonly ordered = false,
   ) {
     if (
       streamKey.length === 0 ||
@@ -367,11 +375,37 @@ export class RedisManagedDelivery {
     return [this.streamKey, this.stateKey(id), this.dueKey, this.leaseKey, this.terminalKey];
   }
 
+  private async evaluate(script: string, keyCount: number, ...args: string[]): Promise<unknown> {
+    const cache = this.scriptDigests;
+    if (!cache) return this.redis.eval(script, keyCount, ...args);
+    const digest = cache.get(script);
+    if (!digest) {
+      const reply = await this.redis.eval(script, keyCount, ...args);
+      cache.set(script, createHash("sha1").update(script).digest("hex"));
+      return reply;
+    }
+
+    const cached = this.redis.evalsha(digest, keyCount, ...args);
+    const reply = await settlePromiseResult(() => cached);
+    if (reply.kind !== "failure") return cached;
+
+    // A lost reply can mean the transition already ran. Retry only a pre-execution rejection.
+    const cause = reply.restoreCause();
+    if (!(cause instanceof Error) || !(cause instanceof ReplyError)) return cached;
+    if (cause.message.startsWith("NOSCRIPT ")) return this.redis.eval(script, keyCount, ...args);
+    const unavailable =
+      /^ERR unknown command ['`]evalsha['`]/i.test(cause.message) ||
+      /^NOPERM .+ to run the 'evalsha' command(?: or its subcommand)?$/i.test(cause.message);
+    if (!unavailable) return cached;
+    this.scriptDigests = undefined;
+    return this.redis.eval(script, keyCount, ...args);
+  }
+
   async beginFresh(id: string): Promise<ManagedFreshResult> {
     const deliveryId = managedRedisDeliveryId(this.streamKey, this.physicalGroup, id);
     const token = randomUUID();
     const response = decodeBeginFreshResponse(
-      await this.redis.eval(
+      await this.evaluate(
         BEGIN_FRESH_SCRIPT,
         5,
         ...this.keys(id),
@@ -382,6 +416,8 @@ export class RedisManagedDelivery {
         token,
         this.ownerId,
         String(MANAGED_REDIS_LEASE_MS),
+        this.ordered ? "1" : "0",
+        this.statePrefix,
       ),
     );
     if (response.status === "panic") return panic(response.message);
@@ -394,7 +430,7 @@ export class RedisManagedDelivery {
   async beginInvocation(id: string, claim: ManagedClaim): Promise<ManagedBeginInvocationResult> {
     assertLeaseForId(claim, this.streamKey, this.physicalGroup, id);
     const response = decodeBeginInvocationResponse(
-      await this.redis.eval(
+      await this.evaluate(
         BEGIN_INVOCATION_SCRIPT,
         5,
         ...this.keys(id),
@@ -438,11 +474,12 @@ export class RedisManagedDelivery {
 
   async commit(id: string, lease: ManagedLease): Promise<ManagedCommitResult> {
     assertLeaseForId(lease, this.streamKey, this.physicalGroup, id);
+    const keys = this.ordered ? [...this.keys(id), this.pelCursorKey] : this.keys(id);
     const response = decodeCommitResponse(
-      await this.redis.eval(
+      await this.evaluate(
         COMMIT_SCRIPT,
-        5,
-        ...this.keys(id),
+        keys.length,
+        ...keys,
         id,
         lease.token,
         lease.deliveryId,
@@ -451,7 +488,7 @@ export class RedisManagedDelivery {
       ),
     );
     if (response.status === "panic") return panic(response.message);
-    return { status: response.status };
+    return response;
   }
 
   async scheduleRetry(
@@ -519,7 +556,7 @@ export class RedisManagedDelivery {
   async claimRecoverable(): Promise<ManagedRecoveryResult> {
     const token = randomUUID();
     const claim = async (orphanDeliveryIds: readonly string[]): Promise<unknown> =>
-      this.redis.eval(
+      this.evaluate(
         CLAIM_RECOVERABLE_SCRIPT,
         5,
         this.streamKey,
@@ -534,6 +571,7 @@ export class RedisManagedDelivery {
         this.statePrefix,
         String(MANAGED_REDIS_LEASE_MS),
         String(RECOVERY_SCAN_LIMIT),
+        this.ordered ? "1" : "0",
         ...orphanDeliveryIds,
       );
     let response: DecodedRecoveryResponse = decodeClaimRecoverableResponse(
@@ -551,6 +589,7 @@ export class RedisManagedDelivery {
       if (response.status === "orphans") return { status: "none" };
     }
     if (response.status === "none") return { status: "none" };
+    if (response.status === "waiting") return response;
     assertId(response.id);
     if (response.status === "claimed") {
       if (
@@ -587,6 +626,19 @@ export class RedisManagedDelivery {
     }
     assertTerminalMaterial(response.material);
     return response;
+  }
+
+  /** Makes what this reader, or every other one, still holds recoverable at once. */
+  async endLeases(holder: "own" | "other"): Promise<void> {
+    await this.redis.eval(
+      END_LEASES_SCRIPT,
+      2,
+      this.leaseKey,
+      this.terminalKey,
+      this.statePrefix,
+      this.ownerId,
+      holder,
+    );
   }
 
   async beginTerminal(

@@ -3,14 +3,13 @@ import {
   resolveCoreConfigPath,
   resolveSubagentPermissionProfile,
   type CoreConfig,
-  type EditingToolMode,
   type ResolvedModelRef,
 } from "@stanley2058/lilac-utils";
 
 import type { AgentRunProfile } from "./raw";
 import type { AdapterPlatform } from "@stanley2058/lilac-event-bus";
-import type { SurfaceMetadataMessage } from "../surface-metadata";
-import type { SessionSafetyMode } from "../../session-policy";
+import type { SurfaceMetadataMessage } from "@stanley2058/lilac-surface-contracts/surface-metadata";
+import type { SessionSafetyMode } from "@stanley2058/lilac-surface-contracts/session-policy";
 import {
   appendAdditionalSessionMemoBlock,
   appendConfiguredAliasPromptBlock,
@@ -32,12 +31,10 @@ export function buildAgentRunSystemPrompt(params: {
   runProfile: AgentRunProfile;
   requestClient: AdapterPlatform;
   resolved: ResolvedModelRef;
-  editingToolMode: EditingToolMode;
   skillsSection: string | null;
   additionalSessionPrompts: readonly string[];
   messages: readonly SurfaceMetadataMessage[];
   safetyMode: SessionSafetyMode;
-  sessionId: string;
   subagentConversation?: SubagentConversation;
 }): string {
   const workspaceSystemPrompt = selectWorkspaceSystemPrompt({
@@ -55,7 +52,6 @@ export function buildAgentRunSystemPrompt(params: {
       : resolveSubagentPermissionProfile(params.cfg, params.runProfile);
   const profilePrompt = {
     baseSystemPrompt: systemPrompt,
-    activeEditingTool: profileConfig?.workspaceWrites === false ? null : params.editingToolMode,
     skillsSection: params.skillsSection,
   };
   const baseSystemPrompt = profileConfig
@@ -76,9 +72,7 @@ export function buildAgentRunSystemPrompt(params: {
 
   const surfaceMetadataOverlay = buildSurfaceMetadataOverlay(params.messages);
   const restrictedSessionOverlay =
-    params.safetyMode === "restricted"
-      ? buildRestrictedSessionOverlay({ sessionId: params.sessionId })
-      : null;
+    params.safetyMode === "restricted" ? buildRestrictedSessionOverlay() : null;
   for (const overlay of [
     buildGeneratedMessageOverlay(),
     surfaceMetadataOverlay,

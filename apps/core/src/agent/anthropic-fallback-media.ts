@@ -1,4 +1,4 @@
-import { captureError } from "../shared/error-capture";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import { Result, type Result as ResultType } from "better-result";
 import { createDownload, type Experimental_DownloadFunction as DownloadFunction } from "ai";
 import {
@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import {
   ANTHROPIC_FALLBACK_CACHE_TTL_MS,
   decodeAnthropicFallbackCacheRecord,
-  type AnthropicFallbackCacheDecodeError,
+  type AnthropicFallbackCacheInvalid,
   type AnthropicFallbackCacheRecord,
 } from "./anthropic-fallback-cache-codec";
 
@@ -62,8 +62,6 @@ type AnthropicFallbackCacheMaterializeDecision = {
 
 const anthropicFallbackMemoryCache = new Map<string, AnthropicFallbackCacheRecord>();
 const anthropicFallbackInflight = new Map<string, Promise<AnthropicFallbackImageFitResult>>();
-
-export type AnthropicFallbackBlobStore = BlobStore;
 
 export function isAnthropicModelSpec(spec: string): boolean {
   return spec.startsWith("anthropic/") || spec.includes("/anthropic/");
@@ -259,10 +257,9 @@ async function readAnthropicFallbackCache(params: {
   url: URL;
   cacheDir: string;
   blobStore: BlobStore;
-  nowMs?: number;
 }): Promise<AnthropicFallbackImageFitResult | AnthropicFallbackCacheRecord | null> {
   const urlText = params.url.toString();
-  const nowMs = params.nowMs ?? Date.now();
+  const nowMs = Date.now();
   const inMemory = anthropicFallbackMemoryCache.get(urlText);
   const paths = getAnthropicFallbackCachePaths(params.cacheDir, params.url);
   let meta = inMemory && isFreshAnthropicFallbackCache(inMemory.cachedAt, nowMs) ? inMemory : null;
@@ -356,10 +353,10 @@ async function readAnthropicFallbackCache(params: {
 
 export async function readAnthropicFallbackCacheIndex(params: {
   metaPath: string;
-}): Promise<ResultType<AnthropicFallbackCacheRecord | null, AnthropicFallbackCacheDecodeError>> {
+}): Promise<ResultType<AnthropicFallbackCacheRecord | null, AnthropicFallbackCacheInvalid>> {
   const readMeta = (
     await Result.tryPromise({ try: () => fs.readFile(params.metaPath, "utf8"), catch: () => null })
-  ).match({ ok: (rawMeta) => rawMeta, err: () => null });
+  ).unwrapOr(null);
   if (readMeta === null) return Result.ok(null);
 
   return decodeAnthropicFallbackCacheRecord(readMeta).map((decoded) => decoded.value);
@@ -448,9 +445,9 @@ async function writeAnthropicFallbackCacheBlob(params: {
     },
     expectedByteLength: params.bytes.byteLength,
   });
-  const upload = started.match({ ok: (value) => value, err: () => null });
+  const upload = started.unwrapOr(null);
   if (!upload) return null;
-  return (await upload.completion).match({ ok: (blob) => blob, err: () => null });
+  return (await upload.completion).unwrapOr(null);
 }
 
 async function resolveAnthropicFallbackDownload(params: {
@@ -551,24 +548,9 @@ async function resolveAnthropicFallbackDownload(params: {
   })();
 
   anthropicFallbackInflight.set(urlText, promise);
-  {
-    const attempt = await Result.tryPromise({
-      try: async () => {
-        return { status: "return", value: await promise } as const;
-      },
-      catch: captureError,
-    });
-    const cleanupAttempt = Result.try({
-      try: () => {
-        anthropicFallbackInflight.delete(urlText);
-      },
-      catch: captureError,
-    });
-    if (cleanupAttempt.isErr()) throw cleanupAttempt.error.cause;
-    if (attempt.isErr()) throw attempt.error.cause;
-    if (attempt.value.status === "return") return attempt.value.value;
-  }
-  return undefined as never;
+  return await promise.finally(() => {
+    anthropicFallbackInflight.delete(urlText);
+  });
 }
 
 export function withStableAnthropicUpstreamOrder(
@@ -639,7 +621,7 @@ export function buildExperimentalDownloadForAnthropicFallback(params: {
   spec: string;
   provider: string;
   providerOptions: { [x: string]: JSONObject } | undefined;
-  blobStore: AnthropicFallbackBlobStore;
+  blobStore: BlobStore;
   downloadUrl?: (url: URL) => Promise<{ data: Uint8Array; mediaType: string | undefined }>;
   cacheDir?: string;
   fitImage?: (input: {

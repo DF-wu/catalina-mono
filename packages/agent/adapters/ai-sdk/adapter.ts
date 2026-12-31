@@ -25,13 +25,13 @@ import { normalizeModelMessagesToolCallIds } from "../../tool-call-id-normalizat
 import { executeAiSdkModelCall } from "./model-call";
 import type { AiSdkPiAgentOptions, ModelCallRuntime, PrepareModelCall } from "./support";
 
-export class ModelCallAgentAdapter<TOOLS extends ToolSet = ToolSet> implements AgentAdapter<
+export class AiSdkAgentAdapter<TOOLS extends ToolSet = ToolSet> implements AgentAdapter<
   AgentExecutionHost<TOOLS>
 > {
-  private model: LanguageModel;
-  private modelSpecifier: string | undefined;
+  private readonly model: LanguageModel;
+  private readonly modelSpecifier: string | undefined;
   private readonly prepareModelCall: PrepareModelCall | undefined;
-  private download: DownloadFunction | undefined;
+  private readonly download: DownloadFunction | undefined;
   private readonly sendTools: boolean;
   private readonly maxRetries: number | undefined;
   constructor(
@@ -44,16 +44,6 @@ export class ModelCallAgentAdapter<TOOLS extends ToolSet = ToolSet> implements A
     this.download = options.experimentalDownload;
     this.sendTools = options.sendToolsToModel !== false;
     this.maxRetries = options.streamTextMaxRetries;
-  }
-  getModel(): LanguageModel {
-    return this.model;
-  }
-  setModel(model: LanguageModel, modelSpecifier?: string): void {
-    this.model = model;
-    this.modelSpecifier = modelSpecifier;
-  }
-  setExperimentalDownload(download: DownloadFunction | undefined): void {
-    this.download = download;
   }
   createExecution(
     context: Parameters<AgentAdapter<AgentExecutionHost<TOOLS>>["createExecution"]>[0],
@@ -165,7 +155,6 @@ export class ModelCallAgentAdapter<TOOLS extends ToolSet = ToolSet> implements A
       if (control === "again") continue;
       let modelTurnCompleted = false;
       let phase: TurnErrorPhase = "before-step";
-      const localToolDraftIds = new Set<string>();
       const attempt = resultOutcome(
         await captureAgentPromise(async () => {
           if (activePersistentAttemptIdentity === undefined) providerExecutedTool = false;
@@ -246,9 +235,6 @@ export class ModelCallAgentAdapter<TOOLS extends ToolSet = ToolSet> implements A
               markProviderTool: () => {
                 providerExecutedTool = true;
               },
-              markLocalToolDraft: (id) => {
-                localToolDraftIds.add(id);
-              },
               onErrorPhase: (value) => {
                 phase = value;
                 if (value === "post-model") modelTurnCompleted = true;
@@ -277,14 +263,13 @@ export class ModelCallAgentAdapter<TOOLS extends ToolSet = ToolSet> implements A
                 toolSearch.projectResult,
               )
             : Result.ok(0);
-          const executionOutcome = resultOutcome(execution);
-          if (!executionOutcome.ok) return signalExternalToolCallHost(executionOutcome.error);
+          if (execution.isErr()) return signalExternalToolCallHost(execution.error);
           const recoverFromLength = turn.finishReason === "length" && !lengthRecoveryAttempted;
           if (recoverFromLength) lengthRecoveryAttempted = true;
           return await host.finishBoundary({
             finishReason: turn.finishReason,
             modelInputMessages: turn.modelInputMessages,
-            executedToolCallCount: executionOutcome.value,
+            executedToolCallCount: execution.value,
             naturallyRequiresContinuation: hasLocalTools || hasCompletedToolExchange,
             ...(recoverFromLength ? { continuationMessage: lengthRecoveryContinueMessage() } : {}),
           });
@@ -299,13 +284,8 @@ export class ModelCallAgentAdapter<TOOLS extends ToolSet = ToolSet> implements A
         modelTurnCompleted,
         providerExecutedTool,
         phase,
-        localToolDraftIds,
       });
       if (decision === "break") return;
     }
   }
 }
-
-export class AiSdkAgentAdapter<
-  TOOLS extends ToolSet = ToolSet,
-> extends ModelCallAgentAdapter<TOOLS> {}

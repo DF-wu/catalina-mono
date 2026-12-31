@@ -2,6 +2,7 @@ import { displayPartSchema } from "@stanley2058/lilac-client-protocol";
 import { Result } from "better-result";
 import type {
   DisplayMessage,
+  DisplayPart,
   Hydration,
   LiveUpdate,
   ReadyTurnSlot,
@@ -20,7 +21,7 @@ export function decodeDisplayPartFragment(json: string) {
   const value: unknown = Result.try({
     try: () => JSON.parse(json),
     catch: () => "invalid fragment",
-  }).match({ ok: (parsed) => parsed, err: () => undefined });
+  }).unwrapOr(undefined);
   const decoded = displayPartSchema.safeParse(value);
   return decoded.success ? decoded.data : undefined;
 }
@@ -38,7 +39,7 @@ function messagePosition(
 function end(slot: TurnSlot): number {
   return slot.kind === "ready" ? slot.position + 1 : slot.endPosition;
 }
-function older(a: ReplayCheckpoint, b: ReplayCheckpoint): boolean {
+export function older(a: ReplayCheckpoint, b: ReplayCheckpoint): boolean {
   return (
     a.historyGeneration < b.historyGeneration ||
     (a.historyGeneration === b.historyGeneration && a.projectionRevision < b.projectionRevision)
@@ -66,7 +67,7 @@ function deferFailedSlot(cached: CachedSlot): CachedSlot {
 
 export class NativeThreadStore {
   private readonly slots = new Map<string, CachedSlot>();
-  private readonly fragments = new Map<string, string>();
+  private readonly fragments = new Map<string, { key: string; json: string }>();
   private readonly turns = new Map<string, string>();
   private ordered: string[] = [];
   private readonly listeners = new Set<Listener>();
@@ -313,7 +314,8 @@ export class NativeThreadStore {
       target.slot.partsCursor !== expectedCursor
     )
       return "ignored";
-    let messages = target.slot.messages;
+    const messages = [...target.slot.messages];
+    const grownParts = new Map<string, DisplayPart[]>();
     let resumeCursor: string | undefined;
     const indexes = new Map(messages.map((message, index) => [message.id, index]));
     for (const message of page.messages) {
@@ -323,17 +325,16 @@ export class NativeThreadStore {
         if (
           !existing ||
           existing.role !== message.role ||
-          JSON.stringify(existing.metadata) !== JSON.stringify(message.metadata)
+          !sameMetadata(existing.metadata, message.metadata)
         )
           return "ignored";
         for (let index = 0; index < message.parts.length; index++) {
-          if (JSON.stringify(existing.parts[index]) !== JSON.stringify(message.parts[index]))
-            return "ignored";
+          if (!samePart(existing.parts[index], message.parts[index])) return "ignored";
         }
         continue;
       }
       indexes.set(message.id, messages.length);
-      messages = [...messages, message];
+      messages.push(message);
     }
     for (const received of page.chunks ?? []) {
       const restartCursor = `p_${messagePosition(page.messages, received.messageId, messages)}_${received.partIndex}`;
@@ -351,15 +352,19 @@ export class NativeThreadStore {
       const message = messages[index];
       if (!message || chunk.partIndex > message.parts.length) return "ignored";
       if (chunk.partIndex < message.parts.length) {
-        if (JSON.stringify(message.parts[chunk.partIndex]) !== JSON.stringify(chunk.part))
-          return "ignored";
+        if (!samePart(message.parts[chunk.partIndex], chunk.part)) return "ignored";
         continue;
       }
-      messages = messages.with(index, { ...message, parts: [...message.parts, chunk.part] });
+      const grown = grownParts.get(message.id);
+      if (grown) {
+        grown.push(chunk.part);
+        continue;
+      }
+      const parts = [...message.parts, chunk.part];
+      grownParts.set(message.id, parts);
+      messages[index] = { ...message, parts };
     }
-    messages = [...messages].sort(
-      (a, b) => (a.metadata?.position ?? 0) - (b.metadata?.position ?? 0),
-    );
+    messages.sort((a, b) => (a.metadata?.position ?? 0) - (b.metadata?.position ?? 0));
     const value: CachedSlot = {
       revision: page.projectionRevision,
       slot: {
@@ -394,21 +399,18 @@ export class NativeThreadStore {
     const key = JSON.stringify([
       page.historyGeneration,
       page.projectionRevision,
-      page.turnId,
       received.messageId,
       received.partIndex,
     ]);
-    const previous = fragment.offset === 0 ? "" : (this.fragments.get(key) ?? "");
-    if (previous.length !== fragment.offset) {
-      this.fragments.delete(key);
-      return "restart";
-    }
+    const pending = this.fragments.get(page.turnId);
+    this.fragments.delete(page.turnId);
+    const previous = fragment.offset > 0 && pending?.key === key ? pending.json : "";
+    if (previous.length !== fragment.offset) return "restart";
     const json = previous + fragment.json;
     if (json.length < fragment.total) {
-      this.fragments.set(key, json);
+      this.fragments.set(page.turnId, { key, json });
       return "pending";
     }
-    this.fragments.delete(key);
     const decoded = decodeDisplayPartFragment(json);
     if (!decoded) return "restart";
     return { ...received, part: decoded };
@@ -492,7 +494,12 @@ export class NativeThreadStore {
       if (target.slot.turnId !== change.turnId) return this.requireResync(checkpoint);
       const slot = applyReadyChange(target.slot, change);
       if (!slot) return this.requireResync(checkpoint);
-      draft.set(slot.slotId, { revision: checkpoint.projectionRevision, slot });
+      // A fragment offset belongs to the old revision. An edit can shorten the part past it.
+      const restart = slot.partsCursor?.match(/^(p_\d+_\d+)_\d+$/u)?.[1];
+      draft.set(slot.slotId, {
+        revision: checkpoint.projectionRevision,
+        slot: restart ? { ...slot, partsCursor: restart } : slot,
+      });
     }
     if (ordered !== this.ordered) {
       ordered.sort(
@@ -506,12 +513,18 @@ export class NativeThreadStore {
     const structure = ordered !== this.ordered;
     for (const id of removed) {
       const slot = this.slots.get(id)?.slot;
-      if (slot?.kind === "ready") this.turns.delete(slot.turnId);
+      if (slot?.kind === "ready") {
+        this.turns.delete(slot.turnId);
+        this.fragments.delete(slot.turnId);
+      }
       this.slots.delete(id);
     }
     for (const [id, slot] of draft) {
       this.slots.set(id, slot);
-      if (slot.slot.kind === "ready") this.turns.set(slot.slot.turnId, id);
+      if (slot.slot.kind === "ready") {
+        this.turns.set(slot.slot.turnId, id);
+        this.fragments.delete(slot.slot.turnId);
+      }
     }
     this.ordered = ordered;
     this.current = checkpoint;
@@ -529,13 +542,43 @@ export class NativeThreadStore {
   }
 }
 
+function sameMetadata(a: DisplayMessage["metadata"], b: DisplayMessage["metadata"]): boolean {
+  const left = new Map(Object.entries(a ?? {}));
+  const right = new Map(Object.entries(b ?? {}));
+  return [...new Set([...left.keys(), ...right.keys()])].every(
+    (key) => JSON.stringify(left.get(key)) === JSON.stringify(right.get(key)),
+  );
+}
+
+/** Core adds reactor names as the size of a reply allows, so they can differ at one revision. */
+function withoutReactorNames(part: DisplayPart | undefined): DisplayPart | undefined {
+  if (part?.type !== "data-reactions") return part;
+  const items = part.data.items.map(({ emoji, count, reacted }) => ({ emoji, count, reacted }));
+  return { ...part, data: { items } };
+}
+
+function samePart(a: DisplayPart | undefined, b: DisplayPart | undefined): boolean {
+  return JSON.stringify(withoutReactorNames(a)) === JSON.stringify(withoutReactorNames(b));
+}
+
+/** A turn that is loaded in part always has its newest message, so the next one follows it. */
+function appendToPartialTurn(
+  slot: ReadyTurnSlot,
+  message: DisplayMessage,
+): ReadyTurnSlot | undefined {
+  const newest = slot.messages.at(-1)?.metadata?.position;
+  if (newest === undefined) return undefined;
+  const metadata = { ...message.metadata, position: newest + 1 };
+  return { ...slot, messages: [...slot.messages, { ...message, metadata }] };
+}
+
 function applyReadyChange(
   slot: ReadyTurnSlot,
   change: LiveUpdate["changes"][number],
 ): ReadyTurnSlot | undefined {
   if (
     slot.partsCursor &&
-    (change.kind === "append-message" ||
+    ((change.kind === "append-message" && change.beforeMessageId !== undefined) ||
       change.kind === "remove-message" ||
       change.kind === "truncate-parts")
   )
@@ -554,6 +597,7 @@ function applyReadyChange(
   }
   if (change.kind === "append-message") {
     if (slot.messages.some((message) => message.id === change.message.id)) return undefined;
+    if (slot.partsCursor) return appendToPartialTurn(slot, change.message);
     const index =
       change.beforeMessageId === undefined
         ? slot.messages.length
@@ -577,7 +621,18 @@ function applyReadyChange(
   const message = slot.messages[index];
   if (!message) return undefined;
   const next = updateDisplayMessage(message, change);
-  return next ? { ...slot, messages: slot.messages.with(index, next) } : undefined;
+  if (next) return { ...slot, messages: slot.messages.with(index, next) };
+  // Only this exact cursor proves the missing text will arrive on a later page.
+  // Advancing the slot revision also fences off any page requested before the edit.
+  if (
+    (change.kind === "append-text" ||
+      (change.kind === "set-part" && change.part.type === "text")) &&
+    change.partIndex >= message.parts.length &&
+    message.metadata?.position !== undefined &&
+    slot.partsCursor === `p_${message.metadata.position}_${message.parts.length}`
+  )
+    return slot;
+  return undefined;
 }
 
 export function updateDisplayMessage(

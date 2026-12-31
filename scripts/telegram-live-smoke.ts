@@ -21,8 +21,8 @@ import {
   type TelegramSendChatActionParams,
   type TelegramSendMessageParams,
 } from "../apps/core/src/surface/telegram/output/telegram-output-stream";
-import type { TelegramSessionRef } from "../apps/core/src/surface/types";
-import type { SurfaceOperationResult } from "../apps/core/src/surface/adapter";
+import type { TelegramSessionRef } from "../packages/surface-contracts/src/types";
+import type { SurfaceOperationResult } from "../packages/surface-contracts/src/adapter";
 
 function requireOperation<T>(result: SurfaceOperationResult<T>): T {
   return result.match({

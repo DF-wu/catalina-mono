@@ -1,11 +1,15 @@
+import { questionDraftPrefix } from "./question-reply";
 import { Result } from "better-result";
 import { z } from "zod";
+import { uploadReferenceSchema } from "./attachment-reference";
+import { storedSendSchema, type StoredSend, type ThreadSend } from "./stored-send";
 import type { UploadReference } from "./types";
 import {
   cacheProjectionKey,
   cacheScopeKey,
   MemoryNativeCache,
   mergeCachePatches,
+  older,
   type CacheCommitOutcome,
   type CachePatch,
   type CacheScope,
@@ -17,6 +21,7 @@ import {
 export { mergeCachePatches };
 import {
   bootstrapReplySchema,
+  catalogIdentifierSchema,
   replayCheckpointSchema,
   deferredTurnSlotSchema,
   displayMessageSchema,
@@ -25,7 +30,6 @@ import {
   readyTurnSlotSchema,
   revisionSchema,
   identitySchema,
-  catalogIdentifierSchema,
   type BootstrapReply,
 } from "@stanley2058/lilac-client-protocol";
 
@@ -49,8 +53,10 @@ export type WebCacheOptions = {
   indexedDB?: IDBFactory | null;
   name?: string;
   maxThreads?: number;
+  maxDrafts?: number;
   maxBytes?: number;
   draftWriteDelayMs?: number;
+  locks?: Pick<LockManager, "request"> | null;
 };
 type PendingDraft = {
   scope: CacheScope;
@@ -58,11 +64,14 @@ type PendingDraft = {
   value: WebDraft;
   settled: PromiseWithResolvers<void>;
 };
+type CacheOutcome<T> = { value: T } | { failed: true };
 type ThreadRow = {
   key: string;
   scopeKey: string;
   threadId: string;
   checkpoint: ThreadCheckpoint["checkpoint"];
+  /** Changes with every write of the thread, so a tab knows whether the rows are still its own. */
+  version: string;
   updatedAt: number;
   bytes: number;
 };
@@ -86,6 +95,7 @@ const threadRowSchema = z.strictObject({
   scopeKey: z.string(),
   threadId: z.string(),
   checkpoint: replayCheckpointSchema,
+  version: z.string(),
   updatedAt: revisionSchema,
   bytes: revisionSchema,
 });
@@ -110,54 +120,47 @@ const bootstrapRowSchema = z.strictObject({
   bootstrap: bootstrapReplySchema,
   savedAt: revisionSchema,
 });
+// A stored choice that no longer decodes falls away, so that it does not take the text with it.
+const draftChoiceSchema = z.union([
+  catalogIdentifierSchema,
+  z.unknown().transform(() => undefined),
+]);
 const draftRowSchema = z.strictObject({
   key: z.string(),
   scopeKey: z.string(),
-  text: z.string().max(DRAFT_TEXT_LIMIT),
-  skillIds: z.array(catalogIdentifierSchema).max(32).default([]),
-  commandId: catalogIdentifierSchema.optional(),
+  text: z.string().max(65_536),
+  skillIds: z.array(identitySchema).max(32).default([]),
+  commandId: draftChoiceSchema.optional(),
   withdrawnInput: z
     .strictObject({
       text: z.string().max(DRAFT_TEXT_LIMIT),
       commandArguments: z.string().max(DRAFT_TEXT_LIMIT).optional(),
     })
     .optional(),
-  savedText: z.string().max(DRAFT_TEXT_LIMIT).optional(),
+  savedText: z.string().max(65_536).optional(),
   title: z.string().max(512).optional(),
-  modelId: identitySchema.optional(),
-  attachmentReferences: z
-    .array(
-      z.strictObject({
-        key: identitySchema,
-        resourceId: identitySchema,
-        name: z.string().max(512),
-        type: z.string().max(256),
-        size: revisionSchema,
-        separate: z.literal(true).optional(),
-        staging: z
-          .strictObject({
-            threadId: identitySchema,
-            historyGeneration: revisionSchema,
-            expiresAt: revisionSchema,
-          })
-          .optional(),
-      }),
-    )
-    .optional(),
+  modelId: draftChoiceSchema.optional(),
+  attachmentReferences: z.array(uploadReferenceSchema).optional(),
   updatedAt: revisionSchema,
 });
-const withdrawalSchema = z.strictObject({
-  threadId: identitySchema,
-  inputId: identitySchema,
-  commandId: identitySchema,
-  historyGeneration: revisionSchema,
-});
-export type QueuedWithdrawal = z.infer<typeof withdrawalSchema>;
-const withdrawalRowSchema = z.strictObject({
+/**
+ * These rows share the store of the drafts, so that one transaction turns a draft into a send, and an
+ * older bundle deletes them at a sign-out. It ignores them otherwise.
+ */
+const sendRowSchema = z.strictObject({
   key: z.string(),
   scopeKey: z.string(),
-  request: withdrawalSchema,
+  kind: z.literal("send"),
+  threadId: z.string(),
+  /** The page that shows this send. It holds a lock with this name until it ends. */
+  owner: z.string(),
+  send: storedSendSchema,
 });
+type SendRow = z.infer<typeof sendRowSchema>;
+function decodeSendRow(value: unknown): SendRow | undefined {
+  const parsed = sendRowSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
 function decodeThread(value: unknown): ThreadRow | undefined {
   const parsed = threadRowSchema.safeParse(value);
   return parsed.success ? parsed.data : undefined;
@@ -178,6 +181,19 @@ function decodeBootstrap(value: unknown): CachedBootstrap | undefined {
     return undefined;
   return { scope, bootstrap, savedAt };
 }
+const withdrawalSchema = z.strictObject({
+  threadId: identitySchema,
+  inputId: identitySchema,
+  commandId: identitySchema,
+  historyGeneration: revisionSchema,
+});
+export type QueuedWithdrawal = z.infer<typeof withdrawalSchema>;
+const withdrawalRowSchema = z.strictObject({
+  key: z.string(),
+  scopeKey: z.string(),
+  request: withdrawalSchema,
+});
+
 function decodeDraftRow(value: unknown): z.infer<typeof draftRowSchema> | undefined {
   const parsed = draftRowSchema.safeParse(value);
   return parsed.success ? parsed.data : undefined;
@@ -224,8 +240,18 @@ function signalWebCacheFailure(error: Error): never {
 async function assertCommitted(completion: Promise<boolean>): Promise<void> {
   if (!(await completion)) signalWebCacheFailure(new Error("Cache transaction failed"));
 }
+function connectionClosed(cause: unknown): boolean {
+  return cause instanceof DOMException && cause.name === "InvalidStateError";
+}
 function threadKey(scope: CacheScope, threadId: string): string {
   return JSON.stringify([cacheScopeKey(scope), threadId]);
+}
+function projectionThreadKey(scope: CacheScope, threadId: string): string {
+  return JSON.stringify([cacheProjectionKey(scope), threadId]);
+}
+/** The start of the stored keys of a conversation's question drafts: a thread key without its end. */
+function questionDraftKeyPrefix(scope: CacheScope, threadId: string): string {
+  return threadKey(scope, questionDraftPrefix(threadId)).slice(0, -2);
 }
 function withdrawalScopeKey(scope: CacheScope): string {
   return `queued-withdrawal:${cacheScopeKey(scope)}`;
@@ -233,25 +259,45 @@ function withdrawalScopeKey(scope: CacheScope): string {
 function withdrawalKey(scope: CacheScope, threadId: string): string {
   return JSON.stringify([withdrawalScopeKey(scope), threadId]);
 }
-function projectionThreadKey(scope: CacheScope, threadId: string): string {
-  return JSON.stringify([cacheProjectionKey(scope), threadId]);
-}
 function slotKey(key: string, slotId: string): string {
   return JSON.stringify([key, slotId]);
 }
+function sendKeyPrefix(scope: CacheScope, threadId?: string): string {
+  const path = [cacheScopeKey(scope), "send", ...(threadId === undefined ? [] : [threadId])];
+  return `${JSON.stringify(path).slice(0, -1)},`;
+}
+function sendKey(scope: CacheScope, threadId: string, commandId: string): string {
+  return `${sendKeyPrefix(scope, threadId)}${JSON.stringify(commandId)}]`;
+}
+/** How long a page that has just closed or reloaded can take to give up its lock. */
+const OWNER_EXIT_MS = 2000;
 const draftKeySchema = z.tuple([z.string(), z.string()]);
 function localDraftId(key: string, scopeKey: string): string | undefined {
   const decoded = Result.try({ try: () => JSON.parse(key), catch: () => undefined });
-  const value = decoded.match({ ok: (value) => value, err: () => undefined });
+  const value = decoded.unwrapOr(undefined);
   const parsed = draftKeySchema.safeParse(value);
   if (!parsed.success || parsed.data[0] !== scopeKey) return undefined;
   return parsed.data[1];
 }
-async function deleteIndex(store: IDBObjectStore, index: string, key: string): Promise<void> {
+/** An earlier build can have left rows under its own projection version, which nothing reads. */
+function anyProjection(scope: CacheScope): IDBKeyRange {
+  const prefix = `${JSON.stringify([
+    scope.installationId,
+    scope.principalId,
+    scope.protocolVersion,
+  ]).slice(0, -1)},`;
+  return IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+}
+async function deleteIndex(
+  store: IDBObjectStore,
+  index: string,
+  key: string | IDBKeyRange,
+  keep?: ReadonlySet<string>,
+): Promise<void> {
   const keys = await idbRequest(store.index(index).getAllKeys(key));
   if (!Array.isArray(keys)) return;
   for (const entry of keys) {
-    if (typeof entry === "string") store.delete(entry);
+    if (typeof entry === "string" && !keep?.has(entry)) store.delete(entry);
   }
 }
 
@@ -270,6 +316,7 @@ function trimScope<T>(map: Map<string, T>, scopeKey: string, limit: number): voi
 const storedBytesSchema = z.object({ bytes: revisionSchema });
 const threadUsageSchema = z.object({
   key: z.string(),
+  threadId: z.string(),
   updatedAt: revisionSchema,
   bytes: revisionSchema,
 });
@@ -277,48 +324,23 @@ function decodeStoredBytes(value: unknown): number | undefined {
   const parsed = storedBytesSchema.safeParse(value);
   return parsed.success ? parsed.data.bytes : undefined;
 }
+async function replacedBytes(
+  slots: IDBObjectStore,
+  keys: ReadonlySet<string>,
+  recent: Pick<SlotRow, "key" | "bytes"> | undefined,
+): Promise<number> {
+  const sizes = await Promise.all(
+    Array.from(keys, async (key) => {
+      if (recent?.key === key) return recent.bytes;
+      return decodeStoredBytes(await idbRequest(slots.get(key))) ?? 0;
+    }),
+  );
+  return sizes.reduce((total, bytes) => total + bytes, 0);
+}
 function decodeThreadUsage(value: unknown): z.infer<typeof threadUsageSchema> | undefined {
   const parsed = threadUsageSchema.safeParse(value);
   return parsed.success ? parsed.data : undefined;
 }
-async function storedThread(
-  threads: IDBObjectStore,
-  scope: CacheScope,
-  threadId: string,
-): Promise<ThreadRow | undefined> {
-  const row = decodeThread(await idbRequest(threads.get(projectionThreadKey(scope, threadId))));
-  if (row?.scopeKey !== cacheProjectionKey(scope) || row.threadId !== threadId) return undefined;
-  return row;
-}
-async function rebaseThreadRecency(
-  threads: IDBObjectStore,
-  metadata: z.infer<typeof threadUsageSchema>[],
-  touchedKey: string,
-): Promise<number> {
-  for (const [index, usage] of metadata.entries()) {
-    usage.updatedAt = index;
-    if (usage.key === touchedKey) continue;
-    const row = await idbRequest(threads.get(usage.key));
-    if (!row || typeof row !== "object") continue;
-    threads.put({ ...row, updatedAt: index });
-  }
-  return metadata.length - 1;
-}
-async function threadRecency(threads: IDBObjectStore, touchedKey: string) {
-  const all = await idbRequest(threads.getAll());
-  const metadata = Array.isArray(all)
-    ? all
-        .map(decodeThreadUsage)
-        .filter((row) => row !== undefined)
-        .sort((a, b) => a.updatedAt - b.updatedAt)
-    : [];
-  let newest = metadata.at(-1)?.updatedAt ?? 0;
-  // Rebase only at integer exhaustion, preserving legacy ties in primary-key order.
-  if (newest === Number.MAX_SAFE_INTEGER)
-    newest = await rebaseThreadRecency(threads, metadata, touchedKey);
-  return { metadata, updatedAt: Math.max(Date.now(), newest + 1) };
-}
-/** Folds a later patch into one still waiting to be written, as if both were applied in order. */
 type QueuedWrite = {
   scope: CacheScope;
   threadId: string;
@@ -340,6 +362,16 @@ export class WebNativeCache implements NativeCache {
   private readonly snapshots = new Map<string, CachedBootstrap>();
   private readonly drafts = new Map<string, WebDraft>();
   private readonly pendingDrafts = new Map<string, PendingDraft>();
+  /** Drafts whose write has begun and not ended. */
+  private readonly draftWrites = new Set<PendingDraft>();
+  /** The stored sends that this page shows. */
+  private readonly sends = new Map<string, SendRow>();
+  private sendWrites = 0;
+  private readonly owner = `lilac-sends:${crypto.randomUUID()}`;
+  private readonly locks: Pick<LockManager, "request"> | null | undefined;
+  private ownerLocked = false;
+  /** Open transactions that change only rows that Core has too. */
+  private readonly copyWrites = new Set<IDBTransaction>();
   /** One IndexedDB write runs per thread; patches that arrive meanwhile merge into the next one. */
   private readonly threadWrites = new Map<
     string,
@@ -350,10 +382,14 @@ export class WebNativeCache implements NativeCache {
   private readonly factory: IDBFactory | null | undefined;
   private readonly name: string;
   private readonly maxThreads: number;
+  private readonly maxDrafts: number;
   private readonly maxBytes: number;
   private connection: Promise<IDBDatabase | undefined> | undefined;
   private database: IDBDatabase | undefined;
+  private hasOpened = false;
+  /** Set after a failure on the stored copies of Core's data. This page then has them in memory only. */
   private disabled = false;
+  private saveFailureReported = false;
   private epoch = 0;
   /** Orders draft deletions, so a read in progress drops only the drafts deleted since it began. */
   private draftDeletions = 0;
@@ -363,31 +399,42 @@ export class WebNativeCache implements NativeCache {
     string,
     { scope: CacheScope; threadId: string; bytes: number }
   >();
+  /** The version of the stored rows that this page's patches of a thread build on. */
+  private readonly storedVersions = new Map<string, string>();
+  /** Streaming replaces the same turn repeatedly. Reading its size back clones the whole turn. */
+  private lastSlot: { version: string; key: string; bytes: number } | undefined;
+  private threadVersion = 0;
 
   constructor(options: WebCacheOptions = {}) {
     this.factory = options.indexedDB === undefined ? globalThis.indexedDB : options.indexedDB;
     this.name = options.name ?? "lilac-native-v1";
     this.maxThreads = Math.max(1, options.maxThreads ?? 24);
+    this.maxDrafts = Math.max(1, options.maxDrafts ?? 512);
     this.maxBytes = Math.max(1024, options.maxBytes ?? 64 * 1024 * 1024);
     this.draftWriteDelayMs = Math.max(0, options.draftWriteDelayMs ?? 400);
+    this.locks = options.locks === undefined ? globalThis.navigator?.locks : options.locks;
     if (typeof document === "undefined") return;
     // A hidden tab may be discarded or closed without another chance to write.
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") this.flushDraftsBeforeHide();
     });
-    window.addEventListener("pagehide", () => this.flushDraftsBeforeHide());
+    window.addEventListener("pagehide", () => {
+      // The browser runs one write at a time, and drops those that wait when the page goes.
+      if (this.pendingDrafts.size || this.draftWrites.size || this.sendWrites)
+        this.abortCopyWrites();
+      this.flushDraftsBeforeHide();
+    });
   }
   get persistent(): boolean {
     return Boolean(this.factory) && !this.disabled;
   }
   private async open(): Promise<IDBDatabase | undefined> {
-    if (this.disabled || !this.factory) return undefined;
+    if (!this.factory) return undefined;
     if (this.connection) return this.connection;
     this.connection = this.openDatabase();
     return this.connection;
   }
-  private async openDatabase(forPurge = false): Promise<IDBDatabase | undefined> {
-    if (!this.factory) return undefined;
+  private async openDatabase(): Promise<IDBDatabase | undefined> {
     const result = await Result.tryPromise({
       try: () =>
         new Promise<IDBDatabase>((resolve, reject) => {
@@ -403,14 +450,7 @@ export class WebNativeCache implements NativeCache {
             const drafts = db.createObjectStore("drafts", { keyPath: "key" });
             drafts.createIndex("scope", "scopeKey");
           };
-          request.onsuccess = () => {
-            if (this.disabled && !forPurge) {
-              request.result.close();
-              rejectWebCacheRequest(reject, new Error("Cache closed during open"));
-              return;
-            }
-            resolve(request.result);
-          };
+          request.onsuccess = () => resolve(request.result);
           request.onerror = () =>
             rejectWebCacheRequest(reject, request.error ?? new Error("IndexedDB request failed"));
           request.onblocked = () =>
@@ -418,13 +458,10 @@ export class WebNativeCache implements NativeCache {
         }),
       catch: () => undefined,
     });
-    const db = result.match({ ok: (value) => value, err: () => undefined });
-    if (forPurge) return db;
-    if (!db) {
-      this.disabled = true;
-      return undefined;
-    }
+    const db = result.unwrapOr(undefined);
+    if (!db) return undefined;
     this.database = db;
+    this.hasOpened = true;
     db.onversionchange = () => {
       db.close();
       this.database = undefined;
@@ -432,33 +469,72 @@ export class WebNativeCache implements NativeCache {
     };
     return db;
   }
+  private async run<T>(
+    operation: (database: IDBDatabase) => Promise<T>,
+    reopened = false,
+  ): Promise<CacheOutcome<T>> {
+    const db = await this.open();
+    if (!db) return { failed: true };
+    const result = await Result.tryPromise({
+      try: () => operation(db),
+      catch: (cause) => ({ closed: connectionClosed(cause) }),
+    });
+    if (result.isErr()) {
+      if (!result.error.closed || reopened) return { failed: true };
+      // Browsers close idle connections on their own, for example to free storage.
+      if (this.database === db) this.close();
+      return this.run(operation, true);
+    }
+    return { value: result.value };
+  }
   private async attempt<T>(
     operation: (database: IDBDatabase) => Promise<T>,
   ): Promise<T | undefined> {
-    const db = await this.open();
-    if (!db) return undefined;
-    const result = await Result.tryPromise({ try: () => operation(db), catch: () => undefined });
-    const outcome = result.match<{ value: T } | { failed: true }>({
-      ok: (value) => ({ value }),
-      err: () => ({ failed: true }),
-    });
+    if (this.disabled) return undefined;
+    const outcome = await this.run(operation);
     if ("value" in outcome) return outcome.value;
+    await this.dropCopies();
+    return undefined;
+  }
+  private writeCopies(db: IDBDatabase, stores: string | string[]): IDBTransaction {
+    const tx = db.transaction(stores, "readwrite");
+    this.copyWrites.add(tx);
+    for (const end of ["complete", "abort"])
+      tx.addEventListener(end, () => this.copyWrites.delete(tx));
+    return tx;
+  }
+  private abortCopyWrites(): void {
+    for (const tx of this.copyWrites)
+      // One that is about to complete cannot be aborted.
+      void Result.try({ try: () => tx.abort(), catch: () => undefined });
+  }
+  /** Core has these rows too, so they make room for the drafts and sends, which exist only here. */
+  private async dropCopies(): Promise<void> {
     this.disabled = true;
-    // Drafts and pending withdrawals are user state that Core cannot regenerate.
-    await Result.tryPromise({
-      try: async () => {
-        const stores = ["threads", "slots", "snapshots"];
-        const tx = db.transaction(stores, "readwrite");
-        const done = completed(tx);
-        for (const store of stores) tx.objectStore(store).clear();
-        await done;
-      },
+    await this.run(async (db) => {
+      const tx = this.writeCopies(db, ["threads", "slots"]);
+      const done = completed(tx);
+      tx.objectStore("threads").clear();
+      tx.objectStore("slots").clear();
+      await assertCommitted(done);
+    });
+  }
+  /** A blocked deletion counts as done, because the browser finishes it when other tabs let go. */
+  private async deleteDatabase(): Promise<boolean> {
+    const factory = this.factory;
+    if (!factory) return true;
+    this.close();
+    const deleted = await Result.tryPromise({
+      try: () =>
+        new Promise<boolean>((resolve) => {
+          const request = factory.deleteDatabase(this.name);
+          request.onsuccess = () => resolve(true);
+          request.onerror = () => resolve(false);
+          request.onblocked = () => resolve(true);
+        }),
       catch: () => undefined,
     });
-    db.close();
-    this.database = undefined;
-    this.connection = undefined;
-    return undefined;
+    return deleted.unwrapOr(false);
   }
   async read(scope: CacheScope, threadId: string): Promise<ThreadCheckpoint | undefined> {
     const epoch = this.epoch;
@@ -472,10 +548,10 @@ export class WebNativeCache implements NativeCache {
     for (let writes = this.threadWrites.get(key); writes; writes = this.threadWrites.get(key))
       await writes.running;
     const loaded = await this.attempt(async (db) => {
-      const tx = db.transaction(["threads", "slots"], "readwrite");
+      const tx = this.writeCopies(db, ["threads", "slots"]);
       const done = completed(tx);
-      const row = await storedThread(tx.objectStore("threads"), scope, threadId);
-      if (!row) {
+      const row = decodeThread(await idbRequest(tx.objectStore("threads").get(key)));
+      if (!row || row.scopeKey !== cacheProjectionKey(scope) || row.threadId !== threadId) {
         await assertCommitted(done);
         return undefined;
       }
@@ -493,25 +569,32 @@ export class WebNativeCache implements NativeCache {
         }
         slots.push(slot.data);
       }
-      const threads = tx.objectStore("threads");
-      const { updatedAt } = await threadRecency(threads, key);
-      threads.put({ ...row, updatedAt });
+      tx.objectStore("threads").put({ ...row, updatedAt: Date.now() });
       await assertCommitted(done);
       return {
-        checkpoint: row.checkpoint,
-        slots: slots.sort((a, b) => a.slot.position - b.slot.position),
+        version: row.version,
+        copy: {
+          checkpoint: row.checkpoint,
+          slots: slots.sort((a, b) => a.slot.position - b.slot.position),
+        },
       };
     });
-    if (!loaded || epoch !== this.epoch) return undefined;
+    if (epoch !== this.epoch) return undefined;
+    // A copy committed while this one loaded is newer than the stored rows. An await between this
+    // check and the commit below would let another one in.
+    if (this.memory.has(scope, threadId)) return this.memory.read(scope, threadId);
+    if (!loaded) return undefined;
+    const { version, copy } = loaded;
+    this.storedVersions.set(key, version);
     await this.memory.commit(scope, threadId, {
-      checkpoint: loaded.checkpoint,
+      checkpoint: copy.checkpoint,
       replace: true,
-      put: loaded.slots,
+      put: copy.slots,
       remove: [],
     });
-    this.touch(scope, threadId, encode.encode(JSON.stringify(loaded)).byteLength);
+    this.touch(scope, threadId, encode.encode(JSON.stringify(copy)).byteLength);
     await this.evictMemory();
-    return loaded;
+    return copy;
   }
   private touch(scope: CacheScope, threadId: string, bytes: number): void {
     const key = projectionThreadKey(scope, threadId);
@@ -555,7 +638,7 @@ export class WebNativeCache implements NativeCache {
     threadId: string,
     patch: CachePatch,
   ): Promise<CacheCommitOutcome> {
-    // Failed writes disable the cache inside writeThread, so this chain only resolves.
+    // Failed writes stop the stored copies inside writeThread, so this chain only resolves.
     const running = this.writeThread(scope, threadId, patch).then((outcome) => {
       const next = this.threadWrites.get(key)?.queued;
       this.threadWrites.delete(key);
@@ -574,6 +657,37 @@ export class WebNativeCache implements NativeCache {
       queued.settled.resolve();
     }
   }
+  /**
+   * Tabs share the stored rows, and each holds its own copy of a thread. A patch fits only the rows
+   * that this page wrote or read last. Over any others it would mix the turns of two copies, so the
+   * whole copy goes there instead, unless the rows are as new.
+   */
+  private async patchForStored(
+    scope: CacheScope,
+    threadId: string,
+    patch: CachePatch,
+    stored: ThreadRow | undefined,
+  ): Promise<CachePatch | "missing" | "outdated"> {
+    if (stored && older(patch.checkpoint, stored.checkpoint)) return "outdated";
+    if (patch.replace) return patch;
+    if (!stored) return "missing";
+    if (stored.version === this.storedVersions.get(stored.key)) return patch;
+    if (!older(stored.checkpoint, patch.checkpoint)) return "outdated";
+    const copy = await this.memory.read(scope, threadId);
+    if (!copy) return "missing";
+    return { checkpoint: copy.checkpoint, replace: true, put: copy.slots, remove: [] };
+  }
+  /** The size of the copy in memory after a patch that was not stored. */
+  private estimateBytes(key: string, patch: CachePatch, skipped: "outdated" | undefined): number {
+    const previous = patch.replace ? undefined : this.residentThreads.get(key)?.bytes;
+    // Another tab stores each update of this thread, so adding them all up would evict it soon.
+    if (previous !== undefined && skipped) return previous;
+    const added = patch.put.reduce(
+      (sum, slot) => sum + encode.encode(JSON.stringify(slot)).byteLength,
+      0,
+    );
+    return (previous ?? 0) + added;
+  }
   private async writeThread(
     scope: CacheScope,
     threadId: string,
@@ -581,34 +695,37 @@ export class WebNativeCache implements NativeCache {
   ): Promise<CacheCommitOutcome> {
     const key = projectionThreadKey(scope, threadId);
     const scopeKey = cacheProjectionKey(scope);
-    const rows: SlotRow[] = patch.put.map((data) => ({
+    const slotRow = (data: CachedSlot): SlotRow => ({
       key: slotKey(key, data.slot.slotId),
       threadKey: key,
       scopeKey,
       data,
       bytes: encode.encode(JSON.stringify(data)).byteLength,
-    }));
-    const bytes = await this.attempt(async (db) => {
-      const tx = db.transaction(["threads", "slots"], "readwrite");
+    });
+    const version = `${this.owner}:${++this.threadVersion}`;
+    const written = await this.attempt(async (db) => {
+      const tx = this.writeCopies(db, ["threads", "slots"]);
       const done = completed(tx);
       const threads = tx.objectStore("threads");
       const slots = tx.objectStore("slots");
-      // Patching a row that reads reject would make its unverified slots readable again.
-      const previous = patch.replace ? undefined : await storedThread(threads, scope, threadId);
-      if (!previous && !patch.replace) {
+      const previous = decodeThread(await idbRequest(threads.get(key)));
+      const change = await this.patchForStored(scope, threadId, patch, previous);
+      if (typeof change === "string") {
         await assertCommitted(done);
-        return "missing" as const;
+        return change;
       }
-      const { metadata, updatedAt } = await threadRecency(threads, key);
-      let total = previous?.bytes ?? 0;
-      if (patch.replace) await deleteIndex(slots, "thread", key);
-      for (const id of new Set([...patch.remove, ...patch.put.map((value) => value.slot.slotId)])) {
-        const old = patch.replace
-          ? undefined
-          : decodeStoredBytes(await idbRequest(slots.get(slotKey(key, id))));
-        if (old !== undefined) total -= old;
-        slots.delete(slotKey(key, id));
+      const rows = change.put.map(slotRow);
+      const keep = new Set(rows.map((row) => row.key));
+      const remove = change.remove.map((id) => slotKey(key, id));
+      let total = 0;
+      if (change.replace) await deleteIndex(slots, "thread", key, keep);
+      else {
+        const recent = this.lastSlot?.version === previous?.version ? this.lastSlot : undefined;
+        total =
+          (previous?.bytes ?? 0) -
+          (await replacedBytes(slots, new Set([...remove, ...keep]), recent));
       }
+      for (const id of remove) if (!keep.has(id)) slots.delete(id);
       for (const row of rows) {
         slots.put(row);
         total += row.bytes;
@@ -617,16 +734,23 @@ export class WebNativeCache implements NativeCache {
         key,
         scopeKey,
         threadId,
-        checkpoint: patch.checkpoint,
-        updatedAt,
+        checkpoint: change.checkpoint,
+        version,
+        updatedAt: Date.now(),
         bytes: total,
       });
-      const candidates = metadata.filter((row) => row.key !== key);
-      candidates.push({ key, updatedAt, bytes: total });
-      candidates.sort((a, b) => a.updatedAt - b.updatedAt);
-      let retainedBytes = candidates.reduce((sum, row) => sum + row.bytes, 0);
-      let retainedCount = candidates.length;
-      for (const row of candidates) {
+      const all = await idbRequest(threads.getAll());
+      const metadata = Array.isArray(all)
+        ? all
+            .map(decodeThreadUsage)
+            .filter((row) => row !== undefined)
+            .sort(
+              (a, b) => a.updatedAt - b.updatedAt || Number(a.key === key) - Number(b.key === key),
+            )
+        : [];
+      let retainedBytes = metadata.reduce((sum, row) => sum + row.bytes, 0);
+      let retainedCount = metadata.length;
+      for (const row of metadata) {
         if (retainedCount <= this.maxThreads && retainedBytes <= this.maxBytes) break;
         threads.delete(row.key);
         await deleteIndex(slots, "thread", row.key);
@@ -634,23 +758,31 @@ export class WebNativeCache implements NativeCache {
         retainedBytes -= row.bytes;
       }
       await assertCommitted(done);
+      const last = rows.at(-1);
+      if (last) this.lastSlot = { version, key: last.key, bytes: last.bytes };
       return total;
     });
-    // Without IndexedDB the memory copy is the only one, and it drops patches it has no base for.
-    const unknown = bytes === undefined && !patch.replace && !this.residentThreads.has(key);
-    if (bytes === "missing" || unknown) return "missing";
-    const previousBytes = patch.replace ? 0 : (this.residentThreads.get(key)?.bytes ?? 0);
+    if (typeof written === "number") this.storedVersions.set(key, version);
+    else this.storedVersions.delete(key);
+    // Without stored rows the memory copy is the only one, and it drops patches it has no base for.
+    const unknown = typeof written !== "number" && !patch.replace && !this.residentThreads.has(key);
+    if (written === "missing" || unknown) return "missing";
     this.touch(
       scope,
       threadId,
-      bytes ?? previousBytes + rows.reduce((sum, row) => sum + row.bytes, 0),
+      typeof written === "number" ? written : this.estimateBytes(key, patch, written),
     );
     await this.evictMemory();
   }
   async remove(scope: CacheScope, threadId: string): Promise<void> {
     this.epoch++;
     const key = threadKey(scope, threadId);
+    const questionPrefix = questionDraftKeyPrefix(scope, threadId);
     this.forgetDraft(key);
+    for (const id of [...this.drafts.keys(), ...this.pendingDrafts.keys()])
+      if (id.startsWith(questionPrefix)) this.forgetDraft(id);
+    const sendPrefix = sendKeyPrefix(scope, threadId);
+    this.forgetSends(sendPrefix);
     await this.memory.remove(scope, threadId);
     const scopeKey = cacheProjectionKey(scope);
     this.cancelQueuedWrites(
@@ -665,26 +797,44 @@ export class WebNativeCache implements NativeCache {
       )
         this.residentThreads.delete(id);
     }
-    await this.attempt(async (db) => {
-      const tx = db.transaction(["threads", "slots", "drafts"], "readwrite");
-      const done = completed(tx);
-      const threads = tx.objectStore("threads");
-      const values = await idbRequest(threads.index("scope").getAll(scopeKey));
-      const rows = Array.isArray(values)
-        ? values.map(decodeThread).filter((row) => row !== undefined)
-        : [];
-      for (const row of rows) {
-        if (row.threadId !== threadId && !row.threadId.startsWith(`subagent:${threadId}:`))
-          continue;
-        threads.delete(row.key);
-        await deleteIndex(tx.objectStore("slots"), "thread", row.key);
-      }
-      const drafts = tx.objectStore("drafts");
-      drafts.delete(key);
-      drafts.delete(withdrawalKey(scope, threadId));
-      await assertCommitted(done);
-    });
+    const removeRows = () =>
+      this.run(async (db) => {
+        const tx = db.transaction(["threads", "slots", "drafts"], "readwrite");
+        const done = completed(tx);
+        const threads = tx.objectStore("threads");
+        const values = await idbRequest(threads.index("scope").getAll(anyProjection(scope)));
+        const rows = Array.isArray(values)
+          ? values.map(decodeThreadUsage).filter((row) => row !== undefined)
+          : [];
+        for (const row of rows) {
+          if (row.threadId !== threadId && !row.threadId.startsWith(`subagent:${threadId}:`))
+            continue;
+          threads.delete(row.key);
+          await deleteIndex(tx.objectStore("slots"), "thread", row.key);
+        }
+        const drafts = tx.objectStore("drafts");
+        drafts.delete(key);
+        drafts.delete(withdrawalKey(scope, threadId));
+        drafts.delete(IDBKeyRange.bound(questionPrefix, `${questionPrefix}\uffff`));
+        const stored = await idbRequest(drafts.index("scope").getAllKeys(cacheScopeKey(scope)));
+        for (const id of Array.isArray(stored) ? stored : [])
+          if (typeof id === "string" && id.startsWith(sendPrefix)) drafts.delete(id);
+        await assertCommitted(done);
+      });
+    let removed = await removeRows();
+    if ("failed" in removed && this.factory) {
+      await this.dropCopies();
+      removed = await removeRows();
+    }
+    // A read that began before the deletion can have put a draft back.
     this.drafts.delete(key);
+    for (const id of this.drafts.keys()) if (id.startsWith(questionPrefix)) this.drafts.delete(id);
+    if ("failed" in removed && this.factory)
+      signalWebCacheFailure(
+        new Error(
+          "This browser could not delete its copy of a conversation. Clear this site's data to remove it.",
+        ),
+      );
   }
 
   async purge(scope: CacheScope): Promise<void> {
@@ -699,6 +849,7 @@ export class WebNativeCache implements NativeCache {
     for (const [id, value] of this.residentThreads) {
       if (cacheProjectionKey(value.scope) === projectionKey) this.residentThreads.delete(id);
     }
+    this.forgetSends(sendKeyPrefix(scope));
     for (const id of this.drafts.keys()) {
       if (id.startsWith(JSON.stringify([key]).slice(0, -1))) this.drafts.delete(id);
     }
@@ -707,32 +858,21 @@ export class WebNativeCache implements NativeCache {
       this.pendingDrafts.delete(id);
       pending.settled.resolve();
     }
-    const cleanup = this.disabled ? await this.openDatabase(true) : undefined;
-    const db = cleanup ?? (await this.open());
-    if (!db) return;
-    await Result.tryPromise({
-      try: () => this.purgeStoredScope(db, key, projectionKey, withdrawalScopeKey(scope)),
-      catch: () => undefined,
+    const purged = await this.run(async (db) => {
+      const tx = db.transaction(["threads", "slots", "snapshots", "drafts"], "readwrite");
+      const done = completed(tx);
+      tx.objectStore("snapshots").delete(key);
+      await deleteIndex(tx.objectStore("threads"), "scope", anyProjection(scope));
+      await deleteIndex(tx.objectStore("slots"), "scope", anyProjection(scope));
+      await deleteIndex(tx.objectStore("drafts"), "scope", key);
+      await deleteIndex(tx.objectStore("drafts"), "scope", withdrawalScopeKey(scope));
+      await assertCommitted(done);
     });
-    cleanup?.close();
-  }
-  private async purgeStoredScope(
-    db: IDBDatabase,
-    key: string,
-    projectionKey: string,
-    withdrawals: string,
-  ): Promise<void> {
-    const tx = db.transaction(["threads", "slots", "snapshots", "drafts"], "readwrite");
-    const done = completed(tx);
-    tx.objectStore("snapshots").delete(key);
-    // Also drop rows an older bundle wrote under the scope key before projections were versioned.
-    for (const scopeKey of new Set([key, projectionKey])) {
-      await deleteIndex(tx.objectStore("threads"), "scope", scopeKey);
-      await deleteIndex(tx.objectStore("slots"), "scope", scopeKey);
-    }
-    await deleteIndex(tx.objectStore("drafts"), "scope", key);
-    await deleteIndex(tx.objectStore("drafts"), "scope", withdrawals);
-    await assertCommitted(done);
+    // Private data must not stay after a sign-out.
+    if ("failed" in purged && !(await this.deleteDatabase()))
+      signalWebCacheFailure(
+        new Error("This browser could not delete its copies of your conversations."),
+      );
   }
   async saveBootstrap(scope: CacheScope, bootstrap: BootstrapReply): Promise<void> {
     if (
@@ -761,7 +901,7 @@ export class WebNativeCache implements NativeCache {
     this.snapshots.set(key, value);
     trimMap(this.snapshots, this.maxThreads);
     await this.attempt(async (db) => {
-      const tx = db.transaction("snapshots", "readwrite");
+      const tx = this.writeCopies(db, "snapshots");
       const done = completed(tx);
       const store = tx.objectStore("snapshots");
       store.put({ key, ...value });
@@ -775,22 +915,6 @@ export class WebNativeCache implements NativeCache {
       for (const row of rows.slice(this.maxThreads)) store.delete(cacheScopeKey(row.scope));
       await assertCommitted(done);
     });
-  }
-  async readBootstrap(scope: CacheScope): Promise<CachedBootstrap | undefined> {
-    const epoch = this.epoch;
-    const key = cacheScopeKey(scope);
-    const existing = this.snapshots.get(key);
-    if (existing) return existing;
-    const value = await this.attempt(async (db) => {
-      const tx = db.transaction("snapshots", "readonly");
-      const done = completed(tx);
-      const result = decodeBootstrap(await idbRequest(tx.objectStore("snapshots").get(key)));
-      await assertCommitted(done);
-      return result;
-    });
-    if (epoch !== this.epoch) return undefined;
-    if (value) this.snapshots.set(key, value);
-    return value;
   }
   async readLatestBootstrap(): Promise<CachedBootstrap | undefined> {
     const epoch = this.epoch;
@@ -809,15 +933,16 @@ export class WebNativeCache implements NativeCache {
   }
   /**
    * Updates the draft in memory now and writes it to IndexedDB once typing pauses, the tab hides,
-   * or `flushDrafts` runs. The promise settles when that write finishes.
+   * or `flushDrafts` runs. The promise settles when that write finishes. It rejects for the first of
+   * several failed saves, and for each failed deletion.
    */
   saveDraft(scope: CacheScope, threadId: string, draft: WebDraft): Promise<void> {
     const value: WebDraft = {
       text: draft.text.slice(0, DRAFT_TEXT_LIMIT),
+      ...(draft.withdrawnInput && { withdrawnInput: draft.withdrawnInput }),
       skillIds: [...new Set(draft.skillIds)].slice(0, 32),
       commandId: draft.commandId,
-      ...(draft.withdrawnInput && { withdrawnInput: draft.withdrawnInput }),
-      savedText: draft.savedText?.slice(0, DRAFT_TEXT_LIMIT),
+      savedText: draft.savedText?.slice(0, 65_536),
       ...(draft.title === undefined ? {} : { title: draft.title.slice(0, 512) }),
       ...(draft.modelId === undefined ? {} : { modelId: draft.modelId }),
       ...(draft.attachmentReferences?.length
@@ -828,7 +953,7 @@ export class WebNativeCache implements NativeCache {
     this.drafts.delete(key);
     if (!draftIsEmpty(value)) {
       this.drafts.set(key, value);
-      trimScope(this.drafts, cacheScopeKey(scope), this.maxThreads);
+      trimScope(this.drafts, cacheScopeKey(scope), this.maxDrafts);
     }
     const settled = this.pendingDrafts.get(key)?.settled ?? Promise.withResolvers<void>();
     this.pendingDrafts.set(key, { scope, threadId, value, settled });
@@ -838,16 +963,23 @@ export class WebNativeCache implements NativeCache {
     return settled.promise;
   }
   async flushDrafts(): Promise<void> {
+    await this.storeDrafts(this.takePendingDrafts());
+  }
+  private async storeDrafts(drafts: PendingDraft[]): Promise<void> {
+    await Promise.all(
+      drafts.map(async (draft) => {
+        await this.storeDraft(draft);
+        this.draftWrites.delete(draft);
+      }),
+    );
+  }
+  private takePendingDrafts(): PendingDraft[] {
     clearTimeout(this.draftTimer);
     this.draftTimer = undefined;
     const pending = [...this.pendingDrafts.values()];
     this.pendingDrafts.clear();
-    await Promise.all(
-      pending.map(async ({ scope, threadId, value, settled }) => {
-        await this.writeDraft(scope, threadId, value);
-        settled.resolve();
-      }),
-    );
+    for (const draft of pending) this.draftWrites.add(draft);
+    return pending;
   }
   /**
    * The browser may run no more script after this handler, so the writes are queued and committed
@@ -859,53 +991,112 @@ export class WebNativeCache implements NativeCache {
       void this.flushDrafts();
       return;
     }
-    clearTimeout(this.draftTimer);
-    this.draftTimer = undefined;
-    const pending = [...this.pendingDrafts.values()];
-    this.pendingDrafts.clear();
+    const pending = this.takePendingDrafts();
     if (!pending.length) return;
     const started = Result.try({
       try: () => {
         const tx = db.transaction("drafts", "readwrite");
-        const store = tx.objectStore("drafts");
-        for (const { scope, threadId, value } of pending) {
-          const key = threadKey(scope, threadId);
-          if (draftIsEmpty(value)) store.delete(key);
-          else store.put({ key, scopeKey: cacheScopeKey(scope), ...value, updatedAt: Date.now() });
-        }
+        this.putDrafts(tx.objectStore("drafts"), pending);
         tx.commit();
         return tx;
       },
       catch: () => undefined,
     });
     const committed = started.match({ ok: completed, err: () => Promise.resolve(false) });
-    void this.attempt(() => assertCommitted(committed)).then(() => {
-      for (const draft of pending) draft.settled.resolve();
+    void committed.then((stored) => {
+      if (!stored) return this.storeDrafts(pending);
+      for (const draft of pending) {
+        this.draftWrites.delete(draft);
+        draft.settled.resolve();
+      }
     });
   }
-  private async writeDraft(scope: CacheScope, threadId: string, value: WebDraft): Promise<void> {
+  private putDrafts(store: IDBObjectStore, drafts: readonly PendingDraft[]): void {
+    for (const { scope, threadId, value } of drafts) {
+      const key = threadKey(scope, threadId);
+      if (draftIsEmpty(value)) store.delete(key);
+      else store.put({ key, scopeKey: cacheScopeKey(scope), ...value, updatedAt: Date.now() });
+    }
+  }
+  private async storeDraft(draft: PendingDraft): Promise<void> {
+    const { scope, threadId, value, settled } = draft;
+    if (!this.factory) return settled.resolve();
+    const key = threadKey(scope, threadId);
+    const cleared = draftIsEmpty(value);
+    const store = () => (cleared ? this.deleteDraftRow(key) : this.writeDraft(draft));
+    if (!(await store())) {
+      await this.dropCopies();
+      // Meanwhile the draft can have changed or gone, and the old text must not come back.
+      const current = this.drafts.get(key) === (cleared ? undefined : value);
+      if (current && !(await store()))
+        return cleared ? this.reportFailedDeletion(settled, key) : this.reportFailedSave(settled);
+    }
+    if (!cleared) this.saveFailureReported = false;
+    settled.resolve();
+  }
+  /** Typing saves again and again, so only the first of several failures is reported. */
+  private reportFailedSave(settled: PromiseWithResolvers<void>): void {
+    if (this.saveFailureReported) return settled.resolve();
+    this.saveFailureReported = true;
+    settled.reject(
+      new Error("This browser could not save your draft. Keep the page open until you send it."),
+    );
+  }
+  private async reportFailedDeletion(
+    settled: PromiseWithResolvers<void>,
+    key: string,
+  ): Promise<void> {
+    if (!(await this.draftMayBeStored(key))) return settled.resolve();
+    settled.reject(
+      new Error(
+        "This browser could not delete your draft. It can come back when you reload the page.",
+      ),
+    );
+  }
+  private async draftMayBeStored(key: string): Promise<boolean> {
+    // A page that never had a database has neither stored nor shown a draft from one.
+    if (!(await this.open())) return this.hasOpened;
+    const stored = await this.run(async (db) => {
+      const tx = db.transaction("drafts", "readonly");
+      return (await idbRequest(tx.objectStore("drafts").getKey(key))) !== undefined;
+    });
+    return "failed" in stored || stored.value;
+  }
+  /** An empty draft reads back the same as a missing row, so it frees its slot under the cap. */
+  private async deleteDraftRow(key: string): Promise<boolean> {
+    const deleted = await this.run(async (db) => {
+      const tx = db.transaction("drafts", "readwrite");
+      const done = completed(tx);
+      tx.objectStore("drafts").delete(key);
+      tx.commit();
+      await assertCommitted(done);
+    });
+    return "value" in deleted;
+  }
+  private async writeDraft({ scope, threadId, value }: PendingDraft): Promise<boolean> {
     const key = threadKey(scope, threadId);
     const scopeKey = cacheScopeKey(scope);
-    // An empty draft reads back the same as a missing row, so it frees its slot under the cap.
-    if (draftIsEmpty(value)) {
-      await this.attempt(async (db) => {
-        const tx = db.transaction("drafts", "readwrite");
-        const done = completed(tx);
-        tx.objectStore("drafts").delete(key);
-        await assertCommitted(done);
-      });
-      return;
-    }
-    await this.attempt(async (db) => {
+    const written = await this.run(async (db) => {
       const tx = db.transaction("drafts", "readwrite");
       const done = completed(tx);
       const store = tx.objectStore("drafts");
       store.put({ key, scopeKey, ...value, updatedAt: Date.now() });
-      const count = await idbRequest(store.index("scope").count(scopeKey));
-      if (typeof count === "number" && count <= this.maxThreads) {
-        await assertCommitted(done);
-        return;
-      }
+      const counted = idbRequest(store.index("scope").count(scopeKey));
+      // The browser finishes a committed write after the page goes, and drops any other.
+      tx.commit();
+      const count = await counted;
+      await assertCommitted(done);
+      return typeof count === "number" && count <= this.maxDrafts;
+    });
+    if ("failed" in written) return false;
+    if (!written.value) await this.trimDrafts(scopeKey);
+    return true;
+  }
+  private async trimDrafts(scopeKey: string): Promise<void> {
+    await this.run(async (db) => {
+      const tx = db.transaction("drafts", "readwrite");
+      const done = completed(tx);
+      const store = tx.objectStore("drafts");
       const all = await idbRequest(store.index("scope").getAll(scopeKey));
       const rows = Array.isArray(all)
         ? all
@@ -913,7 +1104,7 @@ export class WebNativeCache implements NativeCache {
             .filter((row) => row !== undefined)
             .sort((a, b) => b.updatedAt - a.updatedAt)
         : [];
-      for (const row of rows.slice(this.maxThreads)) store.delete(row.key);
+      for (const row of rows.slice(this.maxDrafts)) store.delete(row.key);
       await assertCommitted(done);
     });
   }
@@ -931,18 +1122,18 @@ export class WebNativeCache implements NativeCache {
     const key = threadKey(scope, threadId);
     const known = this.pendingDrafts.get(key)?.value ?? this.drafts.get(key);
     if (known !== undefined) return structuredClone(known);
-    const value = await this.attempt(async (db) => {
+    const loaded = await this.run(async (db) => {
       const tx = db.transaction("drafts", "readonly");
       const done = completed(tx);
       const row = await idbRequest(tx.objectStore("drafts").get(key));
       await assertCommitted(done);
       return decodeDraft(row);
     });
+    const value = "value" in loaded ? loaded.value : undefined;
     if (this.draftDeletedSince(key, started)) return { text: "", skillIds: [] };
     if (value !== undefined && !draftIsEmpty(value)) this.drafts.set(key, value);
     return value ? structuredClone(value) : { text: "", skillIds: [] };
   }
-
   /** Withdrawal cannot fall back to memory or reset the database on a failed write. */
   private async withdrawalTransaction<T>(
     mode: IDBTransactionMode,
@@ -1011,11 +1202,10 @@ export class WebNativeCache implements NativeCache {
     if (outcome === "finished" && draft && epoch === this.epoch) this.drafts.set(key, draft);
     return outcome;
   }
-  /** Unsent drafts in the scope by thread, from IndexedDB with newer in-memory edits applied. */
   private async scopeDrafts(scope: CacheScope): Promise<Map<string, WebDraft>> {
     const started = this.draftDeletions;
     const scopeKey = cacheScopeKey(scope);
-    const rows = await this.attempt(async (db) => {
+    const loaded = await this.run(async (db) => {
       const tx = db.transaction("drafts", "readonly");
       const done = completed(tx);
       const values = await idbRequest(tx.objectStore("drafts").index("scope").getAll(scopeKey));
@@ -1028,7 +1218,7 @@ export class WebNativeCache implements NativeCache {
         .sort((a, b) => b.updatedAt - a.updatedAt);
     });
     const drafts = new Map<string, WebDraft>();
-    for (const row of rows ?? []) {
+    for (const row of "value" in loaded ? loaded.value : []) {
       if (this.draftDeletedSince(row.key, started)) continue;
       const threadId = localDraftId(row.key, scopeKey);
       if (threadId) drafts.set(threadId, decodeDraft(row));
@@ -1057,23 +1247,213 @@ export class WebNativeCache implements NativeCache {
       ),
     );
   }
-  async deleteDraft(scope: CacheScope, threadId: string): Promise<void> {
-    const key = threadKey(scope, threadId);
-    this.forgetDraft(key);
-    await this.attempt(async (db) => {
+  deleteDraft(scope: CacheScope, threadId: string): Promise<void> {
+    this.forgetDraft(threadKey(scope, threadId));
+    const settled = Promise.withResolvers<void>();
+    void this.storeDraft({ scope, threadId, value: { text: "", skillIds: [] }, settled });
+    return settled.promise;
+  }
+  /**
+   * Stores a send together with the draft changes that wait, so that the browser never has the text
+   * twice, or not at all. If it cannot, the send lives in memory only.
+   */
+  async createSend(scope: CacheScope, threadId: string, send: StoredSend): Promise<void> {
+    if (!this.factory || !this.locks) return;
+    this.holdOwnerLock(this.locks);
+    const row = this.sendRow(scope, threadId, send);
+    this.sends.set(row.key, row);
+    const drafts = this.takePendingDrafts();
+    const stored = await this.writeSend(
+      (store) => {
+        const latest = this.latestSend(send.commandId);
+        if (latest) store.put(latest);
+        this.putDrafts(store, drafts);
+      },
+      () => this.latestSend(send.commandId) !== undefined,
+    );
+    if (!stored) return this.storeDrafts(drafts);
+    for (const draft of drafts) {
+      this.draftWrites.delete(draft);
+      draft.settled.resolve();
+    }
+  }
+  /** Changes a send that this page has stored, and can move it to another thread. */
+  async updateSend(
+    scope: CacheScope,
+    threadId: string,
+    send: StoredSend,
+    from: string = threadId,
+  ): Promise<void> {
+    const oldKey = sendKey(scope, from, send.commandId);
+    const old = this.sends.get(oldKey);
+    // A sign-out or a removed thread must not get its text back.
+    if (!old) return;
+    const row = this.sendRow(scope, threadId, send);
+    if (JSON.stringify(old) === JSON.stringify(row)) return;
+    this.sends.delete(oldKey);
+    this.sends.set(row.key, row);
+    const stored = await this.writeSend(
+      async (store) => {
+        // Without a row, the send lives in memory only, or another tab deleted it at a sign-out or
+        // with its thread.
+        if (await this.deleteSendRows(store, scope, send.commandId)) store.put(row);
+      },
+      () => this.sends.get(row.key) === row,
+    );
+    if (stored) return;
+    // The removal of the new thread would not find a row that stays under the old one.
+    await this.writeSend(
+      (store) => this.deleteSendRows(store, scope, send.commandId, row.key),
+      () => true,
+    );
+  }
+  async deleteSend(scope: CacheScope, threadId: string, commandId: string): Promise<void> {
+    const key = sendKey(scope, threadId, commandId);
+    if (!this.sends.delete(key)) return;
+    await this.writeSend(
+      (store) => this.deleteSendRows(store, scope, commandId),
+      () => !this.sends.has(key),
+    );
+  }
+  private latestSend(commandId: string): SendRow | undefined {
+    return [...this.sends.values()].find((row) => row.send.commandId === commandId);
+  }
+  /** Finds the row by its command, because a move that failed leaves it under the earlier thread. */
+  private async deleteSendRows(
+    store: IDBObjectStore,
+    scope: CacheScope,
+    commandId: string,
+    keep?: string,
+  ): Promise<boolean> {
+    const suffix = `,${JSON.stringify(commandId)}]`;
+    const keys = (await this.sendKeys(store, scope)).filter(
+      (key) => key.endsWith(suffix) && key !== keep,
+    );
+    for (const key of keys) store.delete(key);
+    return keys.length > 0;
+  }
+  /**
+   * Hands over the sends of pages that ended. Each send belongs to one page, so a send in progress
+   * never shows in another tab. The promise settles when the sends that are free now are handed over.
+   */
+  async restoreSends(scope: CacheScope, receive: (sends: ThreadSend[]) => void): Promise<void> {
+    if (!this.factory || !this.locks) return;
+    const locks = this.locks;
+    this.holdOwnerLock(locks);
+    const started = this.draftDeletions;
+    const adopt = async (owner: string) => {
+      const sends = await this.adoptSends(scope, owner, started);
+      if (sends.length) receive(sends);
+    };
+    const adoptOnceFree = (owner: string, options: LockOptions) =>
+      Result.tryPromise({
+        try: () =>
+          locks.request(owner, options, async (lock) => {
+            if (lock) await adopt(owner);
+            return !!lock;
+          }),
+        catch: () => undefined,
+      }).then((adopted) => adopted.match({ ok: (value) => value, err: () => false }));
+    const owners = new Set((await this.readSends(scope)).map((row) => row.owner));
+    await Promise.all(
+      [...owners].map(async (owner) => {
+        if (owner === this.owner) return adopt(owner);
+        if (await adoptOnceFree(owner, { ifAvailable: true })) return;
+        void adoptOnceFree(owner, { signal: AbortSignal.timeout(OWNER_EXIT_MS) });
+      }),
+    );
+  }
+  private holdOwnerLock(locks: Pick<LockManager, "request">): void {
+    if (this.ownerLocked) return;
+    this.ownerLocked = true;
+    void Result.tryPromise({
+      try: () => locks.request(this.owner, () => new Promise<never>(() => {})),
+      catch: () => undefined,
+    });
+  }
+  private sendRow(scope: CacheScope, threadId: string, send: StoredSend): SendRow {
+    return {
+      key: sendKey(scope, threadId, send.commandId),
+      scopeKey: cacheScopeKey(scope),
+      kind: "send",
+      threadId,
+      owner: this.owner,
+      send,
+    };
+  }
+  private forgetSends(prefix: string): void {
+    for (const key of this.sends.keys()) if (key.startsWith(prefix)) this.sends.delete(key);
+  }
+  private async writeSend(
+    change: (store: IDBObjectStore) => unknown,
+    current: () => boolean,
+  ): Promise<boolean> {
+    const write = () =>
+      this.run(async (db) => {
+        const tx = db.transaction("drafts", "readwrite");
+        const done = completed(tx);
+        await change(tx.objectStore("drafts"));
+        tx.commit();
+        await assertCommitted(done);
+      });
+    this.sendWrites++;
+    let written = await write();
+    if ("failed" in written) {
+      await this.dropCopies();
+      // Meanwhile a newer change can have replaced this one.
+      if (current()) written = await write();
+    }
+    this.sendWrites--;
+    return "value" in written;
+  }
+  private async readSends(scope: CacheScope): Promise<SendRow[]> {
+    const loaded = await this.run(async (db) => {
+      const tx = db.transaction("drafts", "readonly");
+      return this.scopeSends(tx.objectStore("drafts"), scope);
+    });
+    return "value" in loaded ? loaded.value : [];
+  }
+  private async sendKeys(store: IDBObjectStore, scope: CacheScope): Promise<string[]> {
+    const keys = await idbRequest(store.index("scope").getAllKeys(cacheScopeKey(scope)));
+    const prefix = sendKeyPrefix(scope);
+    return (Array.isArray(keys) ? keys : []).filter(
+      (key): key is string => typeof key === "string" && key.startsWith(prefix),
+    );
+  }
+  private async scopeSends(store: IDBObjectStore, scope: CacheScope): Promise<SendRow[]> {
+    const scopeKey = cacheScopeKey(scope);
+    const rows: SendRow[] = [];
+    for (const key of await this.sendKeys(store, scope)) {
+      const row = decodeSendRow(await idbRequest(store.get(key)));
+      if (row?.scopeKey === scopeKey) rows.push(row);
+    }
+    return rows;
+  }
+  private async adoptSends(
+    scope: CacheScope,
+    owner: string,
+    started: number,
+  ): Promise<ThreadSend[]> {
+    const adopted = await this.run(async (db) => {
       const tx = db.transaction("drafts", "readwrite");
       const done = completed(tx);
-      tx.objectStore("drafts").delete(key);
+      const store = tx.objectStore("drafts");
+      const rows = (await this.scopeSends(store, scope))
+        .filter((row) => row.owner === owner)
+        .map((row) => ({ ...row, owner: this.owner }));
+      for (const row of rows) store.put(row);
       await assertCommitted(done);
+      return rows;
     });
+    const rows = ("value" in adopted ? adopted.value : []).filter(
+      (row) => !this.draftDeletedSince(threadKey(scope, row.threadId), started),
+    );
+    for (const row of rows) this.sends.set(row.key, row);
+    return rows.map(({ threadId, send }) => ({ threadId, send }));
   }
   close(): void {
     this.database?.close();
     this.database = undefined;
     this.connection = undefined;
   }
-}
-
-export function createWebNativeCache(options: WebCacheOptions = {}): WebNativeCache {
-  return new WebNativeCache(options);
 }

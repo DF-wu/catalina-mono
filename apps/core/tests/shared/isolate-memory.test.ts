@@ -6,7 +6,7 @@ import {
   installIsolateMemoryResponder,
   type IsolateMemoryChannel,
   type IsolateMemoryMessage,
-} from "../../src/shared/isolate-memory";
+} from "@stanley2058/lilac-utils/isolate-memory";
 
 type Bus = {
   readonly open: () => IsolateMemoryChannel;

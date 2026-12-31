@@ -1,4 +1,4 @@
-import { skipReplyTool } from "../../tools/skip-reply";
+import { skipReplyTool } from "@stanley2058/lilac-surface-discord/skip-reply";
 import { markBoundedBuiltinOutput } from "../types";
 import type { CoreToolPlugin } from "../types";
 import { createBuiltinContextPlugin } from "./context";
@@ -6,6 +6,7 @@ import { createBuiltinJobPlugin } from "./job";
 import { createBuiltinLocalToolsPlugin } from "./local-tools";
 import { createBuiltinOrchestratePlugin } from "./orchestrate";
 import { createBuiltinQuestionPlugin } from "./question";
+import { createBuiltinRequestSecretPlugin } from "./request-secret";
 import {
   createBuiltinAttachmentPlugin,
   createBuiltinCodexPlugin,
@@ -43,6 +44,7 @@ export function createBuiltinCoreToolPlugins(
       }),
     },
     createBuiltinQuestionPlugin(),
+    createBuiltinRequestSecretPlugin(),
     createBuiltinJobPlugin(),
     createBuiltinContextPlugin(),
     createBuiltinOrchestratePlugin(),

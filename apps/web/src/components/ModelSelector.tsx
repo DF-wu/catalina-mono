@@ -1,12 +1,4 @@
-import {
-  memo,
-  useDeferredValue,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { memo, useDeferredValue, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { SkeletonRows } from "./ui/skeleton";
 import {
   keepPreviousData,
@@ -47,7 +39,7 @@ function readStoredTab(): string | undefined {
   return Result.try({
     try: () => localStorage.getItem(TAB_KEY) ?? undefined,
     catch: () => "Storage unavailable",
-  }).match({ ok: (value) => value, err: () => undefined });
+  }).unwrapOr(undefined);
 }
 
 function storeTab(tab: string) {
@@ -166,10 +158,7 @@ function ConnectedSelector(props: Props & { client: NativeClient }) {
     onError: (_error, _input, previous) => queries.setQueryData(["model-favorites"], previous),
     onSuccess: (value) => queries.setQueryData(["model-favorites"], value),
   });
-  const models = useMemo(
-    () => catalog.data?.pages.flatMap((page) => page.models) ?? [],
-    [catalog.data],
-  );
+  const models = catalog.data?.pages.flatMap((page) => page.models) ?? [];
   return (
     <ModelSelectorView
       {...props}

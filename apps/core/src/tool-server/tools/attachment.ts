@@ -13,11 +13,11 @@ import {
 } from "@stanley2058/lilac-plugin-runtime";
 
 import {
+  DefinedServerTool,
   defineServerTool,
   type RequestContext,
   type ServerTool,
-  type ServerToolCallOptions,
-} from "../types";
+} from "@stanley2058/lilac-surface-contracts/server-tool";
 import {
   decodeToolServerHeaders,
   type RequiredToolServerHeaders,
@@ -26,8 +26,8 @@ import {
   formatToolPathForRequestContext,
   inferMimeTypeFromFilename,
   resolveToolPathForRequestContextResult,
-} from "../../shared/attachment-utils";
-import { preserveToolPanic } from "../../tools/tool-result-adapters";
+} from "@stanley2058/lilac-fs/attachment-utils";
+import { preserveToolPanic } from "@stanley2058/lilac-utils/tool-result-adapters";
 import type { AttachmentOutputLifecycle } from "../../tools/attachment-output-lifecycle";
 import {
   bindTransientResourceAccess,
@@ -36,9 +36,10 @@ import {
   type ResourceAccess,
   type ResourceAccessError,
   type ScopedTransientResourceAccess,
-} from "../../resource";
-import type { ToolResultArtifactStore } from "../../artifacts/tool-result-artifact-store";
-import { captureError, type CapturedError } from "../../shared/error-capture";
+} from "@stanley2058/lilac-transcript/resource";
+import type { NativeAttachmentOutput } from "@stanley2058/lilac-surface-native/tool-port";
+import type { ToolResultArtifactStore } from "@stanley2058/lilac-tool-results/core-artifact-store";
+import { captureError, type CapturedError } from "@stanley2058/lilac-utils/error-capture";
 
 function attachmentFailure(kind: ServerToolFailure["kind"], message: string): ServerToolFailure {
   return serverToolFailure({
@@ -86,15 +87,6 @@ function attachmentFailureFromResource(error: ResourceAccessError): ServerToolFa
   }
 }
 
-function resultBranch<TValue>(
-  result: ResultType<TValue, ServerToolFailure>,
-): { readonly value: TValue } | { readonly failure: ServerToolFailure } {
-  return result.match<{ readonly value: TValue } | { readonly failure: ServerToolFailure }>({
-    ok: (value) => ({ value }),
-    err: (failure) => ({ failure }),
-  });
-}
-
 const DEFAULT_OUTBOUND_MAX_FILE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_OUTBOUND_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 
@@ -137,17 +129,17 @@ const attachmentAddFilesInputSchema = z
     normalizeAttachmentAddFilesInput,
     z.object({
       paths: nonEmptyStringListInputSchema.describe(
-        "Local file paths or resource:// URIs to attach (paths resolve relative to request cwd; alias: files)",
+        "Local file path(s) (relative to request cwd; restricted sessions are limited to their private /tmp directory) or resource:// URI(s) to attach (alias: files).",
       ),
       filenames: optionalNonEmptyStringListInputSchema.describe(
-        "Optional filenames for each attachment",
+        "Optional override filename(s), positionally matched to paths.",
       ),
       mimeTypes: optionalNonEmptyStringListInputSchema.describe(
-        "Optional mime types for each attachment",
+        "Optional override MIME type(s), positionally matched to paths (auto-detected if omitted).",
       ),
     }),
   )
-  .describe("Add one or more attachments from local files or resources.");
+  .describe("Attach one or more local files or resource:// URIs to the current reply.");
 
 type OutboundAttachmentSource = {
   readonly bytes: Buffer;
@@ -170,9 +162,8 @@ async function readLocalOutboundAttachment(input: {
     inputPath: input.path,
     context: input.context,
   }).mapError((error) => attachmentFailure("denied", error.message));
-  const resolvedPathBranch = resultBranch(resolvedPathResult);
-  if ("failure" in resolvedPathBranch) return Result.err(resolvedPathBranch.failure);
-  const resolvedPath = resolvedPathBranch.value;
+  if (resolvedPathResult.isErr()) return Result.err(resolvedPathResult.error);
+  const resolvedPath = resolvedPathResult.value;
 
   const stat = (
     await Result.tryPromise({
@@ -182,9 +173,8 @@ async function readLocalOutboundAttachment(input: {
   ).mapError((failure) =>
     attachmentFailureFromUnknown(failure.cause, `Unable to read ${resolvedPath}`),
   );
-  const statBranch = resultBranch(stat);
-  if ("failure" in statBranch) return Result.err(statBranch.failure);
-  const file = statBranch.value;
+  if (stat.isErr()) return Result.err(stat.error);
+  const file = stat.value;
   if (!file.isFile()) {
     return Result.err(
       attachmentFailure(
@@ -229,9 +219,8 @@ async function readRetainedOutboundAttachment(input: {
       ...(input.signal ? { signal: input.signal } : {}),
     })
   ).mapError(attachmentFailureFromResource);
-  const openedBranch = resultBranch(opened);
-  if ("failure" in openedBranch) return Result.err(openedBranch.failure);
-  const read = openedBranch.value;
+  if (opened.isErr()) return Result.err(opened.error);
+  const read = opened.value;
 
   const consumed = (await consumeVerifiedResourceRead(read)).mapError(
     attachmentFailureFromResource,
@@ -299,18 +288,14 @@ async function readOutboundAttachment(input: {
   });
 }
 
-export type NativeAttachmentOutput = (
-  context: RequestContext,
-  input: {
-    filename: string;
-    mediaType: string;
-    bytes: Uint8Array;
-  },
-) => Promise<ResultType<void, ServerToolFailure>>;
+type OutboundFile = {
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly bytes: Uint8Array;
+};
 
-export class Attachment implements ServerTool {
-  id = "attachment";
-  private readonly tool: ServerTool;
+export class Attachment extends DefinedServerTool {
+  protected readonly tool: ServerTool;
 
   constructor(
     private readonly params: {
@@ -325,12 +310,14 @@ export class Attachment implements ServerTool {
       toolResultArtifacts?: ToolResultArtifactStore;
     },
   ) {
+    super();
     this.tool = defineServerTool({
-      id: this.id,
+      id: "attachment",
       callables: ({ callable }) => ({
         "attachment.add_files": callable({
           name: "Attachment Add Files",
-          description: "Reads local files or resources and attaches them to the current reply.",
+          description:
+            "Attach one or more local files or resource:// URIs to the current reply (max 8 MiB per file, 16 MiB total per call; restricted sessions may attach local files only under their private /tmp directory).",
           inputSchema: attachmentAddFilesInputSchema,
           primaryPositional: {
             field: "paths",
@@ -339,9 +326,9 @@ export class Attachment implements ServerTool {
           cli: {
             shortInput: ["--paths=<string | string[]>"],
             input: [
-              "--paths=<string | string[]> | Local file paths or resource:// URIs (preferred; alias: files)",
-              "--filenames=<string | string[]> | Optional filenames (same length as paths)",
-              "--mimeTypes=<string | string[]> | Optional mime types (same length as paths)",
+              "--paths=<string | string[]> | Local file path(s) (restricted: /tmp only) or resource:// URI(s) (preferred; alias: files)",
+              "--filenames=<string | string[]> | Optional override filename(s), positionally matched to paths",
+              "--mimeTypes=<string | string[]> | Optional override MIME type(s), positionally matched to paths (auto-detected if omitted)",
             ],
           },
           run: (input, opts) => this.callAddFiles(input, opts?.context, opts?.signal),
@@ -350,36 +337,42 @@ export class Attachment implements ServerTool {
     });
   }
 
-  async init(): Promise<void> {
-    await this.tool.init();
-  }
-
-  async destroy(): Promise<void> {
-    await this.tool.destroy();
-  }
-
-  async list() {
-    return await this.tool.list();
-  }
-
-  async call(
-    callableId: string,
-    input: Record<string, unknown>,
-    opts?: ServerToolCallOptions,
-  ): Promise<ServerToolResult> {
-    return await this.tool.call(callableId, input, opts);
-  }
-
   private async callAddFiles(
     input: z.output<typeof attachmentAddFilesInputSchema>,
     ctx: RequestContext | undefined,
     signal: AbortSignal | undefined,
   ): Promise<ServerToolResult> {
     const headersResult = toHeaders(ctx);
-    const headersBranch = resultBranch(headersResult);
-    if ("failure" in headersBranch) return Result.err(headersBranch.failure);
-    const headers = headersBranch.value;
+    if (headersResult.isErr()) return Result.err(headersResult.error);
+    const headers = headersResult.value;
 
+    const loadedResult = await this.loadFiles(input, ctx, signal);
+    if (loadedResult.isErr()) return Result.err(loadedResult.error);
+    const files = loadedResult.value;
+
+    for (const file of files) {
+      if (signal?.aborted) {
+        return Result.err(attachmentFailure("cancelled", "The operation was aborted"));
+      }
+      const publishedFile = await this.publishFile(file, ctx, headers);
+      if (publishedFile.isErr()) return Result.err(publishedFile.error);
+    }
+
+    return Result.ok({
+      ok: true as const,
+      attachments: files.map(({ filename, mimeType, bytes }) => ({
+        filename,
+        mimeType,
+        bytes: bytes.byteLength,
+      })),
+    });
+  }
+
+  private async loadFiles(
+    input: z.output<typeof attachmentAddFilesInputSchema>,
+    ctx: RequestContext | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<ResultType<OutboundFile[], ServerToolFailure>> {
     const cwd = ctx?.cwd ?? process.cwd();
     const transientAccess =
       this.params.toolResultArtifacts && ctx?.sessionId
@@ -388,7 +381,7 @@ export class Attachment implements ServerTool {
 
     let totalBytes = 0;
 
-    const out: Array<{ filename: string; mimeType: string; bytes: number }> = [];
+    const files: OutboundFile[] = [];
 
     for (let i = 0; i < input.paths.length; i++) {
       const sourceInput = input.paths[i]!;
@@ -402,9 +395,8 @@ export class Attachment implements ServerTool {
           : this.params.resourceAccess,
         transientAccess,
       });
-      const loadedBranch = resultBranch(loaded);
-      if ("failure" in loadedBranch) return Result.err(loadedBranch.failure);
-      const source = loadedBranch.value;
+      if (loaded.isErr()) return Result.err(loaded.error);
+      const source = loaded.value;
 
       totalBytes += source.bytes.byteLength;
       if (totalBytes > DEFAULT_OUTBOUND_MAX_TOTAL_BYTES) {
@@ -427,64 +419,67 @@ export class Attachment implements ServerTool {
         source.mimeType ||
         inferMimeTypeFromFilename(filename);
 
-      if (ctx?.requestClient === "native" || ctx?.requestInitiator?.platform === "native") {
-        if (!this.params.nativeOutput)
-          return Result.err(
-            attachmentFailure("unavailable", "Native attachment output is unavailable"),
-          );
-        const delivered = await this.params.nativeOutput(ctx, {
-          filename,
-          mediaType: mimeType,
-          bytes,
-        });
-        const deliveredBranch = resultBranch(delivered);
-        if ("failure" in deliveredBranch) return Result.err(deliveredBranch.failure);
-        out.push({ filename, mimeType, bytes: bytes.byteLength });
-        continue;
-      }
-
-      const uploadResult = (
-        await this.params.blobStore.startUpload({
-          source: bytes,
-          retention: { kind: "durable" },
-          expectedByteLength: bytes.byteLength,
-        })
-      ).mapError((error) =>
-        attachmentFailure("unavailable", `Failed to reserve attachment output: ${error.message}`),
-      );
-      const uploadBranch = resultBranch(uploadResult);
-      if ("failure" in uploadBranch) return Result.err(uploadBranch.failure);
-      const upload = uploadBranch.value;
-
-      const registered = (
-        await this.params.outputLifecycle.registerOutputHandle({
-          requestId: headers.request_id,
-          requestDeliveryId: headers.request_delivery_id,
-          handle: upload.handle,
-          mimeType,
-          filename,
-        })
-      ).mapError((error) => attachmentFailure("unavailable", error.message));
-      const registeredBranch = resultBranch(registered);
-      if ("failure" in registeredBranch) {
-        const deleted = await this.params.blobStore.delete(upload.handle);
-        deleted.match({ ok: () => undefined, err: () => undefined });
-        return Result.err(registeredBranch.failure);
-      }
-
-      const published = (
-        await this.params.bus.publish(
-          lilacEventTypes.EvtAgentOutputResponseBinary,
-          { blob: upload.handle, mimeType, filename },
-          { headers },
-        )
-      ).mapError((error) => attachmentFailure("unavailable", error.message));
-      const publishedBranch = resultBranch(published);
-      if ("failure" in publishedBranch) return Result.err(publishedBranch.failure);
-
-      out.push({ filename, mimeType, bytes: bytes.byteLength });
+      files.push({ filename, mimeType, bytes });
     }
 
-    return Result.ok({ ok: true as const, attachments: out });
+    return Result.ok(files);
+  }
+
+  private async publishFile(
+    { filename, mimeType, bytes }: OutboundFile,
+    ctx: RequestContext | undefined,
+    headers: RequestHeaders,
+  ): Promise<ResultType<void, ServerToolFailure>> {
+    if (ctx?.requestClient === "native" || ctx?.requestInitiator?.platform === "native") {
+      if (!this.params.nativeOutput)
+        return Result.err(
+          attachmentFailure("unavailable", "Native attachment output is unavailable"),
+        );
+      const delivered = await this.params.nativeOutput(ctx, {
+        filename,
+        mediaType: mimeType,
+        bytes,
+      });
+      if (delivered.isErr()) return Result.err(delivered.error);
+      return Result.ok(undefined);
+    }
+
+    const uploadResult = (
+      await this.params.blobStore.startUpload({
+        source: bytes,
+        retention: { kind: "durable" },
+        expectedByteLength: bytes.byteLength,
+      })
+    ).mapError((error) =>
+      attachmentFailure("unavailable", `Failed to reserve attachment output: ${error.message}`),
+    );
+    if (uploadResult.isErr()) return Result.err(uploadResult.error);
+    const upload = uploadResult.value;
+
+    const registered = (
+      await this.params.outputLifecycle.registerOutputHandle({
+        requestId: headers.request_id,
+        requestDeliveryId: headers.request_delivery_id,
+        handle: upload.handle,
+        mimeType,
+        filename,
+      })
+    ).mapError((error) => attachmentFailure("unavailable", error.message));
+    if (registered.isErr()) {
+      const deleted = await this.params.blobStore.delete(upload.handle);
+      deleted.match({ ok: () => undefined, err: () => undefined });
+      return Result.err(registered.error);
+    }
+
+    const published = (
+      await this.params.bus.publish(
+        lilacEventTypes.EvtAgentOutputResponseBinary,
+        { blob: upload.handle, mimeType, filename },
+        { headers },
+      )
+    ).mapError((error) => attachmentFailure("unavailable", error.message));
+    if (published.isErr()) return Result.err(published.error);
+
+    return Result.ok(undefined);
   }
 }

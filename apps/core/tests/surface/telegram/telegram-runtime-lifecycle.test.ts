@@ -19,30 +19,41 @@ import {
   type SurfaceRelayHandles,
   type SurfaceRequestIngressHandles,
 } from "../../../src/runtime/surface-runtime-lifecycle";
-import type { AdapterEventHandler, SurfaceAdapter } from "../../../src/surface/adapter";
-import type { AdapterMessageCreatedEvent } from "../../../src/surface/events";
-import { discordSurfaceProtocol } from "../../../src/surface/discord/discord-surface-protocol";
-import { createDescriptorBoundSurfaceEventSource } from "../../../src/surface/produced-ref-guard";
-import { SurfaceRuntimeRegistry } from "../../../src/surface/runtime-descriptor";
+import type {
+  AdapterEventHandler,
+  SurfaceAdapter,
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import type { AdapterMessageCreatedEvent } from "@stanley2058/lilac-surface-contracts/events";
+import { discordSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/discord/discord-surface-protocol";
+import { createDescriptorBoundSurfaceEventSource } from "@stanley2058/lilac-surface-contracts/produced-ref-guard";
+import { SurfaceRuntimeRegistry } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 import { TelegramAdapter } from "../../../src/surface/telegram/telegram-adapter";
 import { TelegramSurfaceStore } from "../../../src/surface/telegram/store/telegram-surface-store";
 import { createTelegramSurfaceRuntimeEntry } from "../../../src/surface/telegram/telegram-surface-runtime";
-import { DurableWorkflowStore } from "../../../src/workflow/durable-workflow-store";
-import { startWorkflowActionResolver } from "../../../src/workflow/workflow-action-resolver";
+import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { startWorkflowActionResolver } from "@stanley2058/lilac-workflow/workflow-action-resolver";
 import {
   canonicalJsonSha256,
   WORKFLOW_RUNTIME_VERSION,
-} from "../../../src/workflow/workflow-definition";
-import { WorkflowWaitResolver } from "../../../src/workflow/workflow-wait-resolver";
-import { getTestBlobStore } from "../../helpers/blob-store";
-import { createInMemoryDeliveryBus } from "../../helpers/in-memory-delivery-bus";
-import {
-  normalizeWorkflowResourcePolicy,
-  workflowStoreValue,
-} from "../../workflow/workflow-store-test-helpers";
-import { workflowSourceArtifactReferenceForTest } from "../../workflow/workflow-test-blob-store";
+} from "@stanley2058/lilac-workflow/workflow-definition";
+import { WorkflowWaitResolver } from "@stanley2058/lilac-workflow/workflow-wait-resolver";
+import { getTestBlobStore } from "../../../../../packages/blob-storage/tests/helpers/blob-store";
+import { createInMemoryDeliveryBus } from "../../../../../packages/event-bus/tests/helpers/in-memory-delivery-bus";
+import { normalizeWorkflowResourcePolicy } from "../../../../../packages/workflow/tests/workflow-store-test-helpers";
+import { workflowSourceArtifactReferenceForTest } from "../../../../../packages/workflow/tests/workflow-test-blob-store";
 import { FakeBotApiServer } from "./fake-bot-api-server";
 import { makeMessage, makeReplyTo } from "./telegram-fixtures";
+
+function countResumedWaits(store: DurableWorkflowStore) {
+  const decide = store.decideAdapterReply.bind(store);
+  let count = 0;
+  store.decideAdapterReply = (input) => {
+    const result = decide(input);
+    if (result.isOk()) count += result.value.resolvedWaits.length;
+    return result;
+  };
+  return () => count;
+}
 
 function seedReplyWait(store: DurableWorkflowStore, messageId = "anchor-1"): void {
   const resources = normalizeWorkflowResourcePolicy({
@@ -57,8 +68,8 @@ function seedReplyWait(store: DurableWorkflowStore, messageId = "anchor-1"): voi
     maxOperationOutputBytes: 10000,
     maxResultBytes: 10000,
   };
-  workflowStoreValue(
-    store.createInvocation({
+  store
+    .createInvocation({
       revision: {
         revisionId: "revision-1",
         canonicalProjectId: "project-1",
@@ -103,8 +114,8 @@ function seedReplyWait(store: DurableWorkflowStore, messageId = "anchor-1"): voi
         updatedAt: 1,
         terminalAt: null,
       },
-    }),
-  );
+    })
+    .unwrap();
   expect(store.tryClaimRun({ runId: "run-1", claimerId: "engine", now: 2 })).toMatchObject({
     state: "running",
   });
@@ -217,7 +228,6 @@ async function realTelegramLifecycle(input: { token?: string; failRouterStart?: 
   });
   const transport = createInMemoryDeliveryBus(
     undefined,
-    undefined,
     true,
     (topic) => input.failRouterStart === true && topic === "evt.surface",
   );
@@ -251,42 +261,38 @@ async function realTelegramLifecycle(input: { token?: string; failRouterStart?: 
       }
       return subscription;
     },
-    retireConsumerGroup: async () => "absent",
-    trimBeforeCheckpoint: async () => 0,
   };
   const bus = createLilacBus(raw);
   const store = new DurableWorkflowStore(":memory:");
   seedReplyWait(store, "9");
   const fatalErrors: Error[] = [];
-  const registry = workflowStoreValue(
-    SurfaceRuntimeRegistry.create([
-      createTelegramSurfaceRuntimeEntry(
-        {
-          adapter,
-          eventSource: createDescriptorBoundSurfaceEventSource("telegram", adapter),
-          healthProvider: adapter,
-          getWorkflowStore: () => store,
-          config: { configVersion: 2, surface: config.surface },
-        },
-        {
-          bus,
-          blobStore: await getTestBlobStore(),
-          subscriptionId: (name) => `real:${name}`,
-          getTranscriptStore: () => undefined,
-          logger: { debug: () => undefined, warn: () => undefined },
-          reportFatalError: (error) => fatalErrors.push(error),
-        },
-      ),
-    ]),
-  );
+  const registry = SurfaceRuntimeRegistry.create([
+    createTelegramSurfaceRuntimeEntry(
+      {
+        adapter,
+        eventSource: createDescriptorBoundSurfaceEventSource("telegram", adapter),
+        healthProvider: adapter,
+        getWorkflowStore: () => store,
+        config: { configVersion: 2, surface: config.surface },
+      },
+      {
+        bus,
+        blobStore: await getTestBlobStore(),
+        subscriptionId: (name) => `real:${name}`,
+        getTranscriptStore: () => undefined,
+        logger: { debug: () => undefined, warn: () => undefined },
+        reportFatalError: (error) => fatalErrors.push(error),
+      },
+    ),
+  ]).unwrap();
   const ingress: SurfaceAdapterIngressHandles = new Map();
   const requestIngress: SurfaceRequestIngressHandles = new Map();
   const relays: SurfaceRelayHandles = new Map();
   const connected: ConnectedSurfaceAdapters = new Map();
-  const waitResolver = new WorkflowWaitResolver({ bus, store, subscriptionId: "real:waits" });
+  const waitResolver = new WorkflowWaitResolver({ bus, store });
   let actions: { stop(): Promise<void> } | undefined;
   const requests: string[] = [];
-  let resumptions = 0;
+  const getResumptions = countResumedWaits(store);
   const runCleanup = async (_label: string, cleanup: (() => Promise<void>) | undefined) =>
     cleanup?.();
   return {
@@ -299,19 +305,13 @@ async function realTelegramLifecycle(input: { token?: string; failRouterStart?: 
     replayDispositions,
     fatalErrors,
     connected,
-    getResumptions: () => resumptions,
+    getResumptions,
     installConsumers: async () => {
       await startSurfaceAdapterIngress({ registry, handles: ingress });
-      await bus.subscribeTopic(
-        "evt.workflow",
-        { mode: "fanout", subscriptionId: "real:resumptions", consumerId: "resumptions" },
-        async (message) => {
-          if (message.type === lilacEventTypes.EvtWorkflowProgressRequested) resumptions += 1;
-          return Result.ok(undefined);
-        },
-        () => "park-pending",
-      );
       actions = await startWorkflowActionResolver({
+        reportFatalError: (error) => {
+          throw error;
+        },
         bus,
         store,
         subscriptionId: "real:actions",
@@ -364,7 +364,7 @@ describe("Telegram runtime lifecycle", () => {
         if (source === "queued bus") {
           for (const event of events) {
             const message = event.message;
-            workflowStoreValue(
+            (
               await fixture.bus.publish(lilacEventTypes.EvtAdapterMessageCreated, {
                 platform: "telegram",
                 channelId: "1001",
@@ -374,8 +374,8 @@ describe("Telegram runtime lifecycle", () => {
                 text: message.text,
                 ts: message.ts,
                 raw: message.raw,
-              }),
-            );
+              })
+            ).unwrap();
           }
         }
         if (source === "outbox") {
@@ -420,7 +420,7 @@ describe("Telegram runtime lifecycle", () => {
         await fixture.adapter.stopIngress();
         expect(fixture.requests).toEqual(["telegram:1001:10"]);
         expect(fixture.getResumptions()).toBe(1);
-        expect(workflowStoreValue(fixture.store.getWait("run-1", "wait-1"))).toMatchObject({
+        expect(fixture.store.getWait("run-1", "wait-1").unwrap()).toMatchObject({
           state: "resolved",
           result: { platform: "telegram", messageId: "11", text: "lilac continue" },
         });
@@ -493,25 +493,10 @@ describe("Telegram runtime lifecycle", () => {
     seedReplyWait(store);
     const raw: RawBus = {
       ...createInMemoryDeliveryBus(),
-      retireConsumerGroup: async () => "absent",
-      trimBeforeCheckpoint: async () => 0,
     };
     const bus = createLilacBus(raw);
     const requests: string[] = [];
-    let resumptions = 0;
-    await bus.subscribeTopic(
-      "evt.workflow",
-      { mode: "fanout", subscriptionId: "resumption-sink", consumerId: "resumption-sink" },
-      async (message) => {
-        if (
-          message.type === lilacEventTypes.EvtWorkflowProgressRequested &&
-          message.data.runId === "run-1"
-        )
-          resumptions += 1;
-        return Result.ok(undefined);
-      },
-      () => "park-pending",
-    );
+    const getResumptions = countResumedWaits(store);
     let handler: AdapterEventHandler | undefined;
     let initialized = false;
     let connects = 0;
@@ -561,53 +546,51 @@ describe("Telegram runtime lifecycle", () => {
     const fatalErrors: Error[] = [];
     let discordConnects = 0;
     let discordDisconnects = 0;
-    const registry = workflowStoreValue(
-      SurfaceRuntimeRegistry.create([
+    const registry = SurfaceRuntimeRegistry.create([
+      {
+        protocol: discordSurfaceProtocol,
+        adapter: Object.assign({} as SurfaceAdapter, {
+          connect: async () => {
+            discordConnects += 1;
+          },
+          disconnect: async () => {
+            discordDisconnects += 1;
+          },
+          getSelf: async () =>
+            ({ platform: "discord", userId: "discord-bot", userName: "lilac" }) as const,
+        }),
+      },
+      createTelegramSurfaceRuntimeEntry(
         {
-          protocol: discordSurfaceProtocol,
-          adapter: Object.assign({} as SurfaceAdapter, {
-            connect: async () => {
-              discordConnects += 1;
+          adapter,
+          eventSource: {
+            subscribe: async (listener) => {
+              handler = listener;
+              return { stop: async () => undefined };
             },
-            disconnect: async () => {
-              discordDisconnects += 1;
+          },
+          healthProvider: {
+            getHealthSnapshot: () => ({ connectionState: "ready", isReady: true }),
+          },
+          getWorkflowStore: () => store,
+          config: {
+            configVersion: 2,
+            surface: {
+              telegram: { enabled: true, botName: "lilac", allowedChatIds: ["1001"] },
+              router: { defaultMode: "mention", activeGate: { enabled: false } },
             },
-            getSelf: async () =>
-              ({ platform: "discord", userId: "discord-bot", userName: "lilac" }) as const,
-          }),
+          },
         },
-        createTelegramSurfaceRuntimeEntry(
-          {
-            adapter,
-            eventSource: {
-              subscribe: async (listener) => {
-                handler = listener;
-                return { stop: async () => undefined };
-              },
-            },
-            healthProvider: {
-              getHealthSnapshot: () => ({ connectionState: "ready", isReady: true }),
-            },
-            getWorkflowStore: () => store,
-            config: {
-              configVersion: 2,
-              surface: {
-                telegram: { enabled: true, botName: "lilac", allowedChatIds: ["1001"] },
-                router: { defaultMode: "mention", activeGate: { enabled: false } },
-              },
-            },
-          },
-          {
-            bus,
-            blobStore: await getTestBlobStore(),
-            subscriptionId: (name) => `lifecycle:${name}`,
-            getTranscriptStore: () => undefined,
-            logger: { debug: () => undefined, warn: () => undefined },
-            reportFatalError: (error) => fatalErrors.push(error),
-          },
-        ),
-      ]),
-    );
+        {
+          bus,
+          blobStore: await getTestBlobStore(),
+          subscriptionId: (name) => `lifecycle:${name}`,
+          getTranscriptStore: () => undefined,
+          logger: { debug: () => undefined, warn: () => undefined },
+          reportFatalError: (error) => fatalErrors.push(error),
+        },
+      ),
+    ]).unwrap();
     const ingress: SurfaceAdapterIngressHandles = new Map();
     const requestIngress: SurfaceRequestIngressHandles = new Map();
     const relays: SurfaceRelayHandles = new Map();
@@ -615,7 +598,6 @@ describe("Telegram runtime lifecycle", () => {
     const waitResolver = new WorkflowWaitResolver({
       bus,
       store,
-      subscriptionId: "waits",
     });
     let actions: { stop(): Promise<void> } | undefined;
     const runCleanup = async (_label: string, cleanup: (() => Promise<void>) | undefined) =>
@@ -624,6 +606,9 @@ describe("Telegram runtime lifecycle", () => {
       await startSurfaceAdapterIngress({ registry, handles: ingress });
       expect(connects).toBe(0);
       actions = await startWorkflowActionResolver({
+        reportFatalError: (error) => {
+          throw error;
+        },
         bus,
         store,
         subscriptionId: "actions",
@@ -652,8 +637,8 @@ describe("Telegram runtime lifecycle", () => {
       expect(connects).toBe(1);
       expect(discordConnects).toBe(1);
       expect(requests).toEqual(["telegram:1001:10"]);
-      expect(resumptions).toBe(1);
-      expect(workflowStoreValue(store.getWait("run-1", "wait-1"))).toMatchObject({
+      expect(getResumptions()).toBe(1);
+      expect(store.getWait("run-1", "wait-1").unwrap()).toMatchObject({
         state: "resolved",
         result: { platform: "telegram", messageId: "11", text: "lilac continue" },
       });

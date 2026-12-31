@@ -19,7 +19,7 @@ function previousReleaseSlots(slots: CachedSlot[]): CachedSlot[] {
 }
 
 test("preserves previous-release Core replies and events and validates versioned cache writes", async () => {
-  expect(CACHE_PROJECTION_VERSION).toBe(4);
+  expect(CACHE_PROJECTION_VERSION).toBe(5);
   const validators = await loadCompatValidators();
   const captured: { kind: string; payload: unknown }[] = [];
   const capture = (kind: string, payload: unknown) => {
@@ -195,7 +195,7 @@ test("preserves previous-release Core replies and events and validates versioned
     expect(kinds.has(kind), `Missing ${kind}; captured ${[...kinds].join(", ")}`).toBe(true);
   let sawCachedUsage = false;
   for (const { kind, payload } of captured) {
-    // Projection v4 isolates the new usage field. Keep every shared cache field under the
+    // Usage is absent from the frozen release. Keep every shared cache field under the
     // frozen strict check, and check the complete new projection against its current schemas.
     if (kind === "cachePatch") {
       const patch = cachePatchSchema.parse(payload);

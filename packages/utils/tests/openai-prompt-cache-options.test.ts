@@ -3,7 +3,7 @@ import { streamText } from "ai";
 
 import { parseCoreConfig } from "../core-config";
 import { createOpenAIResponsesSseModelProvider, providers } from "../model-provider";
-import { resolveModelRef } from "../model-slot";
+import { resolveModelRefResult } from "../model-slot";
 
 const ALIAS = "heartbeat-gpt-model";
 const SSE_RESPONSE = [
@@ -45,7 +45,7 @@ async function streamAlias(promptCacheOptions?: { mode: string; ttl: string }) {
       },
     },
   });
-  const resolved = resolveModelRef(config, { model: ALIAS }, "test");
+  const resolved = resolveModelRefResult(config, { model: ALIAS }, "test").unwrap();
   const errors: unknown[] = [];
   const result = streamText({
     model: resolved.model,

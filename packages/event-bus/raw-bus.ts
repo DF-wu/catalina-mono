@@ -5,7 +5,6 @@ import type {
   PublishOptions,
   PublishReceipt,
   RawClaimedRequestPublishOutcome,
-  RawOutputStreamExpiry,
   RequestPublicationClaim,
   RequestPublicationClaimAbandonment,
   RequestPublicationClaimAcquisition,
@@ -49,8 +48,6 @@ export interface RawBus {
     claim: RequestPublicationClaim,
   ): Promise<RequestPublicationClaimAbandonment>;
 
-  readOutputStreamExpiry?(topic: Topic): Promise<RawOutputStreamExpiry>;
-
   /**
    * Subscribe to a topic. The transport owns acknowledgement and applies the
    * handler's disposition. `park-pending` leaves durable entries in the PEL; it
@@ -88,12 +85,6 @@ export interface RawBus {
 
   /** Reclaim entries older than a durable tail checkpoint and every durable group frontier. */
   trimBeforeCheckpoint?(topic: Topic, checkpoint: Cursor, safetyMargin: number): Promise<number>;
-
-  retireConsumerGroup?(
-    topic: Topic,
-    group: string,
-    confirmSingleVersionRollout: boolean,
-  ): Promise<"absent" | "destroyed">;
 
   close(): Promise<void>;
 }

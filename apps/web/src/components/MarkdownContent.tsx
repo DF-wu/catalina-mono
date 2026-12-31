@@ -8,15 +8,7 @@ import { ConversationBadge } from "./ConversationReference";
 import { FileLink, MarkdownImage } from "./FileActions";
 import { parseFilePath } from "../file-target";
 import { githubAlerts, MarkdownBlockquote } from "./markdown-alerts";
-import {
-  createContext,
-  useContext,
-  useMemo,
-  lazy,
-  memo,
-  Suspense,
-  type ComponentProps,
-} from "react";
+import { createContext, useContext, lazy, memo, Suspense, type ComponentProps } from "react";
 import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough/parseOnly";
@@ -31,7 +23,7 @@ import { AttachmentReference } from "./AttachmentReference";
 import { MessageResourcesContext } from "./message-resources";
 import { CodeBlock } from "./CodeBlock";
 import { MarkdownTable, MarkdownTableContext } from "./MarkdownTable";
-import { remarkTableSources } from "../markdown-table-source";
+import { remarkTableSources, type TableSource } from "../markdown-table-source";
 import { HtmlPreviewBlock } from "./HtmlPreview";
 import { markdownUrl } from "./markdown-policy";
 import { userMessageLineBreaks } from "./composer-line-breaks";
@@ -231,7 +223,7 @@ const components: Components = {
 
 function UserMarkdown({ text }: { text: string }) {
   const skills = useContext(SkillCatalogContext);
-  const remarkPlugins = useMemo(() => userPlugins(skills.map((skill) => skill.name)), [skills]);
+  const remarkPlugins = userPlugins(skills.map((skill) => skill.name));
   return <RenderedMarkdown text={text} remarkPlugins={remarkPlugins} />;
 }
 
@@ -244,30 +236,23 @@ function RenderedMarkdown({
   remarkPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"];
   source?: MarkdownSource;
 }) {
-  const tableSources = useMemo(() => ({ text, tables: new Map<string, string>() }), [text]);
-  const mappedRemarkPlugins = useMemo(
-    () => [
-      ...(remarkPlugins ?? []),
-      [remarkTableSources, tableSources.tables] satisfies [
-        typeof remarkTableSources,
-        Map<string, string>,
-      ],
-      ...(source
-        ? [[remarkMarkdownSource, source] satisfies [typeof remarkMarkdownSource, typeof source]]
-        : []),
+  const tableSources = { text, tables: new Map<string, TableSource>() };
+  const mappedRemarkPlugins = [
+    ...(remarkPlugins ?? []),
+    ...(source
+      ? [[remarkMarkdownSource, source] satisfies [typeof remarkMarkdownSource, typeof source]]
+      : []),
+    [remarkTableSources, tableSources.tables] satisfies [
+      typeof remarkTableSources,
+      Map<string, TableSource>,
     ],
-    [remarkPlugins, source, tableSources],
-  );
-  const mappedRehypePlugins = useMemo(
-    () =>
-      source
-        ? [
-            ...rehypePlugins,
-            [rehypeMarkdownSource, source] satisfies [typeof rehypeMarkdownSource, typeof source],
-          ]
-        : rehypePlugins,
-    [source],
-  );
+  ];
+  const mappedRehypePlugins = source
+    ? [
+        ...rehypePlugins,
+        [rehypeMarkdownSource, source] satisfies [typeof rehypeMarkdownSource, typeof source],
+      ]
+    : rehypePlugins;
   return (
     <MarkdownTableContext value={tableSources.tables}>
       <ReactMarkdown

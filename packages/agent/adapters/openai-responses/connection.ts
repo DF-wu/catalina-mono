@@ -2,6 +2,10 @@ import { Result, type Result as ResultType } from "better-result";
 import type { ResponsesServerEvent } from "openai/resources/responses/responses";
 import type { OpenAIResponsesConnectionOptions } from "@stanley2058/lilac-utils/openai-responses-connection";
 import {
+  createResponsesConnectionPool,
+  type ResponsesConnectionLease,
+} from "@stanley2058/lilac-utils/openai-responses-connection-pool";
+import {
   formatTaggedErrorForLog,
   redactErrorTextForLog,
 } from "@stanley2058/lilac-utils/tagged-error-log";
@@ -34,8 +38,6 @@ type Consumer = {
   ended: boolean;
 };
 type Connection = {
-  id: number;
-  key: string;
   socket: OpenAIResponsesSocket;
   healthy: boolean;
   diagnostics: ReturnType<typeof connectionDiagnostics>;
@@ -53,78 +55,46 @@ export function createOpenAIResponsesConnectionPool(options?: {
   connect?: (options: OpenAIResponsesConnectionOptions) => OpenAIResponsesConnect;
   scheduleIdleClose?: (close: () => void, milliseconds: number) => () => void;
 }) {
-  const connections = new Set<Connection>();
-  const connecting = new Set<AbortController>();
-  let nextId = 0;
-  let reusable: Connection | undefined;
-  let busy = false;
-  let disposed = false;
-  let cancelIdleClose: (() => void) | undefined;
   const idleTimeoutMs = options?.idleTimeoutMs ?? 300_000;
-
-  function clearIdleClose() {
-    cancelIdleClose?.();
-    cancelIdleClose = undefined;
-  }
-
-  function closeConnection(connection: Connection, reason: string) {
-    connection.diagnostics.record("connection.retired", { reason });
-    connection.healthy = false;
-    connections.delete(connection);
-    if (reusable === connection) reusable = undefined;
-    releaseConsumer(connection);
-    const closed = resultOutcome(captureAgentOperation(() => connection.socket.close()));
-    if (!closed.ok) rethrowAgentPanic(closed.error);
-    connection.diagnostics.settle();
-  }
-
-  function scheduleIdleClose(connection: Connection) {
-    clearIdleClose();
-    if (idleTimeoutMs <= 0) {
-      connection.diagnostics.record("connection.idle_expired", { idleTimeoutMs });
-      closeConnection(connection, "idle_expired");
-      return;
-    }
-    const schedule = options?.scheduleIdleClose ?? scheduleTimer;
-    cancelIdleClose = schedule(() => {
-      cancelIdleClose = undefined;
-      if (busy || reusable !== connection) return;
-      connection.diagnostics.record("connection.idle_expired", { idleTimeoutMs });
-      closeConnection(connection, "idle_expired");
-    }, idleTimeoutMs);
-  }
+  const pool = createResponsesConnectionPool<Connection, AgentAdapterFailure>({
+    idleTimeoutMs,
+    afterClose: "refuse",
+    openedAfterAbort: "failure",
+    isOpen,
+    unavailable: () => unavailable("safe"),
+    scheduleIdleClose: options?.scheduleIdleClose,
+    retire(connection, reason) {
+      if (reason === "idle_expired")
+        connection.diagnostics.record("connection.idle_expired", { idleTimeoutMs });
+      connection.diagnostics.record("connection.retired", { reason });
+      connection.healthy = false;
+      releaseConsumer(connection);
+      const closed = captureAgentOperation(() => connection.socket.close());
+      if (closed.isErr()) rethrowAgentPanic(closed.error);
+      connection.diagnostics.settle();
+    },
+  });
 
   function lease(
-    connection: Connection,
-    pooled: boolean,
+    pooled: ResponsesConnectionLease<Connection>,
     diagnostics?: ResponsesDiagnostics,
   ): OpenAIResponsesLease {
+    const { connection } = pooled;
     connection.diagnostics.bind(diagnostics);
     const consumer: Consumer = { queue: [], pending: [], released: false, ended: false };
     connection.consumer = consumer;
     const release = (reuse: boolean) => {
       if (consumer.released) return;
-      connection.diagnostics.record("connection.released", {
-        reusable: reuse && pooled && connection.healthy && !disposed,
-      });
+      const reusable = reuse && pooled.pooled && connection.healthy;
+      connection.diagnostics.record("connection.released", { reusable });
       releaseConsumer(connection);
-      if (pooled) busy = false;
-      if (
-        !reuse ||
-        !pooled ||
-        !connection.healthy ||
-        disposed ||
-        connection.diagnostics.hasFailure()
-      ) {
-        closeConnection(connection, disposed ? "pool_closed" : "lease_released");
-        return;
-      }
-      connection.diagnostics.bind(undefined);
-      scheduleIdleClose(connection);
+      const retained = reusable && !connection.diagnostics.hasFailure();
+      if (retained) connection.diagnostics.bind(undefined);
+      pooled.release({ reusable: retained });
     };
     return {
-      connectionId: connection.id,
-      reusable: pooled,
+      connectionId: pooled.connectionId,
+      reusable: pooled.pooled,
       events: {
         [Symbol.asyncIterator]() {
           return {
@@ -136,8 +106,7 @@ export function createOpenAIResponsesConnectionPool(options?: {
       send(payload) {
         if (consumer.released || !connection.healthy) return Result.err(unavailable());
         const sent = connection.socket.send(payload);
-        const outcome = resultOutcome(sent);
-        if (!outcome.ok) connection.healthy = false;
+        if (sent.isErr()) connection.healthy = false;
         return sent;
       },
       isOpen: () => !consumer.released && isOpen(connection),
@@ -146,69 +115,16 @@ export function createOpenAIResponsesConnectionPool(options?: {
     };
   }
 
-  async function connect(
+  async function open(
     settings: OpenAIResponsesConnectionOptions,
     signal: AbortSignal,
-    diagnostics?: ResponsesDiagnostics,
-  ): Promise<ResultType<OpenAIResponsesLease, AgentAdapterFailure>> {
+    observer: Connection["diagnostics"],
+  ): Promise<ResultType<Connection, AgentAdapterFailure>> {
     const started = performance.now();
-    if (disposed || signal.aborted) {
-      const reason: OpaqueAgentValue = signal.reason;
-      rethrowAgentPanic(reason);
-      return Result.err(unavailable("safe"));
-    }
-    const pooled = !busy;
-    if (pooled) {
-      busy = true;
-      clearIdleClose();
-    }
-    const key = connectionKey(settings);
-    if (pooled && reusable && reusable.key === key && isOpen(reusable)) {
-      const result = lease(reusable, true, diagnostics);
-      reusable.diagnostics.record("connection.acquired", {
-        reused: true,
-        dedicated: false,
-        elapsedMs: performance.now() - started,
-      });
-      if (reusable.diagnostics.hasFailure()) result.close();
-      return Result.ok(result);
-    }
-    if (pooled && reusable) {
-      const previous = reusable;
-      const closed = resultOutcome(
-        captureAgentOperation(() =>
-          closeConnection(previous, previous.key === key ? "unhealthy" : "settings_changed"),
-        ),
-      );
-      if (!closed.ok) {
-        busy = false;
-        rethrowAgentPanic(closed.error);
-      }
-    }
-    const id = ++nextId;
-    const observer = connectionDiagnostics(id, diagnostics);
-    observer.record("connection.create", { dedicated: !pooled });
-    if (observer.hasFailure()) {
-      if (pooled) busy = false;
-      observer.settle();
-    }
-    const controller = new AbortController();
-    connecting.add(controller);
-    const abort = () => controller.abort(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) abort();
-    const captured = resultOutcome(
-      await captureAgentPromise(() =>
-        (options?.connect ?? createOpenAIResponsesConnect)(settings)(
-          controller.signal,
-          observer.observer,
-        ),
-      ),
+    const captured = await captureAgentPromise(() =>
+      (options?.connect ?? createOpenAIResponsesConnect)(settings)(signal, observer.observer),
     );
-    signal.removeEventListener("abort", abort);
-    connecting.delete(controller);
-    if (!captured.ok) {
-      if (pooled) busy = false;
+    if (captured.isErr()) {
       rethrowAgentPanic(captured.error);
       observer.record(
         "connection.acquire_failed",
@@ -224,9 +140,8 @@ export function createOpenAIResponsesConnectionPool(options?: {
       observer.settle();
       return Result.err(unavailable("safe", captured.error));
     }
-    const opened = resultOutcome(captured.value);
-    if (!opened.ok) {
-      if (pooled) busy = false;
+    const opened = captured.value;
+    if (opened.isErr()) {
       observer.record(
         "connection.acquire_failed",
         { elapsedMs: performance.now() - started, ...formatTaggedErrorForLog(opened.error) },
@@ -235,52 +150,53 @@ export function createOpenAIResponsesConnectionPool(options?: {
       observer.settle();
       return Result.err(opened.error);
     }
-    const connection: Connection = {
-      id,
-      diagnostics: observer,
-      key,
-      socket: opened.value,
-      healthy: true,
-    };
-    if (disposed || controller.signal.aborted) {
-      if (pooled) busy = false;
-      const closed = resultOutcome(
-        captureAgentOperation(() => closeConnection(connection, "acquisition_aborted")),
-      );
-      const reason: OpaqueAgentValue = controller.signal.reason;
+    return Result.ok({ diagnostics: observer, socket: opened.value, healthy: true });
+  }
+
+  async function connect(
+    settings: OpenAIResponsesConnectionOptions,
+    signal: AbortSignal,
+    diagnostics?: ResponsesDiagnostics,
+  ): Promise<ResultType<OpenAIResponsesLease, AgentAdapterFailure>> {
+    const started = performance.now();
+    if (signal.aborted) {
+      const reason: OpaqueAgentValue = signal.reason;
       rethrowAgentPanic(reason);
-      if (!closed.ok) rethrowAgentPanic(closed.error);
       return Result.err(unavailable("safe"));
     }
-    connections.add(connection);
-    if (pooled) reusable = connection;
-    const result = lease(connection, pooled, diagnostics);
-    observer.record("connection.acquired", {
-      reused: false,
+    const acquired = await pool.acquire({
+      key: connectionKey(settings),
+      signal,
+      async open(openSignal, { connectionId, pooled }) {
+        const observer = connectionDiagnostics(connectionId, diagnostics);
+        observer.record("connection.create", { dedicated: !pooled });
+        observer.settle();
+        return await open(settings, openSignal, observer);
+      },
+    });
+    if (acquired.isErr()) {
+      const reason: OpaqueAgentValue = signal.reason;
+      rethrowAgentPanic(reason);
+      return Result.err(acquired.error);
+    }
+    const { connection, pooled, reused } = acquired.value;
+    // The pool can close, or an idle stream can fail, while acquire() settles.
+    if (!connection.healthy) {
+      acquired.value.release({ reusable: false });
+      return Result.err(unavailable("safe"));
+    }
+    const result = lease(acquired.value, diagnostics);
+    connection.diagnostics.record("connection.acquired", {
+      reused,
       dedicated: !pooled,
       elapsedMs: performance.now() - started,
     });
-    if (observer.hasFailure()) result.close();
-    void pump(connection);
+    if (connection.diagnostics.hasFailure()) result.close();
+    if (!reused) void pump(connection);
     return Result.ok(result);
   }
 
-  function close() {
-    if (disposed) return;
-    disposed = true;
-    clearIdleClose();
-    for (const controller of connecting) controller.abort();
-    const failures: OpaqueAgentValue[] = [];
-    for (const connection of connections) {
-      const closed = resultOutcome(
-        captureAgentOperation(() => closeConnection(connection, "pool_closed")),
-      );
-      if (!closed.ok) failures.push(closed.error);
-    }
-    for (const failure of failures) rethrowAgentPanic(failure);
-  }
-
-  return { connect, close };
+  return { connect, close: pool.close };
 }
 
 function connectionKey(settings: OpenAIResponsesConnectionOptions): string {
@@ -292,12 +208,6 @@ function connectionKey(settings: OpenAIResponsesConnectionOptions): string {
 
 function isOpen(connection: Connection): boolean {
   return connection.healthy && (connection.socket.isOpen?.() ?? true);
-}
-
-function scheduleTimer(close: () => void, milliseconds: number): () => void {
-  const timer = setTimeout(close, milliseconds);
-  timer.unref();
-  return () => clearTimeout(timer);
 }
 
 function releaseConsumer(connection: Connection) {
@@ -325,19 +235,17 @@ function publish(connection: Connection, read: Read) {
 }
 
 async function pump(connection: Connection) {
-  const created = resultOutcome(
-    captureAgentOperation(() => connection.socket.events[Symbol.asyncIterator]()),
-  );
-  if (!created.ok) {
+  const created = captureAgentOperation(() => connection.socket.events[Symbol.asyncIterator]());
+  if (created.isErr()) {
     connection.healthy = false;
     publish(connection, { kind: "failure", cause: created.error });
     return;
   }
   const iterator = created.value;
   while (connection.healthy) {
-    const received = resultOutcome(await captureAgentPromise(() => iterator.next()));
+    const received = await captureAgentPromise(() => iterator.next());
     if (!connection.healthy) return;
-    if (!received.ok) {
+    if (received.isErr()) {
       connection.healthy = false;
       publish(connection, { kind: "failure", cause: received.error });
       return;
@@ -348,8 +256,7 @@ async function pump(connection: Connection) {
       return;
     }
     const event = received.value.value;
-    const outcome = resultOutcome(event);
-    if (!outcome.ok) connection.healthy = false;
+    if (event.isErr()) connection.healthy = false;
     publish(connection, { kind: "event", event });
   }
 }
@@ -407,8 +314,12 @@ function connectionDiagnostics(connectionId: number, initial?: ResponsesDiagnost
   return {
     observer,
     record(event: string, fields?: ResponsesDiagnosticFields, level?: "debug" | "warn") {
-      const logged = resultOutcome(captureAgentOperation(() => observer.log(event, fields, level)));
-      if (!logged.ok && isAgentPanic(logged.error)) failure ??= logged.error;
+      const logged = captureAgentOperation(() => observer.log(event, fields, level));
+      if (logged.isErr()) {
+        if (isAgentPanic(logged.error)) {
+          failure ??= logged.error;
+        }
+      }
     },
     hasFailure: () => failure !== undefined,
     settle() {

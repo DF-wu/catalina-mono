@@ -31,10 +31,10 @@ import type {
   SurfaceSessionParticipantsResult,
   TelegramSessionRef,
   SurfaceAction,
-} from "../types";
-import type { CustomCommandManager } from "../../custom-commands/manager";
+} from "@stanley2058/lilac-surface-contracts/types";
+import type { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
 
-import type { AdapterEvent } from "../events";
+import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
 import {
   SurfaceAttachmentTooLarge,
   SurfaceMessageNotFound,
@@ -53,7 +53,7 @@ import {
   type SurfaceReplyChainPlanOptions,
   type SurfaceSendPreparationInput,
   type TypingIndicatorSubscription,
-} from "../adapter";
+} from "@stanley2058/lilac-surface-contracts/adapter";
 
 import {
   chatIdOf,
@@ -63,7 +63,7 @@ import {
   telegramMsgRef,
   telegramSessionRef,
   threadIdOf,
-} from "./telegram-ids";
+} from "@stanley2058/lilac-surface-contracts/telegram/telegram-ids";
 import {
   isRoutableTelegramMessage,
   isTelegramChatAllowed,
@@ -99,7 +99,7 @@ import {
   telegramSessionRefResult,
   telegramUnsupported,
 } from "./telegram-operation-result";
-import { captureError } from "../../shared/error-capture";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import {
   projectTelegramBotFailure,
   projectTelegramError,

@@ -23,42 +23,47 @@ import {
   type Result as ResultType,
 } from "better-result";
 
-import type { CustomCommandManager } from "../../custom-commands/manager";
-import { captureError } from "../../shared/error-capture";
-import type { SurfaceAdapter } from "../adapter";
-import type { TelegramMsgRef } from "../types";
-import { formatBridgeLogContext, formatBridgeTaggedErrorForLog } from "../bridge/bridge-log";
+import type { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
+import type { SurfaceAdapter } from "@stanley2058/lilac-surface-contracts/adapter";
+import type { TelegramMsgRef } from "@stanley2058/lilac-surface-contracts/types";
+import {
+  formatBridgeLogContext,
+  formatBridgeTaggedErrorForLog,
+} from "@stanley2058/lilac-surface-contracts/bridge-log";
 import {
   formatGenericRequestId,
   formatQueuedRequestId,
   formatTelegramMessageRequestId,
-} from "../bridge/request-ids";
+} from "@stanley2058/lilac-surface-contracts/request-ids";
 import {
   getSessionMode,
   normalizeGateText,
-  parseLeadingContinueDirective,
   parseLeadingModelOverride,
   parseSteerDirectiveMode,
   resolveSessionConfigId,
   resolveSessionGateEnabled,
   resolveSessionModelOverride,
   shouldRunDirectReplyMentionGate,
-  stripLeadingContinueDirective,
   stripLeadingInterruptDirective,
   stripLeadingModelOverrideDirective,
   type SessionMode,
-} from "../discord/discord-request-router/common";
+} from "@stanley2058/lilac-surface-discord/discord-request-router/common";
 import {
   resolvePreviousBatchMessageText,
   resolvePreviousMessageText,
-} from "../discord/discord-request-router/context";
-import { decideActiveRequestRoute } from "../discord/discord-request-router/decisions";
+} from "@stanley2058/lilac-surface-discord/discord-request-router/context";
+import {
+  parseLeadingContinueDirective,
+  stripLeadingContinueDirective,
+} from "@stanley2058/lilac-discord-store/directives";
+import { decideActiveRequestRoute } from "@stanley2058/lilac-surface-discord/discord-request-router/decisions";
 import {
   shouldForwardByGate,
   type BufferedMessage,
   type RouterGateDecision,
   type RouterGateInput,
-} from "../discord/discord-request-router/gate";
+} from "@stanley2058/lilac-surface-discord/discord-request-router/gate";
 import { resolveTelegramBotMentionNames } from "./telegram-raw";
 import {
   commandMetadata,
@@ -1198,7 +1203,7 @@ async function adaptSubscriptionStartToHost<E extends AnyTaggedError>(
   logger.error(
     "telegram request router rollback left subscriptions running",
     formatBridgeTaggedErrorForLog(failure, {
-      residualTopics: rollbackFailures.map((rollbackFailure) => rollbackFailure.topic).join(","),
+      residualCount: rollbackFailures.length,
     }),
   );
   throw failure;

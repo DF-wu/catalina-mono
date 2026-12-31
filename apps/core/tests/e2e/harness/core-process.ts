@@ -1,20 +1,9 @@
 import { appendFile, chmod, mkdir, readFile, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
 import path from "node:path";
 import { withinRedisDeadline } from "../../../../../packages/event-bus/tests/helpers/isolated-redis";
+import { unusedPort } from "../../../../../packages/event-bus/tests/helpers/unused-port";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../../../..");
-
-export async function unusedPort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Missing test listener address");
-  await new Promise<void>((resolve, reject) =>
-    server.close((error) => (error ? reject(error) : resolve())),
-  );
-  return address.port;
-}
 
 export type CoreLayout = {
   directory: string;
@@ -120,7 +109,7 @@ export async function prepareCore(
  * Agents reach Level 2 tools through the `tools` command, so it runs the client source of the
  * same checkout as Core, as the image ships them together.
  */
-async function writeToolsShim(layout: CoreLayout, root: string): Promise<void> {
+export async function writeToolsShim(layout: CoreLayout, root: string): Promise<void> {
   const shim = path.join(layout.directory, "bin", "tools");
   await writeFile(
     shim,
@@ -145,6 +134,10 @@ async function childEntry(root: string): Promise<string> {
 export type CoreProcess = {
   readonly child: Bun.Subprocess;
   readonly output: () => string;
+  /** Errors that the runtime reported as fatal. */
+  readonly fatal: readonly string[];
+  /** Waits until the child reports the phase, and fails when it exits first. */
+  phase(name: string): Promise<void>;
   ready(): Promise<void>;
   stop(): Promise<void>;
   kill(): Promise<void>;
@@ -154,9 +147,10 @@ export async function startCore(
   layout: CoreLayout,
   redisUrl: string,
   root: string = REPO_ROOT,
+  childEntryPath?: string,
 ): Promise<CoreProcess> {
   await writeToolsShim(layout, root);
-  const entry = await childEntry(root);
+  const entry = childEntryPath ?? (await childEntry(root));
   const phases = new Map<string, PromiseWithResolvers<void>>();
   const seen = new Set<string>();
   const fatal: string[] = [];
@@ -204,6 +198,8 @@ export async function startCore(
   return {
     child,
     output: () => output,
+    fatal,
+    phase: (name) => phase(name),
     ready: () => phase("ready"),
     async stop() {
       if (child.exitCode === null) {

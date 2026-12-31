@@ -1,24 +1,24 @@
 import { autoInjectPlannerContext, decisionAutoInjectContext } from "./text-units";
 import { buildGeneratedMessage, generatedMessageMetadata } from "@stanley2058/lilac-agent";
-import { captureError } from "../../../shared/error-capture";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import { type ModelMessage } from "ai";
 import { Result, type Result as ResultType } from "better-result";
 import type { CoreConfig } from "@stanley2058/lilac-utils";
 import { env, isRecord, opaqueErrorMessage } from "@stanley2058/lilac-utils";
 import { buildSyntheticToolCallId } from "@stanley2058/lilac-agent";
 import type { AdapterPlatform } from "@stanley2058/lilac-event-bus";
-import type { ConversationSurface } from "../../../conversation/thread-store";
+import type { ConversationSurface } from "@stanley2058/lilac-conversation-memory/thread-store";
 import {
   createConversationThreadAutoInjectUsageAccumulator,
   type ConversationThreadAutoInjectUsageAccumulator,
   type ConversationThreadSearchResult,
   type ConversationThreadToolService,
-} from "../../../conversation/thread-service";
+} from "@stanley2058/lilac-conversation-memory/thread-service";
 import {
   rankAutoInjectedThreadSearchResults,
   type RankedAutoInjectThread,
-} from "../../../conversation/thread-auto-inject-ranking";
-import { collectDecisionAutoInjectImages } from "../../../conversation/thread-auto-inject-images";
+} from "@stanley2058/lilac-conversation-memory/thread-auto-inject-ranking";
+import { collectDecisionAutoInjectImages } from "@stanley2058/lilac-conversation-memory/thread-auto-inject-images";
 import {
   createDecisionAutoInjectEvaluator,
   decideDecisionAutoInject,
@@ -27,8 +27,8 @@ import {
   type DecisionAutoInjectAnswers,
   type DecisionAutoInjectEvaluator,
   type DecisionAutoInjectUnavailable,
-} from "../../../conversation/thread-auto-inject-decision";
-import { formatThreadRef } from "../../thread-ref";
+} from "@stanley2058/lilac-conversation-memory/thread-auto-inject-decision";
+import { formatThreadRef } from "@stanley2058/lilac-surface-contracts/thread-ref";
 import { getParticipantUserIdsFromRaw, type AgentRunnerRaw } from "./raw";
 import { latestUserInput, shouldRunAutoInjectedThreadSearch } from "./text-units";
 import { type BusAgentRunnerErrorProjection, projectBusAgentRunnerError } from "./errors";
@@ -138,7 +138,6 @@ export function buildAutoInjectedThreadSearchMessages(params: {
   entries: readonly AutoInjectedThreadSearchEntry[];
   /** The run can open refs with the context tool. */
   contextAvailable?: boolean;
-  note?: string;
 }): ModelMessage[] {
   const useRefs =
     params.contextAvailable === true && params.entries.every((entry) => entry.ref !== undefined);
@@ -158,7 +157,7 @@ export function buildAutoInjectedThreadSearchMessages(params: {
       // Entry ids, so another subject of the same thread can still be recalled later.
       threadIds: params.entries.map((entry) => entry.entryId ?? entry.threadId),
       content: JSON.stringify({
-        note: params.note ?? (useRefs ? AUTO_INJECTED_REF_NOTE : AUTO_INJECTED_THREAD_NOTE),
+        note: useRefs ? AUTO_INJECTED_REF_NOTE : AUTO_INJECTED_THREAD_NOTE,
         ...payload,
       }),
     }),
@@ -342,14 +341,6 @@ type AutoInjectedThreadSearchParams = {
   ) => ResultType<DecisionAutoInjectEvaluator, DecisionAutoInjectUnavailable>;
 };
 
-type DecisionEvaluatorResolution =
-  | { kind: "ready"; model: string; evaluator: DecisionAutoInjectEvaluator }
-  | { kind: "unavailable"; message: string };
-
-type DecisionEvaluationOutcome =
-  | { kind: "answered"; answers: DecisionAutoInjectAnswers }
-  | { kind: "failed"; message: string };
-
 function createEnvDecisionAutoInjectEvaluator(
   model: string,
 ): ResultType<DecisionAutoInjectEvaluator, DecisionAutoInjectUnavailable> {
@@ -358,21 +349,6 @@ function createEnvDecisionAutoInjectEvaluator(
     apiKey: settings.apiKey,
     baseUrl: settings.baseUrl,
     model,
-  });
-}
-
-function resolveDecisionAutoInjectEvaluator(
-  params: AutoInjectedThreadSearchParams,
-  hasImages: boolean,
-): DecisionEvaluatorResolution {
-  const model = selectDecisionAutoInjectModel(
-    params.cfg.conversation.thread.autoInject.gate?.model ?? [],
-    hasImages,
-  );
-  const create = params.createDecisionEvaluator ?? createEnvDecisionAutoInjectEvaluator;
-  return create(model).match<DecisionEvaluatorResolution>({
-    ok: (evaluator) => ({ kind: "ready", model, evaluator }),
-    err: (error) => ({ kind: "unavailable", message: error.message }),
   });
 }
 
@@ -423,56 +399,48 @@ async function shouldSkipAutoInjectByDecision(
         elapsedMs: performance.now() - startedAt,
       }),
     );
-  const prepared = (await prepareDecisionAutoInjectImages(params)).match<
-    { kind: "prepared"; images: string[] } | { kind: "failed"; message: string }
-  >({
-    ok: (images) => ({ kind: "prepared", images }),
-    err: (error) => ({ kind: "failed", message: error.message }),
-  });
-  if (prepared.kind === "failed") {
+  const prepared = await prepareDecisionAutoInjectImages(params);
+  if (prepared.isErr()) {
     notify({ outcome: "failed" });
     params.onError(
       "Decision image preparation failed; continuing to planner",
-      projectBusAgentRunnerError(new Error(prepared.message)),
+      projectBusAgentRunnerError(new Error(prepared.error.message)),
     );
     return false;
   }
   const latest = latestUserInput(params.userMessages);
-  if (latest.hasAttachment && !latest.authoredText.trim() && prepared.images.length === 0) {
+  if (latest.hasAttachment && !latest.authoredText.trim() && prepared.value.length === 0) {
     notify({ outcome: "search" });
     return false;
   }
-  const resolution = resolveDecisionAutoInjectEvaluator(params, prepared.images.length > 0);
-  if (resolution.kind === "unavailable") {
+  const model = selectDecisionAutoInjectModel(gate.model ?? [], prepared.value.length > 0);
+  const created = (params.createDecisionEvaluator ?? createEnvDecisionAutoInjectEvaluator)(model);
+  if (created.isErr()) {
     notify({ outcome: "failed" });
     params.onError(
       "Decision gate unavailable; continuing to planner",
-      projectBusAgentRunnerError(new Error(resolution.message)),
+      projectBusAgentRunnerError(new Error(created.error.message)),
     );
     return false;
   }
-  const evaluator = resolution.evaluator;
+  const evaluator = created.value;
   const evaluated = await evaluator.evaluate({
     message: decisionAutoInjectContext(
       latestUserInput(params.userMessages).authoredText,
       params.previousMessages ?? [],
     ),
-    images: evaluator.supportsImages ? prepared.images : undefined,
+    images: evaluator.supportsImages ? prepared.value : undefined,
   });
   autoInjectUsage.recordTiming("decision", performance.now() - startedAt);
-  const outcome = evaluated.match<DecisionEvaluationOutcome>({
-    ok: (answers) => ({ kind: "answered", answers }),
-    err: (error) => ({ kind: "failed", message: error.message }),
-  });
-  if (outcome.kind === "failed") {
+  if (evaluated.isErr()) {
     notify({ outcome: "failed", model: evaluator.model });
     params.onError(
       "Decision gate evaluation failed; continuing to planner",
-      projectBusAgentRunnerError(new Error(outcome.message)),
+      projectBusAgentRunnerError(new Error(evaluated.error.message)),
     );
     return false;
   }
-  const { answers } = outcome;
+  const answers = evaluated.value;
   autoInjectUsage.recordDecisionUsage({ model: evaluator.model, ...answers.usage });
   const decision = decideDecisionAutoInject(answers, gate.skipMinProbability);
   notify({
@@ -627,14 +595,13 @@ export async function maybeBuildAutoInjectedThreadSearchMessages(
         }
         usageStatus = fulfilledSearches === plan.searches.length ? "completed" : "partial";
         const corpusStartedAt = performance.now();
-        const corpusDocuments =
-          (await conversationThreads.getAutoInjectRankingCorpusDocuments?.()) ?? [];
+        const corpus = await conversationThreads.getAutoInjectRankingCorpus?.(plan);
         autoInjectUsage.recordTiming("corpus", performance.now() - corpusStartedAt);
         const rankingStartedAt = performance.now();
         const rankingResult = rankAutoInjectedThreadSearchResults({
           plan,
           searches: successfulSearches,
-          corpusDocuments,
+          corpus,
           excludedEntryIds: previouslyInjectedEntryIds,
           limit: autoInject.limit,
           expansionMinConfidence: autoInject.expansionMinConfidence,
@@ -685,7 +652,7 @@ export async function maybeBuildAutoInjectedThreadSearchMessages(
                     }
                   : null,
                 expansionMinConfidence: autoInject.expansionMinConfidence,
-                corpusDocumentCount: corpusDocuments.length,
+                corpusDocumentCount: corpus?.documentCount ?? 0,
               });
             },
             catch: captureError,

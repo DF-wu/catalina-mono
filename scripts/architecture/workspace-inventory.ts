@@ -5,6 +5,12 @@ import type { ArchitectureManifest } from "./manifest.ts";
 import { architectureManifest } from "./manifest.ts";
 
 const WORKSPACE_SCOPES = ["apps", "packages"] as const;
+const DEPENDENCY_FIELDS = [
+  "dependencies",
+  "devDependencies",
+  "peerDependencies",
+  "optionalDependencies",
+] as const;
 
 export interface WorkspaceInventoryComparison {
   readonly duplicateManifestRoots: readonly string[];
@@ -78,6 +84,55 @@ export function assertWorkspaceInventoryMatches(
   }
 }
 
+export interface WorkspaceDependencies {
+  readonly name: string;
+  readonly dependencies: readonly string[];
+}
+
+/** A path of package names that ends where it starts. */
+export function findWorkspaceCycle(
+  workspaces: readonly WorkspaceDependencies[],
+): readonly string[] | undefined {
+  const dependenciesOf = new Map(workspaces.map(({ name, dependencies }) => [name, dependencies]));
+  const acyclic = new Set<string>();
+  function visit(name: string, path: readonly string[]): readonly string[] | undefined {
+    if (acyclic.has(name)) return undefined;
+    const start = path.indexOf(name);
+    if (start !== -1) return [...path.slice(start), name];
+    for (const dependency of dependenciesOf.get(name) ?? []) {
+      const cycle = visit(dependency, [...path, name]);
+      if (cycle) return cycle;
+    }
+    acyclic.add(name);
+    return undefined;
+  }
+  for (const { name } of workspaces) {
+    const cycle = visit(name, []);
+    if (cycle) return cycle;
+  }
+  return undefined;
+}
+
+async function readWorkspaceDependencies(manifestFile: string): Promise<WorkspaceDependencies> {
+  const manifest = await Bun.file(manifestFile).json();
+  const dependencies = DEPENDENCY_FIELDS.flatMap((field) => Object.keys(manifest[field] ?? {}));
+  return { name: manifest.name, dependencies };
+}
+
+async function assertNoWorkspaceCycle(
+  repositoryRoot: string,
+  roots: readonly string[],
+): Promise<void> {
+  const workspaces = await Promise.all(
+    roots.map((root) => readWorkspaceDependencies(path.join(repositoryRoot, root, "package.json"))),
+  );
+  const cycle = findWorkspaceCycle(workspaces);
+  if (!cycle) return;
+  throw new Error(
+    `Workspace dependency cycle: ${cycle.join(" -> ")}. Remove one of these dependencies, or move the shared code to a package that both import.`,
+  );
+}
+
 export async function validateWorkspaceInventory(
   repositoryRoot: string,
   manifest: ArchitectureManifest = architectureManifest,
@@ -87,4 +142,5 @@ export async function validateWorkspaceInventory(
     discoveredRoots,
     manifest.workspaces.map((workspace) => workspace.root),
   );
+  await assertNoWorkspaceCycle(repositoryRoot, discoveredRoots);
 }

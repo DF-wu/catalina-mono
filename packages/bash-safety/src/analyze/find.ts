@@ -1,14 +1,36 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { isTempTarget } from "../rules-rm";
-import { getBasename, stripExpansionMarkers, stripWrappers } from "../shell";
+import { isEverythingIn, isTempTarget } from "../rules-rm";
+import {
+  DYNAMIC_EXPANSION_MARKER,
+  getBasename,
+  hasUnknownPathRoot,
+  stripExpansionMarkers,
+  stripWrappers,
+} from "../shell";
 import { bashSafetyViolation, type BashSafetyViolation } from "../types";
 
 const REASON_FIND_DELETE = "find -delete permanently removes files. Use -print first to preview.";
 
+const NAME_TESTS = new Set(["-name", "-iname", "-path", "-ipath", "-regex", "-iregex"]);
+const NARROWING_TESTS = new Set([
+  "-amin",
+  "-atime",
+  "-cmin",
+  "-ctime",
+  "-empty",
+  "-maxdepth",
+  "-mmin",
+  "-mtime",
+  "-newer",
+  "-size",
+]);
+
 export interface AnalyzeFindOptions {
   cwd?: string | null;
+  originalCwd?: string;
   allowTmpdirVar?: boolean;
+  remoteHome?: string;
   analyzeCommand?: (tokens: string[], cwdUnknown: boolean) => BashSafetyViolation | null;
 }
 
@@ -111,18 +133,35 @@ function findActionTerminator(tokens: readonly string[], startIndex: number): nu
   return tokens.length;
 }
 
+/** Whether a test limits the search to some of the files, unlike `-type f` or `-name '*'`. */
+function isNarrowed(tokens: readonly string[], expressionStart: number): boolean {
+  for (let i = expressionStart; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (FIND_EXEC_ACTIONS.has(token)) {
+      i = findActionTerminator(tokens, i + 1);
+      continue;
+    }
+    if (NARROWING_TESTS.has(token)) return true;
+    if (!NAME_TESTS.has(token)) continue;
+    const negated = tokens[i - 1] === "!" || tokens[i - 1] === "-not";
+    i++;
+    if (!negated && !/^(?:\.\/)?(?:\*+|\.\*)$/u.test(tokens[i] ?? "")) return true;
+  }
+  return false;
+}
+
 function hasUnsafeRoot(tokens: readonly string[], options: AnalyzeFindOptions): boolean {
-  const home = process.env.HOME ?? homedir();
+  const home = options.remoteHome ?? process.env.HOME ?? homedir();
   const roots: string[] = [];
   let index = 1;
   while (["-H", "-L", "-P"].includes(tokens[index] ?? "")) index++;
   for (; index < tokens.length; index++) {
     const token = tokens[index]!;
     if (token.startsWith("-") || token === "(" || token === "!") break;
-    roots.push(stripExpansionMarkers(token));
+    roots.push(token);
   }
   if (roots.length === 0) roots.push(".");
-  const filters = new Set(["-name", "-iname", "-path", "-ipath", "-regex", "-iregex", "-type"]);
+  const filters = new Set([...NAME_TESTS, "-type"]);
   let filtered = false;
   for (let i = index; i < tokens.length; i++) {
     if (FIND_EXEC_ACTIONS.has(tokens[i]!)) {
@@ -134,14 +173,26 @@ function hasUnsafeRoot(tokens: readonly string[], options: AnalyzeFindOptions): 
       i++;
     }
   }
-  return roots.some((root) => {
+  return roots.some((rawRoot) => {
+    const root = stripExpansionMarkers(rawRoot);
+    // An empty `$dir` turns `$dir/` into `/`, and find does not refuse it as rm does.
+    const isRootWhenEmpty =
+      rawRoot.lastIndexOf(DYNAMIC_EXPANSION_MARKER) === 0 && /^\/[/.]*$/u.test(root);
+    if (hasUnknownPathRoot(rawRoot) && !isRootWhenEmpty) return false;
     const expanded = root.replace(/^~(?=\/|$)/, home).replace(/^\$(?:HOME|\{HOME\})(?=\/|$)/, home);
     if (/^\$(?:TMPDIR|\{TMPDIR\})(?=\/|$)/.test(expanded)) return !(options.allowTmpdirVar ?? true);
     if (isTempTarget(expanded, options.allowTmpdirVar ?? true)) return false;
-    if (expanded.includes("$") || expanded.includes("__LILAC_DYNAMIC")) return false;
+    if (expanded.includes("$")) return false;
     const path = resolveFindRoot(expanded, options.cwd);
     if (!path) return !filtered && (root === "." || root === "..");
-    if (path === "/" || path === resolve(home)) return true;
+    if (path === "/") return true;
+    if (path === resolve(home)) {
+      // A remote command starts in the home directory by default, so `find . -name '*.log'` is ordinary there.
+      const startedHere = options.remoteHome !== undefined && options.originalCwd === path;
+      return !(startedHere && !expanded.startsWith("/") && isNarrowed(tokens, index));
+    }
+    if (options.remoteHome && isEverythingIn(options.remoteHome, path))
+      return !isNarrowed(tokens, index);
     if (!options.cwd) return false;
     const cwd = resolve(options.cwd);
     // An unfiltered cwd root can remove the entire selected tree, including the root itself.

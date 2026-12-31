@@ -6,13 +6,11 @@ import { Result, TaggedError, type Result as ResultType } from "better-result";
 import { settleSyncResult } from "./runtime-utils";
 
 export class WorkspaceRootAccessFailed extends TaggedError("WorkspaceRootAccessFailed")<{
-  readonly path: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
 
 export class WorkspaceRootNotFound extends TaggedError("WorkspaceRootNotFound")<{
-  readonly startDir: string;
   readonly message: string;
 }> {}
 
@@ -29,18 +27,10 @@ export function hasWorkspacesFieldResult(
   if (outcome.kind === "panic") throw outcome.panic;
   return Result.err(
     new WorkspaceRootAccessFailed({
-      path: pkgJsonPath,
       cause: outcome.restoreCause(),
       message: `Failed to inspect workspace manifest at ${pkgJsonPath}`,
     }),
   );
-}
-
-export function hasWorkspacesField(pkgJsonPath: string): boolean {
-  return hasWorkspacesFieldResult(pkgJsonPath).match({
-    ok: (value) => value,
-    err: () => false,
-  });
 }
 
 export function findWorkspaceRootResult(
@@ -53,10 +43,7 @@ export function findWorkspaceRootResult(
 
     if (fs.existsSync(pkgJsonPath)) {
       const inspected = hasWorkspacesFieldResult(pkgJsonPath);
-      const hasWorkspaces = inspected.match({
-        ok: (value) => value,
-        err: () => false,
-      });
+      const hasWorkspaces = inspected.unwrapOr(false);
       if (hasWorkspaces) return Result.ok(dir);
     }
 
@@ -64,7 +51,6 @@ export function findWorkspaceRootResult(
     if (parent === dir) {
       return Result.err(
         new WorkspaceRootNotFound({
-          startDir,
           message: `Workspace root not found from: ${startDir} (no package.json with workspaces)`,
         }),
       );
@@ -76,12 +62,6 @@ export function findWorkspaceRootResult(
 
 export function findWorkspaceRoot(startDir = process.cwd()): string {
   const result = findWorkspaceRootResult(startDir);
-  const resolved = result.match<
-    { readonly value: string } | { readonly error: WorkspaceRootNotFound }
-  >({
-    ok: (value) => ({ value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw new Error(resolved.error.message);
-  return resolved.value;
+  if (result.isErr()) throw new Error(result.error.message);
+  return result.value;
 }

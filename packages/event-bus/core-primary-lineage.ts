@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
-import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
+import { settleSyncResult } from "@stanley2058/lilac-utils";
+import { Result, TaggedError, type Result as ResultType } from "better-result";
 import { z } from "zod";
 
 import {
@@ -155,7 +156,6 @@ export function canonicalizeCoreLineageAtomV2(value: CoreLineageAtomV2): string 
 }
 
 export class CoreLineageDigestInputInvalid extends TaggedError("CoreLineageDigestInputInvalid")<{
-  readonly field: "previousDigest" | "atomIndex";
   readonly message: string;
 }> {}
 
@@ -186,7 +186,6 @@ export function extendCoreLineagePrefixDigestV2(
   if (!SHA256_HEX_PATTERN.test(previousDigest)) {
     return Result.err(
       new CoreLineageDigestInputInvalid({
-        field: "previousDigest",
         message: "previousDigest must be a lowercase SHA-256 digest",
       }),
     );
@@ -194,7 +193,6 @@ export function extendCoreLineagePrefixDigestV2(
   if (!Number.isSafeInteger(atomIndex) || atomIndex < 1) {
     return Result.err(
       new CoreLineageDigestInputInvalid({
-        field: "atomIndex",
         message: "atomIndex must be a positive safe integer",
       }),
     );
@@ -405,27 +403,13 @@ function invalidLineage(
   );
 }
 
-type CapturedLineageFailure =
-  | { readonly kind: "panic"; readonly panic: Panic }
-  | { readonly kind: "ordinary" };
-
-function captureLineageFailure(cause: unknown): () => CapturedLineageFailure {
-  return () => {
-    const inspected = Result.try({
-      try: (): Panic | undefined => (Panic.is(cause) ? cause : undefined),
-      catch: () => undefined,
-    });
-    const panic = inspected.match({ ok: (value) => value, err: () => undefined });
-    return panic ? { kind: "panic", panic } : { kind: "ordinary" };
-  };
-}
-
 export function decodeCorePrimaryLineageV2(
   value: unknown,
   canonicalMessages: unknown,
 ): ResultType<CorePrimaryLineageV2, CorePrimaryLineageInvalid> {
-  const captured = Result.try({
-    try: () => {
+  // Zod throws for some hostile values, such as cyclic JSON.
+  const outcome = settleSyncResult(
+    (): ResultType<CorePrimaryLineageV2, CorePrimaryLineageInvalid> => {
       const decodedLineage = corePrimaryLineageV2Schema.safeParse(value);
       if (!decodedLineage.success) {
         return invalidLineage(
@@ -478,22 +462,9 @@ export function decodeCorePrimaryLineageV2(
       }
       return Result.ok(lineage);
     },
-    catch: captureLineageFailure,
-  });
-  const outcome = captured
-    .mapError((settle) => settle())
-    .match<
-      | {
-          readonly kind: "result";
-          readonly result: ResultType<CorePrimaryLineageV2, CorePrimaryLineageInvalid>;
-        }
-      | { readonly kind: "failed"; readonly failure: CapturedLineageFailure }
-    >({
-      ok: (result) => ({ kind: "result", result }),
-      err: (failure) => ({ kind: "failed", failure }),
-    });
-  if (outcome.kind === "result") return outcome.result;
-  if (outcome.failure.kind === "panic") return signalEventBusPanic(outcome.failure.panic);
+  );
+  if (outcome.kind === "value") return outcome.value;
+  if (outcome.kind === "panic") return signalEventBusPanic(outcome.panic);
   return Result.err(
     new CorePrimaryLineageInvalid({
       cause: undefined,

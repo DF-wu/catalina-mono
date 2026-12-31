@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { CoreConfig } from "@stanley2058/lilac-utils";
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils/core-config/v2";
 
-import { CustomCommandManager } from "../../../src/custom-commands/manager";
+import { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
 import { TelegramAdapter } from "../../../src/surface/telegram/telegram-adapter";
 import {
   createTelegramWorkflowTargetAuthorizer,

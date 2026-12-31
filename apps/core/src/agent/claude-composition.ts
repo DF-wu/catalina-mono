@@ -19,17 +19,20 @@ import {
   type MaterializedClaudeCodeRun,
   type ClaudeCodeRunExternalFailure,
 } from "@stanley2058/lilac-claude-code-bridge";
-import type { AdapterPlatform, CorePrimaryLineageV2 } from "@stanley2058/lilac-event-bus";
+import type { AdapterPlatform } from "@stanley2058/lilac-event-bus";
 import type { BuiltLevel1Toolset } from "../plugins";
-import type { RunCorePrimaryLineage } from "../shared/core-primary-lineage";
-import type { TranscriptStore, TranscriptSnapshot } from "../transcript/transcript-store";
-import type { WorkflowRequestPolicy } from "../workflow/workflow-request-authority";
+import type { RunCorePrimaryLineage } from "@stanley2058/lilac-event-bus/run-primary-lineage";
+import type {
+  TranscriptStore,
+  TranscriptSnapshot,
+} from "@stanley2058/lilac-transcript/transcript-store";
+import type { WorkflowRequestPolicy } from "@stanley2058/lilac-workflow/workflow-request-authority";
 import type { AgentRunProfile } from "../surface/bridge/bus-agent-runner/raw";
-import type { SessionSafetyMode } from "../surface/session-policy";
+import type { SessionSafetyMode } from "@stanley2058/lilac-surface-contracts/session-policy";
 import {
   formatBridgeLogContext,
   formatBridgeTaggedErrorForLog,
-} from "../surface/bridge/bridge-log";
+} from "@stanley2058/lilac-surface-contracts/bridge-log";
 import {
   coreProfileExecutionScopeAuthority,
   createCoreNamedClaudeRuntime as createCoreNamedClaudeRuntimeResult,
@@ -48,7 +51,6 @@ export function shouldUsePersistentCoreClaudeRuntime(input: {
   runProfile: AgentRunProfile;
   requestClient: AdapterPlatform;
   stableNamedContinuation: NonNullable<WorkflowRequestPolicy["stableNamedContinuation"]> | null;
-  corePrimaryLineage?: CorePrimaryLineageV2;
 }): boolean {
   if (input.runProfile === "primary") return input.requestClient === "discord";
   return input.stableNamedContinuation !== null;
@@ -60,16 +62,6 @@ export function applyCompleteLevel1Tools(
 ): void {
   target.setTools(toolset.tools);
   target.setActiveTools(new Set(Object.keys(toolset.tools)));
-}
-
-export function completeLevel1ToolMapping(toolset: BuiltLevel1Toolset): {
-  tools: ToolSet;
-  catalogMetadata: BuiltLevel1Toolset["catalogMetadata"];
-} {
-  return {
-    tools: toolset.tools,
-    catalogMetadata: toolset.catalogMetadata,
-  };
 }
 
 export function formatClaudeLifecycleLogFields(
@@ -173,7 +165,6 @@ export async function createCoreClaudeComposition(
   const logger = createLogger({ module: "bus-agent-runner" });
   if (activeBinding.resolved.provider !== "claude-code")
     return { run: null, namedRuntime: null, primaryRuntime: null };
-  const claudeCodeToolMapping = completeLevel1ToolMapping(activeBinding.toolset);
   const continuationStore = input.transcriptStore;
   const materializeClaude = async (
     nativeSession?: Parameters<typeof materializeClaudeCodeRunResult>[0]["nativeSession"],
@@ -181,11 +172,10 @@ export async function createCoreClaudeComposition(
     const options = {
       modelId: activeBinding.resolved.modelId,
       cwd: executionCwd,
-      tools: claudeCodeToolMapping.tools,
-      catalogMetadata: claudeCodeToolMapping.catalogMetadata,
+      tools: activeBinding.toolset.tools,
+      catalogMetadata: activeBinding.toolset.catalogMetadata,
       // Core admits no Claude built-ins; Lilac remains the only tool source.
       builtInTools: [],
-      reasoning: activeBinding.resolved.reasoning,
       ...(nativeSession ? { nativeSession } : {}),
       execute: async (request) => {
         const agent = input.getAgent();
@@ -199,21 +189,13 @@ export async function createCoreClaudeComposition(
     } satisfies Parameters<typeof materializeClaudeCodeRunResult>[0];
     if (input.materializeClaudeCodeRun) return await input.materializeClaudeCodeRun(options);
     const result = await materializeClaudeCodeRunResult(options);
-    const materialized = result.match<
-      | { kind: "success"; value: import("better-result").InferOk<typeof result> }
-      | { kind: "failure"; error: import("better-result").InferErr<typeof result> }
-    >({
-      ok: (value) => ({ kind: "success", value }),
-      err: (error) => ({ kind: "failure", error }),
-    });
-    if (materialized.kind === "failure") return signalClaudeCompositionHost(materialized.error);
-    return materialized.value;
+    if (result.isErr()) return signalClaudeCompositionHost(result.error);
+    return result.value;
   };
   const shouldPersistClaude = shouldUsePersistentCoreClaudeRuntime({
     runProfile,
     requestClient: next.requestClient,
     stableNamedContinuation,
-    corePrimaryLineage: input.getLineage(),
   });
   if (!shouldPersistClaude || continuationStore === undefined) {
     return {
@@ -297,11 +279,9 @@ export async function createCoreClaudeComposition(
       onDiagnostic: (event, detail, error) =>
         reportClaudeLifecycle(logger, "core_primary_claude.lifecycle", event, detail, error),
     });
-    const primaryRuntime = createdPrimaryRuntime.match({
-      ok: (value) => () => value,
-      err: (error) => () => signalClaudeCompositionHost(error),
-    })();
-    return { run: null, namedRuntime: null, primaryRuntime };
+    if (createdPrimaryRuntime.isErr())
+      return signalClaudeCompositionHost(createdPrimaryRuntime.error);
+    return { run: null, namedRuntime: null, primaryRuntime: createdPrimaryRuntime.value };
   }
   if (stableNamedContinuation !== null && supportsCoreNamedContinuationStore(continuationStore)) {
     const createdNamedRuntime = createCoreNamedClaudeRuntimeResult({
@@ -321,11 +301,8 @@ export async function createCoreClaudeComposition(
       onDiagnostic: (event, detail, error) =>
         reportClaudeLifecycle(logger, "core_named_claude.lifecycle", event, detail, error),
     });
-    const namedRuntime = createdNamedRuntime.match({
-      ok: (value) => () => value,
-      err: (error) => () => signalClaudeCompositionHost(error),
-    })();
-    return { run: null, namedRuntime, primaryRuntime: null };
+    if (createdNamedRuntime.isErr()) return signalClaudeCompositionHost(createdNamedRuntime.error);
+    return { run: null, namedRuntime: createdNamedRuntime.value, primaryRuntime: null };
   }
   return {
     run: await waitForPreAgent(materializeClaude()),
@@ -350,7 +327,7 @@ export async function canonicalClaudeExecutionCwd(
     if (isPanic(resolved.error.cause)) throw resolved.error.cause;
     return path.resolve(executionCwd);
   }
-  return resolved.match({ ok: (value) => value, err: () => path.resolve(executionCwd) });
+  return resolved.value;
 }
 
 function reportClaudeLifecycle(

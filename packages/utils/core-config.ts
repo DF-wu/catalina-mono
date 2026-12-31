@@ -4,8 +4,7 @@ import fs from "node:fs/promises";
 import { Result, TaggedError, type Result as ResultType } from "better-result";
 
 import { env } from "./env";
-import { capturePromiseResult, captureResultOutcome, errorMessage, isPanic } from "./runtime-utils";
-import { findWorkspaceRoot } from "./find-root";
+import { errorMessage, settlePromiseResult, settleSyncResult } from "./runtime-utils";
 import { createLogger } from "./logging";
 import { formatModelProviderOptionWarning } from "./model-provider-option-validation";
 import { configureOpenAICompatibleServers } from "./openai-compatible-servers";
@@ -14,31 +13,9 @@ import {
   CORE_PROMPT_FILES,
   promptWorkspaceSignature,
 } from "./agent-prompts";
-import {
-  coreConfigInputSchemaV1,
-  coreConfigSchema,
-  decodeCoreConfigV1,
-  decodeCoreConfigV1ToUniversal,
-  parseCoreConfigV1,
-  parseCoreConfigV1ToUniversal,
-  CoreConfigV1Invalid,
-} from "./core-config/v1";
-import {
-  coreConfigInputSchemaV2,
-  decodeCoreConfigV2,
-  decodeCoreConfigV2ToUniversal,
-  parseCoreConfigV2,
-  parseCoreConfigV2ToUniversal,
-  CoreConfigV2Invalid,
-} from "./core-config/v2";
-import {
-  coreConfigInputSchemaV3,
-  decodeCoreConfigV3,
-  decodeCoreConfigV3ToUniversal,
-  parseCoreConfigV3,
-  parseCoreConfigV3ToUniversal,
-  CoreConfigV3Invalid,
-} from "./core-config/v3";
+import { parseCoreConfigV1ToUniversal, CoreConfigV1Invalid } from "./core-config/v1";
+import { parseCoreConfigV2ToUniversal, CoreConfigV2Invalid } from "./core-config/v2";
+import { parseCoreConfigV3ToUniversal, CoreConfigV3Invalid } from "./core-config/v3";
 import { formatCoreConfigKeyPath } from "./core-config/unknown-keys";
 import {
   CoreConfigMustBeObject,
@@ -60,26 +37,8 @@ import type {
   DiscordUserAliasConfig,
 } from "./core-config/types";
 
+export { parseCoreConfigV1ToUniversal, parseCoreConfigV2ToUniversal, parseCoreConfigV3ToUniversal };
 export {
-  coreConfigInputSchemaV1,
-  coreConfigSchema,
-  coreConfigInputSchemaV2,
-  decodeCoreConfigV1,
-  decodeCoreConfigV1ToUniversal,
-  decodeCoreConfigV2,
-  decodeCoreConfigV2ToUniversal,
-  parseCoreConfigV1,
-  parseCoreConfigV1ToUniversal,
-  parseCoreConfigV2,
-  parseCoreConfigV2ToUniversal,
-  coreConfigInputSchemaV3,
-  decodeCoreConfigV3,
-  decodeCoreConfigV3ToUniversal,
-  parseCoreConfigV3,
-  parseCoreConfigV3ToUniversal,
-};
-export {
-  DEFAULT_DISCORD_ATTACHMENT_CACHE_TTL_MS,
   DEFAULT_TRANSCRIPT_RETENTION_MAX_AGE_MS,
   DEFAULT_TRANSCRIPT_RETENTION_MAX_REQUESTS,
   MODEL_REASONING_EFFORTS,
@@ -100,7 +59,6 @@ export type {
   BlobStorageConfig,
   ConfiguredModelChainEntry,
   ConfiguredModelRef,
-  ConfigParser,
   CoreConfig,
   CoreConfigKeyPath,
   CoreConfigModelOptionWarning,
@@ -169,15 +127,6 @@ export function resolveCoreConfigPath(options?: { dataDir?: string }): string {
   return path.join(dataDir, "core-config.yaml");
 }
 
-async function resolveCoreConfigTemplatePath(): Promise<string> {
-  // Prefer an internal template so docker volume mounts can't hide it.
-  const internal = path.join(import.meta.dir, "config-templates", "core-config.example.yaml");
-  if (await Bun.file(internal).exists()) return internal;
-
-  // Back-compat for older layouts.
-  return path.resolve(findWorkspaceRoot(), "data", "core-config.example.yaml");
-}
-
 export async function seedCoreConfig(options?: { dataDir?: string; overwrite?: boolean }): Promise<{
   dataDir: string;
   configPath: string;
@@ -193,8 +142,9 @@ export async function seedCoreConfig(options?: { dataDir?: string; overwrite?: b
   const existed = await Bun.file(configPath).exists();
 
   if (!existed || overwrite) {
-    const templatePath = await resolveCoreConfigTemplatePath();
-    const template = await Bun.file(templatePath).text();
+    const template = await Bun.file(
+      path.join(import.meta.dir, "config-templates", "core-config.example.yaml"),
+    ).text();
     await Bun.write(configPath, template);
   }
 
@@ -206,52 +156,28 @@ export async function seedCoreConfig(options?: { dataDir?: string; overwrite?: b
   };
 }
 
-async function ensureDataDirSeeded() {
-  await seedCoreConfig({ overwrite: false });
-}
-
 export class CoreConfigYamlInvalid extends TaggedError("CoreConfigYamlInvalid")<{
   readonly cause: unknown;
   readonly message: string;
 }> {}
 
 export function decodeCoreConfigYaml(raw: string): ResultType<unknown, CoreConfigYamlInvalid> {
-  const captured = Result.try({
-    try: () => Bun.YAML.parse(raw),
-    catch: (cause) => ({ cause }),
-  });
-  const outcome = captured.match<
-    | { readonly kind: "result"; readonly result: ResultType<unknown, CoreConfigYamlInvalid> }
-    | { readonly kind: "panic"; readonly panic: import("better-result").Panic }
-  >({
-    ok: (value) => ({ kind: "result", result: Result.ok(value) }),
-    err: ({ cause }) =>
-      isPanic(cause)
-        ? { kind: "panic", panic: cause }
-        : {
-            kind: "result",
-            result: Result.err(
-              new CoreConfigYamlInvalid({
-                cause,
-                message: `Failed to parse core-config.yaml: ${errorMessage(cause)}`,
-              }),
-            ),
-          },
-  });
-  if (outcome.kind === "panic") throw outcome.panic;
-  return outcome.result;
+  const parsed = settleSyncResult(() => Bun.YAML.parse(raw));
+  if (parsed.kind === "panic") throw parsed.panic;
+  if (parsed.kind === "value") return Result.ok(parsed.value);
+  const cause = parsed.restoreCause();
+  return Result.err(
+    new CoreConfigYamlInvalid({
+      cause,
+      message: `Failed to parse core-config.yaml: ${errorMessage(cause)}`,
+    }),
+  );
 }
 
 export function readCoreConfigVersion(raw: unknown): CoreConfigVersion {
   const result = readCoreConfigVersionResult(raw);
-  const resolved = result.match<
-    { readonly value: CoreConfigVersion } | { readonly error: CoreConfigVersionInvalid }
-  >({
-    ok: (value) => ({ value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw new Error(resolved.error.message);
-  return resolved.value;
+  if (result.isErr()) throw new Error(result.error.message);
+  return result.value;
 }
 
 export function parseCoreConfigResult(
@@ -285,22 +211,8 @@ export async function parseCoreConfig(
   options?: CoreConfigParseOptions,
 ): Promise<CoreConfig> {
   const result = parseCoreConfigResult(raw, options);
-  const resolved = result.match<
-    | { readonly value: CoreConfig }
-    | {
-        readonly error:
-          | CoreConfigVersionInvalid
-          | CoreConfigMustBeObject
-          | CoreConfigV1Invalid
-          | CoreConfigV2Invalid
-          | CoreConfigV3Invalid;
-      }
-  >({
-    ok: (value) => ({ value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw projectLegacyCoreConfigFailure(resolved.error);
-  return resolved.value;
+  if (result.isErr()) throw projectLegacyCoreConfigFailure(result.error);
+  return result.value;
 }
 
 function projectLegacyCoreConfigFailure(
@@ -354,48 +266,34 @@ function warnPendingPromptTemplateMerges(pending: readonly string[]): void {
 export async function getCoreConfig(options?: { forceReload?: boolean }): Promise<CoreConfig> {
   const forceReload = options?.forceReload ?? false;
 
-  await ensureDataDirSeeded();
+  await seedCoreConfig();
 
   const filePath = resolveCoreConfigPath();
 
   if (!forceReload && cached) {
-    const inspected = await capturePromiseResult(async () => ({
+    const inspected = await settlePromiseResult(async () => ({
       stat: await Bun.file(filePath).stat(),
       promptSig: await promptWorkspaceSignature(),
     }));
-    const inspectOutcome = captureResultOutcome(inspected);
-    if (!inspectOutcome.ok && isPanic(inspectOutcome.error)) throw inspectOutcome.error;
-    const cacheMatches =
-      inspectOutcome.ok &&
-      cachedFingerprint !== null &&
-      configFileFingerprint(inspectOutcome.value.stat) === cachedFingerprint &&
-      cachedPromptFingerprint !== null &&
-      inspectOutcome.value.promptSig.fingerprint === cachedPromptFingerprint;
-    if (cacheMatches) return cached;
+    if (inspected.kind === "panic") throw inspected.panic;
+    if (inspected.kind === "value") {
+      const cacheMatches =
+        cachedFingerprint !== null &&
+        configFileFingerprint(inspected.value.stat) === cachedFingerprint &&
+        cachedPromptFingerprint !== null &&
+        inspected.value.promptSig.fingerprint === cachedPromptFingerprint;
+      if (cacheMatches) return cached;
+    }
   }
 
   const beforeStat = configFileFingerprint(await Bun.file(filePath).stat());
   const beforePrompts = (await promptWorkspaceSignature()).fingerprint;
   const raw = await Bun.file(filePath).text();
   const decoded = decodeCoreConfigYaml(raw);
-  const decodedValue = decoded.match<unknown | CoreConfigYamlInvalid>({
-    ok: (value) => value,
-    err: (error) => error,
-  });
-  if (CoreConfigYamlInvalid.is(decodedValue)) throw new Error(decodedValue.message);
-  const parsed = parseCoreConfigResult(decodedValue);
-  const cfg = parsed.match<
-    | CoreConfig
-    | CoreConfigVersionInvalid
-    | CoreConfigMustBeObject
-    | CoreConfigV1Invalid
-    | CoreConfigV2Invalid
-    | CoreConfigV3Invalid
-  >({
-    ok: (value) => value,
-    err: (error) => error,
-  });
-  if (TaggedError.is(cfg)) throw projectLegacyCoreConfigFailure(cfg);
+  if (decoded.isErr()) throw new Error(decoded.error.message);
+  const parsed = parseCoreConfigResult(decoded.value);
+  if (parsed.isErr()) throw projectLegacyCoreConfigFailure(parsed.error);
+  const cfg = parsed.value;
 
   // Creates missing prompt files from templates.
   const built = await buildAgentSystemPrompt();
@@ -413,15 +311,13 @@ export async function getCoreConfig(options?: { forceReload?: boolean }): Promis
 
   configureOpenAICompatibleServers(nextCfg.models.providers?.openaiCompatible ?? {});
   cached = nextCfg;
-  const stat = await capturePromiseResult(() => Bun.file(filePath).stat());
-  const statOutcome = captureResultOutcome(stat);
-  if (!statOutcome.ok && isPanic(statOutcome.error)) throw statOutcome.error;
-  cachedFingerprint = statOutcome.ok ? configFileFingerprint(statOutcome.value) : null;
+  const stat = await settlePromiseResult(() => Bun.file(filePath).stat());
+  if (stat.kind === "panic") throw stat.panic;
+  cachedFingerprint = stat.kind === "value" ? configFileFingerprint(stat.value) : null;
 
-  const signature = await capturePromiseResult(() => promptWorkspaceSignature());
-  const signatureOutcome = captureResultOutcome(signature);
-  if (!signatureOutcome.ok && isPanic(signatureOutcome.error)) throw signatureOutcome.error;
-  cachedPromptFingerprint = signatureOutcome.ok ? signatureOutcome.value.fingerprint : null;
+  const signature = await settlePromiseResult(() => promptWorkspaceSignature());
+  if (signature.kind === "panic") throw signature.panic;
+  cachedPromptFingerprint = signature.kind === "value" ? signature.value.fingerprint : null;
 
   if (cachedFingerprint !== beforeStat || cachedPromptFingerprint !== beforePrompts) {
     cachedFingerprint = null;
@@ -446,20 +342,7 @@ export function resolveDiscoveryDbPath(): string {
   return path.join(env.dataDir, "discovery.db");
 }
 
-export function resolveDiscordToken(cfg: CoreConfig): string {
-  const result = resolveDiscordTokenResult(cfg);
-  const resolved = result.match<
-    { readonly value: string } | { readonly error: DiscordTokenMissing }
-  >({
-    ok: (value) => ({ value }),
-    err: (error) => ({ error }),
-  });
-  if ("error" in resolved) throw new Error(resolved.error.message);
-  return resolved.value;
-}
-
 export class DiscordTokenMissing extends TaggedError("DiscordTokenMissing")<{
-  readonly environmentVariable: string;
   readonly message: string;
 }> {}
 
@@ -471,7 +354,6 @@ export function resolveDiscordTokenResult(
   if (!value) {
     return Result.err(
       new DiscordTokenMissing({
-        environmentVariable: key,
         message: `Discord token missing: env var ${key} is not set (set it or change surface.discord.tokenEnv in core-config.yaml)`,
       }),
     );

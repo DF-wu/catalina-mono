@@ -1,4 +1,4 @@
-import { captureError } from "../shared/error-capture";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import Elysia, { NotFoundError } from "elysia";
 import {
   createLogger,
@@ -37,7 +37,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
-import { isLevel2ContributionAllowedForNativeProfile } from "../plugins/profile-authority";
+import { isLevel2ContributionAllowedForNativeProfile } from "@stanley2058/lilac-plugin-runtime/profile-authority";
 
 import {
   BridgeFnRequest,
@@ -54,14 +54,18 @@ import {
   type ToolServerHealthSnapshot,
   type ToolServerLagIncident,
 } from "./health-state";
-import type { RequestContext, ServerTool } from "./types";
+import type { RequestContext, ServerTool } from "@stanley2058/lilac-surface-contracts/server-tool";
 import { bindRequestInvocationCwd } from "./request-invocation-cwd";
-import type { AuthenticatedSurfaceOrigin, SurfacePrincipal } from "../surface/types";
+import { builtinToolCallTimeoutMs } from "./tool-call-timeouts";
+import type {
+  AuthenticatedSurfaceOrigin,
+  SurfacePrincipal,
+} from "@stanley2058/lilac-surface-contracts/types";
 import {
-  getBuiltinSurfaceProtocol,
-  resolveAuthenticatedRequestSafetyMode,
-} from "../surface/builtin-surface-protocols";
-import { resolveSessionSafetyMode } from "../surface/session-policy";
+  isSensitivePreviewKey,
+  redactSecrets,
+} from "@stanley2058/lilac-tool-results/secret-redaction";
+import { getBuiltinSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
 import type { AuthenticatedRequestOrigin } from "./request-message-cache";
 
 type ToolPluginManagerLike = {
@@ -79,7 +83,6 @@ type ToolPluginManagerLike = {
 
 type ToolCallTimeoutOptions = {
   defaultTimeoutMs?: number;
-  perToolMs?: Record<string, number>;
 };
 
 type ToolJsonValue = string | number | boolean | null | ToolJsonValue[] | ToolJsonObject;
@@ -203,24 +206,7 @@ const toolRequestHeadersSchema = z.object({
   "x-lilac-current-turn-user-id": z.string().optional(),
 });
 
-const SENSITIVE_PREVIEW_KEYS = new Set([
-  "authorization",
-  "Authorization",
-  "apiKey",
-  "apikey",
-  "token",
-  "access",
-  "refresh",
-  "idToken",
-  "code",
-  "pkceVerifier",
-  "privateKey",
-  "privateKeyPem",
-  "private_key",
-  "pem",
-  "keyPath",
-  "password",
-]);
+const MAX_INPUT_PREVIEW_CHARS = 2_000;
 
 class ToolServerOptionsInvalid extends TaggedError("ToolServerOptionsInvalid")<{
   readonly message: string;
@@ -240,15 +226,7 @@ class ToolRequestAuthenticationError extends TaggedError("ToolRequestAuthenticat
   readonly message: string;
 }> {}
 
-class ToolSafetyModeResolutionError extends TaggedError("ToolSafetyModeResolutionError")<{
-  readonly source: "server-provider" | "config";
-  readonly sessionId?: string;
-  readonly cause: unknown;
-  readonly message: string;
-}> {}
-
 class ToolRouteNotFound extends TaggedError("ToolRouteNotFound")<{
-  readonly callableId: string;
   readonly message: string;
 }> {}
 
@@ -258,14 +236,15 @@ function projectToolPayloadForPreview(value: ToolJsonValue): ToolJsonValue {
   return Object.fromEntries(
     Object.entries(value).map(([key, nested]): [string, ToolJsonValue] => [
       key,
-      SENSITIVE_PREVIEW_KEYS.has(key) ? "<redacted>" : projectToolPayloadForPreview(nested),
+      isSensitivePreviewKey(key) ? "<redacted>" : projectToolPayloadForPreview(nested),
     ]),
   );
 }
 
-function safeJsonPreview(value: ToolJsonObject, maxChars = 2000): string {
+function safeJsonPreview(value: ToolJsonObject): string {
   const raw = JSON.stringify(projectToolPayloadForPreview(value));
-  return raw.length > maxChars ? `${raw.slice(0, maxChars)}...` : raw;
+  const preview = redactSecrets(raw.slice(0, MAX_INPUT_PREVIEW_CHARS));
+  return raw.length > MAX_INPUT_PREVIEW_CHARS ? `${preview}...` : preview;
 }
 
 function safeToolInputPreview(callableId: string, input: ToolJsonObject): string {
@@ -291,7 +270,7 @@ function frameworkErrorLogProjection<TError>(error: TError): Readonly<Record<str
 }
 
 function toolServerTaggedErrorLogProjection(
-  error: ToolPluginManagerError | ToolPluginCleanupError | ToolSafetyModeResolutionError,
+  error: ToolPluginManagerError | ToolPluginCleanupError,
   context: Readonly<Record<string, unknown>> = {},
 ): Readonly<Record<string, unknown>> {
   return { ...context, ...formatTaggedErrorForLog(error) };
@@ -382,6 +361,12 @@ function projectPublicHealth({ ok, live, ready }: ToolServerHealthSnapshot) {
 
 type SafetyMode = "trusted" | "restricted";
 
+function requestSafetyMode(ctx: RequestContext): SafetyMode {
+  if (ctx.operator) return "trusted";
+  if (ctx.controlPolicy) return ctx.safetyMode ?? "restricted";
+  return "restricted";
+}
+
 const RESTRICTED_LEVEL2_ALLOWED = new Set([
   "fetch",
   "search",
@@ -455,7 +440,6 @@ function estimateJsonBytes(value: ToolJsonObject): number {
 export type ToolServerOptions = {
   tools?: ServerTool[];
   pluginManager?: ToolPluginManagerLike;
-  app?: Elysia;
   logger?: Logger;
   toolCallTimeouts?: ToolCallTimeoutOptions;
   healthConfig?: ToolServerHealthConfig;
@@ -487,21 +471,19 @@ export type ToolServerOptions = {
     canonicalCwd: string;
     safetyMode: SafetyMode;
   } | null;
-  resolveServerSafetyMode?: (context: RequestContext) => Promise<SafetyMode>;
   reportFatalToolCallDefect?: (defect: FatalToolCallDefect) => void;
 };
 
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_RELOAD_WAIT_MS = 5 * 60 * 1000;
 const SERVER_OWNED_RELOAD_CALLABLE_ID = "onboarding.reload_tools";
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 
 function adaptResultToHost<T, E>(result: ResultType<T, E>, toError: (error: E) => unknown): T {
-  return result.match<() => T>({
-    ok: (value) => () => value,
-    err: (error) => () => {
-      throw toError(error);
-    },
-  })();
+  if (result.isErr()) {
+    throw toError(result.error);
+  }
+  return result.value;
 }
 
 function validateToolServerOptions(
@@ -535,12 +517,6 @@ function adaptToolAuthenticationResultToElysia(
 function adaptToolRequestHeadersResultToElysia(
   result: ResultType<ToolRequestHeaders, ToolRequestHeadersInvalid>,
 ): ToolRequestHeaders {
-  return adaptResultToHost(result, (error) => new Error(error.message));
-}
-
-function adaptSafetyModeResultToElysia(
-  result: ResultType<SafetyMode, ToolSafetyModeResolutionError>,
-): SafetyMode {
   return adaptResultToHost(result, (error) => new Error(error.message));
 }
 
@@ -586,10 +562,6 @@ function createDeadlineSignal(timeoutMs: number): {
   };
 }
 
-function timeoutForTool(toolId: string, options?: ToolCallTimeoutOptions): number {
-  return options?.perToolMs?.[toolId] ?? options?.defaultTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS;
-}
-
 function countLoadedExternalPlugins(statuses: readonly ToolPluginStatus[] | undefined): number {
   if (!statuses) return 0;
   return statuses.filter((status) => status.source === "external" && status.state === "loaded")
@@ -622,22 +594,11 @@ export function normalizeSuccessfulToolValue(
     },
     catch: (cause) => ({ restoreCause: () => cause }),
   });
-  const settlement = normalized.match<
-    | {
-        readonly kind: "normalized";
-        readonly outcome:
-          | { readonly kind: "valid"; readonly value: ToolJsonValue }
-          | { readonly kind: "invalid" };
-      }
-    | { readonly kind: "serialization-failed"; readonly restoreCause: () => unknown }
-  >({
-    ok: (outcome) => ({ kind: "normalized", outcome }),
-    err: ({ restoreCause }) => ({ kind: "serialization-failed", restoreCause }),
-  });
-  if (settlement.kind === "serialization-failed") {
+  if (normalized.isErr()) {
+    const { restoreCause } = normalized.error;
     const classified = Result.try({
       try: () => {
-        const cause = settlement.restoreCause();
+        const cause = restoreCause();
         return isPluginPanic(cause)
           ? ({ kind: "panic", panic: cause } as const)
           : ({ kind: "ordinary" } as const);
@@ -654,16 +615,10 @@ export function normalizeSuccessfulToolValue(
       new ToolPayloadInvalid({ message: TOOL_CALL_OUTPUT_CONTRACT_DEFECT_MESSAGE }),
     );
   }
-  const outcome = settlement.outcome;
+  const outcome = normalized.value;
   return outcome.kind === "valid"
     ? Result.ok(outcome.value)
     : Result.err(new ToolPayloadInvalid({ message: TOOL_CALL_OUTPUT_CONTRACT_DEFECT_MESSAGE }));
-}
-
-function signalFatalToolCallDefectToProcess(defect: FatalToolCallDefect): void {
-  queueMicrotask(() => {
-    throw defect;
-  });
 }
 
 type ToolCallDefect = { readonly panic: boolean; readonly message: string };
@@ -681,15 +636,12 @@ async function containToolCallDefect(
     try: () => promise,
     catch: captureError,
   });
-  return captured.match<() => ServerToolResult>({
-    ok: (result) => () => result,
-    err:
-      ({ cause }) =>
-      () => {
-        Result.try({ try: () => report(projectToolCallDefect(cause)), catch: captureError });
-        return Result.err(failure);
-      },
-  })();
+  if (captured.isErr()) {
+    const { cause } = captured.error;
+    Result.try({ try: () => report(projectToolCallDefect(cause)), catch: captureError });
+    return Result.err(failure);
+  }
+  return captured.value;
 }
 
 export function createToolServer(options: ToolServerOptions) {
@@ -704,8 +656,7 @@ export function createToolServer(options: ToolServerOptions) {
 
   const staticTools = options.tools ?? [];
   const serverStartedAt = Date.now();
-  const reportFatalToolCallDefect =
-    options.reportFatalToolCallDefect ?? signalFatalToolCallDefectToProcess;
+  const buildInfo = getBuildInfo({ cwd: MODULE_DIR });
 
   let callMapping = new Map<string, ServerTool>();
   let level2ContributionMapping = new Map<string, Level2ContributionInfo>();
@@ -721,7 +672,7 @@ export function createToolServer(options: ToolServerOptions) {
     externalHealthProvider: options.healthProvider,
     activeLevel1WorkProvider: options.activeLevel1WorkProvider,
     onUnhealthy: options.onUnhealthy,
-    reportFatalDefect: reportFatalToolCallDefect,
+    reportFatalDefect: options.reportFatalToolCallDefect,
     ...options.healthConfig,
   });
 
@@ -741,13 +692,11 @@ export function createToolServer(options: ToolServerOptions) {
     run: () => Promise<Result<void, ToolPluginManagerError>>,
   ): Promise<ResultType<void, ToolPluginManagerError>> {
     const result = await run();
-    return result.match<() => ResultType<void, ToolPluginManagerError>>({
-      ok: () => () => result,
-      err: (error) => () => {
-        logPluginError(operation, error);
-        return error._tag === "ToolPluginReloadCommittedCleanupError" ? Result.ok() : result;
-      },
-    })();
+    if (result.isErr()) {
+      logPluginError(operation, result.error);
+      return result.error._tag === "ToolPluginReloadCommittedCleanupError" ? Result.ok() : result;
+    }
+    return result;
   }
 
   function contributionForTool(tool: ServerTool): Level2ContributionInfo {
@@ -801,10 +750,10 @@ export function createToolServer(options: ToolServerOptions) {
         }
         if (panic === undefined) panic = settled.reason;
       } else {
-        settled.value.match<() => void>({
-          ok: () => () => undefined,
-          err: (error) => () => logPluginError(operation, error),
-        })();
+        const result = settled.value;
+        if (result.isErr()) {
+          logPluginError(operation, result.error);
+        }
       }
     }
     if (panic) return adaptPanicToToolServerHost(panic);
@@ -823,9 +772,11 @@ export function createToolServer(options: ToolServerOptions) {
     let transferred = false;
     let released = false;
     let blocksReload = true;
+    let reloadWaitTimer: ReturnType<typeof setTimeout> | undefined;
     const stopBlockingReload = () => {
       if (!blocksReload) return;
       blocksReload = false;
+      clearTimeout(reloadWaitTimer);
       activeToolCallLeases--;
       if (activeToolCallLeases === 0 && toolCallsDrained) {
         const drained = toolCallsDrained;
@@ -846,6 +797,13 @@ export function createToolServer(options: ToolServerOptions) {
     return {
       transfer() {
         transferred = true;
+      },
+      // A reload holds back every new call while it waits, so a long invocation must not hold it.
+      // Without a generation, a reload would destroy the tool under a call that still works.
+      limitReloadWait() {
+        if (!generation) return;
+        reloadWaitTimer = setTimeout(stopBlockingReload, MAX_RELOAD_WAIT_MS);
+        reloadWaitTimer.unref?.();
       },
       // Only a retained plugin generation can survive reload while its call is unfinished.
       abandon() {
@@ -908,33 +866,6 @@ export function createToolServer(options: ToolServerOptions) {
     );
   }
 
-  async function captureSafetyModeProvider<TValue extends SafetyMode | CoreConfig>(
-    ctx: RequestContext,
-    source: "server-provider" | "config",
-    provider: () => Promise<TValue>,
-  ): Promise<ResultType<TValue, ToolSafetyModeResolutionError>> {
-    const captured = await Result.tryPromise({
-      try: provider,
-      catch: captureError,
-    });
-    return captured.match<() => ResultType<TValue, ToolSafetyModeResolutionError>>({
-      ok: (value) => () => Result.ok(value),
-      err:
-        ({ cause }) =>
-        () => {
-          if (isPanic(cause)) return adaptPanicToToolServerHost(cause);
-          return Result.err(
-            new ToolSafetyModeResolutionError({
-              source,
-              sessionId: ctx.sessionId,
-              cause: safePluginExceptionCause(cause),
-              message: opaquePluginExceptionMessage(cause),
-            }),
-          );
-        },
-    })();
-  }
-
   function captureAuthenticationOperation<TValue>(
     run: () => TValue,
   ): Promise<ResultType<Awaited<TValue>, ToolRequestAuthenticationError>> {
@@ -945,87 +876,24 @@ export function createToolServer(options: ToolServerOptions) {
         try: () => Promise.resolve(run()),
         catch: captureError,
       });
-      return captured.match<() => ResultType<Awaited<TValue>, ToolRequestAuthenticationError>>({
-        ok: (value) => () => Result.ok(value),
-        err:
-          ({ cause }) =>
-          () => {
-            if (isPanic(cause)) return adaptPanicToToolServerHost(cause);
-            return Result.err(
-              new ToolRequestAuthenticationError({
-                unavailable: true,
-                cause: safePluginExceptionCause(cause),
-                message: opaquePluginExceptionMessage(cause),
-              }),
-            );
-          },
-      })();
-    }
-  }
-
-  async function resolveSafetyMode(
-    ctx: RequestContext,
-    getConfig = options.getConfig,
-  ): Promise<ResultType<SafetyMode, ToolSafetyModeResolutionError>> {
-    if (ctx.operator) return Result.ok("trusted");
-    if (ctx.controlPolicy) return Result.ok(ctx.safetyMode ?? "restricted");
-    if (ctx.safetyMode === "restricted") return Result.ok("restricted");
-    if (!ctx.serverOwnedRequest) return Result.ok("restricted");
-    let assertedSafetyMode: SafetyMode = "restricted";
-    if (ctx.requestClient === "discord") {
-      const serverSafetyModeProvider = options.resolveServerSafetyMode;
-      if (serverSafetyModeProvider) {
-        const resolved = await captureSafetyModeProvider(ctx, "server-provider", () =>
-          serverSafetyModeProvider(ctx),
+      if (captured.isErr()) {
+        const { cause } = captured.error;
+        if (isPanic(cause)) return adaptPanicToToolServerHost(cause);
+        return Result.err(
+          new ToolRequestAuthenticationError({
+            unavailable: true,
+            cause: safePluginExceptionCause(cause),
+            message: opaquePluginExceptionMessage(cause),
+          }),
         );
-        const resolvedValue = resolved.match({ ok: (value) => value, err: () => null });
-        if (!resolvedValue) return resolved;
-        assertedSafetyMode = resolvedValue;
-      } else {
-        const sessionId = ctx.sessionId;
-        if (!sessionId || !getConfig) return Result.ok("restricted");
-        const loaded = await captureSafetyModeProvider(ctx, "config", getConfig);
-        const loadedValue = loaded.match({ ok: (value) => value, err: () => null });
-        if (!loadedValue) return loaded.map(() => "restricted");
-        assertedSafetyMode = resolveSessionSafetyMode(loadedValue, sessionId);
       }
+      return Result.ok(captured.value);
     }
-    return Result.ok(
-      resolveAuthenticatedRequestSafetyMode({
-        projection: {
-          requestClient: ctx.requestClient ?? "unknown",
-          source: "external",
-          verifiedIngress: ctx.serverOwnedRequest,
-        },
-        assertedSafetyMode,
-        correlatedAuthority: true,
-      }),
-    );
-  }
-
-  function resolveSafetyModeFailClosed(
-    result: ResultType<SafetyMode, ToolSafetyModeResolutionError>,
-  ): SafetyMode {
-    return result.match<() => SafetyMode>({
-      ok: (value) => () => value,
-      err: (error) => () => {
-        if (error.source === "server-provider") return adaptSafetyModeResultToElysia(result);
-        logger.warn(
-          "failed to resolve tool request safety mode",
-          toolServerTaggedErrorLogProjection(error),
-        );
-        return "restricted";
-      },
-    })();
   }
 
   async function listToolsForContext(ctx: RequestContext) {
-    let configPromise: Promise<CoreConfig> | undefined;
-    const getConfig = options.getConfig;
-    const loadConfig = getConfig ? () => (configPromise ??= getConfig()) : undefined;
-    const safetyMode = resolveSafetyModeFailClosed(await resolveSafetyMode(ctx, loadConfig));
-
-    const config = ctx.subagentProfile && loadConfig ? await loadConfig() : undefined;
+    const safetyMode = requestSafetyMode(ctx);
+    const config = ctx.subagentProfile ? await options.getConfig?.() : undefined;
     const visible: Array<{
       callableId: string;
       name: string;
@@ -1241,7 +1109,6 @@ export function createToolServer(options: ToolServerOptions) {
     if (tool) return Result.ok(tool);
     return Result.err(
       new ToolRouteNotFound({
-        callableId,
         message: `Unknown callable ID '${callableId}'`,
       }),
     );
@@ -1260,7 +1127,6 @@ export function createToolServer(options: ToolServerOptions) {
     ) {
       return Result.err(
         new ToolRouteNotFound({
-          callableId: params.callableId,
           message: `Unknown callable ID '${params.callableId}'`,
         }),
       );
@@ -1268,7 +1134,7 @@ export function createToolServer(options: ToolServerOptions) {
     return lookupTool(params.callableId);
   }
 
-  const app = options.app ?? new Elysia();
+  const app = new Elysia();
 
   app.onError(({ code, error }) => {
     logger.error("tool-server error", { code, ...frameworkErrorLogProjection(error) });
@@ -1305,7 +1171,6 @@ export function createToolServer(options: ToolServerOptions) {
   app.get(
     "/versionz",
     async () => {
-      const buildInfo = getBuildInfo({ cwd: MODULE_DIR });
       const loadedExternalPlugins = countLoadedExternalPlugins(
         options.pluginManager?.getStatuses?.(),
       );
@@ -1372,29 +1237,25 @@ export function createToolServer(options: ToolServerOptions) {
     result: ServerToolResult,
   ): Promise<ServerToolResult> {
     if (callableId !== SERVER_OWNED_RELOAD_CALLABLE_ID) return result;
-    const shouldReload = result.match({ ok: () => true, err: () => false });
-    if (!shouldReload) return result;
+    if (result.isErr()) return result;
 
     const reloaded = await Result.tryPromise({
       try: reloadTools,
       catch: captureError,
     });
-    return reloaded.match<() => ServerToolResult>({
-      ok: () => () => result,
-      err:
-        ({ cause }) =>
-        () => {
-          if (isPanic(cause)) return adaptPanicToToolServerHost(cause);
-          return Result.err(
-            serverToolFailure({
-              kind: "unavailable",
-              code: "onboarding_unavailable",
-              message: "Tool reload failed",
-              retryable: true,
-            }),
-          );
-        },
-    })();
+    if (reloaded.isErr()) {
+      const { cause } = reloaded.error;
+      if (isPanic(cause)) return adaptPanicToToolServerHost(cause);
+      return Result.err(
+        serverToolFailure({
+          kind: "unavailable",
+          code: "onboarding_unavailable",
+          message: "Tool reload failed",
+          retryable: true,
+        }),
+      );
+    }
+    return result;
   }
 
   app.post("/reload", async ({ headers }) => {
@@ -1419,7 +1280,7 @@ export function createToolServer(options: ToolServerOptions) {
     const { context: ctx } = adaptToolAuthenticationResultToElysia(
       await authenticateContext(decodedHeaders),
     );
-    const safetyMode = resolveSafetyModeFailClosed(await resolveSafetyMode(ctx));
+    const safetyMode = requestSafetyMode(ctx);
     adaptToolRouteResultToElysia(
       await lookupHelpTool({ callableId: params.callableId, context: ctx, safetyMode }),
     );
@@ -1431,7 +1292,6 @@ export function createToolServer(options: ToolServerOptions) {
       return adaptToolRouteResultToElysia(
         Result.err(
           new ToolRouteNotFound({
-            callableId: params.callableId,
             message: `Unknown callable ID '${params.callableId}'`,
           }),
         ),
@@ -1447,8 +1307,7 @@ export function createToolServer(options: ToolServerOptions) {
       const startedAt = Date.now();
 
       const toolResult = lookupTool(body.callableId);
-      const tool = toolResult.match({ ok: (value) => value, err: () => null });
-      if (!tool) {
+      if (toolResult.isErr()) {
         return {
           status: "error" as const,
           error: serverToolFailure({
@@ -1459,6 +1318,7 @@ export function createToolServer(options: ToolServerOptions) {
           }),
         };
       }
+      const tool = toolResult.value;
 
       const decodedHeaders = decodeToolRequestHeaders(headers);
       if (decodedHeaders.isErr()) {
@@ -1503,38 +1363,7 @@ export function createToolServer(options: ToolServerOptions) {
         };
       }
       const input = decodedInput.value ?? {};
-      const safetyModeResult = await resolveSafetyMode(ctx);
-      const safetyModeOutcome = safetyModeResult.match<
-        { readonly safetyMode: SafetyMode } | { readonly error: ToolSafetyModeResolutionError }
-      >({
-        ok: (value) => ({ safetyMode: value }),
-        err: (error) => ({ error }),
-      });
-      let safetyMode: SafetyMode;
-      if ("error" in safetyModeOutcome) {
-        if (safetyModeOutcome.error.source === "server-provider") {
-          logger.error(
-            "failed to resolve tool request safety mode",
-            toolServerTaggedErrorLogProjection(safetyModeOutcome.error),
-          );
-          return {
-            status: "error" as const,
-            error: serverToolFailure({
-              kind: "internal",
-              code: "safety_mode_resolution_failed",
-              message: "Internal tool server failure",
-              retryable: false,
-            }),
-          };
-        }
-        logger.warn(
-          "failed to resolve tool request safety mode",
-          toolServerTaggedErrorLogProjection(safetyModeOutcome.error),
-        );
-        safetyMode = "restricted";
-      } else {
-        safetyMode = safetyModeOutcome.safetyMode;
-      }
+      const safetyMode = requestSafetyMode(ctx);
       ctx.safetyMode = safetyMode;
       if (
         ctx.controlPolicy?.kind === "heartbeat" &&
@@ -1590,7 +1419,14 @@ export function createToolServer(options: ToolServerOptions) {
       }
       const inputBytes = estimateJsonBytes(input);
       const capturedToolId = toolId(tool);
-      const timeoutMs = timeoutForTool(capturedToolId, options.toolCallTimeouts);
+      const contribution = contributionForTool(tool);
+      const builtinCallableId = contribution.source === "builtin" ? body.callableId : undefined;
+      const timeoutMs =
+        (builtinCallableId === undefined
+          ? undefined
+          : builtinToolCallTimeoutMs(builtinCallableId)) ??
+        options.toolCallTimeouts?.defaultTimeoutMs ??
+        DEFAULT_TOOL_CALL_TIMEOUT_MS;
       const deadlineAt = Date.now() + timeoutMs;
       const timeoutSignal = createDeadlineSignal(timeoutMs);
       const combinedSignal = AbortSignal.any([request.signal, timeoutSignal.signal]);
@@ -1613,8 +1449,6 @@ export function createToolServer(options: ToolServerOptions) {
         input: safeToolInputPreview(body.callableId, input),
       });
 
-      const contribution = contributionForTool(tool);
-      const builtinCallableId = contribution.source === "builtin" ? body.callableId : undefined;
       const toolFailureResponse = (failure: ServerToolFailure) => {
         const safeFailure =
           body.callableId === "mcp.add"
@@ -1675,6 +1509,7 @@ export function createToolServer(options: ToolServerOptions) {
       }
 
       let toolCallTimedOut = false;
+      toolCallLease.limitReloadWait();
       const invocationResult = Promise.resolve()
         .then(() =>
           invokeLevel2Call({
@@ -1692,25 +1527,23 @@ export function createToolServer(options: ToolServerOptions) {
           }),
         )
         .then((output) => {
-          return output.match<() => ServerToolResult>({
-            ok: (result) => () => result,
-            err: (error) => () => {
-              if (body.callableId !== "mcp.add") {
-                logPluginError("level2.call", error, {
-                  toolId: capturedToolId,
-                  callableId: body.callableId,
-                });
-              } else {
-                logger.error("tool plugin operation failed", {
-                  operation: "level2.call",
-                  toolId: capturedToolId,
-                  callableId: body.callableId,
-                  errorTag: formatTaggedErrorForLog(error).errorTag,
-                });
-              }
-              return Result.err(internalPluginCallFailure);
-            },
-          })();
+          if (output.isErr()) {
+            if (body.callableId !== "mcp.add") {
+              logPluginError("level2.call", output.error, {
+                toolId: capturedToolId,
+                callableId: body.callableId,
+              });
+            } else {
+              logger.error("tool plugin operation failed", {
+                operation: "level2.call",
+                toolId: capturedToolId,
+                callableId: body.callableId,
+                errorTag: formatTaggedErrorForLog(output.error).errorTag,
+              });
+            }
+            return Result.err(internalPluginCallFailure);
+          }
+          return output.value;
         })
         .finally(() => {
           return toolCallLease.release();
@@ -1764,8 +1597,8 @@ export function createToolServer(options: ToolServerOptions) {
         const timeoutFailure = serverToolFailure({
           kind: "timeout",
           code: "tool_timeout",
-          message: `Tool call timed out after ${timeoutMs}ms`,
-          retryable: true,
+          message: `Tool call timed out after ${timeoutMs}ms. It may have taken effect, so check before you repeat it.`,
+          retryable: false,
         });
         logger.error("tool.call.result", {
           callableId: body.callableId,
@@ -1788,17 +1621,8 @@ export function createToolServer(options: ToolServerOptions) {
       }
 
       const completed: ServerToolResult = result;
-      const completedOutcome = completed.match<
-        | { readonly kind: "success"; readonly value: unknown }
-        | { readonly kind: "failure"; readonly failure: ServerToolFailure }
-      >({
-        ok: (value) => ({ kind: "success", value }),
-        err: (failure) => ({ kind: "failure", failure }),
-      });
-      if (completedOutcome.kind === "failure") {
-        return toolFailureResponse(completedOutcome.failure);
-      }
-      const normalizedValue = normalizeSuccessfulToolValue(completedOutcome.value);
+      if (completed.isErr()) return toolFailureResponse(completed.error);
+      const normalizedValue = normalizeSuccessfulToolValue(completed.value);
       if (normalizedValue.isErr()) {
         logger.error("tool plugin operation failed", {
           operation: "level2.call",
@@ -1857,23 +1681,21 @@ export function createToolServer(options: ToolServerOptions) {
       },
       catch: captureError,
     });
-    return probe.match({ ok: (ok) => ok, err: () => false });
+    return probe.unwrapOr(false);
   }
 
   function recordCleanupResult(
     label: string,
     result: ResultType<void, Error>,
   ): ToolServerCleanupFailure | undefined {
-    const failure = result.match<ToolServerCleanupFailure | undefined>({
-      ok: () => undefined,
-      err: (cause) => ({ label, cause }),
-    });
-    if (!failure) return undefined;
-    logger.error("tool server cleanup failed", {
-      operation: failure.label,
-      ...frameworkErrorLogProjection(failure.cause),
-    });
-    return failure;
+    if (result.isErr()) {
+      logger.error("tool server cleanup failed", {
+        operation: label,
+        ...frameworkErrorLogProjection(result.error),
+      });
+      return { label, cause: result.error };
+    }
+    return undefined;
   }
 
   function captureCleanupOperation(
@@ -2022,20 +1844,18 @@ export function createToolServer(options: ToolServerOptions) {
       pendingStart = startServers(port);
       const startup = await pendingStart;
       pendingStart = undefined;
-      startup.match<() => void>({
-        ok: () => () => undefined,
-        err: (error) => () => rollbackServerStart(error),
-      })();
+      if (startup.isErr()) {
+        rollbackServerStart(startup.error);
+      }
     },
     stop: async () => {
       await pendingStart;
       const destroy = async () => {
         if (options.pluginManager) {
           const destroyed = await options.pluginManager.destroy();
-          destroyed.match<() => void>({
-            ok: () => () => undefined,
-            err: (error) => () => logPluginError("destroy", error),
-          })();
+          if (destroyed.isErr()) {
+            logPluginError("destroy", destroyed.error);
+          }
         } else {
           await runStaticToolLifecycle("level2.destroy");
         }

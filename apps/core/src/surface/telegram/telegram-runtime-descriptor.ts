@@ -1,7 +1,10 @@
 import { Result } from "better-result";
 
-import type { SurfaceAdapter, SurfaceOperationError } from "../adapter";
-import { resolveBuiltinSurfaceRequestMessageRef } from "../builtin-surface-protocols";
+import type {
+  SurfaceAdapter,
+  SurfaceOperationError,
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import { resolveBuiltinSurfaceRequestMessageRef } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
 import type {
   SurfaceAdapterIngress,
   SurfaceRelayDescriptor,
@@ -11,9 +14,9 @@ import type {
   SurfaceRuntimeHealthPort,
   SurfaceWorkflowProgressPort,
   WorkflowProgressOperationFailed,
-} from "../runtime-descriptor";
-import { workflowProgressOperationFailure } from "../runtime-descriptor";
-import { telegramSurfaceProtocol } from "./telegram-surface-protocol";
+} from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import { workflowProgressOperationFailure } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import { telegramSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/telegram/telegram-surface-protocol";
 
 type TelegramWorkflowProgressOperation = "check-message" | "send" | "edit";
 type TelegramCheckMessageResult = Awaited<

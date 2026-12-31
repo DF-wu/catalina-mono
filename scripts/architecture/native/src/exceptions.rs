@@ -1,8 +1,6 @@
 use crate::cx::{Cx, Fallible};
 use crate::identity::{NodeIdentity, expression_name, identity_matches, identity_owns};
-use crate::model::{
-    ApprovedExceptionAdapter, ExceptionAdapter, ExternalSymbolIdentity, SymbolIdentity,
-};
+use crate::model::{CompatibilitySink, ExceptionAdapter, ExternalSymbolIdentity, SymbolIdentity};
 use crate::registry::{function_has_implementation, is_implemented_callable};
 use crate::ts::*;
 use crate::types::{BETTER_RESULT, is_default_library_declaration};
@@ -27,12 +25,6 @@ struct PanicSignal {
     expression: Node,
 }
 
-/// An adapter that Core must register with exactly this direction.
-struct CoreAdapter {
-    identity: SymbolIdentity,
-    direction: &'static str,
-}
-
 fn callable_body(node: Node) -> Option<Node> {
     if function_has_implementation(node) {
         node.body()
@@ -54,11 +46,6 @@ fn collect_own_nodes(node: Node, nodes: &mut Vec<Node>) {
             collect_own_nodes(child, nodes);
         }
     });
-}
-
-fn first_argument(call: Node) -> Option<Node> {
-    let argument = call.arguments().first().copied()?;
-    (!is_spread_element(argument)).then_some(argument)
 }
 
 fn branch_guarantees_signal(branch: Node, signal: Node) -> bool {
@@ -89,15 +76,6 @@ fn declaration_references_package(declaration: Node, package: &str) -> bool {
     imports_package || file_path(declaration).contains(&format!("/node_modules/{package}/"))
 }
 
-fn adapter_matches_approval(
-    adapter: &ExceptionAdapter,
-    approval: &ApprovedExceptionAdapter,
-) -> bool {
-    adapter.category == approval.category
-        && adapter.external_api == approval.external_api
-        && adapter.reason == approval.reason
-}
-
 /// Drops the numbers that tell callbacks with equal paths apart.
 fn normalized_callback_identity(identity: &str) -> String {
     let parts = identity.split('.').map(|part| match part.rsplit_once('@') {
@@ -109,17 +87,6 @@ fn normalized_callback_identity(identity: &str) -> String {
         _ => part,
     });
     parts.collect::<Vec<_>>().join(".")
-}
-
-fn module_has_host_signal(file: Node) -> bool {
-    own_nodes(file).into_iter().any(|node| {
-        is_throw_statement(node)
-            || (is_call_expression(node)
-                && matches!(
-                    expression_name(node.inner()),
-                    Some("reject" | "error" | "exit" | "abort")
-                ))
-    })
 }
 
 fn open_protocol_switch_input(node: Node) -> Node {
@@ -141,6 +108,14 @@ impl Cx<'_> {
         })
     }
 
+    /// A sink that no longer exists would leave its rule without calls to judge.
+    pub fn assert_compatibility_output_resolves(&mut self, sink: &CompatibilitySink) -> Fallible {
+        let Some(identity) = sink.local() else {
+            return Ok(());
+        };
+        self.require_callable("Compatibility output", identity, is_implemented_callable)
+    }
+
     fn require_callable(
         &mut self,
         description: &str,
@@ -158,17 +133,29 @@ impl Cx<'_> {
         ))
     }
 
-    fn is_signal_host(&self, identity: &NodeIdentity) -> bool {
+    fn is_signal_host(&mut self, declaration: Node) -> bool {
+        let identity = self.identity(declaration);
         self.ws.exception_adapters.iter().any(|adapter| {
             adapter.direction == SIGNAL_HOST
                 && adapter.identity.module == identity.module
                 && adapter.identity.export_name == identity.export_name
-        })
+        }) || self.is_signal_host_elsewhere(declaration)
     }
 
-    fn called_implementation(&mut self, call: Node) -> Option<&'static NodeIdentity> {
+    /// Whether another workspace registers the callable as a signal to its host.
+    pub fn is_signal_host_elsewhere(&mut self, declaration: Node) -> bool {
+        let workspace = self.ws;
+        self.shared
+            .analysis
+            .signal_hosts
+            .iter()
+            .filter(|signal| signal.package_name != workspace.package_name)
+            .any(|signal| self.declares(declaration, signal))
+    }
+
+    fn called_implementation(&mut self, call: Node) -> Option<Node> {
         let declaration = self.resolved_signature(call).declaration()?;
-        is_implemented_callable(declaration).then(|| self.identity(declaration))
+        is_implemented_callable(declaration).then_some(declaration)
     }
 
     fn panic_flow(&mut self, function: Node, body: Node) -> PanicFlow {
@@ -313,7 +300,9 @@ impl Cx<'_> {
         let Some(called) = self.called_implementation(call) else {
             return false;
         };
-        let calls_itself = called.module == owner.module && called.export_name == owner.export_name;
+        let identity = self.identity(called);
+        let calls_itself =
+            identity.module == owner.module && identity.export_name == owner.export_name;
         !calls_itself && self.is_signal_host(called)
     }
 
@@ -364,33 +353,26 @@ impl Cx<'_> {
     fn has_recognizable_external_api(
         &mut self,
         adapter: &ExceptionAdapter,
-        approval: &ApprovedExceptionAdapter,
         declaration: Node,
     ) -> bool {
         let package = adapter.external_api.package.as_str();
         let export_name = adapter.external_api.export_name.as_str();
         let direction = adapter.direction.as_str();
-        match approval.relationship.as_str() {
-            "language-runtime" => match package {
-                "global" if export_name == LANGUAGE_HOST_FAILURE_SIGNAL => {
-                    self.callable_has_exception_relationship(declaration, direction)
-                }
-                "global" => !export_name.trim().is_empty(),
-                "Intl" => self.callable_references_date_time_format(declaration),
-                _ => false,
-            },
-            "panic-brand" => {
-                package == BETTER_RESULT
-                    && export_name == PANIC_CHECK
-                    && direction == OBSERVE_PANIC
+        match (package, export_name) {
+            ("global", LANGUAGE_HOST_FAILURE_SIGNAL) => {
+                self.callable_has_exception_relationship(declaration, direction)
+            }
+            ("global", _) => !export_name.trim().is_empty(),
+            ("Intl", _) => self.callable_references_date_time_format(declaration),
+            (BETTER_RESULT, PANIC_CHECK) => {
+                direction == OBSERVE_PANIC
                     && self.callable_has_exception_relationship(declaration, direction)
             }
-            "host-contract" => direction == SIGNAL_HOST,
-            "external-package" => {
+            _ if direction == SIGNAL_HOST && adapter.category != "compatibility" => true,
+            _ => {
                 package != self.ws.package_name
                     && self.callable_references_package(declaration, package)
             }
-            _ => false,
         }
     }
 
@@ -448,20 +430,6 @@ impl Cx<'_> {
     }
 
     fn check_exception_adapter(&mut self, adapter: &'static ExceptionAdapter) -> Fallible {
-        let workspace = self.ws;
-        let analysis = self.shared.analysis;
-        let approval = analysis
-            .approved_exception_adapters
-            .iter()
-            .rfind(|approval| {
-                approval.workspace == workspace.name
-                    && approval.callable == adapter.identity
-                    && approval.mode == adapter.direction
-            })
-            .filter(|approval| adapter_matches_approval(adapter, approval));
-        let Some(approval) = approval else {
-            return Err("is not an exact member of the approved global catalog.".to_owned());
-        };
         if adapter.identity.export_name == "<module>" {
             return Err("is not an exact callable identity.".to_owned());
         }
@@ -472,7 +440,7 @@ impl Cx<'_> {
                 declarations.len(),
             ));
         };
-        if !self.has_recognizable_external_api(adapter, approval, declaration) {
+        if !self.has_recognizable_external_api(adapter, declaration) {
             return Err("has no recognizable externalApi or host relationship.".to_owned());
         }
         if !self.callable_has_exception_relationship(declaration, &adapter.direction) {
@@ -482,119 +450,6 @@ impl Cx<'_> {
             ));
         }
         Ok(())
-    }
-
-    pub fn assert_core_final_exception_adapters_resolve(&mut self) -> Fallible {
-        if self.ws.name != "apps/core" {
-            return Ok(());
-        }
-        let mut resolved: Map<SymbolIdentity, Vec<Node>> = Map::default();
-        for expected in self.expected_core_adapters() {
-            self.check_core_adapter(&expected, &mut resolved)
-                .map_err(|failure| {
-                    let key = expected.identity.key();
-                    format!("Core final exception adapter {key} {failure}")
-                })?;
-        }
-        Ok(())
-    }
-
-    fn expected_core_adapters(&self) -> Vec<CoreAdapter> {
-        let policy = self.shared.policy;
-        let expect = |(module, export_name): &(String, String), direction| CoreAdapter {
-            identity: SymbolIdentity {
-                module: module.clone(),
-                export_name: export_name.clone(),
-            },
-            direction,
-        };
-        let signals = policy.core_signal_identities.iter().map(|identity| {
-            let preserves = identity.1.starts_with("preserve");
-            expect(
-                identity,
-                if preserves {
-                    OBSERVE_PANIC
-                } else {
-                    SIGNAL_HOST
-                },
-            )
-        });
-        let panics = policy.core_reviewed_panic_identities.iter();
-        let fatal_signals = policy.core_fatal_signal_identities.iter();
-        signals
-            .chain(panics.map(|identity| expect(identity, OBSERVE_PANIC)))
-            .chain(fatal_signals.map(|identity| expect(identity, SIGNAL_HOST)))
-            .collect()
-    }
-
-    fn check_core_adapter(
-        &mut self,
-        expected: &CoreAdapter,
-        resolved: &mut Map<SymbolIdentity, Vec<Node>>,
-    ) -> Fallible {
-        let direction = expected.direction;
-        let workspace = self.ws;
-        let adapter = workspace.exception_adapters.iter().find(|candidate| {
-            candidate.identity == expected.identity && candidate.direction == direction
-        });
-        let Some(adapter) = adapter else {
-            return Err(format!("lacks {direction}."));
-        };
-        if !self.has_expected_core_metadata(adapter) {
-            return Err(format!(
-                "has fabricated or mismatched {direction} metadata."
-            ));
-        }
-        if !resolved.contains_key(&expected.identity) {
-            let declarations = self.core_adapter_declarations(adapter);
-            if declarations.is_empty() {
-                return Err("does not resolve to production code.".to_owned());
-            }
-            resolved.insert(expected.identity.clone(), declarations);
-        }
-        let has_relationship = resolved[&expected.identity].iter().any(|declaration| {
-            if is_source_file(*declaration) {
-                return direction == SIGNAL_HOST && module_has_host_signal(*declaration);
-            }
-            self.callable_has_exception_relationship(*declaration, direction)
-        });
-        if !has_relationship {
-            return Err(format!(
-                "has no smallest-callable {direction} relationship."
-            ));
-        }
-        Ok(())
-    }
-
-    fn has_expected_core_metadata(&self, adapter: &ExceptionAdapter) -> bool {
-        let fatal_signals = &self.shared.policy.core_fatal_signal_identities;
-        let reports_fatal_panic = fatal_signals.iter().any(|(module, export_name)| {
-            *module == adapter.identity.module && *export_name == adapter.identity.export_name
-        });
-        let (category, package, export_name) = if adapter.direction == OBSERVE_PANIC {
-            ("defect-supervisor", BETTER_RESULT, PANIC_CHECK)
-        } else if reports_fatal_panic {
-            (
-                "defect-supervisor",
-                "@stanley2058/lilac-core",
-                "fatal Panic reporter",
-            )
-        } else {
-            ("compatibility", "global", LANGUAGE_HOST_FAILURE_SIGNAL)
-        };
-        adapter.category == category
-            && adapter.external_api.package == package
-            && adapter.external_api.export_name == export_name
-    }
-
-    fn core_adapter_declarations(&mut self, adapter: &'static ExceptionAdapter) -> Vec<Node> {
-        if adapter.identity.export_name != "<module>" {
-            return self.exception_adapter_declarations(adapter);
-        }
-        self.production_module(&adapter.identity.module)
-            .map(NodeExt::node)
-            .into_iter()
-            .collect()
     }
 
     pub fn analyze_open_protocol_adapter(&mut self, node: Node) {

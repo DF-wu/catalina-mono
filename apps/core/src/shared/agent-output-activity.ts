@@ -22,10 +22,9 @@ export function createAgentOutputActivityPublisher(params: {
         try: () => params.publish(source),
         catch: captureError,
       });
-      const failure = published.match({ ok: () => null, err: ({ cause }) => ({ cause }) });
-      if (failure) params.onError?.(failure.cause);
+      if (published.isErr()) params.onError?.(published.error.cause);
     }
   };
 }
-import { captureError } from "./error-capture.js";
+import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import { Result } from "better-result";

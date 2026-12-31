@@ -3,13 +3,12 @@ import { NativeClient } from "@stanley2058/lilac-client";
 import type { NativeQuestion, ReplayCheckpoint } from "@stanley2058/lilac-client-protocol";
 import {
   activeReplyQuestion,
-  autoReplyQuestion,
+  autoReplyTarget,
   mergeClosedReply,
   nextPromptStep,
   promptAnswered,
   questionPrompts,
-  questionSignature,
-  questionSlotsChanged,
+  watchQuestionSlots,
   questionReplyTarget,
   questionTitle,
   replyText,
@@ -108,15 +107,16 @@ describe("question reply", () => {
     const older = question("older");
     const newer = question("newer");
     const both = [older, newer];
+    const ids = both.map((item) => item.questionCallId);
     expect(activeReplyQuestion(both, undefined)).toBe(undefined);
     expect(activeReplyQuestion(both, { messageId: "older", replying: true })).toBe(older);
     expect(activeReplyQuestion(both, { messageId: "newer", replying: false })).toBe(undefined);
-    expect(autoReplyQuestion(both, undefined, true)).toBe("older");
-    expect(autoReplyQuestion(both, undefined, false)).toBe(undefined);
+    expect(autoReplyTarget(ids, undefined, true)).toBe("older");
+    expect(autoReplyTarget(ids, undefined, false)).toBe(undefined);
     // A new question neither replaces the current reply nor overrides leaving reply mode.
-    expect(autoReplyQuestion(both, { messageId: "older", replying: true }, true)).toBe(undefined);
-    expect(autoReplyQuestion(both, { messageId: "older", replying: false }, true)).toBe(undefined);
-    expect(autoReplyQuestion(both, { messageId: "gone", replying: false }, true)).toBe("older");
+    expect(autoReplyTarget(ids, { messageId: "older", replying: true }, true)).toBe(undefined);
+    expect(autoReplyTarget(ids, { messageId: "older", replying: false }, true)).toBe(undefined);
+    expect(autoReplyTarget(ids, { messageId: "gone", replying: false }, true)).toBe("older");
   });
 
   test("a closed reply joins the regular draft with its text, files, and skills", () => {
@@ -189,12 +189,8 @@ describe("pending list refresh", () => {
         },
       ],
     });
-    const seen = new Map(store.slotIds.map((id) => [id, questionSignature(store.get(id))]));
     const refreshes: string[][] = [];
-    store.subscribe((change) => {
-      if (questionSlotsChanged(seen, change.slotIds, (id) => store.get(id)))
-        refreshes.push([...change.slotIds]);
-    });
+    watchQuestionSlots(store, (ids) => refreshes.push([...ids]));
     return { store, refreshes };
   }
 
@@ -217,6 +213,48 @@ describe("pending list refresh", () => {
       }),
     ).toBe("applied");
     expect(refreshes).toEqual([["old"]]);
+  });
+
+  test("loading older history only refreshes if it reveals a changed question", () => {
+    const { store, refreshes } = threadWithHistoryGap();
+    store.failHydration("old", "Unavailable");
+    store.deferFailedRanges();
+    expect(
+      store.hydrate({
+        slotId: "old",
+        historyGeneration: 0,
+        projectionRevision: 1,
+        slots: [
+          { kind: "deferred", slotId: "earlier", position: 0, endPosition: 3 },
+          { kind: "ready", slotId: "turn_3", turnId: "turn_3", position: 3, messages: [] },
+        ],
+      }),
+    ).toBe("applied");
+    expect(refreshes).toEqual([]);
+    expect(
+      store.hydrate({
+        slotId: "earlier",
+        historyGeneration: 0,
+        projectionRevision: 1,
+        slots: [
+          { kind: "deferred", slotId: "first", position: 0, endPosition: 2 },
+          {
+            kind: "ready",
+            slotId: "turn_2",
+            turnId: "turn_2",
+            position: 2,
+            messages: [
+              {
+                id: "ask",
+                role: "assistant",
+                parts: [{ type: "data-question", id: "ask", data: question("ask") }],
+              },
+            ],
+          },
+        ],
+      }),
+    ).toBe("applied");
+    expect(refreshes).toHaveLength(1);
   });
 
   test("streaming text in loaded turns does not refresh the list", () => {

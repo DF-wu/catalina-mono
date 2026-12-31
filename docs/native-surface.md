@@ -272,6 +272,10 @@ These settings persist in the native service-user record; the service identity r
 Authenticated participants see the same identity across threads. Avatar URLs include a content
 revision and use the browser's private cache; changing the avatar changes its URL.
 
+The web build creates gzip copies of large JavaScript, CSS and SVG assets. The gateway serves
+them at the same URLs when the client accepts gzip. Range requests and builds without gzip copies
+use the original files.
+
 The browser caches versioned app assets and scoped conversation projections separately. Private
 API responses never enter the service worker cache. Logout clears cached conversation data. An app update
 offers a Reload button; drafts remain on the device until sent or cleared. If a stored conversation
@@ -281,6 +285,10 @@ checkpoint cannot be read, the next update replaces the whole cached conversatio
 
 New conversation opens a local draft. Typing or attaching files adds it to the sidebar; the server
 thread is created on the first Send. Draft text survives reloads, while unsent files must be reattached.
+A message without Core's confirmation also survives a reload, in the tab that sent it, and waits for Retry or
+Remove. A browser without IndexedDB or Web Locks keeps it in memory only. Retry cannot send it twice. If its
+file was not fully uploaded and Core never got the message, only Remove is available, and the text can be
+copied from it.
 The composer supports basic Markdown formatting. On desktop, Enter sends and Shift+Enter adds a
 line break. On touch devices, Enter adds a line break and the send button submits the draft.
 Attachments appear as inline file chips. Drafts restored after reload require missing files
@@ -322,7 +330,8 @@ while clicking send or pressing Enter to queue a full turn. On desktop and touch
 and choose **Queue follow-up** or **Steer**, then press the send button. The selected mode applies
 until you change it or switch drafts. **Interrupt run** in the menu keeps your unsent draft. With an
 empty draft, the send button itself becomes **Interrupt** when work can be canceled. A steer that
-arrives after the run stopped reading input becomes a follow-up. Interrupting drops queued follow-ups.
+arrives after the run stopped reading input or whose files are still uploading when the run ends
+becomes a follow-up. Interrupting drops queued follow-ups and undelivered steers.
 
 Use **Return to draft** on your own queued follow-up to edit it in the same conversation. Clear or
 send any current draft first. The action restores the message and its
@@ -356,7 +365,8 @@ authenticated resource endpoint and preserve the original resource's access rule
 `resource://t1_` references and explicit SSH URIs are not supported in Markdown.
 
 Settings > Deployment controls response streaming for the instance. Paragraph publishes text at
-blank-line boundaries. Full publishes the buffered text at model-step completion or tool handoff. Clients never receive token-by-token text.
+blank-line boundaries. It joins paragraphs that end within 500 ms, and keeps a code block of up to 8 KiB
+in one piece. Full publishes the buffered text at model-step completion or tool handoff. Clients never receive token-by-token text.
 Compaction and activity remain explicit display events. Native structured questions use web question
 cards; the TUI has no answer controls.
 
@@ -402,23 +412,25 @@ attachments. Commands go through their normal queue, and question replies use th
 controls. The button is available in Native Web.
 
 If another tab claims or withdraws the entry first, Core reports a conflict and Web refreshes the
-queue. If the run has already changed, the entry follows its normal queue. After acceptance, a
-confirmed unread steer can return to its original queue position while the entry and permissions
-remain valid. Maintenance retries a steer that failed before durable preparation under its
-original delivery ID while its target is active. After the target ends, a steer with no
-publication or delivery record can return to its queue position, even if Native preparation
-already assigned it a turn. Maintenance retries prepared publications and stops starting new
-retries when Core begins shutting down. The agent drain can proceed while a publication is in
-flight. Core waits for those publications before closing the request bus and Native storage.
-After the target ends, Core can close a published steer that the runner has yet to accept and
-return the input to its queue position. A later full turn waits for an earlier unresolved steer
-to settle. The active run can finish while the runner is still handling that steer.
-Core retains terminal records and publication receipts while the Native steer is unresolved,
-including when Native is disabled on the same data directory.
-A remaining receipt identifies a pruned delivery and prevents replay.
-The runner records unread outcomes when it can verify the input was never applied, including
-when a clean shutdown leaves a newly accepted steer before projection. After an abrupt stop,
-an accepted steer with an ended target and no durable unread evidence is never sent again.
+queue. If the run has already changed, the entry follows its normal queue.
+
+Core checks delivery state on admission, at startup and during periodic maintenance. If the run
+ends before Core prepares a durable delivery, or the runner abandons an unread steer, Core
+returns the eligible message to its original queue position. It gets a fresh delivery ID as a
+follow-up. A prepared or accepted delivery keeps its place until it settles, even if the run
+fails. Later turns in that thread wait. Other threads can continue.
+
+Once Core settles a run, the runner releases it even if the next admission fails while reading
+a delivery receipt or stored attachment, or while publishing. Core logs the admission error and
+retries through the existing publication and maintenance cycles. Errors settling the original
+input still reach the runner. An earlier queued message keeps its place even when you use Send Now
+on the second message and both publications have to wait.
+
+A completed, failed or canceled delivery releases the queue without replay. If only a publication
+receipt remains, Core cannot tell whether the runner consumed the steer. Once its target ends,
+Core marks it `target-ended` and continues. A steer that loses eligibility, for example after a
+rewind, also cannot be replayed. Receipts expire after seven days. Once both the delivery record
+and receipt are gone, Core cannot distinguish prior publication from failed preparation.
 
 If an attachment is deleted before a queued follow-up runs, Send Now becomes unavailable for
 that entry. Core marks the affected follow-up failed at admission and continues processing the
@@ -557,6 +569,10 @@ For deferred delivery, call `surface.messages.list` with the same target and sav
 start another agent run in the destination thread. Cross-thread agent messages trigger a run only with explicit
 `triggerRun: true` and the deployment setting enabled. Native is optional for heartbeat; see [heartbeat](heartbeat.md).
 
+A deferred send belongs to the history it was sent to. When the destination is rewound before delivery,
+Core drops the send and logs a warning. When the rewind happens while the send's files are being stored,
+the tool call fails and that message is not queued.
+
 ## Background notifications
 
 Settings → Notifications has separate event choices and a Background push toggle. Enabling background
@@ -631,9 +647,9 @@ active response. Both copy files into managed blob storage and expose native res
 the original local file can then be removed. Active-response attachments participate in output replay,
 checkpoint rollback and thread rewind. A canceled response retains attachments already published.
 
-Recent agent writes include projected responses and tool-sent messages. Startup restores missing links
-for historical responses whose native input records identify the owning request. It cannot infer the
-owner of older standalone tool messages that have no request link.
+Recent agent writes include projected responses and tool-sent messages. Core links a response to its
+request when it projects the output event, and again when that event is delivered again. Startup links
+only deferred sends, because nothing repeats their link when Core stops right after the delivery.
 
 `conversation.thread.search` and automatic recall use the same summary and embedding index for
 Discord and native conversations. Both origins search all retained native threads and allowlisted
@@ -642,9 +658,13 @@ they still control native UI access and conversation modification. Deleted, rewo
 and ephemeral native content is excluded. Explicit `participantId` filters remain available; automatic
 participant filtering applies only within Discord when the request originates there.
 
-Agents search and read the same content through the `context` tool, which also covers exact message
-text. In restricted safety mode, `context` and automatic recall stay within the run's own
-conversation.
+With conversation memory enabled, trusted runs can search and read this content through
+`context`, including exact message text. With memory off, a Native user’s linked Discord account
+can still provide access to posted Discord messages. Use `discord:<channelId>#<messageId>` in
+`context` to read around a posted message. A link or Discord relay record grants no
+Native thread or activity access. In restricted safety mode, `context` and automatic recall stay
+within the run's own conversation. For thread sends and interrupts, `orchestrate` requires the
+target to be on the run's own surface, even with linked accounts.
 
 Search supports lexical, semantic, and hybrid retrieval with shared ranking and `minScore` behavior.
 Use `surface: native` or `surface: discord` to restrict a search. Compact results, metadata, reads, and
@@ -714,38 +734,6 @@ fragments or their incomplete flags.
 Core coalesces adjacent streamed text into parts of at most 8,192 UTF-16 code units. The terminal and
 reference previews join adjacent text parts verbatim and keep attachment boundaries.
 
-Core decodes one input and its complete turn at a time, including during startup and cross-page
-repairs. It checks that stored IDs agree before trusting a projected reply. A full rebuild still
-collects link IDs for the whole history, not the decoded message bodies. Messages with more than
-128 parts need no migration. Clients receive them in pages of at most 128 parts per message.
-
-Core links new output and delivered sends immediately. Each minute, maintenance aims to finish one
-pass over retained inputs and send groups. It reads up to 16 records of each kind per page, finishes
-the page's reads and writes, then yields to the event loop. Each source stops at its own initial
-highest ID and stays finished until the next pass. A failed page is retried. The next pass catches
-late links and changes behind the cursor. Maintenance skips writes when all projected IDs already
-have active Native links for that request and thread. Otherwise it reads the links again after the
-insert attempt: an existing mapping can belong to another request or have been deleted. Repair does
-not revive deleted links.
-
-This favors timely recovery over reducing total work: a full pass still visits all retained records
-of both kinds. After five seconds, maintenance resumes unfinished work on the next tick so other
-maintenance can run. The budget is checked between pages, not during a page: a large turn, a thread
-scan for unresolved IDs, or a scan of send groups during checkpoint repair can take longer. Only
-cursor IDs are kept in memory; startup still rebuilds all links. Once ingress shutdown begins, new
-maintenance calls return immediately and a pass yielding between pages exits before further store
-access.
-
-Core checks references outside the current turn against the live thread. A delivered send group alone
-does not prove that its messages still exist. Repair rejects a delivered group if its record ID or
-thread ID differs from its stored payload. Core looks up posted turns by message ID, then uses
-the request index to find input turns for remaining replies, even on another page. Both checks
-require a matching message in the authorized thread. Only unresolved IDs need a batched scan of
-that thread. Before removing a stale link, maintenance restores links from all inputs and delivered
-groups for the affected transcript, even across pages. Immediate repair does the same when the
-send originated from a different request than the one that owns the transcript. This protects a
-live reply's checkpoint.
-
 See [MIGRATIONS.md](../MIGRATIONS.md) before downgrading. Older builds do not understand native refs,
 resource origins or native recovery checkpoint fields. Drain work and keep a consistent backup before
 switching binaries.
@@ -759,8 +747,9 @@ response instead of interpreting another protocol version.
 Debug logging under `surface:native:metrics` records connection IDs, application-frame byte counts,
 bootstrap duration, replay kind/resets, queue pressure and handoff failures. Request and thread IDs
 correlate output commits with socket enqueue timing. This timing ends at the server's socket send,
-not at client rendering. Byte counters exclude TLS and WebSocket framing overhead. Metric fields
-omit credentials and conversation bodies.
+not at client rendering. WebSocket clients that negotiate per-message deflate receive compressed
+large text replies. Byte counters measure the application data before compression and exclude TLS
+and WebSocket framing. Metric fields omit credentials and conversation bodies.
 
 ### Send Now RPC
 
@@ -779,7 +768,13 @@ available once Core supports the RPC.
 
 ## Design system
 
-Open `/design-system`, or use the palette button in the sidebar, to inspect the real UI components
-with synthetic examples. The page requires no login and makes no requests for conversations or
-configuration. It includes dark/light themes, thread states, messages, composer, attachment previews,
-code blocks, controls, overlays and layout. Question cards use the ordinary composer for answers and attachments; the TUI has no question controls.
+Open `/design-system` or right-click Settings in the sidebar and choose Design. The gallery uses
+production components with synthetic examples. It requires no login and reads no conversations or
+configuration. Back to chat returns to the open conversation and its draft.
+
+Each section has a link, such as `/design-system#composer`. Only the selected section mounts.
+The gallery loads its sections and their editors together so you can switch sections after losing
+the connection. Media and rich previews can still require a connection.
+Switching sections resets local demo state and scroll position. The preview theme stays selected
+until you leave the gallery. Question cards use the ordinary composer for answers and attachments.
+The TUI has no question controls.

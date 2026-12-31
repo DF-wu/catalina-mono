@@ -1,31 +1,47 @@
-import { TemporaryTranscriptStore } from "../../helpers/migrated-native-dbs";
-import { migratedWorkflowDb } from "../../helpers/migrated-workflow-db";
-import { createNativeOutputPublisher } from "../../../src/surface/native/output";
-import { DurableWorkflowStore } from "../../../src/workflow/durable-workflow-store";
-import { WorkflowLiveParentBridge } from "../../../src/workflow/workflow-live-parent-bridge";
-import { WorkflowSubagentDispatcher } from "../../../src/workflow/workflow-subagent-dispatcher";
-import { WorkflowEngine } from "../../../src/workflow/workflow-engine";
+import { migratedWorkflowDb } from "../../../../../packages/workflow/tests/helpers/migrated-workflow-db";
+import {
+  createNativeOutputPublisher,
+  NativeOutputPublishFailed,
+} from "@stanley2058/lilac-surface-native/output";
+import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { WorkflowLiveParentBridge } from "@stanley2058/lilac-workflow/workflow-live-parent-bridge";
+import { WorkflowSubagentDispatcher } from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
+import { WorkflowEngine } from "@stanley2058/lilac-workflow/workflow-engine";
 import { subagentTools } from "../../../src/tools/subagent";
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, jest, spyOn } from "bun:test";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
   createLilacBus,
+  EventPublishTransportFailed,
   lilacEventTypes,
+  outReqTopic,
   type NativeOutputEvent,
 } from "@stanley2058/lilac-event-bus";
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
-import { APICallError, jsonSchema, tool, type ModelMessage } from "ai";
+import { APICallError, jsonSchema, tool, type ModelMessage, type ToolSet } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { Result } from "better-result";
 import { AiSdkPiAgent } from "@stanley2058/lilac-agent";
+import { createToolResultArtifactStore } from "@stanley2058/lilac-tool-results/core-artifact-store";
 import type { CoreToolPluginManager } from "../../../src/plugins";
+import type { ResourceAccess } from "@stanley2058/lilac-transcript/resource/service";
 import { createRequestMessageCache } from "../../../src/tool-server/request-message-cache";
-import { testDeliveriesRemainOpenOnPolicyStop } from "../../helpers/result-raw-bus";
 import {
+  startResultForTest,
+  testDeliveriesRemainOpenOnPolicyStop,
+} from "../../../../../packages/event-bus/tests/helpers/result-raw-bus";
+import type { BusAgentRunnerRequestDelivery } from "../../../src/surface/bridge/bus-agent-runner";
+import { nativeFailure } from "@stanley2058/lilac-native-store/errors";
+import {
+  acceptedRunnerDelivery,
   fictionalModelConfig,
+  nativeRaw,
   originCapability,
+  originRaw,
+  scriptedModelConfig,
   startScriptedRunner,
   throwPanic,
   FICTIONAL_OPENAI_MODELS,
@@ -34,16 +50,17 @@ import {
   level1TestToolset,
   level1TextStep,
   level1ToolCallStep,
+  level1ZeroUsage,
   createInMemoryRawBus,
-  deferred,
   observeRequestLifecycle,
-  publishRunnerRequest,
-  getRequestTranscript,
   corePrimaryTestPluginManager,
 } from "./bus-agent-runner-test-support";
 import { useTestBlobStore } from "./bus-agent-runner-test-support";
+import { waitFor } from "../../../../../packages/workflow/tests/helpers/workflow-wait";
 
 useTestBlobStore();
+
+type ModelPrompt = MockLanguageModelV4["doStreamCalls"][number]["prompt"];
 
 describe("startBusAgentRunner production path", () => {
   it.each([
@@ -230,6 +247,196 @@ describe("startBusAgentRunner production path", () => {
     },
   );
 
+  it("counts each summary request and each piece of a summary as activity", async () => {
+    const config = scriptedModelConfig();
+    config.agent.idleTimeoutMs = 1_000;
+    config.agent.retry = { enabled: false, maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0 };
+    config.models.capability.overrides!["openrouter/openai/gpt-4o"]!.limit = {
+      context: 20_000,
+      output: 1_000,
+    };
+    let summaries = 0;
+    jest.useFakeTimers();
+    try {
+      await using harness = await startScriptedRunner({
+        config,
+        doStream: async ({ prompt }) => {
+          if (!JSON.stringify(prompt).includes("anchored")) {
+            jest.useRealTimers();
+            return level1TextStep("done");
+          }
+          summaries += 1;
+          // Together they take three times the idle limit, and streams read a few of them ahead.
+          const deltas = Array.from({ length: 30 }, () => "progress ");
+          return {
+            stream: new ReadableStream({
+              start: (controller) => controller.enqueue({ type: "text-start", id: "text" }),
+              pull(controller) {
+                jest.advanceTimersByTime(100);
+                const delta = deltas.shift();
+                if (delta !== undefined) {
+                  controller.enqueue({ type: "text-delta", id: "text", delta });
+                  return;
+                }
+                controller.enqueue({ type: "text-end", id: "text" });
+                controller.enqueue({
+                  type: "finish",
+                  finishReason: { unified: "stop", raw: "stop" },
+                  usage: level1ZeroUsage(),
+                });
+                controller.close();
+              },
+            }),
+          };
+        },
+      });
+      const requestId = "github:slow-summary";
+      const lifecycle = await harness.observe(requestId);
+      await harness.publish({
+        requestId,
+        sessionId: "slow-summary",
+        text: "",
+        messages: Array.from({ length: 4 }, (_, index) => [
+          { role: "user", content: `question ${index} ${"word ".repeat(9_000)}` },
+          { role: "assistant", content: `answer ${index}` },
+        ])
+          .flat()
+          .concat({ role: "user", content: "the last question" }),
+      });
+      expect(await lifecycle.terminal, JSON.stringify(lifecycle.details)).toBe("resolved");
+      expect(summaries).toBeGreaterThan(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  describe("a request that is too large", () => {
+    const png = (seed: number) =>
+      new Uint8Array([
+        137,
+        80,
+        78,
+        71,
+        13,
+        10,
+        26,
+        10,
+        ...Array.from({ length: 3_000 }, () => seed),
+      ]);
+    const uriOf = (seed: number) => `resource://r1_${String(seed).padStart(32, "0")}` as const;
+    const picture = (seed: number) => ({
+      type: "resource" as const,
+      uri: uriOf(seed),
+      mediaType: "image/png",
+    });
+    const resourceAccess: Pick<ResourceAccess, "describe" | "open"> = {
+      describe: (uri) => Result.ok({ uri, detectedMediaType: "image/png" }),
+      open: async (uri) => {
+        const image = png(Number(uri.slice(-1)));
+        const blob = {
+          version: 1 as const,
+          objectId: `b1_${uri.slice(-32)}` as const,
+          sha256: createHash("sha256").update(image).digest("hex"),
+          byteLength: image.byteLength,
+        };
+        return Result.ok({
+          descriptor: { uri, detectedMediaType: "image/png" },
+          classification: { kind: "image" as const, mediaType: "image/png" },
+          blob,
+          stream: new Blob([image]).stream(),
+          completion: Promise.resolve(Result.ok(blob)),
+        });
+      },
+    };
+    /** Each image is named by the byte that fills it. */
+    const imagesIn = (prompt: ModelPrompt) =>
+      prompt.flatMap((message) =>
+        message.role === "user"
+          ? message.content.flatMap((part) =>
+              part.type === "file" && part.data.type === "data"
+                ? [Buffer.from(part.data.data as string, "base64").at(-1)!]
+                : [],
+            )
+          : [],
+      );
+
+    async function runWithImages(input: {
+      messages: unknown[];
+      statusCode: number;
+      message: string;
+      acceptedImages: number;
+    }) {
+      const requests: { images: number[]; text: string }[] = [];
+      let summaries = 0;
+      await using harness = await startScriptedRunner({
+        config: scriptedModelConfig(),
+        resourceAccess,
+        doStream: async ({ prompt }) => {
+          const text = JSON.stringify(prompt);
+          if (text.includes("anchored")) {
+            summaries += 1;
+            return level1TextStep("summary");
+          }
+          const images = imagesIn(prompt);
+          requests.push({ images, text });
+          if (images.length <= input.acceptedImages) return level1TextStep("done");
+          throw new APICallError({
+            message: input.message,
+            url: "https://provider.test",
+            requestBodyValues: {},
+            statusCode: input.statusCode,
+            isRetryable: false,
+          });
+        },
+      });
+      const requestId = "github:too-large";
+      const lifecycle = await harness.observe(requestId);
+      await harness.publish({
+        requestId,
+        sessionId: "too-large",
+        text: "",
+        messages: input.messages as ModelMessage[],
+      });
+      expect(await lifecycle.terminal, JSON.stringify(lifecycle.details)).toBe("resolved");
+      return { requests, summaries, images: requests.map((request) => request.images) };
+    }
+
+    it("leaves out the oldest attachments after a 413", async () => {
+      const { images, summaries, requests } = await runWithImages({
+        messages: [{ role: "user", content: [1, 2, 3, 4].map(picture) }],
+        statusCode: 413,
+        message: "Request Entity Too Large",
+        acceptedImages: 1,
+      });
+
+      expect(images).toEqual([[1, 2, 3, 4], [3, 4], [4]]);
+      expect(summaries).toBe(0);
+      expect(requests[2]?.text.split('code=\\"provider_rejected\\"')).toHaveLength(4);
+      expect(requests[2]?.text).toContain("Provider error: Request Entity Too Large");
+    });
+
+    it.each([
+      ["after a compaction that did not help", 1],
+      ["when there is nothing to compact", 0],
+    ])("leaves out an attachment %s", async (_name, answeredTurns) => {
+      const { images, summaries } = await runWithImages({
+        messages: [
+          ...Array.from({ length: answeredTurns }, () => [
+            { role: "user", content: "first question" },
+            { role: "assistant", content: "first answer" },
+          ]).flat(),
+          { role: "user", content: [{ type: "text", text: "look" }, picture(1)] },
+        ],
+        statusCode: 400,
+        message: "This model's maximum context length is 100000 tokens.",
+        acceptedImages: 0,
+      });
+
+      expect(images).toEqual([...Array.from({ length: answeredTurns + 1 }, () => [1]), []]);
+      expect(summaries).toBe(answeredTurns);
+    });
+  });
+
   it("carries one projected origin through capability issuance and Level 1 context", async () => {
     const requestMessageCache = createRequestMessageCache();
     let level1RequestContext:
@@ -251,17 +458,7 @@ describe("startBusAgentRunner production path", () => {
       }),
       issueControlCapability: (input) => {
         issuedOrigin = input.authenticatedOrigin;
-        return {
-          capability: "identity-capability",
-          principal: input.authenticatedOrigin
-            ? {
-                platform: input.authenticatedOrigin.platform,
-                userId: input.authenticatedOrigin.userId,
-              }
-            : null,
-          authenticatedOrigin: input.authenticatedOrigin ?? null,
-          safetyMode: input.safetyMode,
-        };
+        return originCapability(input);
       },
       doStream: async () => level1TextStep("identity propagated"),
     });
@@ -273,17 +470,7 @@ describe("startBusAgentRunner production path", () => {
       sessionId: "identity-session",
       requestClient: "discord",
       text: "propagate identity",
-      raw: {
-        authenticatedOrigin: {
-          platform: "discord",
-          userId: "identity-user",
-          messageRef: {
-            platform: "discord",
-            channelId: "identity-session",
-            messageId: "identity-message",
-          },
-        },
-      },
+      raw: originRaw("discord", "identity-user", "identity-session", "identity-message"),
     });
     await expect(lifecycle.terminal).resolves.toBe("resolved");
     expect(issuedOrigin).toEqual({
@@ -308,246 +495,138 @@ describe("startBusAgentRunner production path", () => {
     expect(requestMessageCache.getOrigin(requestId)).toBeUndefined();
   });
 
-  it.each([true, false])(
-    "keeps canonical media durable when PDF support is known: %s",
-    async (knownCapability) => {
-      const config = parseCoreConfigV2ToUniversal({
-        configVersion: 2,
-        models: {
-          main: { model: "openai/media-view-fixture" },
-          ...(knownCapability
-            ? {
-                capability: {
-                  overrides: {
-                    "openai/media-view-fixture": {
-                      inherit: "openai/gpt-4o",
-                      attachment: true,
-                      modalities: { input: ["text", "image"] },
-                    },
-                  },
-                },
-              }
-            : {}),
+  const runRejectedMediaScenario = async (input: {
+    readonly name: string;
+    readonly rejects: (prompt: string) => boolean;
+  }) => {
+    const config = parseCoreConfigV2ToUniversal({});
+    config.models.main = { model: "openai/rejects-pdf" };
+    config.models.capability = {
+      ...FICTIONAL_OPENAI_MODELS,
+      overrides: {
+        "openai/rejects-pdf": {
+          attachment: true,
+          limit: { context: 128_000, output: 16_384 },
+          modalities: { input: ["text", "image", "pdf"], output: ["text"] },
         },
-      });
-      const store = new TemporaryTranscriptStore();
-      const bus = createLilacBus(createInMemoryRawBus());
-      const pluginManager = corePrimaryTestPluginManager(() => undefined);
-      const prompts: string[] = [];
-      const imageData = "iVBORw0KGgo=";
-      const pdfData = "JVBERi0=";
-      let activeAgent: AiSdkPiAgent | undefined;
-      const runner = await startBusAgentRunner({
-        bus,
-        config,
-        pluginManager,
-        transcriptStore: store,
-        subscriptionId: "durable-media-view",
-        nativeExecution: {
-          validate: () => Result.ok({ safetyMode: "trusted" }),
-          settled: async () => Result.ok(undefined),
-        },
-        reportFatalPanic: () => undefined,
-        issueControlCapability: () => ({ capability: "test", principal: null }),
-        createAgent: (options) => {
-          activeAgent = new AiSdkPiAgent({
-            ...options,
-            messages: [
-              {
-                role: "user",
-                content: [
-                  { type: "image", image: imageData, mediaType: "image/png" },
-                  {
-                    type: "file",
-                    data: pdfData,
-                    mediaType: "application/pdf",
-                    filename: "fixture.pdf",
-                  },
-                ],
-              },
-              ...(options.messages ?? []),
-            ],
-            model: new MockLanguageModelV4({
-              doStream: async (call) => {
-                prompts.push(JSON.stringify(call.prompt));
-                return level1TextStep("Media view checked");
-              },
-            }),
-          });
-          return activeAgent;
-        },
-      });
-      const requestId = "native:durable-media-view:1";
-      const requestDeliveryId = crypto.randomUUID();
-      const lifecycle = await observeRequestLifecycle(bus, requestId);
-      try {
-        await publishRunnerRequest({
-          bus,
-          requestId,
-          requestDeliveryId,
-          sessionId: "native:durable-media-view",
-          requestClient: "native",
-          text: "Review the attachments",
-          raw: {
-            native: {
-              requestId,
-              requestDeliveryId,
-              threadId: "durable-media-view",
-              authorUserId: "owner",
-              starterUserId: "owner",
-              turnId: "turn",
-              inputId: "input",
-              historyGeneration: 0,
-            },
-            authenticatedActor: { platform: "native", userId: "owner" },
-            authenticatedOrigin: {
-              platform: "native",
-              userId: "owner",
-              messageRef: {
-                platform: "native",
-                channelId: "durable-media-view",
-                messageId: "input",
-              },
-            },
-          },
-        });
-        await expect(lifecycle.terminal).resolves.toBe("resolved");
-        await runner.waitForIdle();
-        expect(prompts).toHaveLength(1);
-        expect(prompts[0]).toContain(imageData);
-        expect(prompts[0]?.includes(pdfData)).toBe(!knownCapability);
-        expect(prompts[0]?.includes("unsupported_provider")).toBe(knownCapability);
-        expect(JSON.stringify(activeAgent?.state.messages)).toContain(pdfData);
-        const saved = getRequestTranscript(store, { requestId });
-        expect(saved).not.toBeNull();
-        expect(JSON.stringify(saved?.messages)).not.toContain("attachment_omitted");
-        expect(JSON.stringify(saved?.messages)).toContain("fixture.pdf");
-      } finally {
-        await lifecycle.stop();
-        await runner.stop();
-        await pluginManager.destroy();
-        await bus.close();
-        store.close();
-      }
-    },
-  );
-
-  it.each([
-    {
-      name: "an unrelated HTTP 400",
-      statusCode: 400,
-      message: "Invalid request option",
-      withPdf: false,
-    },
-    {
-      name: "an ambiguous PDF rejection",
-      statusCode: 415,
-      message: "This PDF input is unsupported",
-      withPdf: true,
-    },
-  ])(
-    "preserves canonical media after $name without retrying stripped input",
-    async ({ statusCode, message, withPdf }) => {
-      const config = parseCoreConfigV2ToUniversal({});
-      config.models.main = { model: "openai/rejected-media" };
-      config.agent.retry = { enabled: false, maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0 };
-      const bus = createLilacBus(createInMemoryRawBus());
-      const pluginManager = corePrimaryTestPluginManager(() => undefined);
-      const imageData =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=";
-      const media: ModelMessage[] = [
-        {
-          role: "user",
-          content: [
-            { type: "text", text: "Retain the image and inspect any document" },
+      },
+    };
+    config.agent.retry = { enabled: false, maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0 };
+    const pluginManager = corePrimaryTestPluginManager(() => undefined);
+    const prompts: string[] = [];
+    let activeAgent: AiSdkPiAgent<ToolSet> | undefined;
+    await using harness = await startScriptedRunner({
+      config,
+      pluginManager,
+      createAgent: (options) => {
+        activeAgent = new AiSdkPiAgent({
+          ...options,
+          messages: [
             {
-              type: "file",
-              mediaType: "image/png",
-              filename: "supported.png",
-              data: { type: "data", data: imageData },
+              role: "user",
+              content: [
+                { type: "text", text: "earlier upload" },
+                {
+                  type: "file",
+                  mediaType: "application/pdf",
+                  filename: "accepted.pdf",
+                  data: { type: "data", data: "JVBERi0xLjQ=" },
+                },
+              ],
             },
-            ...(withPdf
-              ? [
-                  {
-                    type: "file" as const,
-                    mediaType: "application/pdf",
-                    filename: "rejected.pdf",
-                    data: { type: "data" as const, data: "JVBERi0=" },
-                  },
-                ]
-              : []),
+            { role: "assistant", content: "noted" },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "new upload" },
+                {
+                  type: "file",
+                  mediaType: "application/pdf",
+                  filename: "bulletin.pdf",
+                  data: { type: "data", data: "JVBERi0xLjc=" },
+                },
+              ],
+            },
+            ...(options.messages ?? []),
           ],
-        },
-      ];
-      const prompts: string[] = [];
-      let activeAgent: AiSdkPiAgent | undefined;
-      let canonicalAtFirstCall: ModelMessage[] | undefined;
-      const runner = await startBusAgentRunner({
-        bus,
-        subscriptionId: "preserve-rejected-media",
-        reportFatalPanic: () => undefined,
-        issueControlCapability: () => ({ capability: "test-capability", principal: null }),
-        config,
-        pluginManager,
-        createAgent: (options) => {
-          activeAgent = new AiSdkPiAgent({
-            ...options,
-            messages: [
-              ...structuredClone(media),
-              { role: "assistant", content: "noted" },
-              ...(options.messages ?? []),
-            ],
-            model: new MockLanguageModelV4({
-              modelId: "rejected-media",
-              doStream: async (call) => {
-                canonicalAtFirstCall ??= structuredClone(activeAgent!.state.messages);
-                prompts.push(JSON.stringify(call.prompt));
+          model: new MockLanguageModelV4({
+            modelId: "rejects-pdf",
+            doStream: async (call) => {
+              const prompt = JSON.stringify(call.prompt);
+              prompts.push(prompt);
+              if (input.rejects(prompt))
                 throw new APICallError({
-                  message,
+                  message: "This file format is not supported for this request.",
                   url: "https://api.openai.com/v1/responses",
                   requestBodyValues: {},
-                  statusCode,
+                  statusCode: 400,
                   isRetryable: false,
                 });
-              },
-            }),
-          });
-          return activeAgent;
-        },
-      });
-      const requestId = "discord:preserve-rejected-media:message";
-      const lifecycle = await observeRequestLifecycle(bus, requestId);
-      try {
-        await publishRunnerRequest({
-          bus,
-          requestId,
-          sessionId: "preserve-rejected-media",
-          requestClient: "discord",
-          text: "inspect the attachments",
+              return level1TextStep("read without the pdf");
+            },
+          }),
         });
-        await expect(lifecycle.terminal).resolves.toBe("failed");
-        await runner.waitForIdle();
-        expect(prompts).toHaveLength(1);
-        expect(prompts[0]).toContain(imageData);
-        if (withPdf) expect(prompts[0]).toContain("JVBERi0=");
-        expect(canonicalAtFirstCall).toBeDefined();
-        expect(activeAgent?.state.messages).toEqual(canonicalAtFirstCall);
-      } finally {
-        await lifecycle.stop();
-        await runner.stop();
-        await pluginManager.destroy();
-        await bus.close();
-      }
-    },
-  );
+        return activeAgent;
+      },
+    });
+    const { runner } = harness;
+    const requestId = `discord:${input.name}:message`;
+    const lifecycle = await harness.observe(requestId);
+    await harness.publish({
+      requestId,
+      sessionId: input.name,
+      requestClient: "discord",
+      text: "summarize the bulletin",
+    });
+    const terminal = await lifecycle.terminal;
+    await runner.waitForIdle();
+    return { terminal, prompts, canonical: JSON.stringify(activeAgent?.state.messages) };
+  };
+
+  it("retries without the latest-turn attachments a provider rejects", async () => {
+    const result = await runRejectedMediaScenario({
+      name: "rejected-input-media",
+      rejects: (prompt) => prompt.includes("JVBERi0xLjc="),
+    });
+    expect(result.terminal).toBe("resolved");
+    expect(result.prompts).toHaveLength(2);
+    expect(result.prompts[1]).toContain(
+      'attachment_omitted filename=\\"bulletin.pdf\\" mime=\\"application/pdf\\" code=\\"provider_rejected\\"',
+    );
+    expect(result.prompts[1]).toContain("This file format is not supported for this request.");
+    expect(result.prompts[1]).toContain("JVBERi0xLjQ=");
+    expect(result.canonical).toContain("JVBERi0xLjc=");
+    expect(result.canonical).not.toContain("attachment_omitted");
+  });
+
+  it("retries a replayed earlier attachment the provider rejects", async () => {
+    const result = await runRejectedMediaScenario({
+      name: "rejected-replayed-media",
+      rejects: (prompt) => prompt.includes("JVBERi0xLjQ="),
+    });
+    expect(result.terminal).toBe("resolved");
+    expect(result.prompts).toHaveLength(3);
+    expect(result.prompts[2]).toContain('attachment_omitted filename=\\"accepted.pdf\\"');
+    expect(result.canonical).toContain("JVBERi0xLjQ=");
+  });
+
+  it("fails once every attachment is omitted and the provider still rejects", async () => {
+    const result = await runRejectedMediaScenario({
+      name: "rejected-input-unrelated",
+      rejects: () => true,
+    });
+    expect(result.terminal).toBe("failed");
+    expect(result.prompts).toHaveLength(3);
+    expect(result.prompts[2]).not.toContain('"type":"file"');
+  });
 
   it.each(["followUp", "steer"] as const)(
     "keeps the initiator and updates tool context for different-user %s",
     async (queue) => {
       const requestMessageCache = createRequestMessageCache();
-      const firstCallStarted = deferred<void>();
-      const releaseFirstCall = deferred<void>();
-      const inputApplied = deferred<void>();
+      const firstCallStarted = Promise.withResolvers<void>();
+      const releaseFirstCall = Promise.withResolvers<void>();
+      const inputApplied = Promise.withResolvers<void>();
       const toolContexts: unknown[] = [];
       let level1RequestContext:
         | Parameters<CoreToolPluginManager["buildLevel1ToolsetResult"]>[0]["requestContext"]
@@ -620,17 +699,7 @@ describe("startBusAgentRunner production path", () => {
           sessionId: "turn-session",
           requestClient: "discord",
           text: "first",
-          raw: {
-            authenticatedOrigin: {
-              platform: "discord",
-              userId: "user-a",
-              messageRef: {
-                platform: "discord",
-                channelId: "turn-session",
-                messageId: "first-message",
-              },
-            },
-          },
+          raw: originRaw("discord", "user-a", "turn-session", "first-message"),
         });
         await firstCallStarted.promise;
         await harness.publish({
@@ -639,17 +708,7 @@ describe("startBusAgentRunner production path", () => {
           requestClient: "discord",
           queue,
           text: "second",
-          raw: {
-            authenticatedOrigin: {
-              platform: "discord",
-              userId: "user-b",
-              messageRef: {
-                platform: "discord",
-                channelId: "turn-session",
-                messageId: "second-message",
-              },
-            },
-          },
+          raw: originRaw("discord", "user-b", "turn-session", "second-message"),
         });
         expect(requestMessageCache.getOrigin(requestId)?.authenticatedOrigin?.userId).toBe(
           "user-a",
@@ -719,7 +778,7 @@ describe("startBusAgentRunner production path", () => {
   });
 
   it("releases paused delivery before stopping a host that waits for active callbacks", async () => {
-    const deliveryStarted = deferred<void>();
+    const deliveryStarted = Promise.withResolvers<void>();
     const rawBus = createInMemoryRawBus({
       waitForActiveHandlersOnStop: true,
       onWorkDeliveryStarted: () => deliveryStarted.resolve(undefined),
@@ -760,7 +819,7 @@ describe("startBusAgentRunner production path", () => {
     expect(requestMessageCache.get(requestId)).toBeUndefined();
   });
 
-  it("retains identity and cache state across park-pending intake redelivery", async () => {
+  it("retains identity and cache state across intake redelivery", async () => {
     const rawBus = createInMemoryRawBus();
     testDeliveriesRemainOpenOnPolicyStop.add(rawBus);
     const bus = createLilacBus(rawBus);
@@ -768,7 +827,7 @@ describe("startBusAgentRunner production path", () => {
     let intakeAttempts = 0;
     await using harness = await startScriptedRunner({
       bus,
-      config: fictionalModelConfig("openai/park-redelivery"),
+      config: fictionalModelConfig("openai/intake-redelivery"),
       requestMessageCache,
       beforeRequestIntake: () => {
         intakeAttempts += 1;
@@ -800,9 +859,9 @@ describe("startBusAgentRunner production path", () => {
     testDeliveriesRemainOpenOnPolicyStop.add(rawBus);
     const bus = createLilacBus(rawBus);
     const requestMessageCache = createRequestMessageCache();
-    const firstStarted = deferred<void>();
-    const releaseFirst = deferred<void>();
-    const secondStarted = deferred<void>();
+    const firstStarted = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const secondStarted = Promise.withResolvers<void>();
     let modelCalls = 0;
     await using harness = await startScriptedRunner({
       bus,
@@ -859,8 +918,8 @@ describe("startBusAgentRunner production path", () => {
 
   it("releases every coalesced buffered-prompt owner", async () => {
     const requestMessageCache = createRequestMessageCache();
-    const firstStarted = deferred<void>();
-    const releaseFirst = deferred<void>();
+    const firstStarted = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
     await using harness = await startScriptedRunner({
       config: fictionalModelConfig("openai/coalesced-owner"),
       requestMessageCache,
@@ -914,8 +973,8 @@ describe("startBusAgentRunner production path", () => {
 
   it("keeps the tool call paired with its result when steering during tool execution", async () => {
     const requestMessageCache = createRequestMessageCache();
-    const toolEntered = deferred<void>();
-    const releaseTool = deferred<void>();
+    const toolEntered = Promise.withResolvers<void>();
+    const releaseTool = Promise.withResolvers<void>();
     const pluginManager = corePrimaryTestPluginManager(
       undefined,
       level1TestToolset({
@@ -992,9 +1051,68 @@ describe("startBusAgentRunner production path", () => {
     }
   });
 
+  it("keeps the large results of one step together, and says which one it could not keep", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "lilac-step-results-"));
+    const toolResultArtifacts = createToolResultArtifactStore(directory, TEST_BLOB_STORE);
+    expect((await toolResultArtifacts.init()).isOk()).toBe(true);
+    const config = fictionalModelConfig("openai/large-results");
+    config.tools.output = { ...config.tools.output, maxPreviewBytes: 100 };
+    config.tools.output.artifactMaxBytesPerSession = 250;
+    const prompts: ModelMessage[][] = [];
+    const steps = [["one", "two", "three"], ["four"]];
+    await using harness = await startScriptedRunner({
+      config,
+      toolResultArtifacts,
+      pluginManager: corePrimaryTestPluginManager(undefined, {
+        ...level1TestToolset({ builtinExecute: () => "x".repeat(110) }),
+        genericOutputNormalizerBypassTools: new Set(),
+      }),
+      doStream: async (call) => {
+        const calls = steps[prompts.length];
+        prompts.push([...call.prompt]);
+        if (!calls) return level1TextStep("done");
+        return level1ToolCallStep(calls.map((toolCallId) => ({ toolCallId, toolName: "builtin" })));
+      },
+    });
+    try {
+      const sessionId = "large-results";
+      const requestId = `discord:${sessionId}:input`;
+      const lifecycle = await harness.observe(requestId);
+      await harness.publish({ requestId, sessionId, requestClient: "discord", text: "go" });
+      await expect(lifecycle.terminal).resolves.toBe("resolved");
+
+      const outputs = new Map(
+        prompts
+          .at(-1)!
+          .flatMap((message) =>
+            message.role === "tool"
+              ? message.content.flatMap((part) =>
+                  part.type === "tool-result"
+                    ? [[part.toolCallId, JSON.stringify(part.output)] as const]
+                    : [],
+                )
+              : [],
+          ),
+      );
+      const uriOf = (id: string) => /resource:\/\/\w+/u.exec(outputs.get(id) ?? "")?.[0];
+      const isReadable = async (id: string) =>
+        (await toolResultArtifacts.read(uriOf(id) ?? "", sessionId)).isOk();
+      const [firstStep, secondStep] = steps as [string[], string[]];
+      const kept = firstStep.filter((id) => uriOf(id) !== undefined);
+      const refused = firstStep.filter((id) => uriOf(id) === undefined);
+      expect([kept.length, refused.length]).toEqual([2, 1]);
+      expect(outputs.get(refused[0]!)).toContain("The complete output could not be retained.");
+      // The tools of a step run together, so either result can be the older one, which goes first.
+      expect((await Promise.all(kept.map(isReadable))).toSorted()).toEqual([false, true]);
+      expect(await Promise.all(secondStep.map(isReadable))).toEqual([true]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("shows a steer in native output where the agent reads it", async () => {
-    const toolEntered = deferred<void>();
-    const releaseTool = deferred<void>();
+    const toolEntered = Promise.withResolvers<void>();
+    const releaseTool = Promise.withResolvers<void>();
     const pluginManager = corePrimaryTestPluginManager(
       undefined,
       level1TestToolset({
@@ -1062,10 +1180,10 @@ describe("startBusAgentRunner production path", () => {
       Parameters<CoreToolPluginManager["buildLevel1ToolsetResult"]>[0]["requestContext"]
     > = [];
     const pluginManager = corePrimaryTestPluginManager((context) => contexts.push(context));
-    const firstStarted = deferred<void>();
-    const releaseFirst = deferred<void>();
-    const coalescedStarted = deferred<void>();
-    const releaseCoalesced = deferred<void>();
+    const firstStarted = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const coalescedStarted = Promise.withResolvers<void>();
+    const releaseCoalesced = Promise.withResolvers<void>();
     const prompts: string[] = [];
     let modelCalls = 0;
     await using harness = await startScriptedRunner({
@@ -1102,34 +1220,14 @@ describe("startBusAgentRunner production path", () => {
         sessionId: "drain-coalescing",
         requestClient: "discord",
         text: "coalesced first",
-        raw: {
-          authenticatedOrigin: {
-            platform: "discord",
-            userId: "user-a",
-            messageRef: {
-              platform: "discord",
-              channelId: "drain-coalescing",
-              messageId: "first-message",
-            },
-          },
-        },
+        raw: originRaw("discord", "user-a", "drain-coalescing", "first-message"),
       });
       await harness.publish({
         requestId: coalescedRequestId,
         sessionId: "drain-coalescing",
         requestClient: "discord",
         text: "coalesced second",
-        raw: {
-          authenticatedOrigin: {
-            platform: "discord",
-            userId: "user-b",
-            messageRef: {
-              platform: "discord",
-              channelId: "drain-coalescing",
-              messageId: "second-message",
-            },
-          },
-        },
+        raw: originRaw("discord", "user-b", "drain-coalescing", "second-message"),
       });
       expect(requestMessageCache.snapshot(coalescedRequestId)?.ownerCount).toBe(2);
 
@@ -1155,5 +1253,472 @@ describe("startBusAgentRunner production path", () => {
       releaseFirst.resolve(undefined);
       releaseCoalesced.resolve(undefined);
     }
+  });
+});
+
+describe("storage errors at intake", () => {
+  const failureText = "I could not process your message. Please send it again.";
+
+  function failingDelivery(failures: (requestDeliveryId: string, attempt: number) => boolean) {
+    const attempts = new Map<string, number>();
+    const outcomes: unknown[] = [];
+    const streamIds: (string | undefined)[] = [];
+    const accepted = new Map<string, Parameters<typeof acceptedRunnerDelivery>[0]>();
+    const requestDelivery = {
+      handleDelivery: async (requestDeliveryId: string, streamId?: string) => {
+        streamIds.push(streamId);
+        const attempt = (attempts.get(requestDeliveryId) ?? 0) + 1;
+        attempts.set(requestDeliveryId, attempt);
+        const record = accepted.get(requestDeliveryId);
+        if (!record || failures(requestDeliveryId, attempt)) {
+          return { disposition: "park", error: new Error("database is locked") };
+        }
+        return { disposition: "accepted", record: acceptedRunnerDelivery(record) };
+      },
+      terminalize: async ({ outcome }: { outcome: unknown }) => {
+        outcomes.push(outcome);
+        return Result.ok(undefined);
+      },
+    } as unknown as BusAgentRunnerRequestDelivery;
+    return { accepted, attempts, outcomes, requestDelivery, streamIds };
+  }
+
+  async function observeOutput(bus: ReturnType<typeof createLilacBus>, requestId: string) {
+    const events: unknown[] = [];
+    await startResultForTest(
+      bus.subscribeTopic(
+        outReqTopic(requestId),
+        { mode: "tail", offset: { type: "begin" } },
+        async (message) => {
+          events.push({ type: message.type, data: message.data });
+          return Result.ok(undefined);
+        },
+        () => "dead-letter",
+      ),
+    );
+    return events;
+  }
+
+  it("answers a request whose first storage attempt fails", async () => {
+    const storage = failingDelivery((_, attempt) => attempt === 1);
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      doStream: async () => level1TextStep("answer"),
+    });
+    const requestId = "github:storage-retry:input";
+    const requestDeliveryId = crypto.randomUUID();
+    storage.accepted.set(requestDeliveryId, {
+      requestDeliveryId,
+      requestId,
+      sessionId: "storage-retry",
+      queue: "prompt",
+      messages: [{ role: "user", content: "question" }],
+    });
+    const lifecycle = await harness.observe(requestId);
+    await harness.publish({
+      requestId,
+      requestDeliveryId,
+      sessionId: "storage-retry",
+      text: "question",
+    });
+    await expect(lifecycle.terminal).resolves.toBe("resolved");
+    expect(storage.attempts.get(requestDeliveryId)).toBe(2);
+    expect(storage.streamIds).toEqual([expect.any(String), storage.streamIds[0]]);
+  });
+
+  it("ends a request as failed with a visible text after the last attempt", async () => {
+    const requestMessageCache = createRequestMessageCache();
+    const storage = failingDelivery(() => true);
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      requestMessageCache,
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const requestId = "discord:storage-failed:input";
+    const lifecycle = await harness.observe(requestId);
+    const output = await observeOutput(harness.bus, requestId);
+    const requestDeliveryId = await harness.publish({
+      requestId,
+      sessionId: "storage-failed",
+      requestClient: "discord",
+      text: "question",
+    });
+
+    expect(storage.attempts.get(requestDeliveryId)).toBe(5);
+    expect(lifecycle.states).toEqual(["failed"]);
+    expect(lifecycle.details).toEqual([failureText]);
+    expect(output).toEqual([
+      {
+        type: lilacEventTypes.EvtAgentOutputResponseText,
+        data: { finalText: `Error: ${failureText}` },
+      },
+    ]);
+    expect(storage.outcomes).toEqual([{ kind: "failed", code: "intake-failed" }]);
+    expect(requestMessageCache.snapshot(requestId)).toBeUndefined();
+    expect(harness.runner.isSessionBusy("storage-failed")).toBe(false);
+  });
+
+  function deadLetteredRecord(requestId: string, sessionId: string) {
+    const requestDeliveryId = crypto.randomUUID();
+    return {
+      state: "prepared" as const,
+      requestDeliveryId,
+      requestId,
+      envelope: {
+        headers: { request_id: requestId, session_id: sessionId, request_client: "discord" },
+        data: {
+          requestDeliveryId,
+          queue: "prompt" as const,
+          messages: [{ role: "user" as const, content: "question" }],
+        },
+      },
+      inputHandles: [],
+      publication: { streamId: "1-0", recordedAt: 1 },
+      createdAt: 1,
+    };
+  }
+
+  it("ends a dead-lettered request as failed with a visible text once resumed runs are active", async () => {
+    const storage = failingDelivery(() => true);
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      startPaused: true,
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const requestId = "discord:dead-lettered:input";
+    const lifecycle = await harness.observe(requestId);
+    const output = await observeOutput(harness.bus, requestId);
+    const ending = harness.runner.endDeadLetteredRequest(
+      deadLetteredRecord(requestId, "dead-lettered"),
+      "1-0",
+    );
+    expect(storage.outcomes).toEqual([]);
+    harness.runner.activate();
+
+    expect((await ending).isOk()).toBe(true);
+    await expect(lifecycle.terminal).resolves.toBe("failed");
+    expect(output).toEqual([
+      {
+        type: lilacEventTypes.EvtAgentOutputResponseText,
+        data: { finalText: `Error: ${failureText}` },
+      },
+    ]);
+    expect(storage.outcomes).toEqual([{ kind: "failed", code: "intake-failed" }]);
+  });
+
+  it.each([
+    { name: "repeats", cause: "Connection is closed.", published: "failed" },
+    { name: "gives up", cause: "WRONGTYPE Operation against a key", published: undefined },
+  ])("$name the notice of a dead-lettered request on: $cause", async ({ cause, published }) => {
+    const storage = failingDelivery(() => true);
+    const bus = createLilacBus(createInMemoryRawBus());
+    await using harness = await startScriptedRunner({
+      bus,
+      requestDelivery: storage.requestDelivery,
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const requestId = "discord:dead-lettered-outage:input";
+    const lifecycle = await harness.observe(requestId);
+    const publish = spyOn(bus, "publish").mockResolvedValueOnce(
+      Result.err(
+        new EventPublishTransportFailed({
+          cause: new Error(cause),
+          eventType: lilacEventTypes.EvtRequestReply,
+          message: "Synthetic outage",
+        }),
+      ),
+    );
+    const ended = await harness.runner.endDeadLetteredRequest(
+      deadLetteredRecord(requestId, "dead-lettered-outage"),
+      "1-0",
+    );
+    publish.mockRestore();
+    expect(ended.isOk()).toBe(true);
+    if (published) await lifecycle.terminal;
+    expect(lifecycle.states.at(-1)).toBe(published);
+    expect(storage.outcomes).toEqual([{ kind: "failed", code: "intake-failed" }]);
+  });
+
+  it("keeps a dead-lettered native request for the next start when its text is not published", async () => {
+    const storage = failingDelivery(() => true);
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      createNativeOutput: ({ requestId }) =>
+        createNativeOutputPublisher({
+          requestId,
+          threadId: "thread",
+          turnId: "turn",
+          generation: 0,
+          attemptId: "attempt",
+          mode: "complete",
+          publish: async () =>
+            Result.err(new NativeOutputPublishFailed({ message: "Synthetic outage" })),
+        }),
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const record = deadLetteredRecord("native:dead-lettered:input", "dead-lettered-native");
+    const ended = await harness.runner.endDeadLetteredRequest(
+      {
+        ...record,
+        envelope: {
+          ...record.envelope,
+          headers: { ...record.envelope.headers, request_client: "native" },
+        },
+      },
+      "1-0",
+    );
+    expect(ended.isErr()).toBe(true);
+    expect(storage.outcomes).toEqual([]);
+  });
+
+  it("keeps a dead-lettered request for the next start when Core stops before its runs are active", async () => {
+    const storage = failingDelivery(() => true);
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      startPaused: true,
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const ending = harness.runner.endDeadLetteredRequest(
+      deadLetteredRecord("discord:dead-lettered-stop:input", "dead-lettered-stop"),
+      "1-0",
+    );
+    await harness.runner.stop();
+    expect((await ending).isErr()).toBe(true);
+    expect(storage.outcomes).toEqual([]);
+  });
+
+  function delegatingEngine(
+    bus: ReturnType<typeof createLilacBus>,
+    store: DurableWorkflowStore,
+    root: string,
+  ): WorkflowEngine {
+    return new WorkflowEngine({
+      bus,
+      blobStore: TEST_BLOB_STORE,
+      store,
+      dataDir: root,
+      subscriptionId: "delegating-engine",
+      pollMs: 5,
+      validateAgentSelection: () => ({
+        model: "openai/scripted-model",
+        reasoning: null,
+        request: {
+          spec: "openai/scripted-model",
+          provider: "openai",
+          modelId: "scripted-model",
+          reasoningDisplay: "simple",
+        },
+      }),
+    });
+  }
+
+  async function delegateToAgent(store: DurableWorkflowStore, root: string): Promise<string> {
+    const dispatcher = WorkflowSubagentDispatcher.create({
+      store,
+      blobStore: TEST_BLOB_STORE,
+      dataDir: root,
+    });
+    const { runId } = await dispatcher.delegate({
+      mode: "deferred",
+      profile: "full",
+      sessionName: "audit",
+      stableNamedContinuation: true,
+      task: "Audit the login flow",
+      idleTimeoutMs: 60_000,
+      depth: 1,
+      parentRequestId: "discord:channel:delegated",
+      parentSessionId: "channel",
+      parentToolCallId: "tool:delegate",
+      childRequestId: "sub:delegated",
+      childSessionId: "sub:channel:named:audit",
+      projectRoot: root,
+      fallbackSurface: { platform: "discord", userId: "user-1", sessionId: "channel" },
+    });
+    return runId;
+  }
+
+  it("fails the agent operation of a workflow whose request cannot be stored", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "workflow-intake-failed-"));
+    const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
+    const storage = failingDelivery(() => true);
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      durableWorkflowStore: store,
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const engine = delegatingEngine(harness.bus, store, root);
+    try {
+      await engine.start();
+      const runId = await delegateToAgent(store, root);
+      const runState = () => store.getRun(runId).unwrap()?.state;
+      await waitFor(() => runState() === "failed" || runState() === "paused");
+
+      expect(runState()).toBe("failed");
+      expect(store.listOperations(runId).unwrap()).toEqual([
+        expect.objectContaining({ kind: "agent", state: "failed", error: failureText }),
+      ]);
+    } finally {
+      await engine.stop();
+      store.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("ends a workflow agent only for a cancel of its own dispatch", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "workflow-stale-cancel-"));
+    const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let aborted = false;
+    await using harness = await startScriptedRunner({
+      durableWorkflowStore: store,
+      doStream: async ({ abortSignal }) => {
+        abortSignal?.addEventListener("abort", () => {
+          aborted = true;
+          release.resolve(undefined);
+        });
+        entered.resolve(undefined);
+        await release.promise;
+        return level1TextStep("done");
+      },
+    });
+    const engine = delegatingEngine(harness.bus, store, root);
+    try {
+      await engine.start();
+      const runId = await delegateToAgent(store, root);
+      await entered.promise;
+      const operation = store.listOperations(runId).unwrap()[0];
+      const requestId = operation?.requestId ?? "";
+      const dispatchEpoch = store.getActiveWorkflowRequestDispatchEpoch(requestId) ?? "";
+      const lifecycle = await harness.observe(requestId);
+      const cancel = (workflowDispatchEpoch: string) =>
+        harness.bus.publish(
+          lilacEventTypes.CmdRequestMessage,
+          {
+            requestDeliveryId: crypto.randomUUID(),
+            queue: "interrupt",
+            messages: [],
+            raw: { cancel: true, cancelQueued: true, workflowDispatchEpoch },
+          },
+          {
+            headers: {
+              request_id: requestId,
+              session_id: "sub:channel:named:audit",
+              request_client: "unknown",
+            },
+          },
+        );
+      await cancel("the-dispatch-before-a-pause");
+      expect(aborted).toBe(false);
+      await cancel(dispatchEpoch);
+      await expect(lifecycle.terminal).resolves.toBe("cancelled");
+    } finally {
+      release.resolve(undefined);
+      await engine.stop();
+      store.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the running request when input that joins it cannot be stored", async () => {
+    const modelStarted = Promise.withResolvers<void>();
+    const releaseModel = Promise.withResolvers<void>();
+    const activeDeliveryId = crypto.randomUUID();
+    const storage = failingDelivery((requestDeliveryId) => requestDeliveryId !== activeDeliveryId);
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      doStream: async () => {
+        modelStarted.resolve(undefined);
+        await releaseModel.promise;
+        return level1TextStep("answer");
+      },
+    });
+    const sessionId = "storage-steer";
+    const requestId = `github:${sessionId}:input`;
+    storage.accepted.set(activeDeliveryId, {
+      requestDeliveryId: activeDeliveryId,
+      requestId,
+      sessionId,
+      queue: "prompt",
+      messages: [{ role: "user", content: "question" }],
+    });
+    const lifecycle = await harness.observe(requestId);
+    const output = await observeOutput(harness.bus, requestId);
+    try {
+      await harness.publish({
+        requestId,
+        requestDeliveryId: activeDeliveryId,
+        sessionId,
+        text: "question",
+      });
+      await modelStarted.promise;
+      await harness.publish({ requestId, sessionId, queue: "steer", text: "one more thing" });
+
+      expect(lifecycle.states).toEqual(["running"]);
+      expect(output).toContainEqual({
+        type: lilacEventTypes.EvtAgentOutputToolCall,
+        data: expect.objectContaining({ status: "end", ok: false, display: failureText }),
+      });
+      expect(output).not.toContainEqual(
+        expect.objectContaining({ type: lilacEventTypes.EvtAgentOutputResponseText }),
+      );
+      expect(storage.outcomes).toEqual([{ kind: "abandoned", code: "intake-failed" }]);
+      releaseModel.resolve(undefined);
+      await expect(lifecycle.terminal).resolves.toBe("resolved");
+    } finally {
+      releaseModel.resolve(undefined);
+    }
+  });
+
+  it("writes the failure to a native turn when its store cannot be read", async () => {
+    const events: NativeOutputEvent["payload"][] = [];
+    const settled: string[] = [];
+    let validations = 0;
+    const storage = failingDelivery(() => true);
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      nativeExecution: {
+        validate: () => {
+          validations += 1;
+          return Result.err(nativeFailure("sqlite", "database is locked"));
+        },
+        settled: async (_, outcome) => {
+          settled.push(outcome);
+          return Result.ok(undefined);
+        },
+      },
+      createNativeOutput: ({ requestId }) =>
+        createNativeOutputPublisher({
+          requestId,
+          threadId: "thread",
+          turnId: "turn",
+          generation: 0,
+          attemptId: "attempt",
+          mode: "complete",
+          publish: async (event) => {
+            events.push(event.payload);
+            return Result.ok(undefined);
+          },
+        }),
+    });
+    const threadId = "storage-native";
+    const requestId = `native:${threadId}:input`;
+    const requestDeliveryId = crypto.randomUUID();
+    await harness.publish({
+      requestId,
+      requestDeliveryId,
+      sessionId: `native:${threadId}`,
+      requestClient: "native",
+      raw: nativeRaw(requestId, requestDeliveryId, threadId),
+      text: "question",
+    });
+
+    expect(validations).toBe(5);
+    expect(events).toEqual([
+      expect.objectContaining({ type: "text", text: `Error: ${failureText}` }),
+      expect.objectContaining({ type: "terminal", state: "failed" }),
+    ]);
+    expect(settled).toEqual(["failed"]);
+    expect(storage.outcomes).toEqual([{ kind: "failed", code: "intake-failed" }]);
   });
 });

@@ -46,7 +46,8 @@ import {
   answerLabel,
   answerPlaceholder,
   answerableQuestions,
-  autoReplyQuestion,
+  autoReplyTarget,
+  pendingSecretRequest,
   emptyProgress,
   nextPromptStep,
   promptAnswered,
@@ -54,18 +55,19 @@ import {
   questionPrompts,
   questionReplyStore,
   questionReplyTarget,
-  questionSignature,
-  questionSlotsChanged,
+  watchQuestionSlots,
   mergeClosedReply,
   replyProgressKey,
   replyText,
   type ProgressChange,
   type PromptAnswer,
 } from "../question-reply";
-import { QuestionPanel, QuestionWaiting } from "./QuestionReply";
+import { QuestionPanel, QuestionWaiting, ReplyWaiting } from "./QuestionReply";
+import { SecretReply } from "./SecretReply";
+import { KeyRound } from "lucide-react";
 import { useWorkspace } from "../workspace-context";
 import {
-  useCallback,
+  memo,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -79,6 +81,7 @@ import type {
   NativeInput,
   NativeInputReceipt,
   NativeQuestion,
+  SecretRequestAnswer,
   QueuedInput,
   DisplayPart,
   NativeThread,
@@ -94,7 +97,7 @@ import {
   referencedAttachment,
 } from "../attachment-reference";
 import { inputDeliveryOptions } from "../input-mode";
-import { deliverPendingInput, type PendingInput } from "../pending-input";
+import { canRetryInput, deliverPendingInput, opensTurn, type PendingInput } from "../pending-input";
 import { pendingTurnSlot } from "../pending-message";
 import { Button } from "./ui/button";
 import { ConversationStatus } from "./ConversationStatus";
@@ -115,6 +118,7 @@ import {
   DraftComposer,
   localDraftSummary,
   localThreadSettings,
+  useDraftSource,
 } from "./chat-draft";
 export type { PendingInput } from "../pending-input";
 export type { Draft } from "./chat-draft";
@@ -126,23 +130,38 @@ const queueLabels: Record<ComposerSubmission["mode"], string> = {
 // The compiler cannot memoize a component that contains `import()`.
 const loadComposerEditor = () => import("./composer-editor");
 const noPrompts: ReturnType<typeof questionPrompts> = [];
+const noPending: PendingInput[] = [];
+
+function chatThreadDetails(thread: NativeThread | undefined) {
+  if (!thread) return;
+  return {
+    kind: thread.kind,
+    canEdit: thread.capabilities.edit,
+    waitingOn: thread.waitingOn,
+    activeRunId: thread.activeRunId,
+    unread: thread.displayStatus === "completed",
+    modelId: thread.modelId,
+    reasoning: thread.reasoning,
+  };
+}
+
 export type ChatProps = Pick<ChatCommon, "catalog" | "onError"> & {
   threadId: string;
-  thread?: NativeThread;
+  fallbackThread?: NativeThread;
   loadError?: string;
   onRetryLoad: () => void;
   onLocalChange: (id: string, update: (thread: DraftThread) => DraftThread) => void;
   onLocalSubmit: (id: string, submission: ComposerSubmission) => void;
+  onDiscardCreation: (id: string) => void;
   header: (promptJump: ReactNode) => ReactNode;
   draft?: Draft;
   onDraft: (id: string, draft: Draft) => void;
-  pending: PendingInput[];
   onPending: (id: string, update: (pending: PendingInput[]) => PendingInput[]) => void;
   foreground: boolean;
   autoFocus?: boolean;
 };
 
-export function Chat(props: ChatProps) {
+export const Chat = memo(function Chat(props: ChatProps) {
   const {
     client,
     pool,
@@ -152,8 +171,13 @@ export function Chat(props: ChatProps) {
     draftCache,
     preferences,
     drafts: draftStore,
+    threadMetadata,
   } = useWorkspace();
-  const { thread, threadId } = props;
+  const { threadId } = props;
+  const thread = useStore(
+    threadMetadata,
+    useShallow((state) => chatThreadDetails(state.threads.get(threadId) ?? props.fallbackThread)),
+  );
   const rewindAttempt = useStore(draftStore, (state) => state.rewinds.get(threadId));
   const runningWithdrawal = useStore(draftStore, (state) => state.withdrawals.get(threadId));
   const sendingQueuedId = useStore(draftStore, (state) => state.sendingQueued.get(threadId));
@@ -166,7 +190,7 @@ export function Chat(props: ChatProps) {
     draftStore,
     useShallow((state) => localDraftSummary(state.localDrafts.get(threadId))),
   );
-  const editable = local ? !!localThread : !!thread?.capabilities.edit;
+  const editable = local ? !!localThread : !!thread?.canEdit;
   const queries = useQueryClient();
   const withdrawalKey = ["queued-withdrawal", cacheScopeKey(scope), threadId] as const;
   const savedWithdrawal = useQuery({
@@ -182,10 +206,11 @@ export function Chat(props: ChatProps) {
   const online = useNativeOnline(client);
   const offline = useConfirmedOffline(online);
   const hasThread = !!thread;
+  const outlineOnline = online && props.foreground;
   const outline = useMemo<OutlineSource | undefined>(() => {
     if (local || !hasThread) return undefined;
     return {
-      online,
+      online: outlineOnline,
       page: (beforePosition, signal) =>
         queryNativeRPC(client, (rpc) =>
           rpc.threads.outline(
@@ -198,12 +223,13 @@ export function Chat(props: ChatProps) {
           rpc.threads.outlinePreviews({ threadId, ...input }, { signal }),
         ),
     };
-  }, [local, hasThread, online, client, threadId]);
+  }, [local, hasThread, outlineOnline, client, threadId]);
   const pendingQuestions = useQuery({
     ...pendingQuestionsOptions(client, threadId),
     enabled: online && !local,
   });
-  const inFlightReplies = props.pending
+  const pendingEntries = useStore(draftStore, (state) => state.pending.get(threadId) ?? noPending);
+  const inFlightReplies = pendingEntries
     .flatMap((entry) =>
       entry.state !== "rejected" && entry.submission.questionReply
         ? [entry.submission.questionReply.messageId]
@@ -235,19 +261,12 @@ export function Chat(props: ChatProps) {
     (replyMessageId && replyPrompt
       ? questionDraftKey(threadId, replyMessageId, replyPrompt.ordinal)
       : threadId);
-  const draftOptions = composerDraftOptions(scope, draftKey, draftCache);
+  const draftSource = useDraftSource(threadId, draftKey, local, props.draft);
   // Draft writes wait for a pause in typing; leaving the conversation writes them now.
   useEffect(() => () => void draftCache?.flushDrafts?.(), [draftCache, threadId]);
-  const draftInitialData = draftKey === threadId ? props.draft : undefined;
-  const draftQuery = useQuery({
-    ...draftOptions,
-    initialData: draftInitialData,
-    enabled: !local,
-    select: summarizeDraft,
-  });
+  const draftQuery = useQuery({ ...draftSource.options, select: summarizeDraft });
   const draft = localDraft ?? draftQuery.data ?? emptySummary;
   const draftLoaded = local ? !!localThread : !draftQuery.isPending;
-  const draftSource = { local, threadId, options: draftOptions, initialData: draftInitialData };
   const [view, setView] = useState<{
     id: string;
     error?: string;
@@ -260,35 +279,24 @@ export function Chat(props: ChatProps) {
     focusDraft?: string;
   }>({ id: threadId });
   if (view.id !== threadId) setView({ id: threadId });
-  const updateView = useCallback(
-    (patch: Partial<Omit<typeof view, "id">>) => {
-      setView((current) => {
-        if (current.id !== threadId) return current;
-        if (
-          Object.entries(patch).every(
-            ([key, value]) => current[key as keyof typeof current] === value,
-          )
+  const updateView = (patch: Partial<Omit<typeof view, "id">>) => {
+    setView((current) => {
+      if (current.id !== threadId) return current;
+      if (
+        Object.entries(patch).every(
+          ([key, value]) => current[key as keyof typeof current] === value,
         )
-          return current;
-        return { ...current, ...patch };
-      });
-    },
-    [threadId],
-  );
-  const setError = useCallback((error?: string) => updateView({ error }), [updateView]);
-  const setHistoryError = useCallback(
-    (historyError?: string) => updateView({ historyError }),
-    [updateView],
-  );
-  const setRewindTarget = useCallback(
-    (rewindTarget?: string) => updateView({ rewindTarget, rewindRejected: undefined }),
-    [updateView],
-  );
+      )
+        return current;
+      return { ...current, ...patch };
+    });
+  };
+  const setError = (error?: string) => updateView({ error });
+  const setHistoryError = (historyError?: string) => updateView({ historyError });
+  const setRewindTarget = (rewindTarget?: string) =>
+    updateView({ rewindTarget, rewindRejected: undefined });
   const setRewinding = (rewinding: boolean) => updateView({ rewinding });
-  const setLatestVisible = useCallback(
-    (latestVisible: boolean) => updateView({ latestVisible }),
-    [updateView],
-  );
+  const setLatestVisible = (latestVisible: boolean) => updateView({ latestVisible });
   const {
     error,
     historyError,
@@ -336,15 +344,11 @@ export function Chat(props: ChatProps) {
       exact: true,
     });
   };
-  const pendingEntries = props.pending;
   const commitPending = (update: (entries: PendingInput[]) => PendingInput[]) =>
     props.onPending(threadId, update);
   const store = client.thread(threadId);
-  const subscribeHistory = useCallback(
-    (listener: () => void) => store.subscribe(listener),
-    [store],
-  );
-  const historySnapshot = useCallback(() => store.checkpoint?.historyGeneration, [store]);
+  const subscribeHistory = (listener: () => void) => store.subscribe(listener);
+  const historySnapshot = () => store.checkpoint?.historyGeneration;
   const historyGeneration = useSyncExternalStore(
     subscribeHistory,
     historySnapshot,
@@ -355,10 +359,26 @@ export function Chat(props: ChatProps) {
   const sendingEntry = localThread?.sending
     ? localThread.creation?.entry
     : pendingEntries.find((entry) => entry.state === "preparing" || entry.state === "accepted");
-  const activeTurnSnapshot = useCallback(() => {
+  const activeTurnSnapshot = () => {
     const slot = store.at(store.size - 1);
     return slot?.kind === "ready" && (slot.state === "pending" || slot.state === "running");
-  }, [store]);
+  };
+  const secretViewer =
+    editable && !rewindAttempt && thread?.waitingOn === "input" ? identity.viewerId : undefined;
+  const secretSnapshot = () =>
+    secretViewer
+      ? pendingSecretRequest(
+          store.slotIds,
+          (id) => store.get(id),
+          secretViewer,
+          replyChoice?.messageId,
+        )
+      : undefined;
+  const secretRequest = useSyncExternalStore(subscribeHistory, secretSnapshot, secretSnapshot);
+  const replySecret =
+    replyChoice?.replying && replyChoice.messageId === secretRequest?.secretRequestId
+      ? secretRequest
+      : undefined;
   const activeTurn = useSyncExternalStore(subscribeHistory, activeTurnSnapshot, activeTurnSnapshot);
   const serverActive = !!thread?.activeRunId || activeTurn;
   const active = serverActive || !!sendingEntry;
@@ -373,10 +393,7 @@ export function Chat(props: ChatProps) {
     ...participantOptions(client, threadId),
     enabled: online && !local,
   });
-  const setUnknownAuthor = useCallback(
-    (unknownAuthor: string) => updateView({ unknownAuthor }),
-    [updateView],
-  );
+  const setUnknownAuthor = (unknownAuthor: string) => updateView({ unknownAuthor });
   useEffect(() => {
     if (!local && unknownAuthor)
       void queries.invalidateQueries({ queryKey: ["participants", threadId] });
@@ -430,28 +447,22 @@ export function Chat(props: ChatProps) {
   // A steer or a prompt with a turn already shows in the timeline. The rest wait after the last
   // turn, such as a prompt held behind an earlier input that is still uploading.
   const queuedWithoutTurn = queuedItems.filter((entry) => entry.mode !== "steer" && !entry.turnId);
-  const subscribe = useCallback(
-    (listener: () => void) => pool.subscribe(threadId, listener),
-    [pool, threadId],
-  );
-  const snapshot = useCallback(() => pool.get(threadId), [pool, threadId]);
+  const subscribe = (listener: () => void) => pool.subscribe(threadId, listener);
+  const snapshot = () => pool.get(threadId);
   const uploads = useSyncExternalStore(subscribe, snapshot, snapshot);
-  const uploadProgress = useMemo(() => ({ pool, threadId }), [pool, threadId]);
-  const pendingAttachments = useMemo(
-    () =>
-      sendingEntry?.submission.attachments.map(
-        (attachment) => uploads.find((upload) => upload.key === attachment.key) ?? attachment,
-      ) ?? [],
-    [sendingEntry, uploads],
-  );
-  const messageResourceUrl = useCallback(
-    (id: string) =>
-      pendingAttachments.find((attachment) => (attachment.resourceId ?? attachment.key) === id)
-        ?.preview ?? resourceUrl(id),
-    [pendingAttachments, resourceUrl],
-  );
+  const uploadProgress = { pool, threadId };
+  const pendingAttachments =
+    sendingEntry?.submission.attachments.map(
+      (attachment) => uploads.find((upload) => upload.key === attachment.key) ?? attachment,
+    ) ?? [];
+  const messageResourceUrl = pendingAttachments.length
+    ? (id: string) =>
+        pendingAttachments.find((attachment) => (attachment.resourceId ?? attachment.key) === id)
+          ?.preview ?? resourceUrl(id)
+    : resourceUrl;
   const pendingTurn = useMemo<ReadyTurnSlot | undefined>(() => {
-    if (!sendingEntry || (!sendingEntry.optimisticSlotIds && serverActive)) return;
+    if (!sendingEntry || sendingEntry.restored) return;
+    if (!sendingEntry.optimisticSlotIds && serverActive) return;
     return pendingTurnSlot(sendingEntry, pendingAttachments, store.size, scope.principalId);
   }, [sendingEntry, pendingAttachments, serverActive, scope.principalId, store]);
   const optimisticTurn = useMemo<OptimisticTurn | undefined>(() => {
@@ -477,28 +488,22 @@ export function Chat(props: ChatProps) {
   useEffect(() => {
     if (!editable) setRewindTarget(undefined);
   }, [editable]);
-  const recoveryUpload = useCallback(
-    (resourceId: string, file: File, onProgress: (fraction: number) => void) =>
-      upload(resourceId, file, onProgress, pool.signal),
-    [upload, pool],
-  );
+  const recoveryUpload = (resourceId: string, file: File, onProgress: (fraction: number) => void) =>
+    upload(resourceId, file, onProgress, pool.signal);
   const attachments = useMemo(
     () =>
       localThread?.attachments ??
       draftAttachments(draft.attachments, draft.attachmentReferences, uploads),
     [localThread?.attachments, uploads, draft.attachments, draft.attachmentReferences],
   );
-  const attachmentAvailable = useCallback(
-    (item: Attachment) =>
-      pool.isPublished(item.resourceId) ||
-      canUseStagedUpload(
-        attachmentStaging(item),
-        threadId,
-        store.checkpoint?.historyGeneration ?? historyGeneration,
-      ),
-    [historyGeneration, pool, store, threadId],
-  );
-  const refreshQueue = useCallback(() => refreshQueueQuery(queries, threadId), [queries, threadId]);
+  const attachmentAvailable = (item: Attachment) =>
+    pool.isPublished(item.resourceId) ||
+    canUseStagedUpload(
+      attachmentStaging(item),
+      threadId,
+      store.checkpoint?.historyGeneration ?? historyGeneration,
+    );
+  const refreshQueue = () => refreshQueueQuery(queries, threadId);
   useEffect(() => {
     if (queueQuery.error && client.connectionState === "online") setError(queueQuery.error.message);
   }, [client, queueQuery.error]);
@@ -516,10 +521,7 @@ export function Chat(props: ChatProps) {
         queryKey: pendingQuestionsOptions(client, threadId).queryKey,
         exact: true,
       });
-    const seen = new Map(store.slotIds.map((id) => [id, questionSignature(store.get(id))]));
-    const stopStore = store.subscribe((change) => {
-      if (questionSlotsChanged(seen, change.slotIds, (id) => store.get(id))) refresh();
-    });
+    const stopStore = watchQuestionSlots(store, refresh);
     const stopClient = client.subscribe((event) => {
       if (event.kind === "connection" && event.state === "online") refresh();
       if (event.kind === "input" && event.threadId === threadId) refresh();
@@ -531,9 +533,14 @@ export function Chat(props: ChatProps) {
   }, [client, store, threadId, local, queries]);
   const regularDraftEmpty =
     draftKey === threadId ? !draft.hasText && !draft.attachments.length : false;
+  // The run is blocked on a secret, so it goes ahead of questions.
+  const replyTargets = [
+    ...(secretRequest ? [secretRequest.secretRequestId] : []),
+    ...answerable.map((question) => question.questionCallId),
+  ];
   const autoReply =
     draftLoaded && !rewindAttempt && !runningWithdrawal
-      ? autoReplyQuestion(answerable, replyChoice, regularDraftEmpty)
+      ? autoReplyTarget(replyTargets, replyChoice, regularDraftEmpty)
       : undefined;
   const chooseReply = (messageId: string, replying: boolean) => {
     const state = draftStore.getState();
@@ -584,20 +591,22 @@ export function Chat(props: ChatProps) {
   useEffect(() => {
     const changed = previousActive.current !== active;
     previousActive.current = active;
-    if (changed) void refreshQueue();
-  }, [active, refreshQueue]);
+    // A local send goes active before submission. Its receipt refreshes the queue.
+    if (changed && (!active || serverActive)) void refreshQueue();
+  }, [active, serverActive, refreshQueue]);
   // Follow the server's unread state: it ignores a run that has not written anything yet, and a
   // rewind can make an already-read turn unread again.
-  const unread = thread?.displayStatus === "completed";
+  const unread = thread?.unread;
   useEffect(() => {
-    if (local || !unread || !props.foreground || !readableTurnId || !latestVisible) return;
+    if (!online || local || !unread || !props.foreground || !readableTurnId || !latestVisible)
+      return;
     const turnId = readableTurnId;
     return watchReadLifecycle(client, async () => {
       const rpc = client.rpc;
       if (!rpc) return false;
       return !!(await attempt(() => rpc.threads.markRead({ threadId, turnId }), setError));
     });
-  }, [client, threadId, local, unread, latestVisible, readableTurnId, props.foreground]);
+  }, [client, threadId, online, local, unread, latestVisible, readableTurnId, props.foreground]);
 
   const setPending = (commandId: string, patch: Partial<PendingInput> | null) => {
     commitPending((entries) =>
@@ -692,7 +701,7 @@ export function Chat(props: ChatProps) {
       catch: () => undefined,
     });
     // Without a fresh list the server still rejects a stale token, so let it decide.
-    const questions = fetched.match({ ok: (value) => value, err: () => undefined });
+    const questions = fetched.unwrapOr(undefined);
     if (!questions) return true;
     return questions.some(
       (question) =>
@@ -947,9 +956,10 @@ export function Chat(props: ChatProps) {
       optimisticSlotIds: serverActive ? undefined : [...store.slotIds],
       state: "preparing",
     };
-    commitPending((entries) => [...entries, entry]);
+    // The browser stores the send together with the draft changes before it.
     if (!questionReply)
       commitDraft({ text: "", skillIds: [], attachments: [], savedText: draft.savedText });
+    commitPending((entries) => [...entries, entry]);
     void deliver(entry);
   }
   async function cancel() {
@@ -1060,6 +1070,7 @@ export function Chat(props: ChatProps) {
     setPendingAttempt({ ...ready, running: false, completed: restored });
     void refreshQueue();
   }
+  const confirmRewind = useEventCallback(() => void rewind());
   const applyRewindReplacement = useEventCallback(() => {
     const pending = draftStore.getState().rewinds.get(threadId);
     if (!pending?.completed || !props.foreground) return;
@@ -1081,34 +1092,32 @@ export function Chat(props: ChatProps) {
     updateView({ rewindTarget: undefined, rewindRejected: undefined });
   });
 
-  const onAction = useCallback(
-    (messageId: string, part: Extract<DisplayPart, { type: "data-actions" }>, actionId: string) => {
-      if (!client.rpc) return;
-      void attempt(
-        () =>
-          client.rpc!.actions.invoke({
-            threadId: threadId,
-            messageId,
-            actionId,
-            requestId: part.data.requestId,
-            revision: part.data.revision,
-            commandId: crypto.randomUUID(),
-          }),
-        setError,
-      );
-    },
-    [client, threadId, setError],
-  );
-  const onReaction = useCallback(
-    (messageId: string, emoji: string, enabled: boolean) => {
-      if (!client.rpc) return;
-      void attempt(
-        () => client.rpc!.reactions.set({ threadId: threadId, messageId, emoji, active: enabled }),
-        setError,
-      );
-    },
-    [client, threadId, setError],
-  );
+  const onAction = (
+    messageId: string,
+    part: Extract<DisplayPart, { type: "data-actions" }>,
+    actionId: string,
+  ) => {
+    if (!client.rpc) return;
+    void attempt(
+      () =>
+        client.rpc!.actions.invoke({
+          threadId: threadId,
+          messageId,
+          actionId,
+          requestId: part.data.requestId,
+          revision: part.data.revision,
+          commandId: crypto.randomUUID(),
+        }),
+      setError,
+    );
+  };
+  const onReaction = (messageId: string, emoji: string, enabled: boolean) => {
+    if (!client.rpc) return;
+    void attempt(
+      () => client.rpc!.reactions.set({ threadId: threadId, messageId, emoji, active: enabled }),
+      setError,
+    );
+  };
   const updateProgress = (messageId: string, change: ProgressChange) =>
     questionReplyStore.getState().update(replyProgressKey(threadId, messageId), change);
   const loadDraft = async (key: string) =>
@@ -1190,6 +1199,8 @@ export function Chat(props: ChatProps) {
     }
     chooseReply(messageId, false);
     updateProgress(messageId, () => undefined);
+    for (const prompt of prompts)
+      removeQuestionDraft(questionDraftKey(threadId, messageId, prompt.ordinal));
     submit(
       {
         text: replyText(prompts, answers),
@@ -1201,8 +1212,6 @@ export function Chat(props: ChatProps) {
       },
       target,
     );
-    for (const prompt of prompts)
-      removeQuestionDraft(questionDraftKey(threadId, messageId, prompt.ordinal));
   }
   const questionAdvance = useEventCallback(() => {
     if (rewindAttempt || !replyQuestion) return;
@@ -1248,53 +1257,63 @@ export function Chat(props: ChatProps) {
     if (replyMessageId) updateProgress(replyMessageId, (current) => ({ ...current, step }));
   });
   const questionReply = useEventCallback((messageId: string) => chooseReply(messageId, true));
+  const secretExit = useEventCallback(() => {
+    if (replySecret) chooseReply(replySecret.secretRequestId, false);
+  });
   const questionExit = useEventCallback(() => {
     if (replyMessageId) chooseReply(replyMessageId, false);
   });
-  const questionDismiss = useCallback(
-    async (question: NativeQuestion) => {
-      const rpc = client.rpc;
-      const target = questionReplyTarget(question);
-      if (!rpc) return "Connection unavailable";
-      if (!target) return "This question can't be dismissed";
-      let failure: string | undefined;
-      await attempt(
-        () =>
-          rpc.questions.dismiss({
-            threadId,
-            messageId: target.messageId,
-            historyGeneration: question.historyGeneration,
-            token: target.token,
-          }),
-        (message) => {
-          failure = message;
-          if (isConnectionFailure(message)) void client.checkConnection();
-        },
-      );
-      return failure;
-    },
-    [client, threadId],
-  );
+  const questionDismiss = async (question: NativeQuestion) => {
+    const rpc = client.rpc;
+    const target = questionReplyTarget(question);
+    if (!rpc) return "Connection unavailable";
+    if (!target) return "This question can't be dismissed";
+    let failure: string | undefined;
+    await attempt(
+      () =>
+        rpc.questions.dismiss({
+          threadId,
+          messageId: target.messageId,
+          historyGeneration: question.historyGeneration,
+          token: target.token,
+        }),
+      (message) => {
+        failure = message;
+        if (isConnectionFailure(message)) void client.checkConnection();
+      },
+    );
+    return failure;
+  };
   const dismissReply = useEventCallback(() =>
     replyQuestion ? questionDismiss(replyQuestion) : Promise.resolve(undefined),
   );
-  const questionServices: QuestionServices = { onReply: questionReply, onDismiss: questionDismiss };
-  const replyView: QuestionReplyView = { messageId: replyMessageId };
+  const questionServices: QuestionServices = { onReply: questionReply };
+  const answerSecret = useEventCallback(async (messageId: string, answer: SecretRequestAnswer) => {
+    const rpc = client.rpc;
+    if (!rpc) return "Connection unavailable";
+    let failure: string | undefined;
+    await attempt(
+      () => rpc.secrets.answer({ threadId, messageId, answer }),
+      (message) => {
+        failure = message;
+        if (isConnectionFailure(message)) void client.checkConnection();
+      },
+    );
+    return failure;
+  });
+  const replyView: QuestionReplyView = {
+    messageId: replySecret?.secretRequestId ?? replyMessageId,
+  };
   const replyReady = replyChosen !== undefined;
   const replyCount = replyPrompt ? replyPrompts.length : 0;
-  // The composer is memoized, so typing and streaming must not hand it a new object each render.
-  const composerAnswer = useMemo(
-    () =>
-      replyCount
-        ? {
-            label: answerLabel(replyLast, replyCount),
-            last: replyLast,
-            ready: replyReady,
-            onAdvance: questionAdvance,
-          }
-        : undefined,
-    [replyCount, replyLast, replyReady, questionAdvance],
-  );
+  const composerAnswer = replyCount
+    ? {
+        label: answerLabel(replyLast, replyCount),
+        last: replyLast,
+        ready: replyReady,
+        onAdvance: questionAdvance,
+      }
+    : undefined;
   const composerSkills = useEventCallback((skillIds: string[]) =>
     commitDraft({ ...getDraft(), skillIds }),
   );
@@ -1482,8 +1501,13 @@ export function Chat(props: ChatProps) {
           <QueuedMessage
             text={failedCreation.text}
             state="failed"
-            error="Conversation could not be created."
-            onRetry={() => props.onLocalSubmit(threadId, failedCreation.submission)}
+            error={failedCreation.error ?? "Conversation could not be created."}
+            onRetry={
+              failedCreation.filesLost
+                ? undefined
+                : () => props.onLocalSubmit(threadId, failedCreation.submission)
+            }
+            onRemove={() => props.onDiscardCreation(threadId)}
           />
         ) : null}
         {queuedWithoutTurn.map((entry) => (
@@ -1514,10 +1538,10 @@ export function Chat(props: ChatProps) {
               key={entry.commandId}
               text={entry.text}
               state={failed ? "failed" : "sending"}
-              label={entry.optimisticSlotIds ? undefined : queueLabels[entry.submission.mode]}
+              label={opensTurn(entry) ? undefined : queueLabels[entry.submission.mode]}
               error={entry.error}
               retryLabel={entry.questionClosed ? "Send as message" : undefined}
-              onRetry={failed && editable ? () => retryPending(entry) : undefined}
+              onRetry={editable && canRetryInput(entry) ? () => retryPending(entry) : undefined}
               onRemove={failed ? () => discardPending(entry) : undefined}
             />
           );
@@ -1549,62 +1573,73 @@ export function Chat(props: ChatProps) {
         </Button>
       ) : null}
       <div hidden={!editable}>
-        <DraftComposer
-          dictationDisabled={!props.foreground}
-          source={draftSource}
-          documentKey={draftKey}
-          replacement={
-            props.foreground && rewindAttempt?.completed
-              ? {
-                  id: rewindAttempt.owner,
-                  text: rewindAttempt.completed.text,
-                  documentKey: threadId,
-                  previous:
-                    rewindAttempt.draftKey !== threadId
-                      ? {
-                          text: getDraft(threadId).text,
-                          skills:
-                            props.catalog?.skills.filter((skill) =>
-                              getDraft(threadId).skillIds.includes(skill.id),
-                            ) ?? [],
-                        }
-                      : undefined,
-                }
-              : undefined
-          }
-          onReplacementApplied={applyRewindReplacement}
-          header={questionHeader()}
-          placeholder={replyPrompt ? answerPlaceholder(replyChosen !== undefined) : undefined}
-          answer={composerAnswer}
-          autoFocus={props.autoFocus}
-          typeToFocus={props.foreground}
-          loadingDraft={!draftLoaded}
-          windowDrop={props.foreground}
-          catalog={props.catalog}
-          skillIds={draft.skillIds}
-          onSkills={composerSkills}
-          commandId={draft.commandId}
-          withdrawnInput={draft.withdrawnInput}
-          onCommand={composerCommand}
-          onText={composerText}
-          attachments={attachments}
-          onAttach={composerAttach}
-          onPasteAttachments={composerPasteAttachments}
-          attachmentAvailable={attachmentAvailable}
-          attachmentDisabled={!local && !historyLoaded}
-          onRemoveAttachment={composerRemoveAttachment}
-          onRetryAttachment={composerRetryAttachment}
-          active={active}
-          canCancel={active || queue.length > 0}
-          disabled={!editable || !draftLoaded || !!rewinding || !!runningWithdrawal}
-          submitting={!!localThread?.creation}
-          offline={!online}
-          modelId={localThread?.modelId ?? thread?.modelId}
-          reasoning={localThread?.reasoning ?? thread?.reasoning}
-          onModelChange={composerModelChange}
-          onSubmit={composerSubmit}
-          onCancel={composerCancel}
-        />
+        {replySecret ? (
+          <SecretReply
+            key={replySecret.secretRequestId}
+            request={replySecret}
+            autoFocus={props.foreground}
+            disabled={!online}
+            onAnswer={answerSecret}
+            onExit={secretExit}
+          />
+        ) : (
+          <DraftComposer
+            dictationDisabled={!props.foreground}
+            source={draftSource}
+            documentKey={draftKey}
+            replacement={
+              props.foreground && rewindAttempt?.completed
+                ? {
+                    id: rewindAttempt.owner,
+                    text: rewindAttempt.completed.text,
+                    documentKey: threadId,
+                    previous:
+                      rewindAttempt.draftKey !== threadId
+                        ? {
+                            text: getDraft(threadId).text,
+                            skills:
+                              props.catalog?.skills.filter((skill) =>
+                                getDraft(threadId).skillIds.includes(skill.id),
+                              ) ?? [],
+                          }
+                        : undefined,
+                  }
+                : undefined
+            }
+            onReplacementApplied={applyRewindReplacement}
+            header={questionHeader()}
+            placeholder={replyPrompt ? answerPlaceholder(replyChosen !== undefined) : undefined}
+            answer={composerAnswer}
+            autoFocus={props.autoFocus}
+            typeToFocus={props.foreground}
+            loadingDraft={!draftLoaded}
+            windowDrop={props.foreground}
+            catalog={props.catalog}
+            skillIds={draft.skillIds}
+            onSkills={composerSkills}
+            commandId={draft.commandId}
+            withdrawnInput={draft.withdrawnInput}
+            onCommand={composerCommand}
+            onText={composerText}
+            attachments={attachments}
+            onAttach={composerAttach}
+            onPasteAttachments={composerPasteAttachments}
+            attachmentAvailable={attachmentAvailable}
+            attachmentDisabled={!local && !historyLoaded}
+            onRemoveAttachment={composerRemoveAttachment}
+            onRetryAttachment={composerRetryAttachment}
+            active={active}
+            canCancel={active || queue.length > 0}
+            disabled={!editable || !draftLoaded || !!rewinding || !!runningWithdrawal}
+            submitting={!!localThread?.creation}
+            offline={!online}
+            modelId={localThread?.modelId ?? thread?.modelId}
+            reasoning={localThread?.reasoning ?? thread?.reasoning}
+            onModelChange={composerModelChange}
+            onSubmit={composerSubmit}
+            onCancel={composerCancel}
+          />
+        )}
       </div>
       {!editable && thread ? <div className="read-only">Read-only</div> : null}
     </div>
@@ -1625,6 +1660,16 @@ export function Chat(props: ChatProps) {
           onDismiss={dismissReply}
         />
       );
+    if (secretRequest)
+      return (
+        <ReplyWaiting
+          ui="secret-waiting"
+          icon={KeyRound}
+          label={`Secret needed · ${secretRequest.label}`}
+          action="Enter secret"
+          onReply={() => questionReply(secretRequest.secretRequestId)}
+        />
+      );
     if (answerable.length) return <QuestionWaiting waiting={answerable} onReply={questionReply} />;
     return undefined;
   }
@@ -1642,7 +1687,7 @@ export function Chat(props: ChatProps) {
     <MessageIdentityContext value={identities}>
       <div className="chat-workspace min-h-0 flex flex-col flex-1" data-thread-id={threadId}>
         <UploadProgressContext.Provider value={uploadProgress}>
-          <RecentContextProvider thread={thread}>
+          <RecentContextProvider threadId={threadId} fallbackThread={props.fallbackThread}>
             <QuestionReplyContext value={replyView}>
               <ReadAloudProvider
                 preferences={preferences}
@@ -1686,9 +1731,9 @@ export function Chat(props: ChatProps) {
             composerElement.current?.querySelector<HTMLElement>('[contenteditable="true"]') ?? null
           }
           onClose={() => setRewindTarget(undefined)}
-          onRewind={() => void rewind()}
+          onRewind={confirmRewind}
         />
       </div>
     </MessageIdentityContext>
   );
-}
+});

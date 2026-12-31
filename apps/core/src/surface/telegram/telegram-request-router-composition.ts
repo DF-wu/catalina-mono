@@ -3,13 +3,19 @@ import type { BusMessageV2, EvtAdapterMessageCreatedData } from "@stanley2058/li
 import { z } from "zod";
 
 import {
-  customCommandInvocationErrorText,
   type CustomCommandArgumentValue,
   type CustomCommandManager,
-} from "../../custom-commands/manager";
-import { hasSurfaceAttachmentResolver, type SurfaceAdapter } from "../adapter";
-import { formatSurfaceMetadataLine } from "../bridge/surface-metadata";
-import type { MsgRef, SurfaceMessage, TelegramMsgRef } from "../types";
+} from "@stanley2058/lilac-utils/custom-command-manager";
+import {
+  hasSurfaceAttachmentResolver,
+  type SurfaceAdapter,
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import { formatSurfaceMetadataLine } from "@stanley2058/lilac-surface-contracts/surface-metadata";
+import type {
+  MsgRef,
+  SurfaceMessage,
+  TelegramMsgRef,
+} from "@stanley2058/lilac-surface-contracts/types";
 import {
   appendTelegramMediaToUserContent,
   createTelegramInboundMediaBudget,
@@ -113,7 +119,7 @@ export function commandMetadata(
         args: [],
         text,
         source: "text",
-        error: customCommandInvocationErrorText(error),
+        error: error.message,
       },
     }),
     ok: (invocation) =>

@@ -7,13 +7,12 @@ import {
   type AnyTaggedError,
   type Result as ResultType,
 } from "better-result";
-import { formatTaggedErrorForLog } from "@stanley2058/lilac-utils";
+import { formatTaggedErrorForLog, settlePromiseResult } from "@stanley2058/lilac-utils";
 
 import type { RawBus } from "./raw-bus";
 import type {
   Cursor,
   FetchOptions,
-  OutputStreamExpiry,
   RedisMessageDecodeFailure,
   RequestPublicationClaim,
   RequestPublicationClaimAbandonment,
@@ -36,7 +35,6 @@ import {
   type EventDeliveryStopFailed,
   EventFetchContractInvalid,
   EventFetchTransportFailed,
-  EventOutputStreamExpiryUnavailable,
   EventPublishContractInvalid,
   EventPublishTransportFailed,
   EventPostCommitObservationFailed,
@@ -63,7 +61,6 @@ import {
 import { panic as signalEventBusPanic } from "./redis-managed-delivery";
 import {
   lilacEventTypes,
-  outReqTopic,
   type AdapterPlatform,
   type LilacDataForType,
   type LilacEventType,
@@ -104,43 +101,6 @@ export type CreateLilacBusOptions = {
 };
 
 const KNOWN_EVENT_TYPES = new Set<string>(Object.values(lilacEventTypes));
-
-type CapturedLilacBusFailure =
-  | { readonly kind: "panic"; readonly panic: Panic }
-  | { readonly kind: "ordinary"; readonly restoreCause: () => unknown };
-
-type LilacBusFailureSettlement = () => CapturedLilacBusFailure;
-
-function captureLilacBusFailure(cause: unknown): LilacBusFailureSettlement {
-  return () => {
-    const inspected = Result.try({
-      try: (): Panic | undefined => (Panic.is(cause) ? cause : undefined),
-      catch: () => undefined,
-    });
-    const panic = inspected.match({
-      ok: (value) => value,
-      err: () => undefined,
-    });
-    return panic ? { kind: "panic", panic } : { kind: "ordinary", restoreCause: () => cause };
-  };
-}
-
-function settleLilacBusCapture<T>(
-  result: ResultType<T, LilacBusFailureSettlement>,
-): ResultType<T, CapturedLilacBusFailure> {
-  return result.mapError((settle) => settle());
-}
-
-function lilacBusOutcome<T, E>(
-  result: ResultType<T, E>,
-): { readonly kind: "ok"; readonly value: T } | { readonly kind: "error"; readonly error: E } {
-  return result.match<
-    { readonly kind: "ok"; readonly value: T } | { readonly kind: "error"; readonly error: E }
-  >({
-    ok: (value) => ({ kind: "ok", value }),
-    err: (error) => ({ kind: "error", error }),
-  });
-}
 
 function requireRequestId(
   headers: LilacEnvelopeHeaders | undefined,
@@ -373,10 +333,6 @@ export interface LilacBus {
     >
   >;
 
-  getOutputStreamExpiry(
-    requestId: string,
-  ): Promise<ResultType<OutputStreamExpiry, EventOutputStreamExpiryUnavailable>>;
-
   subscribeTopic<TTopic extends LilacTopic, TError extends AnyTaggedError>(
     topic: TTopic,
     opts: SubscriptionOptions,
@@ -421,15 +377,6 @@ export interface LilacBus {
     checkpoint: Cursor,
     safetyMargin: number,
   ): Promise<ResultType<number, EventTopicOperationUnsupported | EventTopicOperationFailed>>;
-
-  /** Remove a retired durable consumer group after checking for registered old-version consumers. */
-  retireTopicConsumerGroup(
-    topic: LilacTopic,
-    group: string,
-    confirmSingleVersionRollout?: boolean,
-  ): Promise<
-    ResultType<"absent" | "destroyed", EventTopicOperationUnsupported | EventTopicOperationFailed>
-  >;
 
   close(): Promise<ResultType<void, EventBusCloseFailed>>;
 }
@@ -477,50 +424,38 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
         headers: options?.headers,
         data,
       });
-      const validationError = validated.match({
-        ok: () => undefined,
-        err: (error) => error,
-      });
-      if (validationError !== undefined) {
+      if (validated.isErr()) {
         return Result.err(
           new EventPublishContractInvalid({
             eventType: type,
-            message: `publish(${type}) failed ${validationError.stage} validation`,
+            message: `publish(${type}) failed ${validated.error.stage} validation`,
           }),
         );
       }
 
-      const published = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () =>
-            raw.publish(
-              {
-                topic,
-                type,
-                key,
-                headers: options?.headers,
-                data,
-              },
-              {
-                topic,
-                type,
-                key,
-                headers: options?.headers,
-              },
-            ),
-          catch: captureLilacBusFailure,
-        }),
+      const publishOutcome = await settlePromiseResult(() =>
+        raw.publish(
+          {
+            topic,
+            type,
+            key,
+            headers: options?.headers,
+            data,
+          },
+          {
+            topic,
+            type,
+            key,
+            headers: options?.headers,
+          },
+        ),
       );
-      const publishOutcome = lilacBusOutcome(published);
-      if (publishOutcome.kind === "error") {
-        if (publishOutcome.error.kind === "panic") {
-          throw publishOutcome.error.panic;
-        }
+      if (publishOutcome.kind === "panic") throw publishOutcome.panic;
+      if (publishOutcome.kind === "failure") {
         return Result.err(
           new EventPublishTransportFailed({
-            cause: publishOutcome.error.restoreCause(),
+            cause: publishOutcome.restoreCause(),
             eventType: type,
-            topic,
             message: "Event publish failed",
           }),
         );
@@ -535,25 +470,16 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
       if (acquire === undefined) {
         return Result.err(
           new EventRequestPublicationClaimUnsupported({
-            operation: "acquire",
             message: "The configured raw bus does not support request publication claims",
           }),
         );
       }
-      const captured = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () => acquire(requestDeliveryId),
-          catch: captureLilacBusFailure,
-        }),
-      );
-      const outcome = lilacBusOutcome(captured);
-      if (outcome.kind === "ok") return Result.ok(outcome.value);
-      if (outcome.error.kind === "panic") return signalEventBusPanic(outcome.error.panic);
+      const outcome = await settlePromiseResult(() => acquire(requestDeliveryId));
+      if (outcome.kind === "value") return Result.ok(outcome.value);
+      if (outcome.kind === "panic") return signalEventBusPanic(outcome.panic);
       return Result.err(
         new EventRequestPublicationClaimFailed({
-          cause: outcome.error.restoreCause(),
-          operation: "acquire",
-          requestDeliveryId,
+          cause: outcome.restoreCause(),
           message: "Request publication claim acquisition failed",
         }),
       );
@@ -570,13 +496,11 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
         );
       }
       const topicResult = getTopicForType(type, options?.headers);
-      const topicOutcome = lilacBusOutcome(topicResult);
-      if (topicOutcome.kind === "error") return Result.err(topicOutcome.error);
-      const topic = options?.topic ?? topicOutcome.value;
+      if (topicResult.isErr()) return Result.err(topicResult.error);
+      const topic = options?.topic ?? topicResult.value;
       const keyResult = getKeyForType(type, options?.headers, data);
-      const keyOutcome = lilacBusOutcome(keyResult);
-      if (keyOutcome.kind === "error") return Result.err(keyOutcome.error);
-      const key = options?.key ?? keyOutcome.value;
+      if (keyResult.isErr()) return Result.err(keyResult.error);
+      const key = options?.key ?? keyResult.value;
       const validated = decodeLilacMessage({
         topic,
         id: "publish-validation",
@@ -586,15 +510,11 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
         headers: options?.headers,
         data,
       });
-      const validationError = validated.match({
-        ok: () => undefined,
-        err: (error) => error,
-      });
-      if (validationError !== undefined) {
+      if (validated.isErr()) {
         return Result.err(
           new EventPublishContractInvalid({
             eventType: type,
-            message: `publishClaimedRequest failed ${validationError.stage} validation`,
+            message: `publishClaimedRequest failed ${validated.error.stage} validation`,
           }),
         );
       }
@@ -602,30 +522,23 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
       if (publishClaimed === undefined) {
         return Result.err(
           new EventRequestPublicationClaimUnsupported({
-            operation: "publish",
             message: "The configured raw bus does not support claimed request publication",
           }),
         );
       }
-      const captured = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () =>
-            publishClaimed(
-              { topic, type, key, headers: options?.headers, data },
-              { topic, type, key, headers: options?.headers },
-              claim,
-            ),
-          catch: captureLilacBusFailure,
-        }),
+      const outcome = await settlePromiseResult(() =>
+        publishClaimed(
+          { topic, type, key, headers: options?.headers, data },
+          { topic, type, key, headers: options?.headers },
+          claim,
+        ),
       );
-      const outcome = lilacBusOutcome(captured);
-      if (outcome.kind === "error") {
-        if (outcome.error.kind === "panic") return signalEventBusPanic(outcome.error.panic);
+      if (outcome.kind === "panic") return signalEventBusPanic(outcome.panic);
+      if (outcome.kind === "failure") {
         return Result.err(
           new EventPublishTransportFailed({
-            cause: outcome.error.restoreCause(),
+            cause: outcome.restoreCause(),
             eventType: type,
-            topic,
             message: "Claimed request publication failed",
           }),
         );
@@ -633,7 +546,6 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
       if (outcome.value.status === "fenced") {
         return Result.err(
           new EventRequestPublicationClaimFenced({
-            requestDeliveryId: claim.requestDeliveryId,
             message: "The request publication claim is no longer live",
           }),
         );
@@ -649,20 +561,14 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
           }),
         );
       }
-      const confirmed = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () => raw.confirmRequestPublication!(claim, expectedStreamId),
-          catch: captureLilacBusFailure,
-        }),
+      const outcome = await settlePromiseResult(() =>
+        raw.confirmRequestPublication!(claim, expectedStreamId),
       );
-      const outcome = lilacBusOutcome(confirmed);
-      if (outcome.kind === "ok") return Result.ok(outcome.value);
-      if (outcome.error.kind === "panic") return signalEventBusPanic(outcome.error.panic);
+      if (outcome.kind === "value") return Result.ok(outcome.value);
+      if (outcome.kind === "panic") return signalEventBusPanic(outcome.panic);
       return Result.err(
         new EventRequestPublicationConfirmationFailed({
-          cause: outcome.error.restoreCause(),
-          requestDeliveryId: claim.requestDeliveryId,
-          expectedStreamId,
+          cause: outcome.restoreCause(),
           message: "Request publication confirmation failed",
         }),
       );
@@ -673,73 +579,20 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
       if (abandon === undefined) {
         return Result.err(
           new EventRequestPublicationClaimUnsupported({
-            operation: "abandon",
             message:
               "The configured raw bus does not support abandoning request publication claims",
           }),
         );
       }
-      const captured = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () => abandon(claim),
-          catch: captureLilacBusFailure,
-        }),
-      );
-      const outcome = lilacBusOutcome(captured);
-      if (outcome.kind === "ok") return Result.ok(outcome.value);
-      if (outcome.error.kind === "panic") return signalEventBusPanic(outcome.error.panic);
+      const outcome = await settlePromiseResult(() => abandon(claim));
+      if (outcome.kind === "value") return Result.ok(outcome.value);
+      if (outcome.kind === "panic") return signalEventBusPanic(outcome.panic);
       return Result.err(
         new EventRequestPublicationClaimFailed({
-          cause: outcome.error.restoreCause(),
-          operation: "abandon",
-          requestDeliveryId: claim.requestDeliveryId,
+          cause: outcome.restoreCause(),
           message: "Request publication claim abandon failed",
         }),
       );
-    },
-
-    getOutputStreamExpiry: async (requestId) => {
-      const topic = outReqTopic(requestId);
-      const readOutputStreamExpiry = raw.readOutputStreamExpiry?.bind(raw);
-      if (readOutputStreamExpiry === undefined) {
-        return Result.err(
-          new EventOutputStreamExpiryUnavailable({
-            reason: "unsupported",
-            requestId,
-            topic,
-            message: "The configured raw bus cannot read output stream expiry",
-          }),
-        );
-      }
-      const captured = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () => readOutputStreamExpiry(topic),
-          catch: captureLilacBusFailure,
-        }),
-      );
-      const outcome = lilacBusOutcome(captured);
-      if (outcome.kind === "error") {
-        if (outcome.error.kind === "panic") return signalEventBusPanic(outcome.error.panic);
-        return Result.err(
-          new EventOutputStreamExpiryUnavailable({
-            reason: "transport-unavailable",
-            requestId,
-            topic,
-            message: "Output stream expiry read failed",
-          }),
-        );
-      }
-      if (outcome.value.kind === "uncertain") {
-        return Result.err(
-          new EventOutputStreamExpiryUnavailable({
-            reason: "expiry-uncertain",
-            requestId,
-            topic,
-            message: "The output stream exists without an absolute expiry",
-          }),
-        );
-      }
-      return Result.ok(outcome.value);
     },
 
     subscribeTopic: async <TTopic extends LilacTopic, TError extends AnyTaggedError>(
@@ -755,7 +608,6 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
         return Result.err(
           new EventDeliveryStartFailed({
             cause: undefined,
-            topic,
             message: "The configured raw bus does not implement subscribe",
           }),
         );
@@ -816,12 +668,7 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
           }
           logContractInvalid(options.logger, topic, context.cursor, contractError);
           const disposition = applyEventDeliveryPolicy(contractError);
-          if (disposition === "retry") {
-            throw new Panic({
-              message: "Package event delivery policy cannot retry without a failure",
-            });
-          }
-          if (disposition !== "dead-letter") return { disposition };
+          if (disposition === "park-pending") return { disposition };
           return {
             disposition,
             reason: createContractInvalidDeadLetterReason({
@@ -840,20 +687,12 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
     },
 
     fetchTopic: async <TTopic extends LilacTopic>(topic: TTopic, opts: FetchOptions) => {
-      const captured = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () => raw.fetch(topic, opts),
-          catch: captureLilacBusFailure,
-        }),
-      );
-      const fetchOutcome = lilacBusOutcome(captured);
-      if (fetchOutcome.kind === "error") {
-        if (fetchOutcome.error.kind === "panic") {
-          return signalEventBusPanic(fetchOutcome.error.panic);
-        }
+      const fetchOutcome = await settlePromiseResult(() => raw.fetch(topic, opts));
+      if (fetchOutcome.kind === "panic") return signalEventBusPanic(fetchOutcome.panic);
+      if (fetchOutcome.kind === "failure") {
         return Result.err(
           new EventFetchTransportFailed({
-            cause: fetchOutcome.error.restoreCause(),
+            cause: fetchOutcome.restoreCause(),
             topic,
             message: "Event topic fetch failed",
           }),
@@ -870,26 +709,19 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
         if ("_tag" in entry.msg) {
           contractError = normalizeTransportInvalid(entry.msg);
         } else {
-          const continueDecoded = decodeLilacMessageForTopic(entry.msg, topic).match<
-            () => EventContractInvalid | undefined
-          >({
-            ok: (message) => () => {
-              messages.push({ msg: message, cursor: entry.cursor });
-              return undefined;
-            },
-            err: (error) => () => normalizeContractInvalid(error),
-          });
-          const decodedError = continueDecoded();
-          if (decodedError === undefined) continue;
-          contractError = decodedError;
+          const decoded = decodeLilacMessageForTopic(entry.msg, topic);
+          if (decoded.isErr()) {
+            contractError = normalizeContractInvalid(decoded.error);
+          } else {
+            messages.push({ msg: decoded.value, cursor: entry.cursor });
+            continue;
+          }
         }
         logContractInvalid(options.logger, topic, entry.cursor, contractError);
         return Result.err(
           new EventFetchContractInvalid({
             topic,
             cursor: entry.cursor,
-            contractError,
-            evidence: entry.evidence,
             message: "Fetched event failed its contract",
           }),
         );
@@ -901,26 +733,16 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
       if (!raw.watermark) {
         return Result.err(
           new EventTopicOperationUnsupported({
-            operation: "watermark",
-            topic,
             message: "The configured event bus does not expose durable topic watermarks",
           }),
         );
       }
-      const captured = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () => raw.watermark!(topic),
-          catch: captureLilacBusFailure,
-        }),
-      );
-      const outcome = lilacBusOutcome(captured);
-      if (outcome.kind === "ok") return Result.ok(outcome.value);
-      if (outcome.error.kind === "panic") throw outcome.error.panic;
+      const outcome = await settlePromiseResult(() => raw.watermark!(topic));
+      if (outcome.kind === "value") return Result.ok(outcome.value);
+      if (outcome.kind === "panic") throw outcome.panic;
       return Result.err(
         new EventTopicOperationFailed({
-          cause: outcome.error.restoreCause(),
-          operation: "watermark",
-          topic,
+          cause: outcome.restoreCause(),
           message: "Event topic watermark read failed",
         }),
       );
@@ -930,73 +752,30 @@ export function createLilacBus(raw: RawBus, options: CreateLilacBusOptions = {})
       if (!raw.trimBeforeCheckpoint) {
         return Result.err(
           new EventTopicOperationUnsupported({
-            operation: "trim",
-            topic,
             message: "The configured event bus does not expose checkpoint trimming",
           }),
         );
       }
-      const captured = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () => raw.trimBeforeCheckpoint!(topic, checkpoint, safetyMargin),
-          catch: captureLilacBusFailure,
-        }),
+      const outcome = await settlePromiseResult(() =>
+        raw.trimBeforeCheckpoint!(topic, checkpoint, safetyMargin),
       );
-      const outcome = lilacBusOutcome(captured);
-      if (outcome.kind === "ok") return Result.ok(outcome.value);
-      if (outcome.error.kind === "panic") throw outcome.error.panic;
+      if (outcome.kind === "value") return Result.ok(outcome.value);
+      if (outcome.kind === "panic") throw outcome.panic;
       return Result.err(
         new EventTopicOperationFailed({
-          cause: outcome.error.restoreCause(),
-          operation: "trim",
-          topic,
+          cause: outcome.restoreCause(),
           message: "Event topic checkpoint trim failed",
         }),
       );
     },
 
-    retireTopicConsumerGroup: async (topic, group, confirmSingleVersionRollout = false) => {
-      if (!raw.retireConsumerGroup) {
-        return Result.err(
-          new EventTopicOperationUnsupported({
-            operation: "retire-consumer-group",
-            topic,
-            message: "The configured event bus does not expose consumer-group retirement",
-          }),
-        );
-      }
-      const captured = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () => raw.retireConsumerGroup!(topic, group, confirmSingleVersionRollout),
-          catch: captureLilacBusFailure,
-        }),
-      );
-      const outcome = lilacBusOutcome(captured);
-      if (outcome.kind === "ok") return Result.ok(outcome.value);
-      if (outcome.error.kind === "panic") throw outcome.error.panic;
-      return Result.err(
-        new EventTopicOperationFailed({
-          cause: outcome.error.restoreCause(),
-          operation: "retire-consumer-group",
-          topic,
-          message: "Event topic consumer-group retirement failed",
-        }),
-      );
-    },
-
     close: async () => {
-      const captured = settleLilacBusCapture(
-        await Result.tryPromise({
-          try: () => raw.close(),
-          catch: captureLilacBusFailure,
-        }),
-      );
-      const outcome = lilacBusOutcome(captured);
-      if (outcome.kind === "ok") return Result.ok(undefined);
-      if (outcome.error.kind === "panic") throw outcome.error.panic;
+      const outcome = await settlePromiseResult(() => raw.close());
+      if (outcome.kind === "value") return Result.ok(undefined);
+      if (outcome.kind === "panic") throw outcome.panic;
       return Result.err(
         new EventBusCloseFailed({
-          cause: outcome.error.restoreCause(),
+          cause: outcome.restoreCause(),
           message: "Event bus close failed",
         }),
       );

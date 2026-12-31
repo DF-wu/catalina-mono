@@ -77,7 +77,9 @@ export function classifyAdapterErrorDetails(error: Error): AdapterErrorDetails {
 function failureKind(error: Error | null): BlobAdapterFailureKind {
   if (error !== null) {
     const { code, status } = classifyAdapterErrorDetails(error);
-    const text = `${error.name} ${code} ${error.message}`.toLowerCase();
+    // A file system message contains the object path, whose digits and names say nothing.
+    const message = "syscall" in error ? "" : error.message;
+    const text = `${error.name} ${code} ${message}`.toLowerCase();
     if (
       text.includes("credential") ||
       text.includes("signature") ||
@@ -130,20 +132,18 @@ export async function captureAdapterOperation<T>(input: {
     try: input.run,
     catch: classifyAdapterCause,
   });
-  return captured.match<() => ResultType<T, BlobAdapterFailure>>({
-    ok: (value) => () => Result.ok(value),
-    err: (failure) => () => {
-      if (failure.kind === "panic") signalRetainedBlobPanic(failure.panic);
-      return Result.err(
-        new BlobAdapterFailure({
-          adapter: input.adapter,
-          kind: failureKind(failure.kind === "error" ? failure.error : null),
-          operation: input.operation,
-          message: `${input.adapter} blob storage failed to ${input.operation}`,
-        }),
-      );
-    },
-  })();
+  if (captured.isErr()) {
+    const failure = captured.error;
+    if (failure.kind === "panic") signalRetainedBlobPanic(failure.panic);
+    return Result.err(
+      new BlobAdapterFailure({
+        kind: failureKind(failure.kind === "error" ? failure.error : null),
+        operation: input.operation,
+        message: `${input.adapter} blob storage failed to ${input.operation}`,
+      }),
+    );
+  }
+  return Result.ok(captured.value);
 }
 
 export function signalBlobAdapterFailure(message: string): never {
@@ -154,10 +154,6 @@ export function signalRetainedBlobPanic(cause: Panic): never;
 export function signalRetainedBlobPanic(cause: unknown): void;
 export function signalRetainedBlobPanic(cause: unknown): void {
   if (Panic.is(cause)) throw cause;
-}
-
-export function signalBlobDefect(panic: Panic): never {
-  throw panic;
 }
 
 export function reservationKey(objectId: string): string {

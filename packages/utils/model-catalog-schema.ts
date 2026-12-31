@@ -52,6 +52,9 @@ const modelsDevProviderSchema = z.object({
 const modelsDevProviderInfoSchema = modelsDevProviderSchema.omit({ models: true });
 const modelsDevRegistrySchema = z.record(z.string(), modelsDevProviderSchema);
 
+/** Prices are in USD per 1M tokens. */
+export type ModelCost = z.output<typeof modelCostSchema>;
+export type ModelLimits = z.output<typeof modelLimitsSchema>;
 export type ModelsDevRegistry = z.output<typeof modelsDevRegistrySchema>;
 export type ModelsDevProviderInfo = z.output<typeof modelsDevProviderInfoSchema>;
 export type ModelsDevModel = z.output<typeof modelsDevModelSchema>;
@@ -77,14 +80,4 @@ export function decodeModelsDevProviderInfo(value: unknown): ModelsDevProviderIn
 export function decodeModelsDevModel(value: unknown): ModelsDevModel | undefined {
   const parsed = modelsDevModelSchema.safeParse(value);
   return parsed.success ? parsed.data : undefined;
-}
-
-export function registryModelCatalog(registry: ModelsDevRegistry): ModelCatalog {
-  return {
-    providerIds: () => Object.keys(registry),
-    provider: (id) => registry[id],
-    model: (provider, id) => registry[provider]?.models[id],
-    models: (provider) => Object.values(registry[provider]?.models ?? {}),
-    modelIds: (provider) => Object.keys(registry[provider]?.models ?? {}),
-  };
 }

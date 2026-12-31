@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import { type Result as ResultType } from "better-result";
 
 import {
   CORE_PRIMARY_LINEAGE_INITIAL_DIGEST_V2,
@@ -10,16 +9,11 @@ import {
   createCorePrimaryLineageFreshOnlyV2,
   decodeCorePrimaryLineageV2,
   extendCoreLineagePrefixDigestV2,
-  parseCmdRequestMessageData,
+  cmdRequestMessageDataSchema,
   type CoreLineageAtomV2,
   type CoreLineageManifestV2,
   type StoredMessageV1,
 } from "../index";
-
-function requireOk<TValue, TError>(result: ResultType<TValue, TError>): TValue {
-  if (result.status === "error") throw result.error;
-  return result.value;
-}
 
 const ATOMS = [
   {
@@ -103,7 +97,7 @@ describe("Core primary lineage v2", () => {
 
     let digest = CORE_PRIMARY_LINEAGE_INITIAL_DIGEST_V2;
     for (const [index, atom] of ATOMS.entries()) {
-      digest = requireOk(extendCoreLineagePrefixDigestV2(digest, index + 1, atom));
+      digest = extendCoreLineagePrefixDigestV2(digest, index + 1, atom).unwrap();
       expect(digest).toBe(PREFIX_DIGESTS[index]!);
     }
     expect(computeCoreLineagePrefixDigestV2(ATOMS)).toBe(PREFIX_DIGESTS[3]);
@@ -115,7 +109,7 @@ describe("Core primary lineage v2", () => {
     expect(decoded.status).toBe("ok");
     if (decoded.status === "ok") expect(decoded.value).toEqual(manifest);
     expect(
-      parseCmdRequestMessageData({
+      cmdRequestMessageDataSchema.parse({
         requestDeliveryId: crypto.randomUUID(),
         queue: "prompt",
         messages: MESSAGES,
@@ -213,7 +207,7 @@ describe("Core primary lineage v2", () => {
     malformed.segments[0]!.cumulativePrefixDigest = "ff".repeat(32);
     expect(decodeCorePrimaryLineageV2(malformed, MESSAGES).status).toBe("error");
 
-    const freshOnly = requireOk(createCorePrimaryLineageFreshOnlyV2("malformed-manifest"));
+    const freshOnly = createCorePrimaryLineageFreshOnlyV2("malformed-manifest").unwrap();
     const decoded = decodeCorePrimaryLineageV2(freshOnly, MESSAGES);
     expect(decoded.status).toBe("ok");
     if (decoded.status === "ok") {
@@ -250,7 +244,7 @@ describe("Core primary lineage v2", () => {
       });
     }
     expect(
-      parseCmdRequestMessageData({
+      cmdRequestMessageDataSchema.parse({
         requestDeliveryId: crypto.randomUUID(),
         queue: "prompt",
         messages: editedMessages,
@@ -277,9 +271,9 @@ describe("Core primary lineage v2", () => {
         },
       ],
     };
-    const lineage = requireOk(
-      buildCoreLineageManifestV2([{ atoms: [atom], canonicalMessages: [firstMessage] }]),
-    );
+    const lineage = buildCoreLineageManifestV2([
+      { atoms: [atom], canonicalMessages: [firstMessage] },
+    ]).unwrap();
     const independentOwner = {
       ...firstMessage,
       content: [
@@ -340,9 +334,9 @@ describe("Core primary lineage v2", () => {
       topLevelMessage,
       toolResultMessage,
     ];
-    const lineage = requireOk(
-      buildCoreLineageManifestV2([{ atoms: [atom], canonicalMessages: messages }]),
-    );
+    const lineage = buildCoreLineageManifestV2([
+      { atoms: [atom], canonicalMessages: messages },
+    ]).unwrap();
 
     expect(decodeCorePrimaryLineageV2(lineage, structuredClone(messages)).status).toBe("ok");
 
@@ -365,5 +359,21 @@ describe("Core primary lineage v2", () => {
     const changedToolResultUri = structuredClone(messages);
     changedToolResultUri[1]!.content[0]!.output.value[0]!.uri = `resource://r1_${"cd".repeat(16)}`;
     expect(decodeCorePrimaryLineageV2(lineage, changedToolResultUri).status).toBe("error");
+  });
+
+  it("returns an invalid lineage when the message schema throws on cyclic tool input", () => {
+    const input: Record<string, unknown> = {};
+    input.self = input;
+    const decoded = decodeCorePrimaryLineageV2(
+      createCorePrimaryLineageFreshOnlyV2("no-canonical-history").unwrap(),
+      [
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "call-1", toolName: "read", input }],
+        },
+      ],
+    );
+    expect(decoded.status).toBe("error");
+    if (decoded.status === "error") expect(decoded.error._tag).toBe("CorePrimaryLineageInvalid");
   });
 });

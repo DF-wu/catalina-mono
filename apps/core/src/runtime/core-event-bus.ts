@@ -1,4 +1,4 @@
-import { captureError } from "../shared/error-capture.js";
+import { captureError, OperationAndCleanupFailed } from "@stanley2058/lilac-utils/error-capture";
 import Redis from "ioredis";
 import { isPanic } from "@stanley2058/lilac-utils";
 import fs from "node:fs/promises";
@@ -9,13 +9,19 @@ import {
   createRedisStreamsBus,
   RedisEventDeadLetter,
   type CreateLilacBusOptions,
+  type EventDeadLetterRecord,
   type EventDeliveryFatalReporter,
   type EventDeliveryLogContext,
   type EventDeliveryLogger,
   type LilacBus,
+  type PreparedRedisEventDeadLetter,
+  type RedisEventDeadLetterOptions,
 } from "@stanley2058/lilac-event-bus";
 import { loadOrCreateCoreDeadLetterKey, type CoreDeadLetterKeyError } from "./core-dead-letter-key";
-import { captureRuntimeError, projectCapturedRuntimeError } from "./error-format";
+import {
+  captureRuntimeError,
+  projectCapturedRuntimeError,
+} from "@stanley2058/lilac-utils/runtime-error-format";
 import { createCoreRuntimeCleanupSupervisor } from "./core-runtime-cleanup";
 
 type CoreEventBusLogSink = {
@@ -91,6 +97,35 @@ export function createCoreEventBusFatalReporter(
   };
 }
 
+/** Settles what a dead letter ends. An error keeps the entry in the stream. */
+export type CoreDeadLetterSettlement = (
+  record: EventDeadLetterRecord,
+) => Promise<ResultType<void, Error>>;
+
+class CoreEventDeadLetter extends RedisEventDeadLetter {
+  readonly #settle: CoreDeadLetterSettlement;
+
+  constructor(options: RedisEventDeadLetterOptions, settle: CoreDeadLetterSettlement) {
+    super(options);
+    this.#settle = settle;
+  }
+
+  /** The bus prepares a dead letter again when Core ends before it is stored. */
+  override async prepare(record: EventDeadLetterRecord): Promise<PreparedRedisEventDeadLetter> {
+    adaptCoreDeadLetterSettlementToHost(await this.#settle(record));
+    return super.prepare(record);
+  }
+}
+
+function adaptCoreDeadLetterSettlementToHost(settled: ResultType<void, Error>): void {
+  settled.match({
+    ok: () => () => undefined,
+    err: (error) => () => {
+      throw error;
+    },
+  })();
+}
+
 export function createCoreEventBusDeliveryOptions(params: {
   readonly redis: Redis;
   readonly deadLetterEncryptionKey: Uint8Array;
@@ -98,13 +133,17 @@ export function createCoreEventBusDeliveryOptions(params: {
   readonly logger: CoreEventBusLogSink;
   readonly reportFatalError: (error: Error) => void;
   readonly postCommitObserver?: CreateLilacBusOptions["postCommitObserver"];
+  readonly settleDeadLetter?: CoreDeadLetterSettlement;
 }): CreateLilacBusOptions {
   return {
-    deadLetter: new RedisEventDeadLetter({
-      redis: params.redis,
-      encryptionKey: params.deadLetterEncryptionKey,
-      evidenceBlobStore: params.evidenceBlobStore,
-    }),
+    deadLetter: new CoreEventDeadLetter(
+      {
+        redis: params.redis,
+        encryptionKey: params.deadLetterEncryptionKey,
+        evidenceBlobStore: params.evidenceBlobStore,
+      },
+      params.settleDeadLetter ?? (async () => Result.ok(undefined)),
+    ),
     logger: createCoreEventBusLogger(params.logger),
     reportFatal: createCoreEventBusFatalReporter(params.reportFatalError),
     ...(params.postCommitObserver ? { postCommitObserver: params.postCommitObserver } : {}),
@@ -131,15 +170,7 @@ export class CoreEventBusCleanupFailed extends TaggedError("CoreEventBusCleanupF
   readonly message: string;
 }> {}
 
-export class CoreEventBusSetupAndCleanupFailed extends TaggedError(
-  "CoreEventBusSetupAndCleanupFailed",
-)<{
-  readonly setup: CoreEventBusSetupFailed;
-  readonly cleanup: CoreEventBusCleanupFailed;
-  readonly message: string;
-}> {}
-
-export type CoreEventBusSetupError = CoreEventBusSetupFailed | CoreEventBusSetupAndCleanupFailed;
+export type CoreEventBusSetupError = CoreEventBusSetupFailed | OperationAndCleanupFailed;
 
 export type CoreEventBusSetupOutcome =
   | {
@@ -251,7 +282,9 @@ function captureCoreRawBusConstruction(
             autoscale: {
               enabled: true,
               min: 16,
-              cap: 256,
+              // A waiting agent takes one of these and about 1 MiB of the main isolate. The connections
+              // have to run out before the memory watchdog ends Core.
+              cap: 384,
               cooldownMs: 30_000,
             },
           },
@@ -283,6 +316,7 @@ function captureCoreLilacBusConstruction(params: {
   readonly logger: CoreEventBusLogSink;
   readonly reportFatalError: (error: Error) => void;
   readonly postCommitObserver?: CreateLilacBusOptions["postCommitObserver"];
+  readonly settleDeadLetter?: CoreDeadLetterSettlement;
 }): ResultType<LilacBus, CoreEventBusSetupFailed> {
   const captured = Result.try({
     try: () => {
@@ -296,6 +330,7 @@ function captureCoreLilacBusConstruction(params: {
             logger: params.logger,
             reportFatalError: params.reportFatalError,
             ...(params.postCommitObserver ? { postCommitObserver: params.postCommitObserver } : {}),
+            ...(params.settleDeadLetter ? { settleDeadLetter: params.settleDeadLetter } : {}),
           }),
         ),
       );
@@ -365,13 +400,9 @@ async function coreEventBusSetupFailureWithCleanup(
   const cleanup = await captureCoreEventBusCleanup(ownership);
   return cleanup.match<ResultType<never, CoreEventBusSetupError>>({
     ok: () => Result.err(setup),
-    err: (cleanupError) =>
+    err: () =>
       Result.err(
-        new CoreEventBusSetupAndCleanupFailed({
-          setup,
-          cleanup: cleanupError,
-          message: `${setup.message}; cleanup also failed`,
-        }),
+        new OperationAndCleanupFailed({ message: `${setup.message}; cleanup also failed` }),
       ),
   });
 }
@@ -384,6 +415,7 @@ export async function setupCoreEventBusResources(params: {
   readonly logger: CoreEventBusLogSink;
   readonly reportFatalError: (error: Error) => void;
   readonly postCommitObserver?: CreateLilacBusOptions["postCommitObserver"];
+  readonly settleDeadLetter?: CoreDeadLetterSettlement;
   readonly dependencies?: {
     readonly captureRedisConstruction?: typeof captureCoreRedisConstruction;
     readonly loadDeadLetterKey?: (options: {
@@ -399,18 +431,13 @@ export async function setupCoreEventBusResources(params: {
   const setupWithCleanup = async <T>(
     result: ResultType<T, CoreEventBusSetupFailed>,
     ownedRedis: Redis,
-  ): Promise<ResultType<T, CoreEventBusSetupError>> =>
-    result.match<() => Promise<ResultType<T, CoreEventBusSetupError>>>({
-      ok: (value) => async () => Result.ok(value),
-      err: (error) => async () => {
-        cleanupAttempted = true;
-        return coreEventBusSetupFailureWithCleanup(error, {
-          redis: ownedRedis,
-          raw,
-          bus,
-        });
-      },
-    })();
+  ): Promise<ResultType<T, CoreEventBusSetupError>> => {
+    if (result.isErr()) {
+      cleanupAttempted = true;
+      return coreEventBusSetupFailureWithCleanup(result.error, { redis: ownedRedis, raw, bus });
+    }
+    return Result.ok(result.value);
+  };
 
   const setup = (
     await Result.tryPromise({
@@ -464,6 +491,7 @@ export async function setupCoreEventBusResources(params: {
           logger: params.logger,
           reportFatalError: params.reportFatalError,
           ...(params.postCommitObserver ? { postCommitObserver: params.postCommitObserver } : {}),
+          ...(params.settleDeadLetter ? { settleDeadLetter: params.settleDeadLetter } : {}),
         });
         const busResult = await setupWithCleanup(busCreated, ownedRedis);
         if (busResult.isErr()) return Result.err(busResult.error);
@@ -481,38 +509,33 @@ export async function setupCoreEventBusResources(params: {
   ).mapError((captured) =>
     projectCapturedRuntimeError(captured, "Unexpected Core event bus setup rejection"),
   );
-  return setup.match<() => Promise<CoreEventBusSetupOutcome>>({
-    ok: (value) => async () => ({ kind: "result", result: value }),
-    err: (error) => async () => {
-      const cause = isPanic(error)
-        ? error
-        : new Panic({ message: "Unexpected Core event bus setup rejection" });
-      if (!redis || cleanupAttempted) return { kind: "panic", panic: cause };
-      const ownedRedis = redis;
-      const cleanup = createCoreRuntimeCleanupSupervisor(cause);
-      await cleanup.run("eventBus.setup.close", async () => {
-        adaptCoreEventBusCleanupResultToHost(
-          await captureCoreEventBusCleanup({ redis: ownedRedis, raw, bus }),
-        );
+  if (setup.isErr()) {
+    const cause = isPanic(setup.error)
+      ? setup.error
+      : new Panic({ message: "Unexpected Core event bus setup rejection" });
+    if (!redis || cleanupAttempted) return { kind: "panic", panic: cause };
+    const ownedRedis = redis;
+    const cleanup = createCoreRuntimeCleanupSupervisor(cause);
+    await cleanup.run("eventBus.setup.close", async () => {
+      adaptCoreEventBusCleanupResultToHost(
+        await captureCoreEventBusCleanup({ redis: ownedRedis, raw, bus }),
+      );
+    });
+    if (cleanup.failures.length > 0) {
+      params.logger.error("event_bus.setup_cleanup_failed", {
+        failureCount: cleanup.failures.length,
       });
-      if (cleanup.failures.length > 0) {
-        params.logger.error("event_bus.setup_cleanup_failed", {
-          failureCount: cleanup.failures.length,
-        });
-      }
-      cleanup.finish();
-      return { kind: "panic", panic: cause };
-    },
-  })();
+    }
+    cleanup.finish();
+    return { kind: "panic", panic: cause };
+  }
+  return { kind: "result", result: setup.value };
 }
 
 export function adaptCoreEventBusCleanupResultToHost(
   result: ResultType<void, CoreEventBusCleanupFailed>,
 ): void {
-  result.match({
-    ok: () => () => undefined,
-    err: (error) => () => {
-      throw new Error(error.message);
-    },
-  })();
+  if (result.isErr()) {
+    throw new Error(result.error.message);
+  }
 }

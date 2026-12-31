@@ -13,13 +13,13 @@ import {
   SurfaceInvalidInput,
   SurfaceMessageNotFound,
   SurfaceOperationPartiallyCompleted,
-} from "../../../src/surface/adapter";
+} from "@stanley2058/lilac-surface-contracts/adapter";
 import {
   buildTelegramActionKeyboard,
   TelegramAdapter,
 } from "../../../src/surface/telegram/telegram-adapter";
 import { buildTelegramCancelCallbackData } from "../../../src/surface/telegram/output/telegram-output-stream";
-import type { AdapterEvent } from "../../../src/surface/events";
+import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
 import { FakeBotApiServer } from "./fake-bot-api-server";
 import { BOT_USER_ID, BOT_USERNAME, makeMessage, makeSupergroupChat } from "./telegram-fixtures";
 

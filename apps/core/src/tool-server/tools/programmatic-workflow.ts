@@ -5,35 +5,42 @@ import { env } from "@stanley2058/lilac-utils";
 import { lilacEventTypes, type LilacBus } from "@stanley2058/lilac-event-bus";
 import { Panic, Result, type Result as ResultType } from "better-result";
 import type { BlobStore } from "@stanley2058/lilac-blob-storage";
-import { preserveToolPanic } from "../../tools/tool-result-adapters";
+import {
+  captureToolOperation,
+  captureToolPromise,
+  preserveToolPanic,
+} from "@stanley2058/lilac-utils/tool-result-adapters";
 import {
   serverToolFailure,
   type ServerToolFailure,
   type ServerToolResult,
 } from "@stanley2058/lilac-plugin-runtime";
-import { defineServerTool } from "../types";
+import {
+  DefinedServerTool,
+  defineServerTool,
+} from "@stanley2058/lilac-surface-contracts/server-tool";
 
-import { isAdapterPlatform } from "../../shared/is-adapter-platform";
+import { isAdapterPlatform } from "@stanley2058/lilac-event-bus/is-adapter-platform";
 import {
   DEFAULT_MAX_ACTIVE_WORKFLOW_RUNS,
   DurableWorkflowStore,
   type CreateWorkflowInvocationError,
   type DurableWorkflowReadError,
-} from "../../workflow/durable-workflow-store";
+} from "@stanley2058/lilac-workflow/durable-workflow-store";
 import {
   canonicalJsonSha256,
   sha256,
   validateWorkflowArgsUnchecked,
   workflowDefinitionNameSchema,
   WORKFLOW_RUNTIME_VERSION,
-} from "../../workflow/workflow-definition";
-import { WorkflowDefinitionStore } from "../../workflow/workflow-definition-store";
-import { cancelWorkflowRun } from "../../workflow/workflow-run-cancel";
+} from "@stanley2058/lilac-workflow/workflow-definition";
+import { WorkflowDefinitionStore } from "@stanley2058/lilac-workflow/workflow-definition-store";
+import { cancelWorkflowRun } from "@stanley2058/lilac-workflow/workflow-run-cancel";
 import type {
   ResolvedWorkflowDefinition,
   WorkflowDefinitionStoreFailed,
-} from "../../workflow/workflow-definition-store";
-import { computeNextCronAtMs } from "../../workflow/cron";
+} from "@stanley2058/lilac-workflow/workflow-definition-store";
+import { computeNextCronAtMs } from "@stanley2058/lilac-workflow/cron";
 import {
   jsonObjectSchema,
   workflowRunStateSchema,
@@ -41,17 +48,17 @@ import {
   type WorkflowRevision,
   type WorkflowRun,
   type WorkflowTrigger,
-} from "../../workflow/workflow-domain";
-import type { RequestContext, ServerTool } from "../types";
-import type { WorkflowProgressCardService } from "../../workflow/workflow-progress-projector";
+} from "@stanley2058/lilac-workflow/workflow-domain";
+import type { RequestContext, ServerTool } from "@stanley2058/lilac-surface-contracts/server-tool";
+import type { WorkflowProgressCardService } from "@stanley2058/lilac-workflow/workflow-progress-projector";
 import { zodObjectToCliLines } from "./zod-cli";
 import {
   readWorkflowValueArtifact,
   type WorkflowArtifactReadError,
-} from "../../workflow/workflow-artifact-store";
-import { redactWorkflowValue } from "../../workflow/workflow-progress-view";
-import { getBuiltinSurfaceProtocol } from "../../surface/builtin-surface-protocols";
-import type { RegisteredSurfacePlatform } from "../../surface/types";
+} from "@stanley2058/lilac-workflow/workflow-artifact-store";
+import { redactWorkflowValue } from "@stanley2058/lilac-workflow/workflow-progress-view";
+import { getBuiltinSurfaceProtocol } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
+import type { RegisteredSurfacePlatform } from "@stanley2058/lilac-surface-contracts/types";
 
 function workflowFailure(kind: ServerToolFailure["kind"], message: string): ServerToolFailure {
   return serverToolFailure({
@@ -62,11 +69,7 @@ function workflowFailure(kind: ServerToolFailure["kind"], message: string): Serv
   });
 }
 
-function captureWorkflowFailure(error: unknown): { readonly cause: Error | Panic } {
-  if (Panic.is(error)) return { cause: error };
-  if (error instanceof Error) return { cause: error };
-  return { cause: new Error("Workflow operation failed", { cause: error }) };
-}
+const WORKFLOW_FAILURE_FALLBACK = "Workflow operation failed";
 
 function workflowRunCreatedProjectionFailure(runId: string): ServerToolFailure {
   return serverToolFailure({
@@ -86,10 +89,12 @@ function workflowDefinitionFailure(error: WorkflowDefinitionStoreFailed): Server
     category = "not_found";
   } else if (/expectedsha256|already exists|changed|conflict/.test(normalized)) {
     category = "conflict";
+  } else if (
+    /symlinks?: |escapes (?:canonical|scope) |(?:permission|access) denied/.test(normalized)
+  ) {
+    category = "denied";
   } else if (/invalid|must |cannot |exceeds |unsupported/.test(normalized)) {
     category = "usage";
-  } else if (/symlink|escapes|outside|permission|denied/.test(normalized)) {
-    category = "denied";
   }
   return workflowFailure(category, error.message);
 }
@@ -111,8 +116,6 @@ function workflowArtifactFailure(error: WorkflowArtifactReadError): ServerToolFa
   switch (error._tag) {
     case "WorkflowArtifactAbsent":
       return workflowFailure("not_found", error.message);
-    case "WorkflowArtifactUnsafePath":
-      return workflowFailure("denied", error.message);
     case "WorkflowArtifactInvalidId":
     case "WorkflowArtifactFileTooLarge":
       return workflowFailure("usage", error.message);
@@ -157,32 +160,38 @@ function projectWorkflowJsonObject(value: unknown): ResultType<JsonObject, Serve
   return decodeWorkflowJsonObject(value);
 }
 
-const definitionScopeSchema = z.enum(["project", "personal", "auto"]);
+const definitionScopeSchema = z
+  .enum(["project", "personal", "auto"])
+  .describe("Scope: 'project', 'personal', or 'auto' (project-first).");
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const workflowNameParamSchema = workflowDefinitionNameSchema.describe("Kebab-case workflow name.");
+const workflowRunIdParamSchema = z.string().min(1).max(200).describe("Run ID (wfrun:…).");
+const workflowTriggerIdParamSchema = z.string().min(1).max(200);
 
 const definitionSaveInputSchema = z.strictObject({
-  scope: z.enum(["project", "personal"]).describe("Definition scope"),
-  name: workflowDefinitionNameSchema.describe("Lowercase kebab-case workflow name"),
-  source: z.string().min(1).describe("Complete JavaScript workflow source"),
-  expectedSha256: hashSchema
-    .optional()
-    .describe("Required current source SHA-256 when replacing an existing definition"),
+  scope: z.enum(["project", "personal"]).describe("'project' or 'personal'."),
+  name: workflowNameParamSchema,
+  source: z.string().min(1).describe("Complete JS workflow source."),
+  expectedSha256: hashSchema.optional().describe("Required current SHA-256 when replacing."),
 });
 
 const definitionValidateInputSchema = z.strictObject({
-  scope: definitionScopeSchema.describe("Use auto for project-first resolution"),
-  name: workflowDefinitionNameSchema,
-  args: z.record(z.string(), z.unknown()).optional().describe("Optional concrete JSON arguments"),
+  scope: definitionScopeSchema,
+  name: workflowNameParamSchema,
+  args: z
+    .record(z.string(), z.unknown())
+    .optional()
+    .describe("JSON args to check against inputSchema."),
 });
 
 const definitionGetInputSchema = z.strictObject({
   scope: definitionScopeSchema,
-  name: workflowDefinitionNameSchema,
-  includeSource: z.coerce.boolean().default(false).describe("Include bounded source text"),
+  name: workflowNameParamSchema,
+  includeSource: z.boolean().default(false).describe("Include bounded source text."),
 });
 
 const definitionListInputSchema = z.strictObject({
-  scope: definitionScopeSchema.default("auto").describe("Auto merges scopes project-first by name"),
+  scope: definitionScopeSchema.default("auto"),
 });
 
 const progressInputSchema = z
@@ -195,46 +204,51 @@ const progressInputSchema = z
     if ((progress.client === undefined) !== (progress.sessionId === undefined)) {
       ctx.addIssue({ code: "custom", message: "client and sessionId must be provided together" });
     }
-  });
+  })
+  .describe(
+    'Progress card target: {"requestOrigin":true} or {"client":"discord","sessionId":"..."} (defaults to caller surface if supported).',
+  );
 
 const runTriggerInputSchema = z.strictObject({
   scope: definitionScopeSchema,
-  name: workflowDefinitionNameSchema,
-  args: z.record(z.string(), z.unknown()),
+  name: workflowNameParamSchema,
+  args: z.record(z.string(), z.unknown()).describe("JSON args matching inputSchema."),
   progress: progressInputSchema.optional(),
-  idempotencyKey: z.string().min(1).max(200).optional(),
 });
-const scheduledTriggerDefinitionSchema = z.discriminatedUnion("kind", [
-  z.strictObject({
-    kind: z.literal("timestamp"),
-    at: z.union([z.number().int().nonnegative(), z.string().min(1).max(100)]),
-  }),
-  z.strictObject({
-    kind: z.literal("cron"),
-    expression: z
-      .string()
-      .min(1)
-      .max(500)
-      .refine(
-        (value) => value.trim().split(/\s+/u).length === 5,
-        "expression must be a 5-field cron expression",
-      ),
-    timezone: z.string().min(1).max(200).optional(),
-    startAt: z.number().int().nonnegative().optional(),
-    skipMissed: z.boolean().default(true),
-    overlap: z.enum(["coalesce", "parallel"]).default("coalesce"),
-  }),
-]);
+const scheduledTriggerDefinitionSchema = z
+  .discriminatedUnion("kind", [
+    z.strictObject({
+      kind: z.literal("timestamp"),
+      at: z.union([z.number().int().nonnegative(), z.string().min(1).max(100)]),
+    }),
+    z.strictObject({
+      kind: z.literal("cron"),
+      expression: z
+        .string()
+        .min(1)
+        .max(500)
+        .refine(
+          (value) => value.trim().split(/\s+/u).length === 5,
+          "expression must be a 5-field cron expression",
+        ),
+      timezone: z.string().min(1).max(200).optional(),
+      startAt: z.number().int().nonnegative().optional(),
+      skipMissed: z.boolean().default(true),
+      overlap: z.enum(["coalesce", "parallel"]).default("coalesce"),
+    }),
+  ])
+  .describe(
+    '{"kind":"timestamp","at":<epochMs|ISO>} or {"kind":"cron","expression":"<5-field>","timezone?":...,"startAt?":<epochMs>,"skipMissed?":true,"overlap?":"coalesce"|"parallel"}.',
+  );
 const scheduledTriggerCreateInputSchema = z.strictObject({
   scope: definitionScopeSchema,
-  name: workflowDefinitionNameSchema,
-  args: z.record(z.string(), z.unknown()),
+  name: workflowNameParamSchema,
+  args: z.record(z.string(), z.unknown()).describe("JSON args matching inputSchema."),
   schedule: scheduledTriggerDefinitionSchema,
   progress: progressInputSchema.optional(),
-  idempotencyKey: z.string().min(1).max(200).optional(),
 });
 const scheduledTriggerGetInputSchema = z.strictObject({
-  triggerId: z.string().min(1).max(200),
+  triggerId: workflowTriggerIdParamSchema,
 });
 const scheduledTriggerListInputSchema = z.strictObject({
   state: z.enum(["active", "paused", "completed", "cancelled"]).optional(),
@@ -243,26 +257,39 @@ const scheduledTriggerListInputSchema = z.strictObject({
 const scheduledTriggerCancelInputSchema = scheduledTriggerGetInputSchema;
 
 const runGetInputSchema = z.strictObject({
-  runId: z.string().min(1).max(200),
-  includeSource: z.coerce.boolean().default(false),
-  includeResultArtifact: z.coerce.boolean().default(false),
+  runId: workflowRunIdParamSchema,
+  includeSource: z.boolean().default(false),
+  includeResultArtifact: z
+    .boolean()
+    .default(false)
+    .describe("Include stored result payload when present."),
 });
 const runListInputSchema = z.strictObject({
   state: workflowRunStateSchema.optional(),
   limit: z.coerce.number().int().positive().max(1_000).default(100),
 });
 const runCancelInputSchema = z.strictObject({
-  runId: z.string().min(1).max(200),
+  runId: workflowRunIdParamSchema,
   reason: z.string().min(1).max(16_384).optional(),
 });
-const runPauseInputSchema = z.strictObject({ runId: z.string().min(1).max(200) });
-const runResumeInputSchema = z.strictObject({ runId: z.string().min(1).max(200) });
+const runPauseInputSchema = z.strictObject({ runId: workflowRunIdParamSchema });
+const runResumeInputSchema = z.strictObject({ runId: workflowRunIdParamSchema });
 
 type WorkflowCallOptions = {
   readonly signal?: AbortSignal;
   readonly context?: RequestContext;
   readonly messages?: readonly unknown[];
 };
+
+/**
+ * One bash call can run several workflow commands under the same tool call ID, so the fingerprint
+ * keeps different triggers apart. An identical trigger from the same call counts as a repeat.
+ * Without both IDs a repeat cannot be told from a new call, so each call is new.
+ */
+function toolIdempotencyKey(context: RequestContext, fingerprint: string): string {
+  if (!context.requestId || !context.toolCallId) return `tool:${crypto.randomUUID()}`;
+  return `tool:${context.requestId}:${context.toolCallId}:${fingerprint}`;
+}
 
 function requestSessionsMatch(context: RequestContext): boolean {
   if (!context.sessionId || !context.requestInitiatorSessionId || !context.requestClient)
@@ -475,9 +502,8 @@ function validationResult(definition: ResolvedWorkflowDefinition) {
   };
 }
 
-export class ProgrammaticWorkflow implements ServerTool {
-  id = "workflow-programmatic";
-  private readonly serverTool: ServerTool;
+export class ProgrammaticWorkflow extends DefinedServerTool {
+  protected readonly tool: ServerTool;
   private durableStore: DurableWorkflowStore | null = null;
   private ownsStore = false;
   private readonly definitionsStores = new Map<
@@ -497,15 +523,16 @@ export class ProgrammaticWorkflow implements ServerTool {
       getMaxActiveRuns?: () => number | Promise<number>;
     },
   ) {
-    this.serverTool = defineServerTool({
-      id: this.id,
+    super();
+    this.tool = defineServerTool({
+      id: "workflow-programmatic",
       init: () => this.initialize(),
       destroy: () => this.destroyResources(),
       callables: ({ callable }) => ({
         "workflow.definition.save": callable({
           name: "Workflow Definition Save",
           description:
-            "Statically validate and atomically save a project or personal JavaScript workflow.",
+            "Statically validate and atomically save a project or personal JavaScript workflow definition. Load the workflow-authoring skill before writing workflows.",
           inputSchema: definitionSaveInputSchema,
           cli: {
             input: [
@@ -518,7 +545,7 @@ export class ProgrammaticWorkflow implements ServerTool {
         "workflow.definition.validate": callable({
           name: "Workflow Definition Validate",
           description:
-            "Resolve and statically validate a workflow, optionally validating concrete arguments.",
+            "Resolve and statically validate a saved workflow definition, optionally validating concrete JSON args against its input schema.",
           inputSchema: definitionValidateInputSchema,
           cli: {
             input: [
@@ -531,21 +558,21 @@ export class ProgrammaticWorkflow implements ServerTool {
         "workflow.definition.get": callable({
           name: "Workflow Definition Get",
           description:
-            "Inspect validated definition metadata and hashes; source is opt-in and bounded.",
+            "Inspect a validated workflow definition's metadata, input schema, limits, and hashes (set includeSource=true for bounded source text).",
           inputSchema: definitionGetInputSchema,
           run: (input, opts) => this.callDefinitionGet(input, opts),
         }),
         "workflow.definition.list": callable({
           name: "Workflow Definition List",
           description:
-            "List statically validated workflow definitions without importing or executing them.",
+            "List statically validated workflow definitions in the current project and/or personal scope without importing or executing them.",
           inputSchema: definitionListInputSchema,
           run: (input, opts) => this.callDefinitionList(input, opts),
         }),
         "workflow.run.trigger": callable({
           name: "Workflow Run Trigger",
           description:
-            "Persist an immutable trusted workflow invocation for immediate durable execution.",
+            "Persist an immutable workflow revision and enqueue an immediate durable run. Progress defaults to the requesting surface when supported.",
           inputSchema: runTriggerInputSchema,
           cli: {
             input: [
@@ -558,47 +585,56 @@ export class ProgrammaticWorkflow implements ServerTool {
         "workflow.trigger.create": callable({
           name: "Workflow Trigger Create",
           description:
-            "Pin a validated immutable workflow revision to a durable timestamp or cron trigger.",
+            "Pin a validated immutable workflow revision to a durable one-shot timestamp or recurring cron trigger. Load the workflow-authoring skill for schedule details.",
           inputSchema: scheduledTriggerCreateInputSchema,
+          cli: {
+            input: [
+              ...zodObjectToCliLines(scheduledTriggerCreateInputSchema),
+              'Example (cron): tools workflow.trigger.create --scope=auto --name=audit-routes --args:json=\'{"directory":"src"}\' --schedule:json=\'{"kind":"cron","expression":"0 9 * * 1-5","timezone":"America/Los_Angeles","overlap":"coalesce"}\'',
+              'Example (timestamp; replace <FUTURE_ISO_TIMESTAMP> with a future ISO-8601 timestamp): tools workflow.trigger.create --scope=auto --name=audit-routes --args:json=\'{"directory":"src"}\' --schedule:json=\'{"kind":"timestamp","at":"<FUTURE_ISO_TIMESTAMP>"}\'',
+            ],
+          },
           run: (input, opts) => this.callTriggerCreate(input, opts),
         }),
         "workflow.trigger.get": callable({
           name: "Workflow Trigger Get",
-          description: "Inspect a durable trigger and the actual state of its most recent run.",
+          description: "Inspect a durable trigger and the state of its most recent run.",
           inputSchema: scheduledTriggerGetInputSchema,
           primaryPositional: "triggerId",
           run: (input, opts) => this.callTriggerGet(input, opts),
         }),
         "workflow.trigger.list": callable({
           name: "Workflow Trigger List",
-          description: "List durable timestamp and cron triggers.",
+          description: "List durable timestamp and cron triggers in the current project scope.",
           inputSchema: scheduledTriggerListInputSchema,
           run: (input, opts) => this.callTriggerList(input, opts),
         }),
         "workflow.trigger.cancel": callable({
           name: "Workflow Trigger Cancel",
-          description: "Cancel a durable trigger without changing runs it already created.",
+          description:
+            "Cancel a durable trigger so it stops firing; runs it already created are unaffected.",
           inputSchema: scheduledTriggerCancelInputSchema,
           primaryPositional: "triggerId",
           run: (input, opts) => this.callTriggerCancel(input, opts),
         }),
         "workflow.run.get": callable({
           name: "Workflow Run Get",
-          description: "Inspect one durable workflow run and its immutable revision.",
+          description:
+            "Inspect one durable workflow run, its redacted args, and its immutable revision.",
           inputSchema: runGetInputSchema,
           primaryPositional: "runId",
           run: (input, opts) => this.callRunGet(input, opts),
         }),
         "workflow.run.list": callable({
           name: "Workflow Run List",
-          description: "List durable workflow runs, optionally filtered by state.",
+          description:
+            "List durable workflow runs in the current project scope, optionally filtered by state.",
           inputSchema: runListInputSchema,
           run: (input, opts) => this.callRunList(input, opts),
         }),
         "workflow.run.cancel": callable({
           name: "Workflow Run Cancel",
-          description:
-            "Durably cancel a non-terminal workflow run before execution or while active.",
+          description: "Durably cancel a non-terminal workflow run.",
           inputSchema: runCancelInputSchema,
           primaryPositional: "runId",
           run: (input, opts) => this.callRunCancel(input, opts),
@@ -612,7 +648,7 @@ export class ProgrammaticWorkflow implements ServerTool {
         }),
         "workflow.run.resume": callable({
           name: "Workflow Run Resume",
-          description: "Return a paused workflow run to the durable queue.",
+          description: "Resume a paused workflow run by returning it to the durable queue.",
           inputSchema: runResumeInputSchema,
           primaryPositional: "runId",
           run: (input, opts) => this.callRunResume(input, opts),
@@ -635,18 +671,6 @@ export class ProgrammaticWorkflow implements ServerTool {
     this.definitionsStores.clear();
   }
 
-  async init(): Promise<void> {
-    await this.serverTool.init();
-  }
-
-  async destroy(): Promise<void> {
-    await this.serverTool.destroy();
-  }
-
-  async list() {
-    return this.serverTool.list();
-  }
-
   private storeResult(): ResultType<DurableWorkflowStore, ServerToolFailure> {
     if (this.durableStore) return Result.ok(this.durableStore);
     return Result.err(workflowFailure("internal", "Programmatic workflow tool is not initialized"));
@@ -659,8 +683,8 @@ export class ProgrammaticWorkflow implements ServerTool {
       return Result.err(workflowFailure("usage", "Workflow request lacks a cwd"));
     }
     const requestedRoot = path.resolve(context.cwd);
-    return Result.tryPromise({
-      try: async () => {
+    const captured = await captureToolPromise({
+      run: async () => {
         const stats = await fs.lstat(requestedRoot);
         if (stats.isSymbolicLink() || !stats.isDirectory()) {
           return Result.err(
@@ -676,22 +700,18 @@ export class ProgrammaticWorkflow implements ServerTool {
           canonicalProjectId: `project:${sha256(canonicalRoot)}`,
         });
       },
-      catch: captureWorkflowFailure,
-    }).then((captured) =>
-      captured
-        .mapError(({ cause }) => {
-          if (Panic.is(cause)) return preserveToolPanic(cause);
-          const message = cause.message;
-          let category: ServerToolFailure["kind"] = "unavailable";
-          if (/ENOENT|not found|no such file/i.test(message)) {
-            category = "not_found";
-          } else if (/EACCES|EPERM|permission/i.test(message)) {
-            category = "denied";
-          }
-          return workflowFailure(category, message);
-        })
-        .andThen((result) => result),
-    );
+      fallback: WORKFLOW_FAILURE_FALLBACK,
+      mapError: ({ message }) => {
+        let category: ServerToolFailure["kind"] = "unavailable";
+        if (/ENOENT|not found|no such file/i.test(message)) {
+          category = "not_found";
+        } else if (/EACCES|EPERM|permission/i.test(message)) {
+          category = "denied";
+        }
+        return workflowFailure(category, message);
+      },
+    });
+    return captured.andThen((result) => result);
   }
 
   private async definitions(
@@ -720,14 +740,6 @@ export class ProgrammaticWorkflow implements ServerTool {
       );
     }
     return await definitions;
-  }
-
-  async call(
-    callableId: string,
-    rawInput: Record<string, unknown>,
-    opts?: { signal?: AbortSignal; context?: RequestContext; messages?: readonly unknown[] },
-  ): Promise<ServerToolResult> {
-    return this.serverTool.call(callableId, rawInput, opts);
   }
 
   private async workflowCallContext(opts: WorkflowCallOptions | undefined) {
@@ -873,12 +885,10 @@ export class ProgrammaticWorkflow implements ServerTool {
         limits: definition.validation.limits,
         createdAt: now,
       };
-      yield* Result.try({
-        try: () => store.createRevision(revision),
-        catch: captureWorkflowFailure,
-      }).mapError(({ cause }) => {
-        if (Panic.is(cause)) return preserveToolPanic(cause);
-        return workflowFailure("unavailable", cause.message);
+      yield* captureToolOperation({
+        run: () => store.createRevision(revision),
+        fallback: WORKFLOW_FAILURE_FALLBACK,
+        mapError: (cause) => workflowFailure("unavailable", cause.message),
       });
       const storedRevisionResult = store.findRevisionByIdentity(revisionIdentity);
       const storedRevision = yield* durableWorkflowReadResult(storedRevisionResult);
@@ -887,9 +897,6 @@ export class ProgrammaticWorkflow implements ServerTool {
           workflowFailure("internal", "Scheduled workflow revision identity collision"),
         );
       }
-      const idempotencyKey =
-        input.idempotencyKey ??
-        `tool:${context.requestId ?? "missing"}:${context.toolCallId ?? canonicalJsonSha256(args)}`;
       const triggerFingerprint = canonicalJsonSha256(
         yield* projectWorkflowJsonObject({
           revisionId,
@@ -898,16 +905,15 @@ export class ProgrammaticWorkflow implements ServerTool {
           progress: input.progress ?? null,
         }),
       );
+      const idempotencyKey = toolIdempotencyKey(context, triggerFingerprint);
       const triggerId = `wftrigger:${canonicalJsonSha256(
         yield* projectWorkflowJsonObject({ idempotencyKey, triggerFingerprint }),
       )}`;
       const schedule = input.schedule;
-      const { timestampAt, nextFireAt } = yield* Result.try({
-        try: () => resolveScheduleTiming(schedule, now),
-        catch: captureWorkflowFailure,
-      }).mapError(({ cause }) => {
-        if (Panic.is(cause)) return preserveToolPanic(cause);
-        return workflowFailure("usage", cause.message);
+      const { timestampAt, nextFireAt } = yield* captureToolOperation({
+        run: () => resolveScheduleTiming(schedule, now),
+        fallback: WORKFLOW_FAILURE_FALLBACK,
+        mapError: (cause) => workflowFailure("usage", cause.message),
       });
       if (schedule.kind === "timestamp" && !Number.isFinite(timestampAt)) {
         return Result.err(
@@ -958,19 +964,18 @@ export class ProgrammaticWorkflow implements ServerTool {
         createdAt: now,
         updatedAt: now,
       };
-      const stored = yield* Result.try({
-        try: () =>
+      const stored = yield* captureToolOperation({
+        run: () =>
           store.createTriggerInvocation({
             trigger,
             idempotency: { key: idempotencyKey, fingerprintSha256: triggerFingerprint },
           }),
-        catch: captureWorkflowFailure,
-      }).mapError(({ cause }) => {
-        if (Panic.is(cause)) return preserveToolPanic(cause);
-        return workflowFailure(
-          /idempotency|conflict|already/i.test(cause.message) ? "conflict" : "unavailable",
-          cause.message,
-        );
+        fallback: WORKFLOW_FAILURE_FALLBACK,
+        mapError: ({ message }) =>
+          workflowFailure(
+            /idempotency|conflict|already/i.test(message) ? "conflict" : "unavailable",
+            message,
+          ),
       });
       return Result.ok({
         ok: true as const,
@@ -1156,9 +1161,6 @@ export class ProgrammaticWorkflow implements ServerTool {
         limits: definition.validation.limits,
         createdAt: now,
       };
-      const idempotencyKey =
-        input.idempotencyKey ??
-        `tool:${context.requestId ?? "missing"}:${context.toolCallId ?? canonicalJsonSha256(args)}`;
       const invocationFingerprint = canonicalJsonSha256(
         yield* projectWorkflowJsonObject({
           revisionId,
@@ -1166,6 +1168,7 @@ export class ProgrammaticWorkflow implements ServerTool {
           progress: input.progress ?? null,
         }),
       );
+      const idempotencyKey = toolIdempotencyKey(context, invocationFingerprint);
       const runId = `wfrun:${canonicalJsonSha256(
         yield* projectWorkflowJsonObject({ idempotencyKey, invocationFingerprint }),
       )}`;
@@ -1205,16 +1208,12 @@ export class ProgrammaticWorkflow implements ServerTool {
         terminalAt: null,
       };
       const maxActiveRuns = yield* Result.await(
-        Result.tryPromise({
-          try: async () =>
+        captureToolPromise({
+          run: async () =>
             (await this.params.getMaxActiveRuns?.()) ?? DEFAULT_MAX_ACTIVE_WORKFLOW_RUNS,
-          catch: captureWorkflowFailure,
-        }).then((result) =>
-          result.mapError(({ cause }) => {
-            if (Panic.is(cause)) return preserveToolPanic(cause);
-            return workflowFailure("unavailable", cause.message);
-          }),
-        ),
+          fallback: WORKFLOW_FAILURE_FALLBACK,
+          mapError: (cause) => workflowFailure("unavailable", cause.message),
+        }),
       );
       const invocation = yield* store
         .createInvocation({
@@ -1229,7 +1228,7 @@ export class ProgrammaticWorkflow implements ServerTool {
           serverToolFailure({
             kind: "unavailable",
             code: "workflow_capacity_exceeded",
-            message: `Global workflow capacity is full (${invocation.activeRuns}/${invocation.limit} active runs). Wait for a workflow to finish or cancel one, then retry with the same idempotency key.`,
+            message: `Global workflow capacity is full (${invocation.activeRuns}/${invocation.limit} active runs). Wait for a workflow to finish or cancel one, then retry.`,
             retryable: true,
             details: { activeRuns: invocation.activeRuns, limit: invocation.limit },
           }),
@@ -1241,15 +1240,11 @@ export class ProgrammaticWorkflow implements ServerTool {
           return Result.err(workflowRunCreatedProjectionFailure(invocation.run.runId));
         }
         card = yield* Result.await(
-          Result.tryPromise({
-            try: () => this.params.progressCards!.ensureInitialCard(invocation.run.runId),
-            catch: captureWorkflowFailure,
-          }).then((result) =>
-            result.mapError(({ cause }) => {
-              if (Panic.is(cause)) return preserveToolPanic(cause);
-              return workflowRunCreatedProjectionFailure(invocation.run.runId);
-            }),
-          ),
+          captureToolPromise({
+            run: () => this.params.progressCards!.ensureInitialCard(invocation.run.runId),
+            fallback: WORKFLOW_FAILURE_FALLBACK,
+            mapError: () => workflowRunCreatedProjectionFailure(invocation.run.runId),
+          }),
         );
       }
       if (this.params.bus) {

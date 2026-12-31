@@ -1,243 +1,34 @@
-import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, join, dirname, resolve, isAbsolute, sep, relative } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 
-import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
-
-import { FileSystemOperationFailed } from "./filesystem-operation";
-import type { FileSystemHost, HostStats } from "./filesystem-host";
-import { isSkippableTraversalError } from "./glob-walk";
 import {
-  applyHashlineEdits,
-  buildHashlineWarning,
-  HASHLINE_MAX_LINE_CHARS,
-  type HashlineEdit,
-  type HashlineWarning,
-  formatHashlineWindow,
-} from "./hashline";
+  localRunner,
+  mayHaveChanged,
+  type RunnerFailure,
+  type RunnerConnection,
+} from "@stanley2058/lilac-remote-runner";
+import { Result, type Result as ResultType } from "better-result";
 
-import { canonicalizeLocalPathAsFarAsExists, nodeFileSystemHost } from "./node-host";
 import {
-  type EffectiveSearchBackend,
-  type EffectiveFuzzySearchBackend,
-  type FsBackend,
-  type FuzzyFileSearchResult,
-} from "./search-backend";
-
-export function expandTilde(input: string, home: string = homedir()) {
-  if (input === "~") return home;
-  if (input.startsWith("~/")) return join(home, input.slice(2));
-  return input;
-}
-
-function resultOutcome<T, E>(
-  result: ResultType<T, E>,
-): { ok: true; value: T } | { ok: false; error: E } {
-  return result.match<{ ok: true; value: T } | { ok: false; error: E }>({
-    ok: (value) => ({ ok: true, value }),
-    err: (error) => ({ ok: false, error }),
-  });
-}
-
-function asBuffer(bytes: Uint8Array): Buffer {
-  return Buffer.isBuffer(bytes)
-    ? bytes
-    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-}
-
-export function canonicalizePathAsFarAsExists(
-  inputPath: string,
-): Promise<ResultType<string, FileSystemOperationFailed>> {
-  return canonicalizeLocalPathAsFarAsExists(inputPath);
-}
-
-function normalizeGlobPatternForBase(
-  pattern: string,
-  resolvedBaseDir: string,
-  home: string,
-): string {
-  const expanded = expandTilde(pattern, home);
-  if (!isAbsolute(expanded)) return expanded.split(sep).join("/");
-
-  const rel = relative(resolvedBaseDir, expanded);
-  return (rel.length === 0 ? "." : rel).split(sep).join("/");
-}
-
-export const READ_ERROR_CODES = ["NOT_FOUND", "PERMISSION", "UNKNOWN"] as const;
-export type ReadErrorCode = (typeof READ_ERROR_CODES)[number];
-type ReadFileBytesErrorCode = ReadErrorCode | "MEDIA_TOO_LARGE";
-
-export const WRITE_ERROR_CODES = [
-  "NOT_FOUND",
-  "PERMISSION",
-  "UNKNOWN",
-  "FILE_EXISTS",
-  "HASH_MISMATCH",
-] as const;
-export type WriteErrorCode = (typeof WRITE_ERROR_CODES)[number];
-
-export const EDIT_ERROR_CODES = [
-  "NOT_FOUND",
-  "PERMISSION",
-  "UNKNOWN",
-  "NOT_READ",
-  "HASH_MISMATCH",
-  "INVALID_RANGE",
-  "RANGE_MISMATCH",
-  "NO_MATCHES",
-  "TOO_MANY_MATCHES",
-  "NOT_ENOUGH_MATCHES",
-  "INVALID_REGEX",
-  "INVALID_EDIT",
-  "STALE_ANCHOR",
-] as const;
-export type EditErrorCode = (typeof EDIT_ERROR_CODES)[number];
-
-class EditOperationFailed extends TaggedError("EditOperationFailed")<{
-  readonly code: EditErrorCode;
-  readonly message: string;
-}> {}
-
-type FileSystemFailureDetails = {
-  readonly code: string;
-  readonly message: string;
-};
-
-function toBasicFsErrorCode(code: string | undefined): ReadErrorCode {
-  if (code === "ENOENT") return "NOT_FOUND";
-  if (code === "EACCES" || code === "EPERM") return "PERMISSION";
-  return "UNKNOWN";
-}
-
-function compileEditRegex(pattern: string): ResultType<RegExp, EditOperationFailed> {
-  const captured = Result.try({
-    try: () => new RegExp(pattern, "gm"),
-    catch: (cause) => ({ cause }),
-  });
-  const outcome = captured.match<{ readonly value: RegExp } | { readonly cause: unknown }>({
-    ok: (value) => ({ value }),
-    err: ({ cause }) => ({ cause }),
-  });
-  if ("value" in outcome) return Result.ok(outcome.value);
-  if (Panic.is(outcome.cause)) throw outcome.cause;
-  return Result.err(
-    new EditOperationFailed({
-      code: "INVALID_REGEX",
-      message: `Invalid regex: ${outcome.cause instanceof Error ? outcome.cause.message : "unknown error"}`,
-    }),
-  );
-}
-
-export type ReadFileSuccessBase = {
-  success: true;
-  resolvedPath: string;
-  fileHash: string;
-  startLine: number;
-  endLine: number;
-  totalLines: number;
-  hasMoreLines: boolean;
-  truncatedByChars: boolean;
-  nextStart?: ReadFileStart;
-  warnings?: HashlineWarning[];
-  degradedFromHashline?: boolean;
-};
-
-export type ReadFileBytesResult =
-  | {
-      success: true;
-      resolvedPath: string;
-      fileHash: string;
-      bytes: Buffer;
-      bytesLength: number;
-      totalBytes?: number;
-    }
-  | {
-      success: false;
-      resolvedPath: string;
-      error: {
-        code: ReadFileBytesErrorCode;
-        message: string;
-      };
-    };
-
-export type ReadFileResult =
-  | (ReadFileSuccessBase & {
-      format: "raw";
-      content: string;
-    })
-  | (ReadFileSuccessBase & {
-      format: "numbered";
-      numberedContent: string;
-    })
-  | (ReadFileSuccessBase & {
-      format: "hashline";
-      hashlineContent: string;
-    })
-  | {
-      success: false;
-      resolvedPath: string;
-      error: {
-        code: ReadErrorCode;
-        message: string;
-      };
-    };
-
-export type WriteFileResult =
-  | {
-      success: true;
-      resolvedPath: string;
-      created: boolean;
-      overwritten: boolean;
-      fileHash: string;
-    }
-  | {
-      success: false;
-      resolvedPath: string;
-      currentHash?: string;
-      error: {
-        code: WriteErrorCode;
-        message: string;
-      };
-    };
-
-export type EditFileResult =
-  | {
-      success: true;
-      resolvedPath: string;
-      oldHash: string;
-      newHash: string;
-      changesMade: boolean;
-      replacementsMade: number;
-    }
-  | {
-      success: false;
-      resolvedPath: string;
-      currentHash?: string;
-      error: {
-        code: EditErrorCode;
-        message: string;
-      };
-      errors?: {
-        code: EditErrorCode;
-        message: string;
-        editIndex: number;
-        edit: FileEdit;
-      }[];
-    };
-
-export type ReadFileStart =
-  | {
-      type: "offset";
-      /** 0-based Unicode character offset in the source, including newlines */
-      offset: number;
-    }
-  | {
-      type: "line";
-      /** 1-based */
-      line: number;
-      /** 0-based Unicode character offset within line, defaults to 0. */
-      column?: number;
-    };
+  editFileStepSchema,
+  fileReplySchema,
+  globResultSchema,
+  grepReplySchema,
+  readFileBytesResultSchema,
+  readFileResultSchema,
+  writeFileResultSchema,
+  type EditFileResult,
+  type GlobResult,
+  type GrepMode,
+  type GrepResult,
+  type ReadFileBytesResult,
+  type ReadFileResult,
+  type ReadFileStart,
+  type SearchMode,
+  type WriteFileResult,
+} from "./results";
+import { searchForEdit, type RegexSearch } from "./regex-edit";
+import { expandTilde } from "./tilde";
 
 export interface ReadFileOptions {
   start?: ReadFileStart;
@@ -248,262 +39,42 @@ export interface ReadFileOptions {
   format?: "raw" | "numbered" | "hashline";
   /** Bypass denylist guardrails for this call. */
   dangerouslyAllow?: boolean;
+  signal?: AbortSignal;
 }
 
-export type HashlineEditFileResult = EditFileResult;
-
-export type FileEdit =
-  | {
-      type: "replace_range";
-      /** 1-based, inclusive */
-      range: {
-        startLine: number;
-        endLine: number;
-      };
-      newText: string;
-      /**
-       * Optional safety check: the exact text currently in the range.
-       * If provided and does not match, the edit fails.
-       */
-      expectedOldText?: string;
-    }
-  | {
-      type: "insert_at";
-      /** 1-based. New text will be inserted before this line. */
-      line: number;
-      newText: string;
-    }
-  | {
-      type: "delete_range";
-      /** 1-based, inclusive */
-      range: {
-        startLine: number;
-        endLine: number;
-      };
-      /**
-       * Optional safety check: the exact text currently in the range.
-       * If provided and does not match, the edit fails.
-       */
-      expectedOldText?: string;
-    }
-  | {
-      type: "replace_snippet";
-      target: string;
-      matching?: "exact" | "regex";
-      newText: string;
-      /** A number replaces up to N matches. */
-      occurrence?: "first" | "all" | number;
-      /**
-       * How many matches must exist for the edit to proceed.
-       * Default is 1 (opencode-style safety).
-       */
-      expectedMatches?: number | "any";
-    };
-
-type FileEditDecodeResult =
-  | { readonly success: true; readonly edit: FileEdit }
-  | { readonly success: false; readonly message: string };
-
-function invalidFileEdit(message: string): FileEditDecodeResult {
-  return { success: false, message };
-}
-
-function decodeFileEdit(value: FileEdit): FileEditDecodeResult {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return invalidFileEdit("Unknown edit type: unknown");
-  }
-
-  const rawType: string = value.type;
-  if (typeof rawType !== "string") {
-    return invalidFileEdit(
-      `Unknown edit type: ${rawType === undefined ? "unknown" : String(rawType)}`,
-    );
-  }
-
-  switch (rawType) {
-    case "replace_range": {
-      const range = "range" in value ? value.range : undefined;
-      const newText = "newText" in value ? value.newText : undefined;
-      const expectedOldText = "expectedOldText" in value ? value.expectedOldText : undefined;
-      if (
-        typeof range !== "object" ||
-        range === null ||
-        Array.isArray(range) ||
-        !("startLine" in range) ||
-        typeof range.startLine !== "number" ||
-        !("endLine" in range) ||
-        typeof range.endLine !== "number" ||
-        typeof newText !== "string" ||
-        (expectedOldText !== undefined && typeof expectedOldText !== "string")
-      ) {
-        return invalidFileEdit(`Invalid edit payload for type: ${rawType}`);
-      }
-      const edit: Extract<FileEdit, { type: "replace_range" }> = {
-        type: rawType,
-        range,
-        newText,
-      };
-      if (expectedOldText !== undefined) edit.expectedOldText = expectedOldText;
-      return { success: true, edit };
-    }
-    case "insert_at": {
-      const line = "line" in value ? value.line : undefined;
-      const newText = "newText" in value ? value.newText : undefined;
-      if (typeof line !== "number" || typeof newText !== "string") {
-        return invalidFileEdit(`Invalid edit payload for type: ${rawType}`);
-      }
-      return { success: true, edit: { type: rawType, line, newText } };
-    }
-    case "delete_range": {
-      const range = "range" in value ? value.range : undefined;
-      const expectedOldText = "expectedOldText" in value ? value.expectedOldText : undefined;
-      if (
-        typeof range !== "object" ||
-        range === null ||
-        Array.isArray(range) ||
-        !("startLine" in range) ||
-        typeof range.startLine !== "number" ||
-        !("endLine" in range) ||
-        typeof range.endLine !== "number" ||
-        (expectedOldText !== undefined && typeof expectedOldText !== "string")
-      ) {
-        return invalidFileEdit(`Invalid edit payload for type: ${rawType}`);
-      }
-      const edit: Extract<FileEdit, { type: "delete_range" }> = { type: rawType, range };
-      if (expectedOldText !== undefined) edit.expectedOldText = expectedOldText;
-      return { success: true, edit };
-    }
-    case "replace_snippet": {
-      const target = "target" in value ? value.target : undefined;
-      const matching = "matching" in value ? value.matching : undefined;
-      const newText = "newText" in value ? value.newText : undefined;
-      const occurrence = "occurrence" in value ? value.occurrence : undefined;
-      const expectedMatches = "expectedMatches" in value ? value.expectedMatches : undefined;
-      if (
-        typeof target !== "string" ||
-        (matching !== undefined && matching !== "exact" && matching !== "regex") ||
-        typeof newText !== "string" ||
-        (occurrence !== undefined &&
-          typeof occurrence !== "number" &&
-          occurrence !== "first" &&
-          occurrence !== "all") ||
-        (expectedMatches !== undefined &&
-          typeof expectedMatches !== "number" &&
-          expectedMatches !== "any")
-      ) {
-        return invalidFileEdit(`Invalid edit payload for type: ${rawType}`);
-      }
-      const edit: Extract<FileEdit, { type: "replace_snippet" }> = {
-        type: rawType,
-        target,
-        newText,
-      };
-      if (matching !== undefined) edit.matching = matching;
-      if (occurrence !== undefined) edit.occurrence = occurrence;
-      if (expectedMatches !== undefined) edit.expectedMatches = expectedMatches;
-      return { success: true, edit };
-    }
-    default:
-      return invalidFileEdit(`Unknown edit type: ${rawType}`);
-  }
-}
-
-export const SEARCH_MODES = ["default", "detailed"] as const;
-export type SearchMode = (typeof SEARCH_MODES)[number];
-export const GREP_MODES = ["default", "detailed", "hashline"] as const;
-export type GrepMode = (typeof GREP_MODES)[number];
-
-export type GlobEntry = {
-  path: string;
-  type:
-    | "symlink"
-    | "file"
-    | "directory"
-    | "socket"
-    | "block_device"
-    | "character_device"
-    | "fifo"
-    | "unknown";
-  size: number;
+export type FileEdit = {
+  type: "replace_snippet";
+  target: string;
+  matching?: "exact" | "regex";
+  newText: string;
+  occurrence?: "first" | "all";
+  /**
+   * How many matches must exist for the edit to proceed.
+   * Default is 1 (opencode-style safety).
+   */
+  expectedMatches?: number | "any";
 };
 
-export type GlobResult =
+export type HashlineEdit =
   | {
-      mode: "default";
-      truncated: boolean;
-      paths: string[];
-      effectiveBackend?: EffectiveSearchBackend;
-      error?: string;
+      op: "replace";
+      pos: string;
+      end?: string;
+      lines?: string | readonly string[] | null;
     }
   | {
-      mode: "detailed";
-      truncated: boolean;
-      entries: GlobEntry[];
-      effectiveBackend?: EffectiveSearchBackend;
-      error?: string;
+      op: "append" | "prepend";
+      pos: string;
+      lines?: string | readonly string[] | null;
     };
 
-export type GrepResult =
-  | {
-      mode: "default";
-      truncated: boolean;
-      warnings?: HashlineWarning[];
-      degradedFromHashline?: boolean;
-      effectiveBackend?: EffectiveSearchBackend;
-      results: {
-        file: string;
-        line: number;
-        text: string;
-      }[];
-      error?: string;
-    }
-  | {
-      mode: "detailed";
-      truncated: boolean;
-      warnings?: HashlineWarning[];
-      degradedFromHashline?: boolean;
-      effectiveBackend?: EffectiveSearchBackend;
-      results: {
-        file: string;
-        line: number;
-        column: number;
-        text: string;
-        submatches?: {
-          match: string;
-          start: number;
-          end: number;
-        }[];
-      }[];
-      error?: string;
-    }
-  | {
-      mode: "hashline";
-      truncated: boolean;
-      warnings?: HashlineWarning[];
-      degradedFromHashline?: boolean;
-      effectiveBackend?: EffectiveSearchBackend;
-      results: {
-        file: string;
-        resolvedPath: string;
-        fileHash: string;
-        line: number;
-        text: string;
-      }[];
-      error?: string;
-    };
-
-export type FuzzySearchResult =
-  | (FuzzyFileSearchResult & {
-      error?: undefined;
-    })
-  | {
-      results: [];
-      totalMatched: 0;
-      totalFiles: 0;
-      truncated: false;
-      effectiveBackend?: EffectiveFuzzySearchBackend;
-      error: string;
-    };
+type EditFileOptions<Edit> = {
+  path: string;
+  edits: readonly Edit[];
+  expectedHash?: string;
+  dangerouslyAllow?: boolean;
+  signal?: AbortSignal;
+};
 
 export type GlobOpts = {
   /** Must be absolute path. Default is the root. */
@@ -514,6 +85,7 @@ export type GlobOpts = {
   maxEntries?: number;
   mode?: SearchMode;
   dangerouslyAllow?: boolean;
+  signal?: AbortSignal;
 };
 
 export type GrepOpts = {
@@ -524,340 +96,141 @@ export type GrepOpts = {
   regex?: boolean;
   maxResults?: number;
   fileExtensions?: string[];
-  includeContextLines?: number;
   mode?: GrepMode;
   dangerouslyAllow?: boolean;
+  signal?: AbortSignal;
 };
 
-export type FileSystemEventType = "readFile" | "writeFile" | "editFile" | "deleteFile";
-export type FileSystemEvent =
-  | {
-      type: "readFile" | "writeFile" | "deleteFile";
-      path: string;
-      accessAt: number;
-    }
-  | {
-      type: "editFile";
-      path: string;
-      accessAt: number;
-      operations: FileEdit["type"][];
-    };
-export type Listener = (event: FileSystemEvent) => void;
+type ResolvedTarget = {
+  readonly home: string;
+  readonly path: string;
+  readonly denyPaths: readonly string[];
+};
 
+const DEFAULT_MAX_LINES = 2_000;
+const DEFAULT_MAX_CHARACTERS = 10_000;
+
+/** The runner takes whole numbers only. */
+function wholeNumber(value: number, minimum: number): number {
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(minimum, Math.floor(value)));
+}
+
+/** Applies the read defaults and rounds positions and limits to usable integers. */
+export function textWindowRequest(params: {
+  readonly start?: ReadFileStart;
+  readonly maxLines?: number;
+  readonly maxCharacters?: number;
+}) {
+  const { start = { type: "line", line: 1 }, maxLines, maxCharacters } = params;
+  const limit = (value: number | undefined, fallback: number) =>
+    wholeNumber(value !== undefined && Number.isFinite(value) ? value : fallback, 1);
+  return {
+    start:
+      start.type === "line"
+        ? {
+            type: "line" as const,
+            line: wholeNumber(start.line, 1),
+            column: wholeNumber(start.column ?? 0, 0),
+          }
+        : { type: "offset" as const, offset: wholeNumber(start.offset, 0) },
+    maxLines: limit(maxLines, DEFAULT_MAX_LINES),
+    maxCharacters: limit(maxCharacters, DEFAULT_MAX_CHARACTERS),
+  };
+}
+
+/** The runner did not answer, so nothing more is known. */
+function unknownFailure(resolvedPath: string, message: string) {
+  return {
+    success: false as const,
+    resolvedPath,
+    error: { code: "UNKNOWN" as const, message },
+  };
+}
+
+function describeChangeFailure(failure: RunnerFailure): string {
+  if (!mayHaveChanged(failure)) return failure.message;
+  return `The runner failed during the change: ${failure.message}. The change may or may not have been made. Read the file again.`;
+}
+
+/**
+ * Files on Core's own host, or on the host of `runner`. The runner does the work. This remembers
+ * which version of a file was read, because a runner can disappear.
+ */
 export class FileSystem {
-  private readonly fileAccessRecord = new Map<string, { lastAccess: number; fileHash: string }>();
-  private readonly listeners = new Set<Listener>();
-
+  /** By real path, because several paths can lead to one file. */
+  private readonly readHashes: Map<string, string>;
   private readonly denyPaths: readonly string[];
-  private readonly fsBackend: FsBackend;
-  private readonly fffCacheDir: string | undefined;
-  private readonly fuzzySearchFallback: "fzf" | undefined;
-  private readonly host: FileSystemHost;
+  private readonly runner: RunnerConnection;
 
   constructor(
     private root: string,
     opts?: {
       /** Absolute or ~ paths. */
       denyPaths?: readonly string[];
-      fsBackend?: FsBackend;
-      fffCacheDir?: string;
-      fuzzySearchFallback?: "fzf";
-      host?: FileSystemHost;
+      runner?: RunnerConnection;
+      /** The hashes of read files, for instances that share the files of one host. */
+      readHashes?: Map<string, string>;
     },
   ) {
-    this.host = opts?.host ?? nodeFileSystemHost;
-    const home = this.host.homeDir;
-    this.denyPaths = (opts?.denyPaths ?? []).flatMap((p) =>
-      this.host.canonicalizeDenyPath(resolve(expandTilde(p, home))),
-    );
-    this.fsBackend = opts?.fsBackend ?? "node-rg";
-    this.fffCacheDir = opts?.fffCacheDir ? resolve(expandTilde(opts.fffCacheDir)) : undefined;
-    this.fuzzySearchFallback = opts?.fuzzySearchFallback;
+    this.readHashes = opts?.readHashes ?? new Map();
+    this.runner = opts?.runner ?? localRunner;
+    this.denyPaths = opts?.denyPaths ?? [];
   }
 
-  private isDeniedPath(resolvedPath: string): boolean {
-    const normalized = resolve(resolvedPath);
-    for (const deny of this.denyPaths) {
-      if (normalized === deny) return true;
-      if (normalized.startsWith(`${deny}${sep}`)) return true;
-    }
-    return false;
+  /** The local runner can be older than a change of `$HOME`. */
+  private async home(signal?: AbortSignal): Promise<ResultType<string, RunnerFailure>> {
+    return this.runner === localRunner ? Result.ok(homedir()) : await this.runner.home(signal);
   }
 
-  private assertAllowed(
-    resolvedPath: string,
-    op: string,
-    dangerouslyAllow = false,
-  ): ResultType<void, FileSystemOperationFailed> {
-    if (dangerouslyAllow || !this.isDeniedPath(resolvedPath)) return Result.ok(undefined);
-    return Result.err(
-      new FileSystemOperationFailed({
-        operation: op,
-        code: "EACCES",
-        message: `Access denied: '${resolvedPath}' is blocked for ${op}`,
-      }),
-    );
-  }
-
-  private resolvePath(inputPath: string, cwd?: string) {
-    const home = this.host.homeDir;
+  private resolvePath(inputPath: string, home: string, cwd = this.root): string {
     const expandedInput = expandTilde(inputPath, home);
     if (isAbsolute(expandedInput)) return resolve(expandedInput);
-
-    const base = cwd ?? this.root;
-    const expandedBase = resolve(expandTilde(base, home));
-    return resolve(expandedBase, expandedInput);
+    return resolve(expandTilde(cwd, home), expandedInput);
   }
 
-  on(listener: Listener) {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+  private async resolveTarget(
+    path: string,
+    cwd: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<ResultType<ResolvedTarget, RunnerFailure>> {
+    return (await this.home(signal)).map((home) => ({
+      home,
+      path: this.resolvePath(path, home, cwd),
+      denyPaths: this.denyPaths.map((denyPath) => resolve(expandTilde(denyPath, home))),
+    }));
+  }
+
+  private remember(realPath: string | undefined, hash: string): void {
+    if (realPath !== undefined) this.readHashes.set(realPath, hash);
   }
 
   async readFile(
     { path, ...opts }: ReadFileOptions & { path: string },
     cwd?: string,
   ): Promise<ReadFileResult> {
-    const resolvedPath = this.resolvePath(path, cwd);
-    const readResult = await (async (): Promise<
-      ResultType<ReadFileResult, FileSystemOperationFailed>
-    > => {
-      const {
-        start = { type: "line", line: 1 },
-        maxLines = 2000,
-        maxCharacters = 10000,
-        maxBytes,
-        format = "raw",
-        dangerouslyAllow = false,
-      } = opts;
-
-      const allowedPath = resultOutcome(
-        this.assertAllowed(resolvedPath, "readFile", dangerouslyAllow),
-      );
-      if (!allowedPath.ok) return Result.err(allowedPath.error);
-      const canonical = resultOutcome(await this.host.realpath(resolvedPath));
-      if (!canonical.ok) return Result.err(canonical.error);
-      const canonicalPath = canonical.value;
-      const allowedCanonical = resultOutcome(
-        this.assertAllowed(canonicalPath, "readFile", dangerouslyAllow),
-      );
-      if (!allowedCanonical.ok) return Result.err(allowedCanonical.error);
-
-      const requestedStartLine = start.type === "line" ? Math.max(1, Math.floor(start.line)) : 1;
-      const requestedStartColumn =
-        start.type === "line" ? Math.max(0, Math.floor(start.column ?? 0)) : 0;
-      const requestedStartOffset =
-        start.type === "offset" ? Math.max(0, Math.floor(start.offset)) : undefined;
-      const requestedMaxLines = Number.isFinite(maxLines)
-        ? Math.max(1, Math.floor(maxLines))
-        : 2000;
-      const requestedMaxCharacters = Number.isFinite(maxCharacters)
-        ? Math.max(1, Math.floor(maxCharacters))
-        : 10000;
-      const requestedMaxBytes =
-        maxBytes !== undefined && Number.isFinite(maxBytes)
-          ? Math.max(1, Math.floor(maxBytes))
-          : Number.POSITIVE_INFINITY;
-      if (requestedMaxBytes < 4) {
-        return Result.ok<ReadFileResult>({
-          success: false,
-          resolvedPath,
-          error: {
-            code: "UNKNOWN",
-            message: "readFile maxBytes must be at least 4 to fit one Unicode character",
-          },
-        });
-      }
-      const scanned = resultOutcome(
-        await this.host.scanText(canonicalPath, {
-          start:
-            start.type === "line"
-              ? { type: "line", line: requestedStartLine, column: requestedStartColumn }
-              : { type: "offset", offset: requestedStartOffset ?? 0 },
-          maxLines: requestedMaxLines,
-          maxCharacters: requestedMaxCharacters,
-        }),
-      );
-      if (!scanned.ok) return Result.err(scanned.error);
-      const {
-        fileHash,
-        windowLines,
-        totalLines,
-        selectedLineCount,
-        firstSelectedLineCharacters,
-        offsetStartLine,
-        offsetStartColumn,
-        normalizedStartOffset,
-        selectedNextLineOffset,
-        sourceOffset,
-      } = scanned.value;
-      const hashlineOverflow = scanned.value.hashlineOverflow
-        ? buildHashlineWarning(
-            scanned.value.hashlineOverflow.line,
-            scanned.value.hashlineOverflow.length,
-          )
-        : undefined;
-      const normalizedStartLine =
-        start.type === "line"
-          ? Math.min(requestedStartLine, totalLines + 1)
-          : (offsetStartLine ?? totalLines);
-      const normalizedStartColumn =
-        start.type === "line"
-          ? Math.min(requestedStartColumn, firstSelectedLineCharacters)
-          : (offsetStartColumn ?? 0);
-      const windowEndLine = normalizedStartLine + selectedLineCount - 1;
-
-      let output: string;
-      let warnings: HashlineWarning[] | undefined;
-      let degradedFromHashline = false;
-      let effectiveFormat: "raw" | "numbered" | "hashline" = format;
-
-      if (format === "numbered") {
-        const digits = Math.max(1, String(Math.max(windowEndLine, normalizedStartLine)).length);
-        output = windowLines
-          .map((line, i) => `${String(normalizedStartLine + i).padStart(digits, " ")}| ${line}`)
-          .join("\n");
-      } else if (format === "hashline") {
-        const overflow = hashlineOverflow;
-        if (normalizedStartColumn > 0) {
-          effectiveFormat = "raw";
-          degradedFromHashline = true;
-          output = windowLines.join("\n");
-        } else if (overflow) {
-          effectiveFormat = "raw";
-          degradedFromHashline = true;
-          warnings = [overflow];
-          output = windowLines.join("\n");
-        } else {
-          output = formatHashlineWindow(windowLines, normalizedStartLine);
-        }
-      } else {
-        output = windowLines.join("\n");
-      }
-      const includesOffsetBoundaryNewline =
-        start.type === "offset" &&
-        selectedLineCount >= requestedMaxLines &&
-        selectedNextLineOffset !== undefined;
-      if (includesOffsetBoundaryNewline) output += "\n";
-
-      let outputCharacters = Array.from(output);
-      if (
-        (outputCharacters.length > requestedMaxCharacters ||
-          Buffer.byteLength(output, "utf8") > requestedMaxBytes) &&
-        effectiveFormat !== "raw"
-      ) {
-        effectiveFormat = "raw";
-        degradedFromHashline ||= format === "hashline";
-        output = windowLines.join("\n") + (includesOffsetBoundaryNewline ? "\n" : "");
-        outputCharacters = Array.from(output);
-      }
-      const truncatedByChars = outputCharacters.length > requestedMaxCharacters;
-      const boundedCharacters: string[] = [];
-      let outputBytes = 0;
-      for (const character of outputCharacters.slice(0, requestedMaxCharacters)) {
-        const characterBytes = Buffer.byteLength(character, "utf8");
-        if (outputBytes + characterBytes > requestedMaxBytes) break;
-        boundedCharacters.push(character);
-        outputBytes += characterBytes;
-      }
-      const truncatedByBytes =
-        boundedCharacters.length < Math.min(outputCharacters.length, requestedMaxCharacters);
-      output = boundedCharacters.join("");
-      const truncated = truncatedByChars || truncatedByBytes;
-      const completeLines = truncated ? output.split("\n").length - 1 : selectedLineCount;
-      const endLine = truncated ? normalizedStartLine + completeLines - 1 : windowEndLine;
-      const hasMoreLines = truncated || endLine < totalLines;
-      let nextStart: ReadFileStart | undefined;
-      if (hasMoreLines) {
-        if (start.type === "offset") {
-          nextStart = {
-            type: "offset",
-            offset: truncated
-              ? (normalizedStartOffset ?? sourceOffset) + Array.from(output).length
-              : (selectedNextLineOffset ?? normalizedStartOffset ?? sourceOffset),
-          };
-        } else if (truncated) {
-          nextStart = {
-            type: "line",
-            line: normalizedStartLine + completeLines,
-            column:
-              completeLines === 0
-                ? normalizedStartColumn + Array.from(output).length
-                : Array.from(output.slice(output.lastIndexOf("\n") + 1)).length,
-          };
-        } else {
-          nextStart = {
-            type: "line",
-            line:
-              selectedLineCount > 0 ? normalizedStartLine + selectedLineCount : normalizedStartLine,
-            ...(selectedLineCount === 0 && normalizedStartColumn > 0
-              ? { column: normalizedStartColumn }
-              : {}),
-          };
-        }
-      }
-
-      this.fileAccessRecord.set(resolvedPath, {
-        lastAccess: Date.now(),
-        fileHash,
-      });
-
-      this.fireEvent({
-        type: "readFile",
+    const target = await this.resolveTarget(path, cwd, opts.signal);
+    if (target.isErr()) return unknownFailure(path, target.error.message);
+    const { path: resolvedPath, denyPaths } = target.value;
+    const { maxBytes, format = "raw", dangerouslyAllow = false } = opts;
+    const read = await this.runner.call(
+      {
+        op: "read_file",
         path: resolvedPath,
-        accessAt: Date.now(),
-      });
-
-      const base: ReadFileSuccessBase = {
-        success: true,
-        resolvedPath,
-        fileHash,
-        startLine: normalizedStartLine,
-        endLine,
-        totalLines,
-        hasMoreLines,
-        truncatedByChars,
-        ...(nextStart ? { nextStart } : {}),
-        ...(warnings ? { warnings } : {}),
-        ...(degradedFromHashline ? { degradedFromHashline } : {}),
-      };
-
-      if (effectiveFormat === "numbered") {
-        return Result.ok<ReadFileResult>({ ...base, format: "numbered", numberedContent: output });
-      }
-
-      if (effectiveFormat === "hashline") {
-        return Result.ok<ReadFileResult>({ ...base, format: "hashline", hashlineContent: output });
-      }
-
-      return Result.ok<ReadFileResult>({ ...base, format: "raw", content: output });
-    })();
-    const outcome = resultOutcome(readResult);
-    return outcome.ok ? outcome.value : this.readFailure(resolvedPath, outcome.error);
-  }
-
-  private async readFileBytePrefix(
-    canonicalPath: string,
-    resolvedPath: string,
-    prefixBytes: number,
-  ): Promise<ResultType<ReadFileBytesResult, FileSystemOperationFailed>> {
-    const limit = prefixBytes;
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 65_536)
-      return Result.ok<ReadFileBytesResult>({
-        success: false,
-        resolvedPath,
-        error: { code: "UNKNOWN", message: "Prefix size must be between 1 and 65536 bytes" },
-      });
-    const prefix = resultOutcome(await this.host.readBytePrefix(canonicalPath, limit));
-    if (!prefix.ok) return Result.err(prefix.error);
-    return Result.ok<ReadFileBytesResult>({
-      success: true,
-      resolvedPath,
-      fileHash: this.hash(prefix.value.bytes),
-      bytes: asBuffer(prefix.value.bytes),
-      bytesLength: prefix.value.bytes.length,
-      totalBytes: prefix.value.totalBytes,
-    });
+        denyPaths,
+        dangerouslyAllow,
+        ...textWindowRequest(opts),
+        ...(maxBytes !== undefined && Number.isFinite(maxBytes)
+          ? { maxBytes: wholeNumber(maxBytes, 1) }
+          : {}),
+        format,
+      },
+      fileReplySchema(readFileResultSchema),
+      { effect: "read", signal: opts.signal },
+    );
+    if (read.isErr()) return unknownFailure(resolvedPath, read.error.message);
+    const { result, realPath } = read.value.value;
+    if (result.success) this.remember(realPath, result.fileHash);
+    return result;
   }
 
   async readFileBytes(
@@ -866,90 +239,42 @@ export class FileSystem {
       dangerouslyAllow = false,
       maxBytes,
       prefixBytes,
+      signal,
     }: {
       path: string;
       dangerouslyAllow?: boolean;
       maxBytes?: number;
       prefixBytes?: number;
+      signal?: AbortSignal;
     },
     cwd?: string,
   ): Promise<ReadFileBytesResult> {
-    const resolvedPath = this.resolvePath(path, cwd);
-    const readResult = await (async (): Promise<
-      ResultType<ReadFileBytesResult, FileSystemOperationFailed>
-    > => {
-      const allowedPath = resultOutcome(
-        this.assertAllowed(resolvedPath, "readFile", dangerouslyAllow),
-      );
-      if (!allowedPath.ok) return Result.err(allowedPath.error);
-      const canonical = resultOutcome(await this.host.realpath(resolvedPath));
-      if (!canonical.ok) return Result.err(canonical.error);
-      const canonicalPath = canonical.value;
-      const allowedCanonical = resultOutcome(
-        this.assertAllowed(canonicalPath, "readFile", dangerouslyAllow),
-      );
-      if (!allowedCanonical.ok) return Result.err(allowedCanonical.error);
-
-      if (prefixBytes !== undefined)
-        return this.readFileBytePrefix(canonicalPath, resolvedPath, prefixBytes);
-
-      if (maxBytes !== undefined) {
-        const stats = resultOutcome(await this.host.stat(canonicalPath));
-        if (!stats.ok) return Result.err(stats.error);
-        if (stats.value.size > maxBytes) {
-          return Result.ok<ReadFileBytesResult>({
-            success: false,
-            resolvedPath,
-            error: {
-              code: "MEDIA_TOO_LARGE",
-              message: `File is too large to inline (${stats.value.size} bytes; maximum ${maxBytes} bytes): ${resolvedPath}`,
-            },
-          });
-        }
-      }
-
-      const read = resultOutcome(
-        maxBytes === undefined
-          ? await this.host.readBytes(canonicalPath)
-          : (await this.host.readBytePrefix(canonicalPath, maxBytes + 1)).map(
-              (value) => value.bytes,
-            ),
-      );
-      if (!read.ok) return Result.err(read.error);
-      const bytes = read.value;
-      if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
-        return Result.ok<ReadFileBytesResult>({
-          success: false,
-          resolvedPath,
-          error: {
-            code: "MEDIA_TOO_LARGE",
-            message: `File is too large to inline (${bytes.byteLength} bytes; maximum ${maxBytes} bytes): ${resolvedPath}`,
-          },
-        });
-      }
-      const fileHash = this.hash(bytes);
-
-      this.fileAccessRecord.set(resolvedPath, {
-        lastAccess: Date.now(),
-        fileHash,
-      });
-
-      this.fireEvent({
-        type: "readFile",
+    const target = await this.resolveTarget(path, cwd, signal);
+    if (target.isErr()) return unknownFailure(path, target.error.message);
+    const { path: resolvedPath, denyPaths } = target.value;
+    const read = await this.runner.call(
+      {
+        op: "read_file_bytes",
         path: resolvedPath,
-        accessAt: Date.now(),
-      });
-
-      return Result.ok<ReadFileBytesResult>({
-        success: true,
-        resolvedPath,
-        fileHash,
-        bytes: asBuffer(bytes),
-        bytesLength: bytes.byteLength,
-      });
-    })();
-    const outcome = resultOutcome(readResult);
-    return outcome.ok ? outcome.value : this.readBytesFailure(resolvedPath, outcome.error);
+        denyPaths,
+        dangerouslyAllow,
+        ...(maxBytes !== undefined && Number.isFinite(maxBytes)
+          ? { maxBytes: wholeNumber(maxBytes, 0) }
+          : {}),
+        // The runner refuses 0 with the message for every unusable size.
+        ...(prefixBytes === undefined
+          ? {}
+          : { prefixBytes: Number.isSafeInteger(prefixBytes) ? Math.max(0, prefixBytes) : 0 }),
+      },
+      fileReplySchema(readFileBytesResultSchema),
+      { effect: "read", signal },
+    );
+    if (read.isErr()) return unknownFailure(resolvedPath, read.error.message);
+    const { value, bytes } = read.value;
+    const { result, realPath } = value;
+    if (!result.success) return result;
+    if (prefixBytes === undefined) this.remember(realPath, result.fileHash);
+    return { ...result, bytes: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) };
   }
 
   async writeFile(
@@ -968,1271 +293,149 @@ export class FileSystem {
     },
     cwd?: string,
   ): Promise<WriteFileResult> {
-    const resolvedPath = this.resolvePath(path, cwd);
-    const writeResult = await (async (): Promise<
-      ResultType<WriteFileResult, FileSystemOperationFailed>
-    > => {
-      const allowedPath = resultOutcome(this.assertAllowed(resolvedPath, "writeFile"));
-      if (!allowedPath.ok) return Result.err(allowedPath.error);
-      const canonical = resultOutcome(await this.host.canonicalizeAsFarAsExists(resolvedPath));
-      if (!canonical.ok) return Result.err(canonical.error);
-      const canonicalPath = canonical.value;
-      const allowedCanonical = resultOutcome(this.assertAllowed(canonicalPath, "writeFile"));
-      if (!allowedCanonical.ok) return Result.err(allowedCanonical.error);
-
-      const inspected = resultOutcome(await this.host.readText(canonicalPath));
-      if (!inspected.ok && inspected.error.code !== "ENOENT") return Result.err(inspected.error);
-      const existing = inspected.ok ? inspected.value : null;
-      const existed = existing !== null;
-      const currentHash = existing === null ? undefined : this.hash(existing);
-
-      if (existed) {
-        if (!overwrite) {
-          return Result.ok<WriteFileResult>({
-            success: false as const,
-            resolvedPath,
-            error: {
-              code: "FILE_EXISTS",
-              message: `File already exists: ${resolvedPath}. Set overwrite=true to overwrite it.`,
-            },
-          });
-        }
-
-        if (expectedHash && currentHash && expectedHash !== currentHash) {
-          return Result.ok<WriteFileResult>({
-            success: false as const,
-            resolvedPath,
-            currentHash,
-            error: {
-              code: "HASH_MISMATCH",
-              message: `File has changed since last read: ${resolvedPath}`,
-            },
-          });
-        }
-      } else {
-        if (expectedHash) {
-          return Result.ok<WriteFileResult>({
-            success: false as const,
-            resolvedPath,
-            error: {
-              code: "NOT_FOUND",
-              message: `File does not exist: ${resolvedPath}`,
-            },
-          });
-        }
-      }
-
-      const written = resultOutcome(
-        await this.host.writeText(canonicalPath, content, { createParents }),
-      );
-      if (!written.ok) return Result.err(written.error);
-      const fileHash = this.hash(content);
-
-      this.fileAccessRecord.set(resolvedPath, {
-        lastAccess: Date.now(),
-        fileHash,
-      });
-
-      this.fireEvent({
-        type: "writeFile",
+    const target = await this.resolveTarget(path, cwd);
+    if (target.isErr()) return unknownFailure(path, describeChangeFailure(target.error));
+    const { path: resolvedPath, denyPaths } = target.value;
+    const written = await this.runner.call(
+      {
+        op: "write_file",
         path: resolvedPath,
-        accessAt: Date.now(),
-      });
-
-      return Result.ok<WriteFileResult>({
-        success: true as const,
-        resolvedPath,
-        created: !existed,
-        overwritten: existed,
-        fileHash,
-      });
-    })();
-    const outcome = resultOutcome(writeResult);
-    return outcome.ok ? outcome.value : this.writeFailure(resolvedPath, outcome.error);
-  }
-
-  async deleteFile({
-    path,
-    cwd,
-  }: {
-    path: string;
-    cwd?: string;
-  }): Promise<{ success: true; error?: undefined } | { success: false; error: string }> {
-    const resolvedPath = this.resolvePath(path, cwd);
-    const deletedResult = await (async (): Promise<
-      ResultType<{ success: true }, FileSystemOperationFailed>
-    > => {
-      const allowedPath = resultOutcome(this.assertAllowed(resolvedPath, "deleteFile"));
-      if (!allowedPath.ok) return Result.err(allowedPath.error);
-      const resolvedParent = resultOutcome(await this.host.realpath(dirname(resolvedPath)));
-      if (!resolvedParent.ok) return Result.err(resolvedParent.error);
-      const allowedCanonical = resultOutcome(
-        this.assertAllowed(resolve(resolvedParent.value, basename(resolvedPath)), "deleteFile"),
-      );
-      if (!allowedCanonical.ok) return Result.err(allowedCanonical.error);
-
-      const deleted = resultOutcome(await this.host.unlink(resolvedPath));
-      if (!deleted.ok) return Result.err(deleted.error);
-      this.fileAccessRecord.delete(resolvedPath);
-
-      this.fireEvent({
-        type: "deleteFile",
-        path: resolvedPath,
-        accessAt: Date.now(),
-      });
-
-      return Result.ok({ success: true as const });
-    })();
-    const outcome = resultOutcome(deletedResult);
-    return outcome.ok ? outcome.value : { success: false as const, error: outcome.error.message };
-  }
-
-  /** By default, edits are atomic: if any edit fails, the file is not written. */
-  async editFile(
-    {
-      path,
-      edits,
-      expectedHash,
-      dangerouslyAllow = false,
-    }: {
-      path: string;
-      edits: FileEdit[];
-      expectedHash?: string;
-      dangerouslyAllow?: boolean;
-    },
-    cwd?: string,
-  ): Promise<EditFileResult> {
-    const resolvedPath = this.resolvePath(path, cwd);
-    const lastAccess = this.fileAccessRecord.get(resolvedPath);
-    const prepared = await (async (): Promise<
-      ResultType<{ canonicalPath: string; file: string }, FileSystemOperationFailed>
-    > => {
-      const allowedPath = resultOutcome(
-        this.assertAllowed(resolvedPath, "editFile", dangerouslyAllow),
-      );
-      if (!allowedPath.ok) return Result.err(allowedPath.error);
-      const canonical = resultOutcome(await this.host.realpath(resolvedPath));
-      if (!canonical.ok) return Result.err(canonical.error);
-      const canonicalPath = canonical.value;
-      const allowedCanonical = resultOutcome(
-        this.assertAllowed(canonicalPath, "editFile", dangerouslyAllow),
-      );
-      if (!allowedCanonical.ok) return Result.err(allowedCanonical.error);
-      const read = resultOutcome(await this.host.readText(canonicalPath));
-      if (!read.ok) return Result.err(read.error);
-      return Result.ok({ canonicalPath, file: read.value });
-    })();
-    const preparedOutcome = resultOutcome(prepared);
-    if (!preparedOutcome.ok) return this.editFilesystemFailure(resolvedPath, preparedOutcome.error);
-    const { canonicalPath, file } = preparedOutcome.value;
-    const oldHash = this.hash(file);
-    if (expectedHash) {
-      if (expectedHash !== oldHash) {
-        return {
-          success: false as const,
-          resolvedPath,
-          currentHash: oldHash,
-          error: {
-            code: "HASH_MISMATCH",
-            message: `File has changed since last read: ${resolvedPath}`,
-          },
-        };
-      }
-    } else {
-      if (!lastAccess) {
-        return {
-          success: false as const,
-          resolvedPath,
-          currentHash: oldHash,
-          error: {
-            code: "NOT_READ",
-            message: `File must be read before editing: ${resolvedPath}`,
-          },
-        };
-      }
-
-      if (lastAccess.fileHash !== oldHash) {
-        return {
-          success: false as const,
-          resolvedPath,
-          currentHash: oldHash,
-          error: {
-            code: "HASH_MISMATCH",
-            message: `File has changed since last read: ${resolvedPath}`,
-          },
-        };
-      }
-    }
-
-    const countExactOccurrences = (haystack: string, needle: string) => {
-      if (needle.length === 0) return 0;
-      let count = 0;
-      let i = 0;
-      while (true) {
-        i = haystack.indexOf(needle, i);
-        if (i === -1) break;
-        count++;
-        i += needle.length;
-      }
-      return count;
-    };
-
-    const snippetChanges: { start: number; end: number; text: string }[] = [];
-    const replaceExactOccurrences = (
-      haystack: string,
-      needle: string,
-      replacement: string,
-      maxReplacements: number,
-    ) => {
-      if (needle.length === 0) {
-        return { result: haystack, replacementsMade: 0 };
-      }
-
-      let replacementsMade = 0;
-      let start = 0;
-      let result = "";
-      while (replacementsMade < maxReplacements) {
-        const idx = haystack.indexOf(needle, start);
-        if (idx === -1) break;
-        snippetChanges.push({ start: idx, end: idx + needle.length, text: replacement });
-        result += haystack.slice(start, idx) + replacement;
-        start = idx + needle.length;
-        replacementsMade++;
-      }
-
-      result += haystack.slice(start);
-      return { result, replacementsMade };
-    };
-
-    const countRegexMatches = (haystack: string, re: RegExp) => {
-      let count = 0;
-      re.lastIndex = 0;
-      while (true) {
-        const match = re.exec(haystack);
-        if (!match) break;
-        count++;
-        if (match[0].length === 0) re.lastIndex++;
-      }
-      return count;
-    };
-
-    const replaceRegexOccurrences = (
-      haystack: string,
-      re: RegExp,
-      replacement: string,
-      maxReplacements: number,
-    ) => {
-      let replacementsMade = 0;
-      re.lastIndex = 0;
-      const result = haystack.replace(
-        re,
-        (...args: [string, ...(string | number | Record<string, string> | undefined)[]]) => {
-          const match = args[0];
-          if (replacementsMade >= maxReplacements) return match;
-          replacementsMade++;
-          const last = args[args.length - 1];
-          const groups = typeof last === "object" ? last : undefined;
-          const hasGroups = groups !== undefined;
-          const offsetIndex = args.length - (hasGroups ? 3 : 2);
-          const offset = Number(args[offsetIndex]);
-          const captures = args.slice(1, offsetIndex);
-          const expanded = replacement.replace(
-            /\$(\$|&|`|'|[0-9]{1,2}|<[^>]*>)/g,
-            (token, key: string) => {
-              switch (key) {
-                case "$":
-                  return "$";
-                case "&":
-                  return match;
-                case "`":
-                  return haystack.slice(0, offset);
-                case "'":
-                  return haystack.slice(offset + match.length);
-              }
-              if (key.startsWith("<")) return groups ? (groups[key.slice(1, -1)] ?? "") : token;
-              const index = Number(key);
-              if (index > 0 && index <= captures.length) return String(captures[index - 1] ?? "");
-              const first = Number(key[0]);
-              if (key.length === 2 && first > 0 && first <= captures.length)
-                return String(captures[first - 1] ?? "") + key[1];
-              return token;
-            },
-          );
-          snippetChanges.push({ start: offset, end: offset + match.length, text: expanded });
-          return expanded;
-        },
-      );
-      return { result, replacementsMade };
-    };
-
-    const enforceExpectedMatches = (
-      matchesFound: number,
-      expected: number | "any",
-      target: string,
-    ): EditOperationFailed | undefined => {
-      if (expected === "any") {
-        if (matchesFound === 0) {
-          return new EditOperationFailed({
-            code: "NO_MATCHES",
-            message: `No matches found for target: ${target}`,
-          });
-        }
-        return undefined;
-      }
-
-      if (matchesFound === 0) {
-        return new EditOperationFailed({
-          code: "NO_MATCHES",
-          message: `No matches found for target: ${target}`,
-        });
-      }
-
-      if (matchesFound > expected) {
-        return new EditOperationFailed({
-          code: "TOO_MANY_MATCHES",
-          message: `Too many matches found (${matchesFound}); expected ${expected} for target: ${target}`,
-        });
-      }
-
-      if (matchesFound < expected) {
-        return new EditOperationFailed({
-          code: "NOT_ENOUGH_MATCHES",
-          message: `Not enough matches found (${matchesFound}); expected ${expected} for target: ${target}`,
-        });
-      }
-      return undefined;
-    };
-
-    const validateRange = (
-      lines: string[],
-      startLine: number,
-      endLine: number,
-    ): EditOperationFailed | undefined => {
-      if (startLine < 1 || endLine < startLine || endLine > lines.length) {
-        return new EditOperationFailed({
-          code: "INVALID_RANGE",
-          message: `Invalid range ${startLine}-${endLine}. File has ${lines.length} lines.`,
-        });
-      }
-      return undefined;
-    };
-
-    let endings: string[] = file.match(/\r?\n/g) ?? [];
-    const lineEnding =
-      endings.filter((ending) => ending === "\r\n").length > endings.length / 2 ? "\r\n" : "\n";
-    const spliceEndings = (start: number, count: number, inserted: number) => {
-      const previous = endings.slice(start, start + count);
-      const next: string[] = [];
-      for (let index = 0; index < inserted; index++) next.push(previous[index] ?? lineEnding);
-      endings.splice(start, count, ...next);
-    };
-    let lines = file.replace(/\r\n/g, "\n").split("\n");
-    const succeededOperations: FileEdit["type"][] = [];
-    let replacementsMade = 0;
-
-    for (let editIndex = 0; editIndex < edits.length; editIndex++) {
-      const suppliedEdit = edits[editIndex]!;
-      const decodedEdit = decodeFileEdit(suppliedEdit);
-      if (!decodedEdit.success) {
-        return this.editOperationFailure(
-          resolvedPath,
-          oldHash,
-          editIndex,
-          suppliedEdit,
-          new EditOperationFailed({ code: "INVALID_EDIT", message: decodedEdit.message }),
-        );
-      }
-      const edit = decodedEdit.edit;
-      switch (edit.type) {
-        case "replace_range": {
-          const {
-            newText,
-            expectedOldText,
-            range: { startLine, endLine },
-          } = edit;
-
-          const rangeError = validateRange(lines, startLine, endLine);
-          if (rangeError) {
-            return this.editOperationFailure(
-              resolvedPath,
-              oldHash,
-              editIndex,
-              suppliedEdit,
-              rangeError,
-            );
-          }
-
-          if (expectedOldText !== undefined) {
-            const actual = lines.slice(startLine - 1, endLine).join("\n");
-            if (actual !== expectedOldText.replace(/\r\n/g, "\n")) {
-              return this.editOperationFailure(
-                resolvedPath,
-                oldHash,
-                editIndex,
-                suppliedEdit,
-                new EditOperationFailed({
-                  code: "RANGE_MISMATCH",
-                  message: `Range content mismatch for ${startLine}-${endLine}. Re-read the file and try again.`,
-                }),
-              );
-            }
-          }
-
-          spliceEndings(
-            startLine - 1,
-            endLine - startLine + 1,
-            newText.replace(/\r\n/g, "\n").split("\n").length,
-          );
-          lines.splice(
-            startLine - 1,
-            endLine - startLine + 1,
-            ...newText.replace(/\r\n/g, "\n").split("\n"),
-          );
-          break;
-        }
-        case "insert_at": {
-          const { line, newText } = edit;
-          if (line < 1 || line > lines.length + 1) {
-            return this.editOperationFailure(
-              resolvedPath,
-              oldHash,
-              editIndex,
-              suppliedEdit,
-              new EditOperationFailed({
-                code: "INVALID_RANGE",
-                message: `Invalid insert line ${line}. Must be between 1 and ${lines.length + 1}.`,
-              }),
-            );
-          }
-
-          spliceEndings(line - 1, 0, newText.replace(/\r\n/g, "\n").split("\n").length);
-          lines.splice(line - 1, 0, ...newText.replace(/\r\n/g, "\n").split("\n"));
-          break;
-        }
-        case "delete_range": {
-          const {
-            expectedOldText,
-            range: { startLine, endLine },
-          } = edit;
-
-          const rangeError = validateRange(lines, startLine, endLine);
-          if (rangeError) {
-            return this.editOperationFailure(
-              resolvedPath,
-              oldHash,
-              editIndex,
-              suppliedEdit,
-              rangeError,
-            );
-          }
-
-          if (expectedOldText !== undefined) {
-            const actual = lines.slice(startLine - 1, endLine).join("\n");
-            if (actual !== expectedOldText.replace(/\r\n/g, "\n")) {
-              return this.editOperationFailure(
-                resolvedPath,
-                oldHash,
-                editIndex,
-                suppliedEdit,
-                new EditOperationFailed({
-                  code: "RANGE_MISMATCH",
-                  message: `Range content mismatch for ${startLine}-${endLine}. Re-read the file and try again.`,
-                }),
-              );
-            }
-          }
-
-          spliceEndings(startLine - 1, endLine - startLine + 1, 0);
-          lines.splice(startLine - 1, endLine - startLine + 1);
-          break;
-        }
-        case "replace_snippet": {
-          const {
-            target: suppliedTarget,
-            matching = "exact",
-            newText,
-            occurrence = "first",
-            expectedMatches = 1,
-          } = edit;
-
-          const target = suppliedTarget.replace(/\r\n/g, "\n");
-          if (target.length === 0) {
-            return this.editOperationFailure(
-              resolvedPath,
-              oldHash,
-              editIndex,
-              suppliedEdit,
-              new EditOperationFailed({
-                code: "INVALID_EDIT",
-                message: "target must not be empty",
-              }),
-            );
-          }
-
-          if (matching === "exact" && target === newText.replace(/\r\n/g, "\n")) {
-            return this.editOperationFailure(
-              resolvedPath,
-              oldHash,
-              editIndex,
-              suppliedEdit,
-              new EditOperationFailed({
-                code: "INVALID_EDIT",
-                message: "newText is identical to target; edit would be a no-op",
-              }),
-            );
-          }
-
-          let maxReplace: number;
-          if (typeof occurrence === "number") {
-            maxReplace = occurrence;
-          } else {
-            switch (occurrence) {
-              case "first":
-                maxReplace = 1;
-                break;
-              case "all":
-                maxReplace = Number.MAX_SAFE_INTEGER;
-                break;
-            }
-          }
-
-          if (typeof occurrence === "number" && occurrence <= 0) {
-            return this.editOperationFailure(
-              resolvedPath,
-              oldHash,
-              editIndex,
-              suppliedEdit,
-              new EditOperationFailed({
-                code: "INVALID_EDIT",
-                message: "occurrence must be a positive number",
-              }),
-            );
-          }
-
-          const content = lines.join("\n");
-          snippetChanges.length = 0;
-
-          if (matching === "exact") {
-            const matchesFound = countExactOccurrences(content, target);
-            const matchError = enforceExpectedMatches(matchesFound, expectedMatches, target);
-            if (matchError) {
-              return this.editOperationFailure(
-                resolvedPath,
-                oldHash,
-                editIndex,
-                suppliedEdit,
-                matchError,
-              );
-            }
-
-            const replaced = replaceExactOccurrences(
-              content,
-              target,
-              newText.replace(/\r\n/g, "\n"),
-              maxReplace,
-            );
-
-            lines = replaced.result.split("\n");
-            replacementsMade += replaced.replacementsMade;
-          } else {
-            const compiled = resultOutcome(compileEditRegex(target));
-            if (!compiled.ok) {
-              return this.editOperationFailure(
-                resolvedPath,
-                oldHash,
-                editIndex,
-                suppliedEdit,
-                compiled.error,
-              );
-            }
-            const matchesFound = countRegexMatches(content, compiled.value);
-            const matchError = enforceExpectedMatches(matchesFound, expectedMatches, target);
-            if (matchError) {
-              return this.editOperationFailure(
-                resolvedPath,
-                oldHash,
-                editIndex,
-                suppliedEdit,
-                matchError,
-              );
-            }
-
-            const replaced = replaceRegexOccurrences(
-              content,
-              compiled.value,
-              newText.replace(/\r\n/g, "\n"),
-              maxReplace,
-            );
-            lines = replaced.result.split("\n");
-            replacementsMade += replaced.replacementsMade;
-          }
-
-          const nextEndings: string[] = [];
-          const newlinePositions = [...content.matchAll(/\n/g)].map((match) => match.index);
-          let cursor = 0;
-          for (const change of snippetChanges) {
-            while (cursor < newlinePositions.length && newlinePositions[cursor]! < change.start)
-              nextEndings.push(endings[cursor++]!);
-            const removed: string[] = [];
-            while (cursor < newlinePositions.length && newlinePositions[cursor]! < change.end)
-              removed.push(endings[cursor++]!);
-            let index = 0;
-            for (const _newline of change.text.matchAll(/\n/g))
-              nextEndings.push(removed[index++] ?? lineEnding);
-          }
-          for (; cursor < endings.length; cursor++) nextEndings.push(endings[cursor]!);
-          endings = nextEndings;
-          break;
-        }
-      }
-
-      succeededOperations.push(edit.type);
-    }
-
-    const nextContent = lines
-      .map((line, index) => line + (index < lines.length - 1 ? (endings[index] ?? lineEnding) : ""))
-      .join("");
-    const newHash = this.hash(nextContent);
-    const changesMade = newHash !== oldHash;
-
-    if (changesMade) {
-      const written = await this.host.writeText(canonicalPath, nextContent, {
-        createParents: false,
-      });
-      const writeOutcome = resultOutcome(written);
-      if (!writeOutcome.ok) return this.editFilesystemFailure(resolvedPath, writeOutcome.error);
-    }
-
-    this.fileAccessRecord.set(resolvedPath, {
-      lastAccess: Date.now(),
-      fileHash: newHash,
-    });
-
-    this.fireEvent({
-      type: "editFile",
-      path: resolvedPath,
-      accessAt: Date.now(),
-      operations: succeededOperations,
-    });
-
-    return {
-      success: true as const,
-      resolvedPath,
-      oldHash,
-      newHash,
-      changesMade,
-      replacementsMade,
-    };
-  }
-
-  async hashlineEditFile(
-    {
-      path,
-      edits,
-      expectedHash,
-      dangerouslyAllow = false,
-    }: {
-      path: string;
-      edits: readonly HashlineEdit[];
-      expectedHash?: string;
-      dangerouslyAllow?: boolean;
-    },
-    cwd?: string,
-  ): Promise<HashlineEditFileResult> {
-    const resolvedPath = this.resolvePath(path, cwd);
-    const lastAccess = this.fileAccessRecord.get(resolvedPath);
-    const prepared = await (async (): Promise<
-      ResultType<{ canonicalPath: string; file: string }, FileSystemOperationFailed>
-    > => {
-      const allowedPath = resultOutcome(
-        this.assertAllowed(resolvedPath, "editFile", dangerouslyAllow),
-      );
-      if (!allowedPath.ok) return Result.err(allowedPath.error);
-      const canonical = resultOutcome(await this.host.realpath(resolvedPath));
-      if (!canonical.ok) return Result.err(canonical.error);
-      const canonicalPath = canonical.value;
-      const allowedCanonical = resultOutcome(
-        this.assertAllowed(canonicalPath, "editFile", dangerouslyAllow),
-      );
-      if (!allowedCanonical.ok) return Result.err(allowedCanonical.error);
-      const read = resultOutcome(await this.host.readText(canonicalPath));
-      if (!read.ok) return Result.err(read.error);
-      return Result.ok({ canonicalPath, file: read.value });
-    })();
-    const preparedOutcome = resultOutcome(prepared);
-    if (!preparedOutcome.ok) return this.editFilesystemFailure(resolvedPath, preparedOutcome.error);
-    const { canonicalPath, file } = preparedOutcome.value;
-    const oldHash = this.hash(file);
-
-    if (expectedHash) {
-      if (expectedHash !== oldHash) {
-        return {
-          success: false,
-          resolvedPath,
-          currentHash: oldHash,
-          error: {
-            code: "HASH_MISMATCH",
-            message: `File has changed since last read: ${resolvedPath}`,
-          },
-        };
-      }
-    } else {
-      if (!lastAccess) {
-        return {
-          success: false,
-          resolvedPath,
-          currentHash: oldHash,
-          error: {
-            code: "NOT_READ",
-            message: `File must be read before editing: ${resolvedPath}`,
-          },
-        };
-      }
-
-      if (lastAccess.fileHash !== oldHash) {
-        return {
-          success: false,
-          resolvedPath,
-          currentHash: oldHash,
-          error: {
-            code: "HASH_MISMATCH",
-            message: `File has changed since last read: ${resolvedPath}`,
-          },
-        };
-      }
-    }
-
-    const applied = resultOutcome(applyHashlineEdits({ content: file, edits }));
-    if (!applied.ok) {
-      return {
-        success: false,
-        resolvedPath,
-        currentHash: oldHash,
-        error: { code: applied.error.code, message: applied.error.message },
-      };
-    }
-    const appliedEdit = applied.value;
-    const newHash = this.hash(appliedEdit.content);
-    const changesMade = newHash !== oldHash;
-
-    if (changesMade) {
-      const written = await this.host.writeText(canonicalPath, appliedEdit.content, {
-        createParents: false,
-      });
-      const writeOutcome = resultOutcome(written);
-      if (!writeOutcome.ok) {
-        return this.editFilesystemFailure(resolvedPath, writeOutcome.error);
-      }
-    }
-
-    this.fileAccessRecord.set(resolvedPath, {
-      lastAccess: Date.now(),
-      fileHash: newHash,
-    });
-
-    this.fireEvent({
-      type: "editFile",
-      path: resolvedPath,
-      accessAt: Date.now(),
-      operations: ["replace_snippet"],
-    });
-
-    return {
-      success: true,
-      resolvedPath,
-      oldHash,
-      newHash,
-      changesMade,
-      replacementsMade: appliedEdit.appliedEditCount,
-    };
-  }
-
-  async glob({ patterns, ...opts }: GlobOpts & { patterns: string[] }): Promise<GlobResult> {
-    const {
-      baseDir = this.root,
-      maxEntries = 100,
-      mode = "default",
-      dangerouslyAllow = false,
-    } = opts;
-    const resolvedBaseDir = this.resolvePath(baseDir);
-    const prepared = await (async (): Promise<ResultType<string, FileSystemOperationFailed>> => {
-      const allowedPath = resultOutcome(
-        this.assertAllowed(resolvedBaseDir, "glob", dangerouslyAllow),
-      );
-      if (!allowedPath.ok) return Result.err(allowedPath.error);
-      const canonical = resultOutcome(await this.host.realpath(resolvedBaseDir));
-      if (!canonical.ok) return Result.err(canonical.error);
-      const canonicalBaseDir = canonical.value;
-      const allowedCanonical = resultOutcome(
-        this.assertAllowed(canonicalBaseDir, "glob", dangerouslyAllow),
-      );
-      if (!allowedCanonical.ok) return Result.err(allowedCanonical.error);
-      return Result.ok(canonicalBaseDir);
-    })();
-    const preparedOutcome = resultOutcome(prepared);
-    if (!preparedOutcome.ok) return this.globFailure(mode, preparedOutcome.error);
-    const canonicalBaseDir = preparedOutcome.value;
-    const includes: string[] = [];
-    const excludes: string[] = [];
-    for (const pattern of patterns) {
-      if (!pattern) continue;
-      if (pattern.startsWith("!")) {
-        const negated = normalizeGlobPatternForBase(
-          pattern.slice(1),
-          resolvedBaseDir,
-          this.host.homeDir,
-        );
-        if (negated.length > 0) {
-          excludes.push(negated);
-        }
-        continue;
-      }
-      includes.push(normalizeGlobPatternForBase(pattern, resolvedBaseDir, this.host.homeDir));
-    }
-
-    if (includes.length === 0) {
-      if (mode === "default") {
-        return {
-          mode,
-          truncated: false,
-          paths: [],
-        };
-      }
-      return {
-        mode,
-        truncated: false,
-        entries: [],
-      };
-    }
-
-    const normalizedPatterns = [...includes, ...excludes.map((pattern) => `!${pattern}`)];
-    const selectedBackend = this.host.searchBackend(this.fsBackend);
-    let backendResult = await selectedBackend.glob({
-      cwd: canonicalBaseDir,
-      patterns: normalizedPatterns,
-      maxEntries,
-      denyPaths: this.denyPaths,
-      dangerouslyAllow,
-      cacheDir: this.fffCacheDir,
-      withStats: mode !== "default",
-    });
-    if (!backendResult && this.fsBackend === "fff") {
-      backendResult = await this.host.searchBackend("node-rg").glob({
-        cwd: canonicalBaseDir,
-        patterns: normalizedPatterns,
-        maxEntries,
-        denyPaths: this.denyPaths,
-        dangerouslyAllow,
-        withStats: mode !== "default",
-      });
-    }
-
-    if (backendResult) {
-      if (mode === "default") {
-        return {
-          mode,
-          truncated: backendResult.truncated,
-          paths: backendResult.paths,
-          effectiveBackend: backendResult.effectiveBackend,
-        };
-      }
-
-      const values: GlobEntry[] = backendResult.entries ? [...backendResult.entries] : [];
-      for (const entry of backendResult.entries ? [] : backendResult.paths) {
-        const stats = resultOutcome(await this.host.stat(join(canonicalBaseDir, entry)));
-        if (!stats.ok) {
-          if (isSkippableTraversalError(stats.error)) continue;
-          return this.globFailure(mode, stats.error);
-        }
-        values.push({ path: entry, type: stats.value.type, size: stats.value.size });
-      }
-      return {
-        mode,
-        truncated: backendResult.truncated,
-        entries: values,
-        effectiveBackend: backendResult.effectiveBackend,
-      };
-    }
-
-    const collected = resultOutcome(
-      await this.host.globWalk({
-        resolvedBaseDir: canonicalBaseDir,
-        includes,
-        excludes,
-        maxEntries,
-        withStats: mode !== "default",
-        denyPaths: this.denyPaths,
-        dangerouslyAllow,
-      }),
+        denyPaths,
+        content,
+        overwrite,
+        expectedHash,
+        createParents,
+      },
+      fileReplySchema(writeFileResultSchema),
+      { effect: "write" },
     );
-    if (!collected.ok) return this.globFailure(mode, collected.error);
-    const { paths, entries, truncated } = collected.value;
-    if (mode === "default") {
-      return {
-        mode,
-        truncated,
-        paths,
-        effectiveBackend: "node-fs",
-      };
-    }
-
-    return {
-      mode,
-      truncated,
-      entries,
-      effectiveBackend: "node-fs",
-    };
-  }
-
-  async fuzzySearchFiles({
-    query,
-    ...opts
-  }: {
-    query: string;
-    baseDir?: string;
-    maxResults?: number;
-    dangerouslyAllow?: boolean;
-  }): Promise<FuzzySearchResult> {
-    const { baseDir = this.root, maxResults = 50, dangerouslyAllow = false } = opts;
-    const resolvedBaseDir = this.resolvePath(baseDir);
-    const prepared = await (async (): Promise<ResultType<string, FileSystemOperationFailed>> => {
-      const allowedPath = resultOutcome(
-        this.assertAllowed(resolvedBaseDir, "fuzzySearch", dangerouslyAllow),
-      );
-      if (!allowedPath.ok) return Result.err(allowedPath.error);
-      const canonical = resultOutcome(await this.host.realpath(resolvedBaseDir));
-      if (!canonical.ok) return Result.err(canonical.error);
-      const canonicalBaseDir = canonical.value;
-      const allowedCanonical = resultOutcome(
-        this.assertAllowed(canonicalBaseDir, "fuzzySearch", dangerouslyAllow),
-      );
-      if (!allowedCanonical.ok) return Result.err(allowedCanonical.error);
-      return Result.ok(canonicalBaseDir);
-    })();
-    const preparedOutcome = resultOutcome(prepared);
-    if (!preparedOutcome.ok) return this.fuzzyFailure(preparedOutcome.error.message);
-    const canonicalBaseDir = preparedOutcome.value;
-    if (this.fsBackend !== "fff") {
-      return {
-        results: [],
-        totalMatched: 0,
-        totalFiles: 0,
-        truncated: false,
-        error: "fuzzy_search requires tools.fsBackend='fff'",
-      };
-    }
-
-    let result = await this.host.fffSearch({
-      cwd: canonicalBaseDir,
-      query,
-      maxResults,
-      denyPaths: this.denyPaths,
-      dangerouslyAllow,
-      cacheDir: this.fffCacheDir,
-    });
-
-    if (!result && this.fuzzySearchFallback === "fzf") {
-      result = await this.host.fzfSearch({
-        cwd: canonicalBaseDir,
-        query,
-        maxResults,
-        denyPaths: this.denyPaths,
-        dangerouslyAllow,
-      });
-    }
-
-    if (!result) {
-      return {
-        results: [],
-        totalMatched: 0,
-        totalFiles: 0,
-        truncated: false,
-        error: "fuzzy file search is unavailable for this path",
-      };
-    }
-
+    if (written.isErr()) return unknownFailure(resolvedPath, describeChangeFailure(written.error));
+    const { result, realPath } = written.value.value;
+    if (result.success) this.remember(realPath, result.fileHash);
     return result;
   }
 
-  async grep({ pattern, ...opts }: GrepOpts & { pattern: string }): Promise<GrepResult> {
-    const {
-      baseDir = this.root,
-      regex = false,
-      maxResults = 100,
-      fileExtensions = [],
-      includeContextLines = 0,
-      mode = "default",
-      dangerouslyAllow = false,
-    } = opts;
+  /** By default, edits are atomic: if any edit fails, the file is not written. */
+  async editFile(options: EditFileOptions<FileEdit>, cwd?: string): Promise<EditFileResult> {
+    return await this.change("edit_file", options, cwd, searchForEdit);
+  }
 
-    const resolvedBaseDir = this.resolvePath(baseDir);
-    const prepared = await (async (): Promise<
-      ResultType<{ canonicalBaseDir: string; targetStats: HostStats }, FileSystemOperationFailed>
-    > => {
-      const allowedPath = resultOutcome(
-        this.assertAllowed(resolvedBaseDir, "grep", dangerouslyAllow),
+  async hashlineEditFile(
+    options: EditFileOptions<HashlineEdit>,
+    cwd?: string,
+  ): Promise<EditFileResult> {
+    return await this.change("hashline_edit_file", options, cwd);
+  }
+
+  private async change<Edit extends object>(
+    op: "edit_file" | "hashline_edit_file",
+    options: EditFileOptions<Edit>,
+    cwd: string | undefined,
+    search?: (content: string, edit: Edit) => RegexSearch,
+  ): Promise<EditFileResult> {
+    const { path, expectedHash, dangerouslyAllow = false, signal } = options;
+    const target = await this.resolveTarget(path, cwd, signal);
+    if (target.isErr()) return unknownFailure(path, describeChangeFailure(target.error));
+    const { path: resolvedPath, denyPaths } = target.value;
+    const edits: (Edit & { search?: RegexSearch })[] = [...options.edits];
+    // Set once, because a read during a search must not make matches of the earlier text valid for the
+    // new one.
+    let lastSeen: { readonly realPath: string; readonly hash: string } | undefined;
+    while (true) {
+      const edited = await this.runner.call(
+        {
+          op,
+          path: resolvedPath,
+          denyPaths,
+          dangerouslyAllow,
+          edits,
+          expectedHash,
+          lastSeen,
+        },
+        fileReplySchema(editFileStepSchema),
+        { effect: "write", signal },
       );
-      if (!allowedPath.ok) return Result.err(allowedPath.error);
-      const canonical = resultOutcome(await this.host.realpath(resolvedBaseDir));
-      if (!canonical.ok) return Result.err(canonical.error);
-      const canonicalBaseDir = canonical.value;
-      const allowedCanonical = resultOutcome(
-        this.assertAllowed(canonicalBaseDir, "grep", dangerouslyAllow),
-      );
-      if (!allowedCanonical.ok) return Result.err(allowedCanonical.error);
-      const stats = resultOutcome(await this.host.stat(canonicalBaseDir));
-      if (!stats.ok) return Result.err(stats.error);
-      return Result.ok({ canonicalBaseDir, targetStats: stats.value });
-    })();
-    const preparedOutcome = resultOutcome(prepared);
-    if (!preparedOutcome.ok) return this.grepFailure(mode, preparedOutcome.error.message);
-    const { canonicalBaseDir, targetStats } = preparedOutcome.value;
-    if (targetStats.type !== "directory" && targetStats.type !== "file") {
-      return this.grepFailure(
-        mode,
-        `Grep target '${resolvedBaseDir}' must be a regular file or directory`,
-      );
-    }
-
-    const isFileTarget = targetStats.type === "file";
-    const searchCwd = isFileTarget ? dirname(canonicalBaseDir) : canonicalBaseDir;
-    const searchPath = isFileTarget ? basename(canonicalBaseDir) : undefined;
-    const reportedFilePath = opts.reportedFilePath ?? baseDir;
-
-    const globs = fileExtensions.map((ext) => `**/*.${ext.replace(/^\./, "")}`);
-
-    if (!dangerouslyAllow && !isFileTarget) {
-      // Ensure ripgrep doesn't traverse blocked paths when searching from broad base dirs (e.g. "/").
-      for (const denyAbs of this.denyPaths) {
-        const rel = relative(canonicalBaseDir, denyAbs);
-        if (rel.length === 0) continue;
-        if (rel.startsWith("..") || rel.startsWith(sep)) continue;
-        globs.push(`!${rel}`);
-        globs.push(`!${rel}/**`);
+      if (edited.isErr()) return unknownFailure(resolvedPath, describeChangeFailure(edited.error));
+      const { value, bytes } = edited.value;
+      const { result, realPath } = value;
+      if ("success" in result) {
+        if (result.success) {
+          this.remember(realPath, result.newHash);
+          return result;
+        }
+        if (result.error.code !== "NOT_READ" || lastSeen || realPath === undefined) return result;
+        const hash = this.readHashes.get(realPath);
+        if (hash === undefined) return result;
+        lastSeen = { realPath, hash };
+        continue;
       }
+      const edit = edits[result.searchForEdit];
+      if (!search || !edit || edit.search)
+        return unknownFailure(resolvedPath, "The runner asked for an unknown search");
+      const content = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      edits[result.searchForEdit] = { ...edit, search: search(content.toString("utf16le"), edit) };
     }
+  }
 
-    const extraArgs: string[] = [];
-    if (includeContextLines > 0) {
-      extraArgs.push("--context", String(includeContextLines));
-    }
-
-    const searched = resultOutcome(
-      await this.host.searchBackend(this.fsBackend).grep({
-        pattern,
-        regex,
-        cwd: searchCwd,
-        searchPath,
-        maxMatches: maxResults,
-        globs: globs.length > 0 ? globs : undefined,
-        extraArgs,
-        denyPaths: this.denyPaths,
-        dangerouslyAllow,
-        contextLines: includeContextLines,
-        fffCacheDir: this.fffCacheDir,
-      }),
+  async glob({ patterns, ...opts }: GlobOpts & { patterns: string[] }): Promise<GlobResult> {
+    const { baseDir = this.root, maxEntries = 100, mode = "default", signal } = opts;
+    const failed = (error: RunnerFailure): GlobResult =>
+      mode === "default"
+        ? { mode, truncated: false, paths: [], error: error.message }
+        : { mode, truncated: false, entries: [], error: error.message };
+    const target = await this.resolveTarget(baseDir, undefined, signal);
+    if (target.isErr()) return failed(target.error);
+    const found = await this.runner.call(
+      {
+        op: "glob",
+        ...target.value,
+        dangerouslyAllow: opts.dangerouslyAllow ?? false,
+        patterns,
+        maxEntries: wholeNumber(maxEntries, 0),
+        mode,
+      },
+      globResultSchema,
+      { effect: "read", signal },
     );
-    if (!searched.ok) return this.grepFailure(mode, searched.error.message);
-    const ripgrepResult = searched.value;
-    const fileMatchesExtensions =
-      !isFileTarget ||
-      fileExtensions.length === 0 ||
-      fileExtensions.some((ext) => canonicalBaseDir.endsWith(`.${ext.replace(/^\./, "")}`));
-    let matches = ripgrepResult.matches;
-    if (!fileMatchesExtensions) {
-      matches = [];
-    } else if (isFileTarget) {
-      matches = ripgrepResult.matches.map((match) => ({
-        ...match,
-        file: reportedFilePath,
-      }));
-    }
-    const truncated = fileMatchesExtensions ? ripgrepResult.truncated : false;
+    return found.match<GlobResult>({ ok: ({ value }) => value, err: failed });
+  }
 
-    if (mode === "hashline") {
-      const warnings: HashlineWarning[] = [];
-      const rawResults = matches.map((match) => ({
-        file: match.file,
-        line: match.line,
-        text: match.text,
-      }));
-      const hashlineResults: {
-        file: string;
-        resolvedPath: string;
-        fileHash: string;
-        line: number;
-        text: string;
-      }[] = [];
-      const hashTargets = matches
-        .filter((match) => match.text.replace(/\r?\n$/, "").length <= HASHLINE_MAX_LINE_CHARS)
-        .map((match) =>
-          isFileTarget ? canonicalBaseDir : this.resolvePath(match.file, resolvedBaseDir),
-        );
-      const hashed = resultOutcome(await this.host.hashTextFiles([...new Set(hashTargets)]));
-      if (!hashed.ok) return this.grepFailure(mode, hashed.error.message);
-      const fileHashes = hashed.value;
-      const recordedHashes = new Set<string>();
-
-      for (const match of matches) {
-        const normalizedMatchText = match.text.replace(/\r?\n$/, "");
-
-        if (normalizedMatchText.length > HASHLINE_MAX_LINE_CHARS) {
-          warnings.push(buildHashlineWarning(match.line, normalizedMatchText.length));
-          continue;
-        }
-
-        const resolvedMatchPath = isFileTarget
-          ? canonicalBaseDir
-          : this.resolvePath(match.file, resolvedBaseDir);
-        const fileHash = fileHashes.get(resolvedMatchPath) ?? "";
-        if (!recordedHashes.has(resolvedMatchPath)) {
-          recordedHashes.add(resolvedMatchPath);
-          const access = { lastAccess: Date.now(), fileHash };
-          this.fileAccessRecord.set(resolvedMatchPath, access);
-          if (isFileTarget) this.fileAccessRecord.set(resolvedBaseDir, access);
-        }
-
-        hashlineResults.push({
-          file: match.file,
-          resolvedPath: resolvedMatchPath,
-          fileHash,
-          line: match.line,
-          text: formatHashlineWindow([normalizedMatchText], match.line),
-        });
-      }
-
-      if (warnings.length > 0) {
-        return {
-          mode: "default",
-          truncated,
-          results: rawResults,
-          effectiveBackend: ripgrepResult.effectiveBackend,
-          warnings,
-          degradedFromHashline: true,
-        };
-      }
-
-      return {
+  async grep({ pattern, ...opts }: GrepOpts & { pattern: string }): Promise<GrepResult> {
+    const { baseDir = this.root, maxResults = 100, mode = "default", signal } = opts;
+    const target = await this.resolveTarget(baseDir, undefined, signal);
+    if (target.isErr()) return grepFailure(mode, target.error.message);
+    const { path: resolvedPath, denyPaths } = target.value;
+    const reportedPath = opts.reportedFilePath ?? baseDir;
+    const searched = await this.runner.call(
+      {
+        op: "grep",
+        path: resolvedPath,
+        denyPaths,
+        dangerouslyAllow: opts.dangerouslyAllow ?? false,
+        reportedPath,
+        pattern,
+        regex: opts.regex ?? false,
+        maxResults: wholeNumber(maxResults, 1),
+        fileExtensions: opts.fileExtensions ?? [],
         mode,
-        truncated,
-        results: hashlineResults,
-        effectiveBackend: ripgrepResult.effectiveBackend,
-      };
-    }
-
-    if (mode === "default") {
-      const results = matches.map((match) => ({
-        file: match.file,
-        line: match.line,
-        text: match.text,
-      }));
-      return {
-        mode,
-        truncated,
-        results,
-        effectiveBackend: ripgrepResult.effectiveBackend,
-      };
-    }
-
-    return {
-      mode,
-      truncated,
-      results: matches,
-      effectiveBackend: ripgrepResult.effectiveBackend,
-    };
+      },
+      grepReplySchema,
+      { effect: "read", signal },
+    );
+    if (searched.isErr()) return grepFailure(mode, searched.error.message);
+    const { result, fileHashes } = searched.value.value;
+    for (const [file, hash] of Object.entries(fileHashes)) this.remember(file, hash);
+    return result;
   }
+}
 
-  private hash(input: string | Uint8Array) {
-    const hasher = createHash("sha256");
-    hasher.update(input);
-    return hasher.digest("hex");
-  }
-
-  private readFailure(resolvedPath: string, error: FileSystemFailureDetails): ReadFileResult {
-    return {
-      success: false,
-      resolvedPath,
-      error: { code: toBasicFsErrorCode(error.code), message: error.message },
-    };
-  }
-
-  private readBytesFailure(
-    resolvedPath: string,
-    error: FileSystemFailureDetails,
-  ): ReadFileBytesResult {
-    return {
-      success: false,
-      resolvedPath,
-      error: { code: toBasicFsErrorCode(error.code), message: error.message },
-    };
-  }
-
-  private writeFailure(resolvedPath: string, error: FileSystemFailureDetails): WriteFileResult {
-    return {
-      success: false,
-      resolvedPath,
-      error: { code: toBasicFsErrorCode(error.code), message: error.message },
-    };
-  }
-
-  private editFilesystemFailure(
-    resolvedPath: string,
-    error: FileSystemFailureDetails,
-  ): EditFileResult {
-    return {
-      success: false,
-      resolvedPath,
-      error: { code: toBasicFsErrorCode(error.code), message: error.message },
-    };
-  }
-
-  private editOperationFailure(
-    resolvedPath: string,
-    currentHash: string,
-    editIndex: number,
-    edit: FileEdit,
-    error: EditOperationFailed,
-  ): EditFileResult {
-    return {
-      success: false,
-      resolvedPath,
-      currentHash,
-      error: { code: error.code, message: error.message },
-      errors: [{ code: error.code, message: error.message, editIndex, edit }],
-    };
-  }
-
-  private globFailure(mode: SearchMode, error: FileSystemOperationFailed): GlobResult {
-    if (mode === "default") {
-      return { mode, truncated: false, paths: [], error: error.message };
-    }
-    return { mode, truncated: false, entries: [], error: error.message };
-  }
-
-  private fuzzyFailure(message: string): FuzzySearchResult {
-    return {
-      results: [],
-      totalMatched: 0,
-      totalFiles: 0,
-      truncated: false,
-      error: message,
-    };
-  }
-
-  private grepFailure(mode: GrepMode, message: string): GrepResult {
-    switch (mode) {
-      case "default":
-        return { mode, truncated: false, results: [], error: message };
-      case "detailed":
-        return { mode, truncated: false, results: [], error: message };
-      case "hashline":
-        return { mode, truncated: false, results: [], error: message };
-    }
-  }
-
-  private fireEvent(event: FileSystemEvent) {
-    for (const listener of this.listeners) {
-      listener(event);
-    }
+function grepFailure(mode: GrepMode, message: string): GrepResult {
+  switch (mode) {
+    case "default":
+      return { mode, truncated: false, results: [], error: message };
+    case "detailed":
+      return { mode, truncated: false, results: [], error: message };
+    case "hashline":
+      return { mode, truncated: false, results: [], error: message };
   }
 }

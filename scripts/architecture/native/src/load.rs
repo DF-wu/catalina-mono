@@ -62,11 +62,16 @@ pub fn load_program(
     };
     let mut config_errors = read_errors;
     config_errors.extend(config.errors.iter().copied());
+    let fixture_catalogs: Set<String> = workspace
+        .persisted_codecs
+        .iter()
+        .map(|codec| resolve(root, &codec.fixture_catalog.module))
+        .collect();
     config.parsed_config.file_names.retain(|file| {
         let declares = [".d.ts", ".d.cts", ".d.mts"]
             .iter()
             .any(|suffix| file.ends_with(suffix));
-        declares || production.contains(file, root)
+        declares || production.contains(file, root) || fixture_catalogs.contains(file)
     });
     let bytes = config
         .parsed_config
@@ -196,6 +201,7 @@ impl CriticalImports {
             match sink {
                 CompatibilitySink::External(identity) => packages.insert(&identity.package),
                 CompatibilitySink::Local(identity) => sink_modules.insert(&identity.module),
+                CompatibilitySink::Workspace(sink) => packages.insert(&sink.package_name),
             };
         }
         for adapter in &workspace.open_protocol_adapters {

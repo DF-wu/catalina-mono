@@ -1,11 +1,15 @@
 import { resolveSubagentPermissionProfile } from "@stanley2058/lilac-utils";
 import { Result } from "better-result";
 
-import { isHeartbeatSessionId } from "../../heartbeat/common";
-import { canWakeJobPlatform } from "../../jobs/job-domain";
-import type { BackgroundJobModes } from "../../tools/bash-background";
-import { createJobTool, formatJobToolArgs, JobToolUnavailable } from "../../tools/job";
-import { adaptToolResultToHost } from "../../tools/tool-result-adapters";
+import { isHeartbeatSessionId } from "@stanley2058/lilac-surface-contracts/heartbeat-session";
+import { canWakeJobPlatform } from "@stanley2058/lilac-execution/jobs/job-domain";
+import type { BackgroundJobModes } from "@stanley2058/lilac-execution/bash-background";
+import {
+  createJobTool,
+  formatJobToolArgs,
+  JobToolUnavailable,
+} from "@stanley2058/lilac-execution/job";
+import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
 import type { CoreLevel1ToolSpec, CoreToolPlugin } from "../types";
 import { markBoundedBuiltinOutput } from "../types";
 import { JOB_PLUGIN_ID, LOCAL_TOOLS_PLUGIN_ID } from "./plugin-ids";

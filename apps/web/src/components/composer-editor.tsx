@@ -64,6 +64,7 @@ import {
 } from "@tiptap/react";
 import { type Editor } from "@tiptap/core";
 import { Slice } from "@tiptap/pm/model";
+import { Selection } from "@tiptap/pm/state";
 import type { EditorView } from "@tiptap/pm/view";
 import {
   composerCodeBlock,
@@ -105,7 +106,7 @@ import { composerDictation, markEditorDictation, type DictationMark } from "./co
 import { isHeicImage } from "../attachment-image";
 import { displayImageUrl } from "../http";
 import { useImageFailure } from "../image-retry";
-import { useImageThumbnail } from "../image-thumbnail";
+import { useImageThumbnail, type ThumbnailCache } from "../image-thumbnail";
 export {
   composerSubmission,
   remapComposerAttachments,
@@ -189,7 +190,8 @@ const AttachmentContext = createContext<{
   disabled: boolean;
   retry?: (key: string) => void;
   available?: (attachment: Attachment) => boolean;
-}>({ attachments: emptyAttachments, disabled: false });
+  thumbnails: ThumbnailCache;
+}>({ attachments: emptyAttachments, disabled: false, thumbnails: new Map() });
 
 function AttachmentElement(props: NodeViewProps) {
   const key = props.node.attrs.attachmentKey as string;
@@ -243,6 +245,7 @@ function ComposerFileChip({
   };
   const thumbnail = useImageThumbnail(
     ready && attachment?.resourceId && heic ? displayImageUrl(target.href) : attachment?.preview,
+    context.thumbnails,
   );
   return (
     <>
@@ -259,7 +262,7 @@ function ComposerFileChip({
           >
             <Button
               variant="ghost"
-              className="composer-attachment-preview min-w-0 shrink gap-1 p-0 h-auto rounded-sm text-[length:inherit] leading-inherit font-normal disabled:opacity-100"
+              className="composer-attachment-preview min-w-0 shrink gap-1 p-0 h-auto rounded-sm text-[length:inherit] font-normal disabled:opacity-100"
               aria-label={`Preview ${name}`}
               disabled={!ready}
               onClick={() => setPreview(true)}
@@ -278,11 +281,7 @@ function ComposerFileChip({
                 {file && state !== "missing" ? attachmentSize(file.size) : "Reattach file"}
               </small>
             </Button>
-            {state === "reserving" ? (
-              <span className="sr-only absolute w-px h-px overflow-hidden [clip:rect(0,_0,_0,_0)] whitespace-nowrap">
-                Preparing upload
-              </span>
-            ) : null}
+            {state === "reserving" ? <span className="sr-only">Preparing upload</span> : null}
             {state === "uploading" ? (
               <progress value={attachment?.progress} max={1} aria-label={`Uploading ${name}`} />
             ) : null}
@@ -400,7 +399,7 @@ export type ComposerEditorHandle = {
 };
 export type ComposerEditorProps = {
   ref?: Ref<ComposerEditorHandle>;
-  text: string;
+  draft: { readonly text: string };
   documentKey?: string;
   replacement?: ComposerReplacement;
   onReplacementApplied?: () => void;
@@ -494,6 +493,18 @@ function pasteComposerAttachments(
   return true;
 }
 
+// TipTap mounts React node views with flushSync. A document write during React's own
+// commit would nest that flush. Cancel the write if a newer draft wins before it runs.
+function afterEditorCommit(editor: Editor, write: () => void) {
+  let canceled = false;
+  queueMicrotask(() => {
+    if (!canceled && !editor.isDestroyed) write();
+  });
+  return () => {
+    canceled = true;
+  };
+}
+
 // A hidden <Activity> runs effect cleanups, and TipTap then destroys its editor. The new key remounts
 // the editor from the current draft when the composer is revealed, before stale effects can run.
 const ComposerEditor = memo(function ComposerEditor(props: ComposerEditorProps) {
@@ -520,16 +531,17 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
   const [initialSelection] = useState(() => props.savedSelection.current);
   const current = useRef(props);
   current.current = props;
-  const lastText = useRef(props.text);
+  const lastText = useRef(props.draft.text);
   const documentKey = useRef(props.documentKey);
   const replacementId = useRef<symbol>(undefined);
   const seenAttachments = useRef(new Set<string>());
   const referencedAttachments = useRef(new Set<string>());
   const historyAttachments = useRef(new WeakMap<object, Attachment>());
+  const [thumbnails] = useState<ThumbnailCache>(() => new Map());
   const pasting = useRef(false);
   const attachments = props.attachments ?? emptyAttachments;
   const skills = props.skills ?? emptySkills;
-  const [initialDocument] = useState(() => readComposerDocument(props.text).toJSON());
+  const [initialDocument] = useState(() => readComposerDocument(props.draft.text).toJSON());
   const editor = useEditor({
     immediatelyRender: false,
     shouldRerenderOnTransaction: false,
@@ -680,7 +692,7 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
       lastText.current = text;
       const skillIds = editorSkillIds(editor.state.doc);
       // Safari confirms IME text by deleting and reinserting it before React renders.
-      // Compare consecutive editor values: p.text can still precede the deletion.
+      // The rendered draft can still contain the value before the deletion.
       if (
         text !== previousText ||
         skillIds.join("\n") !== (p.skills ?? []).map((skill) => skill.id).join("\n")
@@ -690,6 +702,8 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
       p.onPrefix(composerCompletionPrefix(editor));
     },
     onSelectionUpdate: ({ editor, transaction }) => {
+      // Autofocus can move the old draft's caret before the new document is installed.
+      if (current.current.documentKey !== documentKey.current) return;
       if (transaction.getMeta(caretRefreshKey)) return;
       const p = current.current;
       p.savedSelection.current = {
@@ -706,7 +720,7 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
       !editor ||
       !initialSelection ||
       initialSelection.documentKey !== props.documentKey ||
-      initialSelection.text !== props.text
+      initialSelection.text !== props.draft.text
     )
       return;
     editor.commands.setTextSelection({
@@ -729,62 +743,7 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
     });
   }, [editor, props.documentKey, props.disabled, props.loadingDraft]);
   useEffect(() => setOpenCitation(undefined), [props.documentKey]);
-  useLayoutEffect(() => {
-    if (!editor || props.loadingDraft) return;
-    const switched = documentKey.current !== props.documentKey;
-    if (props.replacement && replacementId.current !== props.replacement.id) {
-      if (switched) replaceEditorDocument(editor, props.text);
-      replacementId.current = props.replacement.id;
-      documentKey.current = props.replacement.documentKey;
-      lastText.current = props.replacement.text;
-      applyEditorRewind(editor, props.replacement, skills);
-      props.onPlainText(composerText(editor.state.doc), props.replacement.text);
-      props.onReplacementApplied?.();
-      return;
-    }
-    if (switched) {
-      lastText.current = props.text;
-      documentKey.current = props.documentKey;
-      seenAttachments.current.clear();
-      referencedAttachments.current.clear();
-      historyAttachments.current = new WeakMap();
-      replaceEditorDocument(editor, props.text);
-      markEditorSkills(editor, skills);
-    } else if (props.text !== lastText.current) {
-      lastText.current = props.text;
-      updateEditorDocument(editor, props.text);
-      markEditorSkills(editor, skills);
-    }
-    props.onPlainText(composerText(editor.state.doc), props.text);
-  }, [
-    editor,
-    props.documentKey,
-    props.replacement,
-    props.onReplacementApplied,
-    props.loadingDraft,
-    props.text,
-    props.onPlainText,
-    skills,
-  ]);
-  useLayoutEffect(() => {
-    if (!editor || props.loadingDraft || props.replacement) return;
-    markEditorSkills(editor, skills);
-  }, [editor, props.loadingDraft, props.replacement, skills]);
-  useEffect(() => {
-    if (!editor) return;
-    editor.setEditable(!props.disabled, false);
-    const element = editor.view.dom;
-    for (const [name, value] of Object.entries({
-      "aria-controls": props.expanded ? "composer-completions" : undefined,
-      "aria-activedescendant": props.activeDescendant,
-    })) {
-      if (value) element.setAttribute(name, value);
-      else element.removeAttribute(name);
-    }
-    editor.view.dispatch(editor.state.tr);
-  }, [editor, props.disabled, props.expanded, props.activeDescendant, props.placeholder]);
-  useEffect(() => {
-    if (!editor || props.loadingDraft) return;
+  function syncAttachments(editor: Editor) {
     const keys = new Set(attachments.map((attachment) => attachment.key));
     const transaction = editor.state.tr;
     editor.state.doc.descendants((node, pos) => {
@@ -816,15 +775,91 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
     }
     seenAttachments.current = keys;
     referencedAttachments.current = editorAttachmentKeys(editor.state.doc);
-  }, [editor, attachments, props.loadingDraft]);
+  }
+  const applied = useRef<{
+    editor: Editor;
+    skills: readonly ComposerSkill[];
+    attachments: readonly Attachment[];
+  }>(undefined);
+  function installRewind(editor: Editor, replacement: ComposerReplacement, switched: boolean) {
+    if (switched) replaceEditorDocument(editor, props.draft.text);
+    replacementId.current = replacement.id;
+    documentKey.current = replacement.documentKey;
+    lastText.current = replacement.text;
+    applyEditorRewind(editor, replacement, skills);
+    props.onPlainText(composerText(editor.state.doc), replacement.text);
+    props.onReplacementApplied?.();
+  }
+  function switchDocument(editor: Editor) {
+    documentKey.current = props.documentKey;
+    seenAttachments.current.clear();
+    referencedAttachments.current.clear();
+    historyAttachments.current = new WeakMap();
+    thumbnails.clear();
+    replaceEditorDocument(editor, props.draft.text);
+  }
+  useLayoutEffect(() => {
+    if (!editor || props.loadingDraft) return;
+    const switched = documentKey.current !== props.documentKey;
+    const replacement = props.replacement;
+    if (replacement && replacementId.current !== replacement.id) {
+      return afterEditorCommit(editor, () => installRewind(editor, replacement, switched));
+    }
+    const previous = applied.current;
+    const reset = switched || previous?.editor !== editor;
+    const changed = props.draft.text !== lastText.current;
+    const refreshSkills = reset || changed || previous.skills !== skills;
+    const refreshFiles = reset || previous.attachments !== attachments;
+    if (!refreshSkills && !refreshFiles) {
+      props.onPlainText(composerText(editor.state.doc), props.draft.text);
+      return;
+    }
+    return afterEditorCommit(editor, () => {
+      if (switched) switchDocument(editor);
+      else if (changed) {
+        updateEditorDocument(editor, props.draft.text);
+      }
+      // Paste can finish its transaction between the file update and this microtask.
+      // Only a document replacement can supersede the text reported by onUpdate.
+      if (switched || changed) lastText.current = props.draft.text;
+      applied.current = { editor, skills, attachments };
+      if (refreshSkills) markEditorSkills(editor, skills);
+      props.onPlainText(composerText(editor.state.doc), lastText.current);
+      if (refreshFiles) syncAttachments(editor);
+    });
+  }, [
+    editor,
+    props.documentKey,
+    props.replacement,
+    props.onReplacementApplied,
+    props.loadingDraft,
+    props.draft,
+    props.onPlainText,
+    skills,
+    attachments,
+  ]);
+  useEffect(() => {
+    if (!editor) return;
+    editor.setEditable(!props.disabled, false);
+    const element = editor.view.dom;
+    for (const [name, value] of Object.entries({
+      "aria-controls": props.expanded ? "composer-completions" : undefined,
+      "aria-activedescendant": props.activeDescendant,
+    })) {
+      if (value) element.setAttribute(name, value);
+      else element.removeAttribute(name);
+    }
+    editor.view.dispatch(editor.state.tr);
+  }, [editor, props.disabled, props.expanded, props.activeDescendant, props.placeholder]);
   useImperativeHandle(
     props.ref,
     () => ({
       capturePaste: () => (editor ? captureEditorPaste(editor) : { cancel() {}, insert() {} }),
-      submissionText: () => (editor ? writeComposerDocument(editor.state.doc, false) : props.text),
-      draftText: () => (editor ? writeComposerDocument(editor.state.doc) : props.text),
+      submissionText: () =>
+        editor ? writeComposerDocument(editor.state.doc, false) : props.draft.text,
+      draftText: () => (editor ? writeComposerDocument(editor.state.doc) : props.draft.text),
       inlinePasteLength: (text) =>
-        editor ? inlinePasteLength(editor, text) : props.text.length + text.length,
+        editor ? inlinePasteLength(editor, text) : props.draft.text.length + text.length,
       hasMissingAttachments: () =>
         !!editor &&
         [...editorAttachmentKeys(editor.state.doc)].some(
@@ -843,7 +878,7 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
         editor.commands.focus();
       },
     }),
-    [editor, attachments, props.text],
+    [editor, attachments, props.draft.text],
   );
   useEffect(() => {
     if (!editor || !props.typeToFocus || props.disabled || props.loadingDraft) return;
@@ -865,22 +900,35 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
       focusedDocument.current === props.documentKey
     )
       return;
-    focusedDocument.current = props.documentKey;
-    if (!props.autoFocus || window.matchMedia("(pointer: coarse)").matches || shortcutOverlayOpen())
-      return;
-    const focused = document.activeElement;
-    if (focused instanceof Element && focused.closest('input, textarea, [contenteditable="true"]'))
-      return;
-    const saved = initialSelection;
-    if (saved && saved.documentKey === props.documentKey && saved.text === props.text) {
-      editor.commands.setTextSelection({
-        from: Math.min(saved.from, editor.state.doc.content.size),
-        to: Math.min(saved.to, editor.state.doc.content.size),
-      });
-      editor.commands.focus();
-      return;
-    }
-    editor.commands.focus("end");
+    return afterEditorCommit(editor, () => {
+      focusedDocument.current = props.documentKey;
+      if (
+        !props.autoFocus ||
+        window.matchMedia("(pointer: coarse)").matches ||
+        shortcutOverlayOpen()
+      )
+        return;
+      const focused = document.activeElement;
+      if (
+        focused instanceof Element &&
+        focused.closest('input, textarea, [contenteditable="true"]')
+      )
+        return;
+      // TipTap's focus command schedules a frame that can steal focus from a newly selected input.
+      const saved = initialSelection;
+      const { state, view } = editor;
+      if (saved && saved.documentKey === props.documentKey && saved.text === props.draft.text) {
+        editor.commands.setTextSelection({
+          from: Math.min(saved.from, state.doc.content.size),
+          to: Math.min(saved.to, state.doc.content.size),
+        });
+      } else {
+        const end = Selection.atEnd(state.doc);
+        if (!state.selection.eq(end)) view.dispatch(state.tr.setSelection(end));
+      }
+      view.focus();
+      editor.commands.scrollIntoView();
+    });
   }, [editor, props.documentKey, props.loadingDraft, props.disabled, props.autoFocus]);
   const separateFiles = attachments.filter((attachment) => attachment.reference?.separate);
   return (
@@ -890,6 +938,7 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
         disabled: props.disabled,
         retry: props.onRetryAttachment,
         available: props.attachmentAvailable,
+        thumbnails,
       }}
     >
       <CitationEditorContext
@@ -906,7 +955,7 @@ const ComposerEditorInstance = memo(function ComposerEditorInstance(
             )
           : null}
         <EditorDisabledContext value={props.disabled}>
-          <EditorContent editor={editor} />
+          {editor ? <EditorContent editor={editor} /> : <div className="composer-editor" />}
         </EditorDisabledContext>
         {separateFiles.length ? (
           <div className="flex flex-wrap gap-1 px-2 pt-1">

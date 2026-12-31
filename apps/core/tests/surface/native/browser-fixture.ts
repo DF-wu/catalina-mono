@@ -1,4 +1,4 @@
-import type { NativeRuntimeOptions } from "../../../src/surface/native/runtime";
+import type { NativeRuntimeOptions } from "@stanley2058/lilac-surface-native/runtime";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Result } from "better-result";
@@ -6,11 +6,11 @@ import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { createNativeIntegrationFixture, nativeFixtureTextResponse } from "./integration-fixture";
 import type { seedNativeBrowserFixture } from "./browser-seed";
 import { restoreNativeBrowserSnapshot } from "./browser-snapshot";
-import type { NativeStore } from "../../../src/surface/native/store";
-import type { DurableWorkflowStore } from "../../../src/workflow/durable-workflow-store";
-import { seedNativeWorkflowRun } from "./workflow-fixture";
-import { seedNativeSubagent } from "./subagent-fixture";
-import type { SqliteTranscriptStore } from "../../../src/transcript/transcript-store";
+import type { NativeStore } from "@stanley2058/lilac-native-store/store";
+import type { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { seedNativeWorkflowRun } from "../../../../../packages/workflow/tests/workflow-fixture";
+import { seedNativeSubagent } from "../../../../../packages/native-store/tests/subagent-fixture";
+import type { SqliteTranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
 import type { StoredMessageV1 } from "@stanley2058/lilac-event-bus";
 import { createHash } from "node:crypto";
 import { createFixtureMcp } from "./mcp-fixture";
@@ -117,38 +117,56 @@ const fixtureQuestions = [
   },
 ];
 
+function fixtureToolCall(toolName: string, input: object) {
+  return {
+    stream: simulateReadableStream({
+      chunks: [
+        {
+          type: "tool-call" as const,
+          toolCallId: `ask_${crypto.randomUUID()}`,
+          toolName,
+          input: JSON.stringify(input),
+        },
+        {
+          type: "finish" as const,
+          finishReason: { unified: "tool-calls" as const, raw: "tool-calls" },
+          usage: {
+            inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 0, text: 0, reasoning: 0 },
+          },
+        },
+      ],
+    }),
+  };
+}
+
 async function fixtureStream({ prompt }: Parameters<MockLanguageModelV4["doStream"]>[0]) {
   const last = prompt.at(-1);
   if (last?.role === "tool") return nativeFixtureTextResponse("NO_REPLY");
   const request = JSON.stringify(prompt.findLast((item) => item.role === "user"));
   if (request.includes("question_result") || request.includes("Reply to question "))
     return nativeFixtureTextResponse("Thanks. I'll continue with those choices.");
+  if (/ask me for a login/iu.test(request))
+    return fixtureToolCall("request_secret", {
+      label: "Staging login",
+      reason: "I need to sign in to staging to check the new dashboard.",
+      url: "https://staging.example.com/account",
+      fields: [
+        { name: "username", label: "Username", secret: false },
+        { name: "password", label: "Password" },
+      ],
+    });
+  if (/ask me for a secret/iu.test(request))
+    return fixtureToolCall("request_secret", {
+      label: "npm token",
+      reason:
+        "I need it to publish the preview package. A token limited to this package is enough.",
+      url: "https://www.npmjs.com/settings/tokens",
+    });
   if (/ask me/iu.test(request))
-    return {
-      stream: simulateReadableStream({
-        chunks: [
-          {
-            type: "tool-call" as const,
-            toolCallId: `ask_${crypto.randomUUID()}`,
-            toolName: "question",
-            input: JSON.stringify({
-              ...(/ask me synchronously/iu.test(request) ? { mode: "sync" } : {}),
-              questions: /one question/iu.test(request)
-                ? fixtureQuestions.slice(0, 1)
-                : fixtureQuestions,
-            }),
-          },
-          {
-            type: "finish" as const,
-            finishReason: { unified: "tool-calls" as const, raw: "tool-calls" },
-            usage: {
-              inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
-              outputTokens: { total: 0, text: 0, reasoning: 0 },
-            },
-          },
-        ],
-      }),
-    };
+    return fixtureToolCall("question", {
+      questions: /one question/iu.test(request) ? fixtureQuestions.slice(0, 1) : fixtureQuestions,
+    });
   return nativeFixtureTextResponse(
     /html preview/iu.test(request)
       ? "Here is this week's run summary.\n\n```html-preview-file\nhtml-preview/weekly-runs.html\n```\n\nThursday had the most runs."
@@ -825,29 +843,4 @@ export async function startNativeBrowserFixture(
       await voice.stop();
     },
   };
-}
-
-if (import.meta.main) {
-  const fixture = await startNativeBrowserFixture();
-  console.info(
-    JSON.stringify(
-      {
-        kind: "native-browser-fixture-ready",
-        url: fixture.url,
-        username: fixture.username,
-        links: fixture.links,
-        historyTurns: fixture.threads.historyTurns,
-      },
-      null,
-      2,
-    ),
-  );
-  let closing = false;
-  const close = () => {
-    if (closing) return;
-    closing = true;
-    void fixture.close().then(() => process.exit(0));
-  };
-  process.once("SIGINT", close);
-  process.once("SIGTERM", close);
 }

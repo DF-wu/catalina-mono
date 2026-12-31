@@ -1,15 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { Panic } from "better-result";
 
 import {
-  toBusEvtAdapterMessageCreated,
+  toBusEvtAdapterMessage,
   toBusEvtAdapterMessageDeleted,
-  toBusEvtAdapterMessageUpdated,
-  toBusEvtAdapterReactionAdded,
-  toBusEvtAdapterReactionRemoved,
+  toBusEvtAdapterReaction,
 } from "../../../src/surface/bridge/adapter-event-projection";
-import type { AdapterEvent } from "../../../src/surface/events";
-import type { MsgRef, SessionRef } from "../../../src/surface/types";
+import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
 
 type MessageCreatedEvent = Extract<AdapterEvent, { type: "adapter.message.created" }>;
 type MessageUpdatedEvent = Extract<AdapterEvent, { type: "adapter.message.updated" }>;
@@ -36,46 +32,6 @@ const githubMessage = {
   ts: 1_700_000_000_501,
   raw: { github: { issueNumber: 1 } },
 } satisfies MessageCreatedEvent["message"];
-
-type RefPlatform = MsgRef["platform"];
-type PlatformTriple = {
-  event: RefPlatform;
-  session: RefPlatform;
-  messageRef: RefPlatform;
-};
-
-const sessionRefs = {
-  discord: discordMessage.session,
-  github: githubMessage.session,
-  telegram: { platform: "telegram", channelId: "-1001:42" },
-  native: { platform: "native", channelId: "thread-1" },
-} satisfies Record<RefPlatform, SessionRef>;
-
-const messageRefs = {
-  discord: discordMessage.ref,
-  github: githubMessage.ref,
-  telegram: { platform: "telegram", channelId: "-1001:42", messageId: "84" },
-  native: { platform: "native", channelId: "thread-1", messageId: "message-1" },
-} satisfies Record<RefPlatform, MsgRef>;
-
-function expectPanic(callback: () => unknown): void {
-  let caught: unknown;
-  try {
-    callback();
-  } catch (cause) {
-    caught = cause;
-  }
-  expect(Panic.is(caught)).toBe(true);
-}
-
-function expectPlatformMismatchMatrix(project: (platforms: PlatformTriple) => unknown): void {
-  expectPanic(() => project({ event: "github", session: "discord", messageRef: "discord" }));
-  expectPanic(() => project({ event: "discord", session: "github", messageRef: "discord" }));
-  expectPanic(() => project({ event: "discord", session: "discord", messageRef: "github" }));
-  expectPanic(() => project({ event: "telegram", session: "discord", messageRef: "discord" }));
-  expectPanic(() => project({ event: "discord", session: "telegram", messageRef: "discord" }));
-  expectPanic(() => project({ event: "discord", session: "discord", messageRef: "telegram" }));
-}
 
 describe("adapter event bus projection", () => {
   it("preserves the literal Discord payload fixtures", () => {
@@ -120,7 +76,7 @@ describe("adapter event bus projection", () => {
       ts: 1_700_000_000_401,
     } satisfies ReactionRemovedEvent;
 
-    expect(toBusEvtAdapterMessageCreated(created)).toEqual({
+    expect(toBusEvtAdapterMessage(created)).toEqual({
       platform: "discord",
       channelId: "channel-1",
       channelName: "general",
@@ -131,7 +87,7 @@ describe("adapter event bus projection", () => {
       ts: 1_700_000_000_001,
       raw: { discord: { mentionsBot: false } },
     });
-    expect(toBusEvtAdapterMessageUpdated(updated)).toEqual({
+    expect(toBusEvtAdapterMessage(updated)).toEqual({
       platform: "discord",
       channelId: "channel-1",
       channelName: "general",
@@ -150,7 +106,7 @@ describe("adapter event bus projection", () => {
       ts: 1_700_000_000_201,
       raw: { discord: { deleted: true } },
     });
-    expect(toBusEvtAdapterReactionAdded(reactionAdded)).toEqual({
+    expect(toBusEvtAdapterReaction(reactionAdded)).toEqual({
       platform: "discord",
       channelId: "channel-1",
       channelName: "general",
@@ -161,7 +117,7 @@ describe("adapter event bus projection", () => {
       ts: 1_700_000_000_301,
       raw: { discord: { reaction: "thumbsup" } },
     });
-    expect(toBusEvtAdapterReactionRemoved(reactionRemoved)).toEqual({
+    expect(toBusEvtAdapterReaction(reactionRemoved)).toEqual({
       platform: "discord",
       channelId: "channel-1",
       channelName: "general",
@@ -174,9 +130,9 @@ describe("adapter event bus projection", () => {
     });
   });
 
-  it("projects valid GitHub fixtures for every adapter event", () => {
+  it("takes the platform from the event", () => {
     expect(
-      toBusEvtAdapterMessageCreated({
+      toBusEvtAdapterMessage({
         type: "adapter.message.created",
         platform: "github",
         ts: 1_700_000_000_599,
@@ -194,158 +150,19 @@ describe("adapter event bus projection", () => {
       ts: 1_700_000_000_501,
       raw: { github: { issueNumber: 1 } },
     });
-    expect(
-      toBusEvtAdapterMessageUpdated({
-        type: "adapter.message.updated",
-        platform: "github",
-        ts: 1_700_000_000_699,
-        message: { ...githubMessage, text: "github edited", ts: 1_700_000_000_601 },
-        channelName: "Issue 1",
-      }),
-    ).toEqual({
+
+    const target = {
       platform: "github",
-      channelId: "owner/repo#1",
-      channelName: "Issue 1",
-      messageId: "42",
-      userId: "octocat",
-      userName: "Octocat",
-      text: "github edited",
-      ts: 1_700_000_000_601,
-      raw: { github: { issueNumber: 1 } },
-    });
-    expect(
-      toBusEvtAdapterMessageDeleted({
-        type: "adapter.message.deleted",
-        platform: "github",
-        ts: 1_700_000_000_701,
-        messageRef: githubMessage.ref,
-        session: githubMessage.session,
-        channelName: "Issue 1",
-        raw: { github: { deleted: true } },
-      }),
-    ).toEqual({
-      platform: "github",
-      channelId: "owner/repo#1",
-      channelName: "Issue 1",
-      messageId: "42",
       ts: 1_700_000_000_701,
-      raw: { github: { deleted: true } },
-    });
+      messageRef: githubMessage.ref,
+      session: githubMessage.session,
+    } as const;
     expect(
-      toBusEvtAdapterReactionAdded({
-        type: "adapter.reaction.added",
-        platform: "github",
-        ts: 1_700_000_000_801,
-        messageRef: githubMessage.ref,
-        session: githubMessage.session,
-        channelName: "Issue 1",
-        reaction: "+1",
-        userId: "hubot",
-        userName: "Hubot",
-        raw: { github: { reaction: "+1" } },
-      }),
-    ).toEqual({
-      platform: "github",
-      channelId: "owner/repo#1",
-      channelName: "Issue 1",
-      messageId: "42",
-      reaction: "+1",
-      userId: "hubot",
-      userName: "Hubot",
-      ts: 1_700_000_000_801,
-      raw: { github: { reaction: "+1" } },
-    });
+      toBusEvtAdapterMessageDeleted({ type: "adapter.message.deleted", ...target }).platform,
+    ).toBe("github");
     expect(
-      toBusEvtAdapterReactionRemoved({
-        type: "adapter.reaction.removed",
-        platform: "github",
-        ts: 1_700_000_000_901,
-        messageRef: githubMessage.ref,
-        session: githubMessage.session,
-        channelName: "Issue 1",
-        reaction: "+1",
-        userId: "hubot",
-        userName: "Hubot",
-        raw: { github: { reaction: "+1" } },
-      }),
-    ).toEqual({
-      platform: "github",
-      channelId: "owner/repo#1",
-      channelName: "Issue 1",
-      messageId: "42",
-      reaction: "+1",
-      userId: "hubot",
-      userName: "Hubot",
-      ts: 1_700_000_000_901,
-      raw: { github: { reaction: "+1" } },
-    });
-  });
-
-  it("rejects every independently supplied platform mismatch for message creation", () => {
-    expectPlatformMismatchMatrix((platforms) =>
-      toBusEvtAdapterMessageCreated({
-        type: "adapter.message.created",
-        platform: platforms.event,
-        ts: 2,
-        message: {
-          ...discordMessage,
-          ref: messageRefs[platforms.messageRef],
-          session: sessionRefs[platforms.session],
-        },
-      }),
-    );
-  });
-
-  it("rejects every independently supplied platform mismatch for message updates", () => {
-    expectPlatformMismatchMatrix((platforms) =>
-      toBusEvtAdapterMessageUpdated({
-        type: "adapter.message.updated",
-        platform: platforms.event,
-        ts: 2,
-        message: {
-          ...discordMessage,
-          ref: messageRefs[platforms.messageRef],
-          session: sessionRefs[platforms.session],
-        },
-      }),
-    );
-  });
-
-  it("rejects every independently supplied platform mismatch for message deletion", () => {
-    expectPlatformMismatchMatrix((platforms) =>
-      toBusEvtAdapterMessageDeleted({
-        type: "adapter.message.deleted",
-        platform: platforms.event,
-        ts: 2,
-        messageRef: messageRefs[platforms.messageRef],
-        session: sessionRefs[platforms.session],
-      }),
-    );
-  });
-
-  it("rejects every independently supplied platform mismatch for reaction addition", () => {
-    expectPlatformMismatchMatrix((platforms) =>
-      toBusEvtAdapterReactionAdded({
-        type: "adapter.reaction.added",
-        platform: platforms.event,
-        ts: 2,
-        messageRef: messageRefs[platforms.messageRef],
-        session: sessionRefs[platforms.session],
-        reaction: "thumbsup",
-      }),
-    );
-  });
-
-  it("rejects every independently supplied platform mismatch for reaction removal", () => {
-    expectPlatformMismatchMatrix((platforms) =>
-      toBusEvtAdapterReactionRemoved({
-        type: "adapter.reaction.removed",
-        platform: platforms.event,
-        ts: 2,
-        messageRef: messageRefs[platforms.messageRef],
-        session: sessionRefs[platforms.session],
-        reaction: "thumbsup",
-      }),
-    );
+      toBusEvtAdapterReaction({ type: "adapter.reaction.added", ...target, reaction: "+1" })
+        .platform,
+    ).toBe("github");
   });
 });

@@ -32,6 +32,7 @@ type Workspace = {
   readonly dir: string;
   readonly name: string;
   readonly dependencies: readonly string[];
+  readonly isolatedTests: boolean;
 };
 
 type Options = {
@@ -55,6 +56,19 @@ const WORKSPACE_ROOTS = ["apps", "packages"] as const;
 // Inputs that change a test's behavior without changing a file.
 const SHARED_EXCLUDE = /(?:^\.github\/|\.md$)/u;
 const KEY_ENV = /^(REDIS_URL|LILAC_[A-Z0-9_]+)$/u;
+// Gates see only these and KEY_ENV, so a provider key in the user's shell cannot change a result.
+const HOST_ENV = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LANG",
+  "TERM",
+  "TMPDIR",
+  "CI",
+  "GITHUB_ACTIONS",
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+]);
 
 /** Workspaces whose typecheck gains from several checker threads. */
 const LARGE_PROGRAMS = new Set(["apps/core", "apps/web", "apps/tool-bridge"]);
@@ -64,9 +78,22 @@ const TEST_CPUS: Readonly<Record<string, number>> = {
   "apps/tool-bridge": 3,
   "apps/web": 2,
   "apps/installer": 2,
+  "packages/conversation-memory": 2,
+  "packages/discord-store": 2,
   "packages/event-bus": 1,
+  "packages/execution": 4,
   "packages/fs": 2,
+  "packages/mcp": 2,
+  "packages/native-store": 2,
+  "packages/request-delivery": 2,
+  "packages/surface-contracts": 2,
+  "packages/surface-discord": 2,
+  "packages/surface-github": 2,
+  "packages/surface-native": 2,
+  "packages/transcript": 2,
   "packages/utils": 2,
+  "packages/web-tools": 2,
+  "packages/workflow": 2,
 };
 
 const CPUS = availableParallelism();
@@ -104,7 +131,8 @@ export async function discoverWorkspaces(root = ROOT): Promise<Workspace[]> {
         const target = dirByName.get(name);
         return target ? [target] : [];
       });
-      return { dir, name: String(manifest.name), dependencies };
+      const isolatedTests = Object.hasOwn(manifest.scripts ?? {}, "test:isolated");
+      return { dir, name: String(manifest.name), dependencies, isolatedTests };
     })
     .toSorted((left, right) => left.dir.localeCompare(right.dir));
 }
@@ -181,9 +209,9 @@ export function buildGates(
         "bun",
         `--cwd=${workspace.dir}`,
         "run",
-        // Local Core workers share modules across test files. CI gives each file its own, which
-        // exposes a test that passes only because of an earlier file.
-        core && options.mode === "ci" ? "test:isolated" : "test",
+        // Local workers share modules across test files. CI gives each file its own, which exposes a
+        // test that passes only because of an earlier file.
+        workspace.isolatedTests && options.mode === "ci" ? "test:isolated" : "test",
         "--",
         "--only-failures",
         ...shard,
@@ -412,11 +440,21 @@ async function readDurations(): Promise<Record<string, number>> {
     .catch(() => ({}));
 }
 
+export function gateEnvironment(
+  gate: Pick<Gate, "env">,
+  host: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string | undefined> {
+  const inherited = Object.entries(host).filter(
+    ([name]) => HOST_ENV.has(name) || KEY_ENV.test(name),
+  );
+  return { ...Object.fromEntries(inherited), ...gate.env };
+}
+
 async function runGate(gate: Gate): Promise<Outcome> {
   const started = performance.now();
   const child = Bun.spawn([...gate.command], {
     cwd: ROOT,
-    env: { ...process.env, ...gate.env },
+    env: gateEnvironment(gate),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",

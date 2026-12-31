@@ -150,6 +150,9 @@ const commitResponseSchema = z.union([
   panicSchema,
   staleSchema,
   z.tuple([z.literal("committed")]).transform(() => ({ status: "committed" }) as const),
+  z
+    .tuple([z.literal("committed"), z.literal("drained")])
+    .transform(() => ({ status: "committed", drained: true }) as const),
 ]);
 
 const scheduleRetryResponseSchema = z.union([
@@ -393,6 +396,9 @@ const claimRecoverableResponseSchema = z.union([
   z
     .tuple([z.literal("orphans"), z.array(streamIdSchema).min(1)])
     .transform(([, orphanIds]) => ({ status: "orphans", orphanIds }) as const),
+  z
+    .tuple([z.literal("waiting"), nonnegativeIntegerSchema])
+    .transform(([, delayMs]) => ({ status: "waiting", delayMs }) as const),
   recoveryClaimedSchema,
   recoveryHandlerExhaustedSchema,
   recoveryExpiredExhaustedSchema,

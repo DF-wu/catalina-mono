@@ -4,6 +4,7 @@ if not type_is(KEYS[3], "zset", true) or not type_is(KEYS[4], "zset", true) or n
   return {"panic", "index-type"}
 end
 if redis.call("EXISTS", KEYS[2]) == 0 then return {"stale"} end
+if lease_released(KEYS[2], ARGV[1], ARGV[3]) then return {"stale"} end
 local now = now_ms()
 local deadline = valid_deadline(redis.call("HGET", KEYS[2], "lease_deadline"))
 if not deadline then return {"panic", "state-malformed"} end
@@ -17,9 +18,14 @@ local owner = pending_owner(KEYS[1], ARGV[4], ARGV[1])
 if owner == nil then return {"panic", "pending-missing"} end
 if owner == false then return {"panic", "pending-malformed"} end
 if owner ~= ARGV[5] then return {"stale"} end
+-- Only the ordered reader supplies its recovery cursor. The owner check proved this entry is
+-- pending, so a second entry would be the only reason to look for older work after this commit.
+local drained = KEYS[6] and type_is(KEYS[6], "string", false)
+  and #redis.call("XPENDING", KEYS[1], ARGV[4], "-", "+", 2) == 1
 if redis.call("XACK", KEYS[1], ARGV[4], ARGV[1]) ~= 1 then return {"panic", "ack-failed"} end
 redis.call("DEL", KEYS[2])
 redis.call("ZREM", KEYS[3], ARGV[1])
 redis.call("ZREM", KEYS[4], ARGV[1])
 redis.call("ZREM", KEYS[5], ARGV[1])
+if drained then return {"committed", "drained"} end
 return {"committed"}

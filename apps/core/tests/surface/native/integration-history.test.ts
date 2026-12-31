@@ -3,7 +3,6 @@ import { expect, test } from "bun:test";
 import {
   completed,
   createNativeIntegrationFixture,
-  integrationValue,
   nativeFixtureTextResponse,
   nativePrompt,
   turnSettled,
@@ -24,25 +23,9 @@ test("rewind removes discarded model context and reconnect cannot restore its su
   try {
     const { client } = fixture.connect();
     const thread = await client.threads.create({ commandId: crypto.randomUUID(), title: "Rewind" });
-    const first = await client.inputs.submit({
-      threadId: thread.id,
-      commandId: crypto.randomUUID(),
-      historyGeneration: 0,
-      text: "keep-first",
-      mode: "prompt",
-      attachmentIds: [],
-      skillIds: [],
-    });
+    const first = await client.inputs.submit(nativePrompt(thread.id, "keep-first"));
     await completed(fixture.store, first.inputId);
-    const second = await client.inputs.submit({
-      threadId: thread.id,
-      commandId: crypto.randomUUID(),
-      historyGeneration: 0,
-      text: "erase-second",
-      mode: "prompt",
-      attachmentIds: [],
-      skillIds: [],
-    });
+    const second = await client.inputs.submit(nativePrompt(thread.id, "erase-second"));
     await completed(fixture.store, second.inputId);
     await fixture.runner.waitForIdle();
     await turnSettled(fixture.store, thread.id, second.turnId);
@@ -64,13 +47,8 @@ test("rewind removes discarded model context and reconnect cannot restore its su
     expect(staleReplay.checkpoint.historyGeneration).toBe(1);
     expect(JSON.stringify(staleReplay)).not.toContain("erase-second");
     const replacement = await client.inputs.submit({
-      threadId: thread.id,
-      commandId: crypto.randomUUID(),
+      ...nativePrompt(thread.id, "replacement-third"),
       historyGeneration: 1,
-      text: "replacement-third",
-      mode: "prompt",
-      attachmentIds: [],
-      skillIds: [],
     });
     await completed(fixture.store, replacement.inputId);
     expect(prompts).toHaveLength(3);
@@ -109,13 +87,8 @@ test("file input is acknowledged before upload and model admission waits for its
       size: bytes.byteLength,
     });
     const receipt = await client.inputs.submit({
-      threadId: thread.id,
-      commandId: crypto.randomUUID(),
-      historyGeneration: 0,
-      text: "Inspect upload",
-      mode: "prompt",
+      ...nativePrompt(thread.id, "Inspect upload"),
       attachmentIds: [upload.id],
-      skillIds: [],
     });
     expect(receipt.state).toBe("uploading");
     expect(prompts).toHaveLength(0);
@@ -165,7 +138,7 @@ test("two sockets steer the active turn, compete to withdraw a follow-up, remove
     await started.promise;
     const steer = await second.inputs.submit(nativePrompt(thread.id, "Adjust direction", "steer"));
     expect(steer.turnId).toBe(active.turnId);
-    expect(steer.runId).toBe(integrationValue(fixture.store.getInput(active.inputId)).requestId);
+    expect(steer.runId).toBe(fixture.store.getInput(active.inputId).unwrap().requestId);
     const removed = await first.inputs.submit(nativePrompt(thread.id, "Remove this", "followup"));
     const withdrawn = await first.inputs.submit(nativePrompt(thread.id, "Edit this", "followup"));
     const dropped = await second.inputs.submit(
@@ -201,8 +174,8 @@ test("two sockets steer the active turn, compete to withdraw a follow-up, remove
       runId: active.runId,
     });
     expect((await first.runs.queue({ threadId: thread.id })).items).toEqual([]);
-    expect(integrationValue(fixture.store.getInput(removed.inputId)).state).toBe("canceled");
-    expect(integrationValue(fixture.store.getInput(dropped.inputId)).state).toBe("canceled");
+    expect(fixture.store.getInput(removed.inputId).unwrap().state).toBe("canceled");
+    expect(fixture.store.getInput(dropped.inputId).unwrap().state).toBe("canceled");
     expect(fixture.runner.getActiveLevel1Work()).toEqual([]);
     expect(modelCalls).toBe(1);
     expect(fixture.fatalErrors).toEqual([]);

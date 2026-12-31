@@ -1,14 +1,12 @@
+import type {
+  SessionRef,
+  RegisteredSurfacePlatform,
+} from "@stanley2058/lilac-surface-contracts/types";
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
 import { describe, expect, expectTypeOf, it, spyOn } from "bun:test";
 import { Panic, Result } from "better-result";
 
-import type {
-  StartOutputOpts,
-  SurfaceAdapter,
-  SurfaceOperationResult,
-  SurfaceOutputStream,
-  SurfaceSendPreparationInput,
-} from "../../src/surface/adapter";
+import type { SurfaceAdapter } from "@stanley2058/lilac-surface-contracts/adapter";
 import {
   SurfaceInvalidInput,
   SurfaceMessageNotFound,
@@ -19,26 +17,21 @@ import {
   SurfaceRateLimited,
   SurfaceSessionMismatch,
   SurfaceUnavailable,
-} from "../../src/surface/adapter";
-import {
-  BUILTIN_SURFACE_PROTOCOLS,
-  type BuiltinSurfaceProtocolKeysExactlyEqualRefPlatforms,
-} from "../../src/surface/builtin-surface-protocols";
+} from "@stanley2058/lilac-surface-contracts/adapter";
+import { BUILTIN_SURFACE_PROTOCOLS } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
 import {
   createDiscordRelayPolicy,
   createDiscordSurfaceRuntimeDescriptor,
   createDiscordWorkflowProgressPort,
-  DISCORD_WORKFLOW_PROGRESS_CONFIGURATION_REVISION,
-} from "../../src/surface/discord/discord-runtime-descriptor";
+} from "@stanley2058/lilac-surface-discord/discord-runtime-descriptor";
 import {
   createConfiguredGithubSurfaceRuntimeDescriptor,
   createGithubRelayPolicy,
   createGithubSurfaceRuntimeDescriptor,
   createGithubWorkflowProgressPort,
-  GITHUB_WORKFLOW_PROGRESS_CONFIGURATION_REVISION,
-} from "../../src/surface/github/github-runtime-descriptor";
+} from "@stanley2058/lilac-surface-github/github-runtime-descriptor";
+import { subagentMessages } from "@stanley2058/lilac-surface-native/subagents";
 import {
-  type RegisteredSurfacePlatform,
   type SurfaceAdapterIngress,
   type SurfaceRelayDescriptor,
   type SurfaceRelayHandle,
@@ -48,126 +41,27 @@ import {
   SurfaceRuntimeRegistry,
   type WorkflowProgressCheckFailure,
   type WorkflowProgressSendFailure,
-} from "../../src/surface/runtime-descriptor";
+} from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 import type {
-  ContentOpts,
   DiscordSessionRef,
   GithubSessionRef,
-  LimitOpts,
   MsgRef,
-  SendOpts,
-  SessionRef,
   SurfacePlatform,
-  SurfaceMessage,
   SurfaceSelf,
-  SurfaceSession,
-} from "../../src/surface/types";
+} from "@stanley2058/lilac-surface-contracts/types";
+import { SurfaceAdapterStub } from "../../../../packages/surface-contracts/tests/helpers/surface-adapter-stub";
 
-class TestAdapter implements SurfaceAdapter {
+class TestAdapter extends SurfaceAdapterStub {
   constructor(
     private readonly selfPlatform: SurfacePlatform,
     private readonly selfFailure?: Error,
-  ) {}
+  ) {
+    super();
+  }
 
-  async connect(): Promise<void> {}
-
-  async disconnect(): Promise<void> {}
-
-  async getSelf(): Promise<SurfaceSelf> {
+  override async getSelf(): Promise<SurfaceSelf> {
     if (this.selfFailure) throw this.selfFailure;
     return { platform: this.selfPlatform, userId: "bot", userName: "bot" };
-  }
-
-  async listSessions(): Promise<SurfaceOperationResult<SurfaceSession[]>> {
-    return Result.ok([]);
-  }
-
-  async listSessionParticipants() {
-    return Result.ok({ source: "guild_members" as const, participants: [] });
-  }
-
-  async startOutput(_sessionRef: SessionRef, _opts?: StartOutputOpts) {
-    return Result.ok({
-      push: async () => Result.ok("visible" as const),
-      finish: async () =>
-        Result.ok({
-          created: [{ platform: "discord", channelId: "channel", messageId: "message" }],
-          last: { platform: "discord", channelId: "channel", messageId: "message" },
-        }),
-      abort: async () => Result.ok(undefined),
-    } satisfies SurfaceOutputStream);
-  }
-
-  async startTyping() {
-    return Result.ok({ stop: async () => Result.ok(undefined) });
-  }
-
-  async prepareSendMsg(
-    _sessionRef: SessionRef,
-    _input: SurfaceSendPreparationInput,
-    _opts?: SendOpts,
-  ) {
-    return Result.ok(undefined);
-  }
-
-  async sendMsg(
-    sessionRef: SessionRef,
-    _content: ContentOpts,
-    _opts?: SendOpts,
-  ): Promise<SurfaceOperationResult<MsgRef>> {
-    return Result.ok(
-      (sessionRef.platform === "discord"
-        ? { platform: "discord", channelId: sessionRef.channelId, messageId: "message" }
-        : { platform: "github", channelId: sessionRef.channelId, messageId: "message" }) as MsgRef,
-    );
-  }
-
-  async readMsg(_msgRef: MsgRef): Promise<SurfaceOperationResult<SurfaceMessage | null>> {
-    return Result.ok(null);
-  }
-
-  async listMsg(_sessionRef: SessionRef, _opts?: LimitOpts) {
-    return Result.ok([]);
-  }
-
-  async editMsg(_msgRef: MsgRef, _content: ContentOpts): Promise<SurfaceOperationResult<void>> {
-    return Result.ok(undefined);
-  }
-
-  async deleteMsg(_msgRef: MsgRef): Promise<SurfaceOperationResult<void>> {
-    return Result.ok(undefined);
-  }
-
-  async getReplyContext(_msgRef: MsgRef, _opts?: LimitOpts) {
-    return Result.ok([]);
-  }
-
-  async planReplyChain(msgRef: MsgRef) {
-    return Result.ok([msgRef]);
-  }
-
-  async planMergeBlockEndingAt(msgRef: MsgRef) {
-    return Result.ok([msgRef]);
-  }
-
-  async addReaction(_msgRef: MsgRef, _reaction: string) {
-    return Result.ok(undefined);
-  }
-
-  async removeReaction(_msgRef: MsgRef, _reaction: string) {
-    return Result.ok(undefined);
-  }
-
-  async listReactions(_msgRef: MsgRef) {
-    return Result.ok([]);
-  }
-
-  async listReactionDetails(_msgRef: MsgRef) {
-    return Result.ok([]);
-  }
-
-  async markRead(_sessionRef: SessionRef, _upToMsgRef?: MsgRef) {
-    return Result.ok(undefined);
   }
 }
 
@@ -218,6 +112,7 @@ function discordDescriptor(
     adapterIngress: discordAdapterIngress(),
     createRelay: () => discordRelay(),
     getConfig: async () => parseCoreConfigV2ToUniversal({}),
+    projectDisplayMessages: subagentMessages,
   });
 }
 
@@ -242,7 +137,6 @@ describe("surface runtime descriptor factories", () => {
   });
 
   it("keeps catalog keys exactly equal to session and message ref platforms", () => {
-    expectTypeOf<BuiltinSurfaceProtocolKeysExactlyEqualRefPlatforms>().toEqualTypeOf<true>();
     expectTypeOf<keyof typeof BUILTIN_SURFACE_PROTOCOLS>().toEqualTypeOf<SessionRef["platform"]>();
     expectTypeOf<keyof typeof BUILTIN_SURFACE_PROTOCOLS>().toEqualTypeOf<MsgRef["platform"]>();
     expect(Object.keys(BUILTIN_SURFACE_PROTOCOLS)).toEqual([
@@ -312,49 +206,6 @@ describe("surface runtime descriptor factories", () => {
     >().toEqualTypeOf<true>();
   });
 
-  it("assembles every existing Discord subsystem without adding generic sidecars", () => {
-    const adapter = new TestAdapter("discord");
-    const adapterIngress = discordAdapterIngress();
-    const relay = discordRelay();
-    const descriptor = createDiscordSurfaceRuntimeDescriptor({
-      adapter,
-      adapterIngress,
-      createRelay: () => relay,
-      getConfig: async () => parseCoreConfigV2ToUniversal({}),
-    });
-
-    expect(descriptor).toEqual({
-      protocol: BUILTIN_SURFACE_PROTOCOLS.discord,
-      adapter,
-      adapterIngress,
-      createRelay: descriptor.createRelay,
-      createWorkflowProgress: createDiscordWorkflowProgressPort,
-      createThreadControl: descriptor.createThreadControl,
-    });
-    expect(descriptor.adapter).toBe(adapter);
-    expect("requestIngress" in descriptor).toBe(false);
-    expect("health" in descriptor).toBe(false);
-    expect("surfaceStore" in descriptor).toBe(false);
-    expect(descriptor.createRelay?.(adapter)).toBe(relay);
-  });
-
-  it("exposes GitHub workflow progress independently of ingress and relay", () => {
-    for (const requestIngressEnabled of [false, true]) {
-      for (const relayEnabled of [false, true]) {
-        const descriptor = createGithubSurfaceRuntimeDescriptor({
-          adapter: new TestAdapter("github"),
-          ...(requestIngressEnabled ? { requestIngress: requestIngress() } : {}),
-          ...(relayEnabled ? { createRelay: () => githubRelay() } : {}),
-        });
-
-        expect("requestIngress" in descriptor).toBe(requestIngressEnabled);
-        expect("createRelay" in descriptor).toBe(relayEnabled);
-        expect(descriptor.createWorkflowProgress).toBe(createGithubWorkflowProgressPort);
-        expect("adapterIngress" in descriptor).toBe(false);
-      }
-    }
-  });
-
   it.each([
     [false, false],
     [false, true],
@@ -415,15 +266,6 @@ describe("surface runtime descriptor factories", () => {
 });
 
 describe("surface workflow progress ports", () => {
-  it("uses explicit adapter contract revisions rather than remote credential state", () => {
-    expect(
-      createDiscordWorkflowProgressPort(new TestAdapter("discord")).configurationRevision,
-    ).toBe(DISCORD_WORKFLOW_PROGRESS_CONFIGURATION_REVISION);
-    expect(createGithubWorkflowProgressPort(new TestAdapter("github")).configurationRevision).toBe(
-      GITHUB_WORKFLOW_PROGRESS_CONFIGURATION_REVISION,
-    );
-  });
-
   it.each(["discord", "github"] as const)(
     "applies the complete canonical failure policy for %s",
     async (platform) => {
@@ -466,8 +308,6 @@ describe("surface workflow progress ports", () => {
           new SurfaceSessionMismatch({
             operation: "send-message",
             refRole: "replyTo",
-            expectedSessionId: "channel",
-            receivedSessionId: "other",
             message: "session mismatch",
           }),
           "permanent",
@@ -518,11 +358,18 @@ describe("surface workflow progress ports", () => {
           channelId: "channel",
           content: { text: "Queued" },
         });
-        expect(sent.status).toBe("error");
-        if (sent.status === "error" && sent.error.kind === "failed") {
-          expect(sent.error.error).toMatchObject({ disposition, reason, operation: "send" });
-          if (reason === "rate-limited") expect(sent.error.error.retryAfterMs).toBe(100);
-        }
+        expect(sent).toMatchObject({
+          status: "error",
+          error: {
+            kind: "failed",
+            error: {
+              disposition,
+              reason,
+              operation: "send",
+              ...(reason === "rate-limited" ? { retryAfterMs: 100 } : {}),
+            },
+          },
+        });
       }
 
       const notFoundAdapter = new TestAdapter(platform);
@@ -591,14 +438,13 @@ describe("surface workflow progress ports", () => {
         { channelId: "channel", messageId: "message" },
         { text: "Running" },
       );
-      expect(edited.status).toBe("error");
-      if (edited.status === "error" && edited.error.kind === "failed") {
-        expect(edited.error.error).toMatchObject({
-          operation: "edit",
-          disposition: "permanent",
-          reason: "unsupported",
-        });
-      }
+      expect(edited).toMatchObject({
+        status: "error",
+        error: {
+          kind: "failed",
+          error: { operation: "edit", disposition: "permanent", reason: "unsupported" },
+        },
+      });
 
       const partialAdapter = new TestAdapter(platform);
       const created: MsgRef =
@@ -623,6 +469,34 @@ describe("surface workflow progress ports", () => {
       if (partial.status === "error") {
         expect(partial.error.kind).toBe("created");
         if (partial.error.kind === "created") expect(partial.error.ref).toEqual(created);
+      }
+    },
+  );
+
+  it.each([
+    ["discord", createDiscordWorkflowProgressPort],
+    ["github", createGithubWorkflowProgressPort],
+  ] as const)(
+    "passes unclassified %s adapter rejections through unchanged",
+    async (platform, createPort) => {
+      const failure = new Error("unclassified provider failure");
+      const adapter = new TestAdapter(platform);
+      spyOn(adapter, "readMsg").mockRejectedValue(failure);
+      spyOn(adapter, "sendMsg").mockRejectedValue(failure);
+      spyOn(adapter, "editMsg").mockRejectedValue(failure);
+      const port = createPort(adapter);
+      const target = { channelId: "channel", messageId: "message" };
+      const content = { text: "Queued" };
+
+      const settled = await Promise.allSettled([
+        port.checkMessage(target),
+        port.send({ channelId: "channel", content }),
+        port.edit(target, content),
+      ]);
+
+      for (const outcome of settled) {
+        if (outcome.status === "fulfilled") throw new Error("Expected the adapter rejection");
+        expect(outcome.reason).toBe(failure);
       }
     },
   );
@@ -826,13 +700,7 @@ describe("surface runtime registry", () => {
     expect(first).not.toBe(bound);
     expect(second).not.toBe(first);
     expect(Object.keys(first ?? {})).toEqual(["platform", "protocol", "adapter"]);
-  });
-
-  it("does not resolve an implemented wire platform unless its descriptor is registered", () => {
-    const created = SurfaceRuntimeRegistry.create([discordDescriptor()]);
-    if (created.status === "error") throw created.error;
-
-    expect(created.value.adapterResolver().resolve("github")).toBeNull();
+    expect(resolver.resolve("github")).toBeNull();
   });
 
   it("resolves registered protocols without exposing adapters or lifecycle ports", () => {
@@ -871,19 +739,6 @@ describe("surface runtime registry", () => {
     expect(settled?.status).toBe("rejected");
     if (settled?.status !== "rejected") return;
     expect(Panic.is(settled.reason)).toBe(true);
-  });
-
-  it("preserves registration order", () => {
-    const discord = discordDescriptor();
-    const github = githubDescriptor();
-    const created = SurfaceRuntimeRegistry.create([discord, github]);
-
-    expect(created.status).toBe("ok");
-    if (created.status === "error") return;
-    expect(created.value.entries().map((entry) => entry.protocol)).toEqual([
-      discord.protocol,
-      github.protocol,
-    ]);
   });
 
   it.each(["discord", "github"] as const)(

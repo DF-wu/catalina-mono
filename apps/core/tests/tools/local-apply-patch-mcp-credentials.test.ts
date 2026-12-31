@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { createCoreToolPluginManager as createCoreToolPluginManagerResult } from "../../src/plugins";
+import { resolveExecuteResult } from "../../../../packages/execution/tests/resolve-execute-result";
 
 function createCoreToolPluginManager(
   params: Parameters<typeof createCoreToolPluginManagerResult>[0],
@@ -18,24 +19,6 @@ function createCoreToolPluginManager(
       return built.value;
     },
   };
-}
-
-function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    Symbol.asyncIterator in value &&
-    typeof value[Symbol.asyncIterator] === "function"
-  );
-}
-
-async function resolveExecuteResult<T>(value: T | PromiseLike<T> | AsyncIterable<T>): Promise<T> {
-  if (!isAsyncIterable(value)) return await value;
-
-  let last: T | undefined;
-  for await (const chunk of value) last = chunk;
-  if (last === undefined) throw new Error("AsyncIterable tool execute produced no values");
-  return last;
 }
 
 describe("local patch MCP credential guards", () => {
@@ -174,7 +157,7 @@ describe("local patch MCP credential guards", () => {
         expect(result, input.label).toMatchObject({ status: "failed" });
         if (!result || typeof result !== "object") throw new Error("expected patch result");
         expect(Reflect.get(result, "output"), input.label).toContain(
-          input.label === "cyclic symlink alias" ? "Too many symbolic links" : "Access denied",
+          input.label === "cyclic symlink alias" ? "too many symbolic links" : "Access denied",
         );
       }
 
@@ -199,7 +182,7 @@ describe("local patch MCP credential guards", () => {
         }),
       );
       expect(allowed).toMatchObject({ status: "completed" });
-      expect(await fs.readFile(allowedPath, "utf8")).toBe("allowed");
+      expect(await fs.readFile(allowedPath, "utf8")).toBe("allowed\n");
     } finally {
       await manager.destroy();
     }

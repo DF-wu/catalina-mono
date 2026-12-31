@@ -5,21 +5,10 @@ import { rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   createNativeIntegrationFixture,
-  integrationValue,
   nativeFixtureTextResponse,
+  nativePrompt,
+  turnSettled,
 } from "./integration-fixture";
-import type { NativeStore } from "../../../src/surface/native/store";
-
-function waitForStore(store: NativeStore, predicate: () => boolean): Promise<void> {
-  if (predicate()) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const stop = store.subscribeChanges(() => {
-      if (!predicate()) return;
-      stop();
-      resolve();
-    });
-  });
-}
 
 test("a reply's html-preview-file fence serves the page saved when the turn ended", async () => {
   let fixture: Awaited<ReturnType<typeof createNativeIntegrationFixture>> | undefined;
@@ -49,26 +38,10 @@ test("a reply's html-preview-file fence serves the page saved when the turn ende
   });
   try {
     const { client } = fixture.connect();
-    const viewer = (await client.bootstrap.get({})).viewer;
     const thread = await client.threads.create({ commandId: crypto.randomUUID(), title: "Chart" });
-    const receipt = await client.inputs.submit({
-      threadId: thread.id,
-      text: "Draw a chart",
-      mode: "prompt",
-      commandId: crypto.randomUUID(),
-      historyGeneration: 0,
-      attachmentIds: [],
-      skillIds: [],
-    });
-    const settled = () => {
-      const snapshot = integrationValue(fixture!.store.sync(viewer.id, thread.id));
-      return (
-        snapshot.kind === "window" &&
-        snapshot.slots.some((slot) => slot.kind === "ready" && slot.state === "complete")
-      );
-    };
-    await waitForStore(fixture.store, settled);
-    expect(integrationValue(fixture.store.getInput(receipt.inputId)).turnId).toBeDefined();
+    const receipt = await client.inputs.submit(nativePrompt(thread.id, "Draw a chart"));
+    await turnSettled(fixture.store, thread.id, receipt.turnId);
+    expect(fixture.store.getInput(receipt.inputId).unwrap().turnId).toBeDefined();
     // The saved copy no longer depends on the files the agent wrote.
     await rm(path.join(fixture.workspaceRoot, "chart.html"));
     await rm(path.join(fixture.workspaceRoot, "dot.png"));

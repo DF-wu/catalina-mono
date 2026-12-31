@@ -4,20 +4,20 @@ import path from "node:path";
 import { parseCoreConfigV3ToUniversal } from "@stanley2058/lilac-utils";
 import type { Level1ExecutionRequestContext } from "@stanley2058/lilac-plugin-runtime";
 
-import type { RegisteredSurfacePlatform } from "../../src/surface/types";
-import { DurableWorkflowStore } from "../../src/workflow/durable-workflow-store";
+import type { RegisteredSurfacePlatform } from "@stanley2058/lilac-surface-contracts/types";
+import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
 import {
   canonicalJsonSha256,
   sha256,
   WORKFLOW_RUNTIME_VERSION,
-} from "../../src/workflow/workflow-definition";
+} from "@stanley2058/lilac-workflow/workflow-definition";
 import type {
   WorkflowOperation,
   WorkflowRevision,
   WorkflowRun,
-} from "../../src/workflow/workflow-domain";
-import { migratedWorkflowDb } from "../helpers/migrated-workflow-db";
-import { workflowSourceArtifactReferenceForTest } from "../workflow/workflow-test-blob-store";
+} from "@stanley2058/lilac-workflow/workflow-domain";
+import { migratedWorkflowDb } from "../../../../packages/workflow/tests/helpers/migrated-workflow-db";
+import { workflowSourceArtifactReferenceForTest } from "../../../../packages/workflow/tests/workflow-test-blob-store";
 
 export const CONFIG = parseCoreConfigV3ToUniversal({ configVersion: 3 });
 // The catalog lists claude-code only where its credentials exist, so CI pins it.
@@ -47,7 +47,6 @@ type SeedRunInput = {
     parentSessionId: string;
     parentRequestId?: string;
     sessionName?: string;
-    childRequestId?: string;
     title?: string;
   };
   finished?: { result: string };
@@ -118,7 +117,7 @@ export function createTargetFixture() {
             parentSessionId: subagent.parentSessionId,
             parentRequestClient: "native",
             parentToolCallId: `spawn-${input.id}`,
-            childRequestId: subagent.childRequestId ?? `child-${input.id}`,
+            childRequestId: `child-${input.id}`,
             childSessionId: `sub:${subagent.parentSessionId}:named:${sessionName}`,
             profile: "full",
             sessionName,
@@ -171,6 +170,40 @@ export function createTargetFixture() {
     };
     if (!store.createOperation(operation, "test-worker"))
       throw new Error("Could not seed operation");
+    const dispatched =
+      input.finished !== undefined ||
+      store.authorizeAgentDispatch({
+        requestId: `wfr:${input.id}:agent:0`,
+        runId,
+        operationId: "agent",
+        runOwnerId: "test-worker",
+        sessionId: childSessionId || `workflow:${runId}:agent`,
+        platform: "unknown",
+        policy: {
+          runId,
+          operationId: "agent",
+          dispatchEpoch: sha256(input.id).slice(0, 32),
+          profile: "full",
+          model: null,
+          reasoning: null,
+          resolvedModelRequest: {
+            spec: "provider/model",
+            provider: "provider",
+            modelId: "model",
+            reasoningDisplay: "simple",
+          },
+          cwd: dir,
+          originSession: {
+            requestId: run.origin.requestId,
+            sessionId: run.origin.sessionId,
+            client: run.origin.client,
+            userId: run.origin.userId,
+          },
+        },
+        now,
+        staleOwnerBefore: now,
+      }) !== null;
+    if (!dispatched) throw new Error("Could not seed dispatch");
     if (input.finished)
       store.transitionRun({
         runId,

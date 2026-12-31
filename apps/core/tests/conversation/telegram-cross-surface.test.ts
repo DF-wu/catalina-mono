@@ -7,33 +7,33 @@ import { Result } from "better-result";
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
 
 import { readGeneratedPayload } from "../surface/bridge/bus-agent-runner-test-support";
-import { DiscordSearchStore } from "../../src/surface/store/discord-search-store";
+import { DiscordSearchStore } from "@stanley2058/lilac-discord-store/discord-search-store";
 import { TelegramSurfaceStore } from "../../src/surface/telegram/store/telegram-surface-store";
 import {
   installTelegramConversationSource,
   readTelegramConversationAttachments,
   readTelegramConversationMessages,
   readTelegramConversationThreads,
-} from "../../src/surface/telegram/telegram-conversation-source";
-import { ConversationThreadSearchPool } from "../../src/conversation/thread-search-pool";
+} from "@stanley2058/lilac-conversation-memory/telegram-conversation-source";
+import { ConversationThreadSearchPool } from "@stanley2058/lilac-conversation-memory/thread-search-pool";
 import {
   ConversationThreadStore,
   type ConversationThreadSearchHit,
-} from "../../src/conversation/thread-store";
+} from "@stanley2058/lilac-conversation-memory/thread-store";
 import {
   ConversationThreadService,
   createConversationThreadToolService,
   type ConversationThreadSummarizer,
-} from "../../src/conversation/thread-service";
+} from "@stanley2058/lilac-conversation-memory/thread-service";
 import {
   threadSummarizationHydrationRequestSchema,
   threadSummarizationWorkerRequestSchema,
-} from "../../src/conversation/thread-summarization-worker-protocol";
+} from "../../../../packages/conversation-memory/src/thread-summarization-worker-protocol";
 import { ConversationThread } from "../../src/tool-server/tools/conversation-thread";
 import {
   maybeBuildAutoInjectedThreadSearchMessages,
   conversationSurfaceOfRequestClient,
-} from "../../src/surface/bridge/bus-agent-runner";
+} from "../../src/surface/bridge/bus-agent-runner/auto-inject-thread-search";
 
 const CHAT = "-100123";
 const TOPIC = `${CHAT}:7`;
@@ -458,32 +458,37 @@ describe("telegram conversation source", () => {
       (await service.search({ query: "deployment", mode: "lexical" })).unwrap().results,
     ).toEqual([]);
     expect((await service.read({ threadId: chat })).isErr()).toBe(true);
-    expect(await service.getAutoInjectRankingCorpusDocuments()).toEqual([]);
+    expect(
+      (
+        await service.getAutoInjectRankingCorpus({
+          searches: [{ queries: ["deployment"], aboutness }],
+        })
+      ).documentCount,
+    ).toBe(0);
   });
 
-  test("the Jev shortlist follows the chat allowlist and refreshes deleted sessions", async () => {
+  test("lexical search follows the chat allowlist and refreshes deleted sessions", async () => {
     const chat = seedChat();
     seedChat(OTHER_CHAT);
     const refreshed = await service.runSummarization({ now: Date.now() });
     expect(refreshed.summarized).toBe(2);
 
     const shortlist = (
-      await service.shortlistAutoInjectCandidates({
-        text: "deployment",
+      await service.search({
+        query: "deployment",
         limit: 5,
-        semanticFallback: false,
+        mode: "lexical",
       })
     ).unwrap();
-    expect(shortlist.source).toBe("lexical");
     expect(shortlist.results.map((hit) => hit.threadId)).toEqual([chat]);
     expect(shortlist.results[0]?.surface).toBe("telegram");
 
     for (const id of ["1", "2"]) telegram.markDeleted({ sessionId: CHAT, messageId: id });
     const afterDelete = (
-      await service.shortlistAutoInjectCandidates({
-        text: "deployment",
+      await service.search({
+        query: "deployment",
         limit: 5,
-        semanticFallback: false,
+        mode: "lexical",
       })
     ).unwrap();
     expect(afterDelete.results).toEqual([]);
@@ -650,15 +655,15 @@ describe("Telegram search through the actual worker pool", () => {
       expect(result.results.map((hit) => hit.threadId)).toEqual([chat]);
     }
     const shortlist = (
-      await service.shortlistAutoInjectCandidates({
-        text: "deployment",
-        semanticFallback: true,
+      await service.search({
+        query: "deployment",
+        mode: "hybrid",
+        queryAboutness: aboutness,
         limit: 5,
         participantSurface: "telegram",
         participantIdsAny: ["alice"],
       })
     ).unwrap();
-    expect(shortlist.source).toBe("hybrid");
     expect(shortlist.results.map((hit) => hit.threadId)).toEqual([chat]);
     cfg.conversation.thread.autoInject.enabled = true;
     cfg.conversation.thread.autoInject.minTextUnits = 1;
@@ -684,14 +689,21 @@ describe("Telegram search through the actual worker pool", () => {
       ).toEqual([]);
     expect(
       (
-        await service.shortlistAutoInjectCandidates({
-          text: "deployment",
-          semanticFallback: true,
+        await service.search({
+          query: "deployment",
+          mode: "hybrid",
+          queryAboutness: aboutness,
           limit: 5,
         })
       ).unwrap().results,
     ).toEqual([]);
-    expect(await service.getAutoInjectRankingCorpusDocuments()).toEqual([]);
+    expect(
+      (
+        await service.getAutoInjectRankingCorpus({
+          searches: [{ queries: ["deployment"], aboutness }],
+        })
+      ).documentCount,
+    ).toBe(0);
     expect(await recall()).toEqual([]);
   });
 

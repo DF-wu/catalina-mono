@@ -5,9 +5,9 @@ import path from "node:path";
 import { asSchema } from "ai";
 import { Result } from "better-result";
 
-import type { SurfaceThreadControlPort } from "../../src/surface/thread-control";
+import type { SurfaceThreadControlPort } from "@stanley2058/lilac-surface-contracts/thread-control";
 import { createContextTool, type ContextToolOptions } from "../../src/tools/context";
-import { workflowStoreValue } from "../workflow/workflow-store-test-helpers";
+import { authFailure, type NativeAuthError } from "../../../../packages/surface-native/src/auth";
 import {
   CONFIG,
   createTargetFixture,
@@ -179,7 +179,7 @@ describe("context tool", () => {
 
   it("pages workflow operations from storage beyond the first thousand", async () => {
     const workflow = seedRun({ id: "paged" });
-    const base = workflowStoreValue(store.listOperations(workflow.runId))[0]!;
+    const base = store.listOperations(workflow.runId).unwrap()[0]!;
     for (let index = 0; index < 1_001; index += 1)
       store.createOperation(
         {
@@ -348,9 +348,9 @@ describe("context tool", () => {
     } as typeof CONFIG;
     const threadCalls: unknown[] = [];
     const sessionLimits: (number | undefined)[] = [];
-    let links = ["d-owner"];
+    let links: Result<readonly string[], NativeAuthError> = Result.ok(["d-owner"]);
     const native = {
-      linkedDiscordIds: async (userId: string) => (userId === "owner" ? links : []),
+      linkedDiscordIds: async (userId: string) => (userId === "owner" ? links : Result.ok([])),
       threads: (userId: string, input: unknown) => {
         threadCalls.push({ userId, input });
         return Result.ok({
@@ -431,9 +431,51 @@ describe("context tool", () => {
       call(unlinked, { action: "list", scope: "user", client: "discord" }),
     ).rejects.toThrow(/no linked discord account/u);
 
-    links = [];
+    links = Result.ok([]);
     await expect(call(built, { action: "list", scope: "user", client: "discord" })).rejects.toThrow(
       /no linked discord account/u,
+    );
+
+    links = Result.err(authFailure("unavailable", "Provider user is unavailable"));
+    await expect(call(built, { action: "list", scope: "user", client: "discord" })).rejects.toThrow(
+      /account provider is unavailable/u,
+    );
+  });
+
+  it("lists the configured owner's threads and runs for a heartbeat", async () => {
+    const config = {
+      ...CONFIG,
+      surface: {
+        ...CONFIG.surface,
+        native: {
+          ...CONFIG.surface.native,
+          auth: { ...CONFIG.surface.native.auth, ownerId: "owner" },
+        },
+      },
+    } as typeof CONFIG;
+    const native = {
+      linkedDiscordIds: async () => Result.ok([]),
+      threads: (userId: string) =>
+        Result.ok({ items: [{ id: userId, title: "Plan", updatedAt: 5_000, active: false }] }),
+    } as never;
+    const requestContext = primaryContext({
+      sessionId: "__heartbeat__",
+      requestClient: "unknown",
+      serverOwnedRequest: undefined,
+      requestInitiator: undefined,
+      requestInitiatorSessionId: undefined,
+    });
+    const run = seedRun({ id: "mine", subagent: { parentSessionId: "native:another-thread" } });
+    const options = { config, directory: { native }, requestContext };
+    const heartbeat = build({ ...options, heartbeat: true });
+
+    const threads = await call(heartbeat, { action: "list", scope: "user" });
+    expect(threads.items).toMatchObject([{ kind: "thread", ref: "native:owner" }]);
+    const runs = await call(heartbeat, { action: "list", scope: "user", kind: "subagent" });
+    expect(runs.items).toMatchObject([{ ref: run.runId, controllable: false }]);
+
+    await expect(call(build(options), { action: "list", scope: "user" })).rejects.toThrow(
+      /no verified surface user/u,
     );
   });
 
@@ -528,7 +570,7 @@ describe("context tool", () => {
     };
     const built = build({
       threadControl: { resolve: (platform) => (platform === "native" ? nativePort : null) },
-      directory: { native: { linkedDiscordIds: async () => [] } as never },
+      directory: { native: { linkedDiscordIds: async () => Result.ok([]) } as never },
     });
     await expect(call(built, { action: "read", ref: child.runId })).rejects.toThrow(/cannot read/u);
   });
@@ -616,7 +658,7 @@ describe("context tool", () => {
     function directory(options: { memory?: boolean; linked?: boolean } = {}) {
       return {
         native: {
-          linkedDiscordIds: async () => (options.linked ? ["d-owner"] : []),
+          linkedDiscordIds: async () => Result.ok(options.linked ? ["d-owner"] : []),
           canRead: (_userId: string, threadId: string) => threadId === "t-mine",
         } as never,
         ...(options.memory ? { conversationThreads: { search: async () => ({}) } as never } : {}),
@@ -656,10 +698,51 @@ describe("context tool", () => {
         },
       ]);
 
-      await expect(
-        call(built, { action: "read", ref: "native:t-mine#m1", before: "m0" }),
-      ).rejects.toThrow(/omit # from ref/u);
       await expect(call(built, { action: "read", ref: "t-mine" })).rejects.toThrow(/not a ref/u);
+    });
+
+    it("pages from a cursor when the ref still names an item", async () => {
+      const reads: Read[] = [];
+      const built = build({ threadControl: ports(reads), directory: directory() });
+      const ref = "native:t-mine#m1";
+      await call(built, { action: "read", ref, after: "m9" });
+      await call(built, { action: "read", ref, before: "m0" });
+      const page = { view: "messages", limit: 20, maxCharsPerItem: 2_000 };
+      expect(reads.map((read) => read.input)).toEqual([
+        { ...page, after: "m9" },
+        { ...page, before: "m0" },
+      ]);
+      await expect(
+        call(built, { action: "read", ref, after: "m9", textOffset: 5 }),
+      ).rejects.toThrow(/omit before and after/u);
+    });
+
+    it("names a thread's parent channel, except to a restricted run", async () => {
+      const discord = {
+        read: async (_caller: unknown, threadId: string) =>
+          Result.ok({
+            threadId,
+            parentThreadId: "100",
+            title: "Deploy fails",
+            activeRunId: null,
+            items: [],
+            hasMore: false,
+          }),
+      } as unknown as SurfaceThreadControlPort;
+      const options = {
+        threadControl: { resolve: () => discord },
+        directory: directory({ memory: true }),
+      };
+      const input = { action: "read", ref: "discord:111" };
+      const read = await call(build({ ...options, requestContext: discordPrimary }), input);
+      expect(read).toMatchObject({ ref: "discord:111", parentRef: "discord:100" });
+      expect(read).not.toHaveProperty("parentThreadId");
+      const restricted = await call(
+        build({ ...options, requestContext: { ...discordPrimary, safetyMode: "restricted" } }),
+        input,
+      );
+      expect(restricted).not.toHaveProperty("parentRef");
+      expect(restricted).not.toHaveProperty("parentThreadId");
     });
 
     it("reads other users' native threads only through memory, and only their messages", async () => {
@@ -860,7 +943,7 @@ describe("context tool", () => {
     function sources(calls: Record<string, unknown>[]) {
       return {
         native: {
-          linkedDiscordIds: async () => [],
+          linkedDiscordIds: async () => Result.ok([]),
           memoryMessages: (input: object) => {
             calls.push({ source: "memory", ...input });
             return Result.ok([
@@ -955,6 +1038,26 @@ describe("context tool", () => {
       }
     });
 
+    it("searches only topics when given only about", async () => {
+      const calls: Record<string, unknown>[] = [];
+      const built = build({ config, directory: sources(calls) });
+      const about = "Moving the auth service from sessions to JWT";
+      const found = await call(built, { action: "search", about });
+      expect(calls).toEqual([expect.objectContaining({ source: "topics", query: about })]);
+      expect(found.items).toEqual([
+        expect.objectContaining({ ref: "native:t1#m2", matchedBy: "topic" }),
+      ]);
+
+      const { conversationThreads: _memory, ...withoutMemory } = sources([]);
+      for (const requestContext of [primaryContext(), primaryContext({ safetyMode: "restricted" })])
+        await expect(
+          call(build({ config, directory: withoutMemory, requestContext }), {
+            action: "search",
+            about,
+          }),
+        ).rejects.toThrow(/cannot search; pass query/u);
+    });
+
     it("searches topics and Discord at the same time", async () => {
       const topicsStarted = Promise.withResolvers<void>();
       const discordStarted = Promise.withResolvers<void>();
@@ -1009,7 +1112,7 @@ describe("context tool", () => {
         config,
         directory: {
           native: {
-            linkedDiscordIds: async () => [],
+            linkedDiscordIds: async () => Result.ok([]),
             userMessages: () =>
               Result.ok([message("t1", "m1", `${"a".repeat(500)} jwt ${"b".repeat(500)}`)]),
           } as never,
@@ -1065,7 +1168,7 @@ describe("context tool", () => {
       await expect(call(built, { action: "search", query: "x", since: "lately" })).rejects.toThrow(
         /since must be an ISO time/u,
       );
-      await expect(call(built, { action: "search" })).rejects.toThrow(/requires query/u);
+      await expect(call(built, { action: "search" })).rejects.toThrow(/requires query or about/u);
       await expect(call(built, { action: "search", query: "x", ref: "native:t1" })).rejects.toThrow(
         /in, not ref/u,
       );

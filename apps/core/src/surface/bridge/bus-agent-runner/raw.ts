@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { MsgRefFor } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 import {
   isRecord,
   MODEL_REASONING_EFFORTS,
@@ -104,6 +105,7 @@ const requestControlRawSchema = z.strictObject({
   cancel: booleanTrueSchema,
   cancelQueued: booleanTrueSchema,
   messageId: optionalStringSchema,
+  workflowDispatchEpoch: optionalStringSchema,
 });
 
 const subagentRawSchema = z
@@ -187,6 +189,8 @@ export type RequestControl = {
   cancel: boolean;
   cancelQueued: boolean;
   targetMessageId: string | null;
+  /** The only dispatch of the request that a workflow's cancel stops. A resumed run gets a new one. */
+  targetDispatchEpoch: string | null;
 };
 
 const jobWakeRawSchema = z
@@ -213,11 +217,18 @@ export function parseRequestControlFromRaw(raw: unknown): RequestControl {
       cancel: false,
       cancelQueued: false,
       targetMessageId: null,
+      targetDispatchEpoch: null,
     };
   }
 
   const ownDataProperty = (
-    key: "requiresActive" | "autoFollowUp" | "cancel" | "cancelQueued" | "messageId",
+    key:
+      | "requiresActive"
+      | "autoFollowUp"
+      | "cancel"
+      | "cancelQueued"
+      | "messageId"
+      | "workflowDispatchEpoch",
   ) => {
     const descriptor = Object.getOwnPropertyDescriptor(raw, key);
     return descriptor && "value" in descriptor ? descriptor.value : undefined;
@@ -228,6 +239,7 @@ export function parseRequestControlFromRaw(raw: unknown): RequestControl {
     cancel: ownDataProperty("cancel"),
     cancelQueued: ownDataProperty("cancelQueued"),
     messageId: ownDataProperty("messageId"),
+    workflowDispatchEpoch: ownDataProperty("workflowDispatchEpoch"),
   });
   if (!parsed.success) {
     return {
@@ -236,6 +248,7 @@ export function parseRequestControlFromRaw(raw: unknown): RequestControl {
       cancel: false,
       cancelQueued: false,
       targetMessageId: null,
+      targetDispatchEpoch: null,
     };
   }
 
@@ -246,11 +259,44 @@ export function parseRequestControlFromRaw(raw: unknown): RequestControl {
     cancel: record.cancel === true,
     cancelQueued: record.cancelQueued === true,
     targetMessageId: record.messageId ?? null,
+    targetDispatchEpoch: record.workflowDispatchEpoch ?? null,
   };
+}
+
+/** Input for a running agent names no dispatch and goes with the one that it joined. */
+export function controlsDispatchOf(
+  control: RequestControl,
+  raw: AgentRunnerRaw | undefined,
+): boolean {
+  const dispatchEpoch =
+    parseWorkflowRequestHintFromRaw(raw)?.dispatchEpoch ??
+    parseRequestControlFromRaw(raw).targetDispatchEpoch;
+  if (control.targetDispatchEpoch === null || dispatchEpoch === null) return true;
+  return dispatchEpoch === control.targetDispatchEpoch;
 }
 
 export function parseBufferedForActiveRequestIdFromRaw(raw: unknown): string | null {
   return parseRouterRaw(raw)?.bufferedForActiveRequestId ?? null;
+}
+
+const discordInputOriginSchema = z
+  .object({
+    authenticatedOrigin: z
+      .object({
+        messageRef: z.object({
+          platform: z.literal("discord"),
+          channelId: z.string().min(1),
+          messageId: z.string().min(1),
+        }),
+      })
+      .loose(),
+  })
+  .loose();
+
+/** The projected origin belongs to the request and can name another message. */
+export function parseDiscordInputRefFromRaw(raw: unknown): MsgRefFor<"discord"> | null {
+  const parsed = discordInputOriginSchema.safeParse(raw);
+  return parsed.success ? parsed.data.authenticatedOrigin.messageRef : null;
 }
 
 export function getChainMessageIdsFromRaw(raw: unknown): readonly string[] {

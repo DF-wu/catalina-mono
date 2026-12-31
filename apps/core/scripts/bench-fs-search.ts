@@ -1,10 +1,8 @@
 import { performance } from "node:perf_hooks";
 import { resolve } from "node:path";
 
-import { FileSystem, expandTilde, type FsBackend } from "@stanley2058/lilac-fs";
+import { FileSystem, expandTilde } from "@stanley2058/lilac-fs";
 import { Result, TaggedError, type Result as ResultType } from "better-result";
-
-type BackendSelection = FsBackend | "all";
 
 type BenchmarkCase =
   | {
@@ -26,7 +24,6 @@ type BenchmarkOptions = {
   root: string;
   runs: number;
   warmups: number;
-  backend: BackendSelection;
 };
 
 export class BenchmarkArgumentError extends TaggedError("BenchmarkArgumentError")<{
@@ -34,7 +31,6 @@ export class BenchmarkArgumentError extends TaggedError("BenchmarkArgumentError"
 }> {}
 
 export class BenchmarkSearchError extends TaggedError("BenchmarkSearchError")<{
-  readonly operation: "glob" | "grep";
   readonly message: string;
 }> {}
 
@@ -81,16 +77,6 @@ function parsePositiveInt(
   return Result.ok(value);
 }
 
-function parseBackend(
-  raw: string | undefined,
-): ResultType<BackendSelection, BenchmarkArgumentError> {
-  if (raw === undefined || raw === "all") return Result.ok("all");
-  if (raw === "fff" || raw === "node-rg") return Result.ok(raw);
-  return Result.err(
-    new BenchmarkArgumentError({ message: "backend must be one of: all, fff, node-rg" }),
-  );
-}
-
 export function parseBenchmarkArgs(
   argv: readonly string[],
 ): ResultType<BenchmarkOptions | "help", BenchmarkArgumentError> {
@@ -98,7 +84,6 @@ export function parseBenchmarkArgs(
     let root = process.cwd();
     let runs = 20;
     let warmups = 3;
-    let backend: BackendSelection = "all";
 
     for (let i = 0; i < argv.length; i++) {
       const arg = argv[i];
@@ -114,10 +99,6 @@ export function parseBenchmarkArgs(
         warmups = yield* parsePositiveInt(argv[++i], "warmups");
         continue;
       }
-      if (arg === "--backend") {
-        backend = yield* parseBackend(argv[++i]);
-        continue;
-      }
       if (arg === "--help" || arg === "-h") {
         return Result.ok<"help">("help");
       }
@@ -128,13 +109,8 @@ export function parseBenchmarkArgs(
       root: resolve(expandTilde(root)),
       runs,
       warmups,
-      backend,
     });
   });
-}
-
-function selectedBackends(selection: BackendSelection): FsBackend[] {
-  return selection === "all" ? ["node-rg", "fff"] : [selection];
 }
 
 function elapsedMs(startMs: number): number {
@@ -160,7 +136,7 @@ function countGlobResult(
   result: Awaited<ReturnType<FileSystem["glob"]>>,
 ): ResultType<number, BenchmarkSearchError> {
   if (result.error) {
-    return Result.err(new BenchmarkSearchError({ operation: "glob", message: result.error }));
+    return Result.err(new BenchmarkSearchError({ message: result.error }));
   }
   return Result.ok(result.mode === "default" ? result.paths.length : result.entries.length);
 }
@@ -169,7 +145,7 @@ function countGrepResult(
   result: Awaited<ReturnType<FileSystem["grep"]>>,
 ): ResultType<number, BenchmarkSearchError> {
   if (result.error) {
-    return Result.err(new BenchmarkSearchError({ operation: "grep", message: result.error }));
+    return Result.err(new BenchmarkSearchError({ message: result.error }));
   }
   return Result.ok(result.results.length);
 }
@@ -203,45 +179,41 @@ export async function runBenchmark(
       `fs-search benchmark root=${options.root} warmups=${options.warmups} runs=${options.runs}\n`,
     );
 
-    for (const backend of selectedBackends(options.backend)) {
-      const fsTool = new FileSystem(options.root, { fsBackend: backend });
-      process.stdout.write(`\nbackend=${backend}\n`);
-
-      for (const benchmarkCase of CASES) {
-        let lastCount = 0;
-        const warmupStart = performance.now();
-        for (let i = 0; i < options.warmups; i++) {
-          lastCount = yield* Result.await(runCase(fsTool, benchmarkCase));
-        }
-        const warmupMs = elapsedMs(warmupStart);
-
-        const samples: number[] = [];
-        for (let i = 0; i < options.runs; i++) {
-          const start = performance.now();
-          lastCount = yield* Result.await(runCase(fsTool, benchmarkCase));
-          samples.push(elapsedMs(start));
-        }
-
-        process.stdout.write(
-          [
-            `case=${benchmarkCase.name}`,
-            `kind=${benchmarkCase.kind}`,
-            `count=${lastCount}`,
-            `warmup_ms=${formatMs(warmupMs)}`,
-            `median_ms=${formatMs(median(samples))}`,
-            `mean_ms=${formatMs(mean(samples))}`,
-            `min_ms=${formatMs(Math.min(...samples))}`,
-            `max_ms=${formatMs(Math.max(...samples))}`,
-          ].join(" ") + "\n",
-        );
+    const fsTool = new FileSystem(options.root);
+    for (const benchmarkCase of CASES) {
+      let lastCount = 0;
+      const warmupStart = performance.now();
+      for (let i = 0; i < options.warmups; i++) {
+        lastCount = yield* Result.await(runCase(fsTool, benchmarkCase));
       }
+      const warmupMs = elapsedMs(warmupStart);
+
+      const samples: number[] = [];
+      for (let i = 0; i < options.runs; i++) {
+        const start = performance.now();
+        lastCount = yield* Result.await(runCase(fsTool, benchmarkCase));
+        samples.push(elapsedMs(start));
+      }
+
+      process.stdout.write(
+        [
+          `case=${benchmarkCase.name}`,
+          `kind=${benchmarkCase.kind}`,
+          `count=${lastCount}`,
+          `warmup_ms=${formatMs(warmupMs)}`,
+          `median_ms=${formatMs(median(samples))}`,
+          `mean_ms=${formatMs(mean(samples))}`,
+          `min_ms=${formatMs(Math.min(...samples))}`,
+          `max_ms=${formatMs(Math.max(...samples))}`,
+        ].join(" ") + "\n",
+      );
     }
     return Result.ok(undefined);
   });
 }
 
 const HELP_TEXT = [
-  "Usage: bun scripts/bench-fs-search.ts [--root PATH] [--backend all|fff|node-rg] [--warmups N] [--runs N]",
+  "Usage: bun scripts/bench-fs-search.ts [--root PATH] [--warmups N] [--runs N]",
   "",
   "Examples:",
   "  bun run bench:fs-search",
@@ -250,25 +222,16 @@ const HELP_TEXT = [
 
 if (import.meta.main) {
   const parsed = parseBenchmarkArgs(process.argv.slice(2));
-  const run = parsed.match({
-    ok: (options) => async () => {
-      if (options === "help") {
-        process.stdout.write(`${HELP_TEXT}\n`);
-        return;
-      }
-      const benchmark = await runBenchmark(options);
-      benchmark.match({
-        ok: () => undefined,
-        err: (error) => () => {
-          process.stderr.write(`${error.message}\n`);
-          process.exitCode = 1;
-        },
-      })?.();
-    },
-    err: (error) => async () => {
-      process.stderr.write(`${error.message}\n`);
+  if (parsed.isErr()) {
+    process.stderr.write(`${parsed.error.message}\n`);
+    process.exitCode = 1;
+  } else if (parsed.value === "help") {
+    process.stdout.write(`${HELP_TEXT}\n`);
+  } else {
+    const benchmark = await runBenchmark(parsed.value);
+    if (benchmark.isErr()) {
+      process.stderr.write(`${benchmark.error.message}\n`);
       process.exitCode = 1;
-    },
-  });
-  await run();
+    }
+  }
 }

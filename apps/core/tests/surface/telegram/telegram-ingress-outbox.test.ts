@@ -14,7 +14,7 @@ import {
   telegramIngressDedupeKey,
 } from "../../../src/surface/telegram/telegram-ingress";
 import { TelegramSurfaceStore } from "../../../src/surface/telegram/store/telegram-surface-store";
-import type { AdapterEvent } from "../../../src/surface/events";
+import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
 import { FakeBotApiServer } from "./fake-bot-api-server";
 import { BOT_USER_ID, BOT_USERNAME, makeMessage } from "./telegram-fixtures";
 

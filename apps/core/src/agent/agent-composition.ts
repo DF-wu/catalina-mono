@@ -1,14 +1,13 @@
-import type { StoredResourceProviderTarget } from "../transcript/stored-message-materialization";
+import type { BlobStore } from "@stanley2058/lilac-blob-storage";
+import type { StoredResourceProviderTarget } from "@stanley2058/lilac-transcript/stored-message-materialization";
 import type { ResolvedModelPlan, ModelCapabilityInfo } from "@stanley2058/lilac-utils";
 import type { BuiltLevel1Toolset } from "../plugins";
-import type { RunCorePrimaryLineage } from "../shared/core-primary-lineage";
+import type { RunCorePrimaryLineage } from "@stanley2058/lilac-event-bus/run-primary-lineage";
 import {
   buildExperimentalDownloadForAnthropicFallback,
   isAnthropicModelSpec,
   withStableAnthropicUpstreamOrder,
-  type AnthropicFallbackBlobStore,
 } from "./anthropic-fallback-media";
-import type { InferOk, InferErr } from "better-result";
 import type { ModelMessage, ToolSet } from "ai";
 import type {
   AiSdkPiAgentOptions,
@@ -46,7 +45,10 @@ import {
 } from "@stanley2058/lilac-utils/model-provider";
 import { resolveOpenAIResponsesConnectionOptions } from "@stanley2058/lilac-utils/openai-responses-connection";
 import type { AgentRunProfile } from "../surface/bridge/bus-agent-runner/raw";
-import type { TranscriptStore, TranscriptSnapshot } from "../transcript/transcript-store";
+import type {
+  TranscriptStore,
+  TranscriptSnapshot,
+} from "@stanley2058/lilac-transcript/transcript-store";
 import {
   prepareCoreNamedHistoryView,
   shouldReplayCoreNamedHistory,
@@ -152,15 +154,8 @@ export function createCoreAgentAdapter(
       },
     };
   }
-  const resolvedConnection = resolveOpenAIResponsesConnectionOptions(settings);
-  const connection = resolvedConnection.match<
-    | { kind: "ready"; value: InferOk<typeof resolvedConnection> }
-    | { kind: "invalid"; error: InferErr<typeof resolvedConnection> }
-  >({
-    ok: (value) => ({ kind: "ready" as const, value }),
-    err: (error) => ({ kind: "invalid" as const, error }),
-  });
-  if (connection.kind === "invalid") return signalCompositionHost(connection.error);
+  const connection = resolveOpenAIResponsesConnectionOptions(settings);
+  if (connection.isErr()) return signalCompositionHost(connection.error);
   return new OpenAIResponsesAgentAdapter({
     model: resolved.modelId,
     transport: settings.responsesTransport,
@@ -176,7 +171,6 @@ export function createCoreAgentAdapter(
       ...options,
       model: createOpenAIResponsesSseModelProvider().responses(resolved.modelId),
     }),
-    executionMode: "single-agent",
   });
 }
 function signalCompositionHost(error: Error): never {
@@ -267,7 +261,6 @@ export function createCoreAgentComposition(input: {
           targetFamily,
         }),
         targetFamily,
-        modelSpecifier: binding.resolved.spec,
         canonicalStartIndex: context.canonicalStartIndex,
       });
     }
@@ -280,8 +273,6 @@ export function createCoreAgentComposition(input: {
         sourceTranscript: input.sourceTranscript,
         targetFamily,
       }),
-      targetFamily,
-      modelSpecifier: binding.resolved.spec,
     });
   };
   const recoverProtocolFailure = (
@@ -352,15 +343,8 @@ export function createCoreAgentComposition(input: {
         reasoning: agent.state.reasoning,
         abortSignal,
       });
-      const result = compacted.match<
-        | { kind: "ready"; value: InferOk<typeof compacted> }
-        | { kind: "failed"; error: InferErr<typeof compacted> }
-      >({
-        ok: (value) => ({ kind: "ready" as const, value }),
-        err: (error) => ({ kind: "failed" as const, error }),
-      });
-      if (result.kind === "failed") return signalCompositionHost(result.error);
-      return result.value;
+      if (compacted.isErr()) return signalCompositionHost(compacted.error);
+      return compacted.value;
     },
     serverCompactionEnabled: () => {
       const key = configuredReplayKey();
@@ -407,7 +391,7 @@ export function prepareCoreProviderBinding(input: {
   readonly reasoningDisplay: CoreConfig["agent"]["reasoningDisplay"];
   readonly systemPrompt: string;
   readonly sessionId: string;
-  readonly blobStore: AnthropicFallbackBlobStore;
+  readonly blobStore: BlobStore;
 }) {
   const { resolved, reasoningDisplay, systemPrompt, sessionId, blobStore } = input;
   const anthropicModel = isAnthropicModelSpec(resolved.spec);

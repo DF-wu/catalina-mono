@@ -36,7 +36,6 @@ const LN_OPTIONS_WITH_VALUE = new Set(["-S", "--suffix"]);
 const TRUNCATE_OPTIONS_WITH_VALUE = new Set(["-r", "--reference", "-s", "--size"]);
 
 class GitMetadataReadFailed extends TaggedError("GitMetadataReadFailed")<{
-  readonly markerPath: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
@@ -46,24 +45,22 @@ function readGitMetadataFile(markerPath: string): ResultType<string, GitMetadata
     try: () => readFileSync(markerPath, "utf8"),
     catch: (cause) => ({ cause }),
   });
-  const outcome = captured.match<{ readonly value: string } | { readonly cause: unknown }>({
-    ok: (value) => ({ value }),
-    err: ({ cause }) => ({ cause }),
-  });
-  if ("value" in outcome) return Result.ok(outcome.value);
-  if (Panic.is(outcome.cause)) throw outcome.cause;
-  return Result.err(
-    new GitMetadataReadFailed({
-      markerPath,
-      cause: outcome.cause,
-      message: "Git metadata marker could not be read",
-    }),
-  );
+  if (captured.isErr()) {
+    if (Panic.is(captured.error.cause)) throw captured.error.cause;
+    return Result.err(
+      new GitMetadataReadFailed({
+        cause: captured.error.cause,
+        message: "Git metadata marker could not be read",
+      }),
+    );
+  }
+  return Result.ok(captured.value);
 }
 
 export function analyzeDestructiveFilesystemCommand(
   tokens: readonly string[],
   cwd: string | null | undefined,
+  onOtherHost = false,
 ): BashSafetyViolation | null {
   const command = getBasename(stripExpansionMarkers(tokens[0] ?? "")).toLowerCase();
 
@@ -72,8 +69,8 @@ export function analyzeDestructiveFilesystemCommand(
     tokens,
   );
   if (
-    mutationTargets.some((target) => isActiveGitMetadataPath(target, cwd, false)) ||
-    treeRemovalTargets.some((target) => isActiveGitMetadataPath(target, cwd, true))
+    mutationTargets.some((target) => isGitMetadataPath(target, cwd, onOtherHost)) ||
+    (!onOtherHost && treeRemovalTargets.some((target) => containsActiveGitMetadata(target, cwd)))
   ) {
     return bashSafetyViolation("protected_git_metadata", REASON_GIT_METADATA);
   }
@@ -149,8 +146,9 @@ function mutationTargets(targets: string[]): {
 export function analyzeGitMetadataOutputPath(
   target: string,
   cwd: string | null | undefined,
+  onOtherHost = false,
 ): BashSafetyViolation | null {
-  return isActiveGitMetadataPath(target, cwd, false)
+  return isGitMetadataPath(target, cwd, onOtherHost)
     ? bashSafetyViolation("protected_git_metadata", REASON_GIT_METADATA)
     : null;
 }
@@ -272,9 +270,9 @@ function extractWriterArguments(
   return { positionals, targetDirectories };
 }
 
-function extractPositionals(
+export function extractPositionals(
   tokens: readonly string[],
-  optionsWithValue: ReadonlySet<string>,
+  optionsWithValue: ReadonlySet<string> = new Set(),
 ): string[] {
   const positionals: string[] = [];
   let pastDoubleDash = false;
@@ -330,55 +328,59 @@ function isStaticDevicePath(target: string, cwd: string | null | undefined): boo
   return resolved === "/dev" || resolved?.startsWith("/dev/") === true;
 }
 
-function isActiveGitMetadataPath(
+/** On another host, each `.git` that the working directory could belong to counts as active. */
+function isGitMetadataPath(
   target: string,
   cwd: string | null | undefined,
-  includeMetadataDescendants: boolean,
+  onOtherHost: boolean,
 ): boolean {
-  if (!cwd || !isStaticPath(target)) return false;
-  const path = stripExpansionMarkers(target);
-  if (!path || path === "-" || path.startsWith("-")) return false;
-  const resolvedTarget = isAbsolute(path) ? resolve(path) : resolve(cwd, path);
-
-  for (const metadataPath of activeGitMetadataPaths(cwd)) {
-    if (pathContains(metadataPath, resolvedTarget)) return true;
-    if (includeMetadataDescendants && pathContains(resolvedTarget, metadataPath)) return true;
-  }
-  return false;
+  const resolvedTarget = resolveStaticTarget(target, cwd);
+  if (!cwd || resolvedTarget === null) return false;
+  const metadataPaths = onOtherHost ? possibleGitMetadataPaths(cwd) : activeGitMetadataPaths(cwd);
+  return metadataPaths.some((metadataPath) => pathContains(metadataPath, resolvedTarget));
 }
 
-function activeGitMetadataPaths(cwd: string): string[] {
+function containsActiveGitMetadata(target: string, cwd: string | null | undefined): boolean {
+  const resolvedTarget = resolveStaticTarget(target, cwd);
+  if (!cwd || resolvedTarget === null) return false;
+  return activeGitMetadataPaths(cwd).some((metadataPath) =>
+    pathContains(resolvedTarget, metadataPath),
+  );
+}
+
+function resolveStaticTarget(target: string, cwd: string | null | undefined): string | null {
+  if (!cwd || !isStaticPath(target)) return null;
+  const path = stripExpansionMarkers(target);
+  if (!path || path.startsWith("-")) return null;
+  return resolve(cwd, path);
+}
+
+/** The `.git` in the directory and in each one above it. */
+function possibleGitMetadataPaths(cwd: string): string[] {
   const paths: string[] = [];
   let current = resolve(cwd);
   while (true) {
-    const candidate = join(current, ".git");
-    if (existsSync(candidate)) {
-      paths.push(candidate);
-      const gitMetadata = readGitMetadataFile(candidate).match<
-        { readonly value: string } | { readonly value: null }
-      >({
-        ok: (value) => ({ value }),
-        err: () => ({ value: null }),
-      });
-      const gitDir =
-        gitMetadata.value === null ? null : parseGitDirMarker(gitMetadata.value, candidate);
-      if (gitDir) {
-        paths.push(gitDir);
-        const commonMetadata = readGitMetadataFile(join(gitDir, "commondir")).match<
-          { readonly value: string } | { readonly value: null }
-        >({
-          ok: (value) => ({ value }),
-          err: () => ({ value: null }),
-        });
-        const commonDir =
-          commonMetadata.value === null ? null : parseCommonDir(commonMetadata.value, gitDir);
-        if (commonDir) paths.push(commonDir);
-      }
-    }
+    paths.push(join(current, ".git"));
     const parent = dirname(current);
     if (parent === current) return paths;
     current = parent;
   }
+}
+
+function activeGitMetadataPaths(cwd: string): string[] {
+  return possibleGitMetadataPaths(cwd)
+    .filter((candidate) => existsSync(candidate))
+    .flatMap((candidate) => [candidate, ...linkedGitDirectories(candidate)]);
+}
+
+/** Where the `.git` file of a worktree or submodule leads. */
+function linkedGitDirectories(candidate: string): string[] {
+  const gitMetadata = readGitMetadataFile(candidate).unwrapOr(null);
+  const gitDir = gitMetadata === null ? null : parseGitDirMarker(gitMetadata, candidate);
+  if (!gitDir) return [];
+  const commonMetadata = readGitMetadataFile(join(gitDir, "commondir")).unwrapOr(null);
+  const commonDir = commonMetadata === null ? null : parseCommonDir(commonMetadata, gitDir);
+  return commonDir ? [gitDir, commonDir] : [gitDir];
 }
 
 function parseGitDirMarker(content: string, markerPath: string): string | null {

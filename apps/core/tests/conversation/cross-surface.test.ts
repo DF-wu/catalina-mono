@@ -1,4 +1,4 @@
-import { ConversationThreadSearchPool } from "../../src/conversation/thread-search-pool";
+import { ConversationThreadSearchPool } from "@stanley2058/lilac-conversation-memory/thread-search-pool";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -6,12 +6,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Result } from "better-result";
 import { parseCoreConfigV1ToUniversal } from "@stanley2058/lilac-utils";
-import { NativeStore } from "../../src/surface/native/store";
-import * as nativeSource from "../../src/surface/native/conversation-source";
-import { NativeSearchStore } from "../../src/surface/native/store-search";
-import { NativeSearchService } from "../../src/surface/native/search";
-import { DiscordSearchStore } from "../../src/surface/store/discord-search-store";
-import { ConversationThreadStore } from "../../src/conversation/thread-store";
+import { NativeStore } from "@stanley2058/lilac-native-store/store";
+import * as nativeSource from "@stanley2058/lilac-native-store/conversation-source";
+import { NativeSearchStore } from "@stanley2058/lilac-native-store/store-search";
+import { NativeSearchService } from "@stanley2058/lilac-surface-native/search";
+import { DiscordSearchStore } from "@stanley2058/lilac-discord-store/discord-search-store";
+import { ConversationThreadStore } from "@stanley2058/lilac-conversation-memory/thread-store";
 import {
   ConversationThreadService,
   createConversationThreadAutoInjectUsageAccumulator,
@@ -19,11 +19,11 @@ import {
   createConversationThreadToolService,
   type ConversationThreadSummarizer,
   type ConversationThreadAttachmentHydrator,
-} from "../../src/conversation/thread-service";
+} from "@stanley2058/lilac-conversation-memory/thread-service";
 import { ConversationThread } from "../../src/tool-server/tools/conversation-thread";
-import { maybeBuildAutoInjectedThreadSearchMessages } from "../../src/surface/bridge/bus-agent-runner";
-import { migratedNativeDb } from "../helpers/migrated-native-dbs";
-import { migratedSearchDb } from "../helpers/migrated-search-db";
+import { maybeBuildAutoInjectedThreadSearchMessages } from "../../src/surface/bridge/bus-agent-runner/auto-inject-thread-search";
+import { migratedNativeDb } from "../../../../packages/native-store/tests/helpers/migrated-native-dbs";
+import { migratedSearchDb } from "../../../../packages/conversation-memory/tests/helpers/migrated-search-db";
 
 let dir: string;
 let db: Database;
@@ -41,6 +41,7 @@ const aboutness = {
   userWouldAskForThisAs: [],
   intentSummary: "deployment",
 };
+const rankingPlan = { searches: [{ queries: ["deployment moonlight"], aboutness }] };
 let summarize: ConversationThreadSummarizer;
 let hydrate: ConversationThreadAttachmentHydrator;
 let duringEmbedding: (() => void) | undefined;
@@ -222,7 +223,7 @@ test("unchanged native sources skip rescanning across hybrid query variants", as
     // The service still checks the recalled hit's revision after the network wait.
     expect(getThread).toHaveBeenCalledTimes(1);
     getThread.mockClear();
-    await service.getAutoInjectRankingCorpusDocuments();
+    await service.getAutoInjectRankingCorpus(rankingPlan);
     expect(getThread).not.toHaveBeenCalled();
     createNative("bob");
     index.refreshNativeThreads();
@@ -243,7 +244,7 @@ test("search observes deletion committed during an embedding request", async () 
     await service.search({ query: "deployment", mode: "hybrid", queryAboutness: aboutness })
   ).unwrap();
   expect(result.results).toEqual([]);
-  expect(await service.getAutoInjectRankingCorpusDocuments()).toEqual([]);
+  expect((await service.getAutoInjectRankingCorpus(rankingPlan)).documentCount).toBe(0);
 });
 
 test("a source commit only reloads messages for changed threads", async () => {
@@ -323,15 +324,106 @@ test("a source attached after store creation is materialized on its first refres
 
 test("failed native refreshes retry without a new source commit", () => {
   const item = createNative();
-  db.run("UPDATE native_records SET format_version=99 WHERE id=?", [item.id]);
+  db.run(
+    "INSERT INTO native_records(kind,id,updated_at,format_version,data_json) VALUES('deployment','instance',0,99,'{}')",
+  );
   for (let i = 0; i < 2; i++) {
     expect(() => index.refreshNativeThreads()).toThrow();
     expect(index.getThread(item.ref)).toBeNull();
   }
-  db.run("UPDATE native_records SET format_version=1 WHERE id=?", [item.id]);
+  db.run("DELETE FROM native_records WHERE kind='deployment'");
   index.refreshNativeThreads();
   expect(index.getThread(item.ref)).not.toBeNull();
 });
+
+test("a native thread that does not decode is skipped until it changes", async () => {
+  const broken = createNative();
+  const healthy = createNative("bob");
+  await service.runSummarization({ now: Date.now() });
+  const summary = index.getSummary(healthy.ref).unwrap();
+  const setState = (state: string) =>
+    db.run(
+      "UPDATE native_records SET data_json=json_set(data_json,'$.value.state',?), updated_at=updated_at+1 WHERE kind='turn' AND id=?",
+      [state, broken.turnId],
+    );
+  setState("no such state");
+  native
+    .postMessage("alice", broken.id, {
+      id: "later",
+      role: "assistant",
+      parts: [{ type: "text", text: "deployment later" }],
+    })
+    .unwrap();
+  const added = createNative();
+  const search = async () =>
+    (await service.search({ query: "deployment", mode: "lexical" }))
+      .unwrap()
+      .results.map((hit) => hit.threadId);
+  expect(await search()).toEqual([healthy.ref]);
+  expect(index.getSummary(healthy.ref).unwrap()).toEqual(summary);
+  expect(index.getThread(added.ref)).not.toBeNull();
+  expect(index.getThread(broken.ref)).toBeNull();
+
+  const readContent = spyOn(nativeSource, "readNativeConversationContentRevision");
+  try {
+    createNative();
+    index.refreshNativeThreads();
+    expect(readContent.mock.calls.map((call) => call[1])).not.toContain(broken.id);
+  } finally {
+    readContent.mockRestore();
+  }
+  setState("complete");
+  index.refreshNativeThreads();
+  expect(index.getThread(broken.ref)).not.toBeNull();
+});
+
+test("reading one thread does not read the messages of other threads", () => {
+  const nativeThread = createNative();
+  const other = createNative("bob");
+  const threads = [nativeThread.ref, createDiscord()];
+  index.refreshNativeThreads();
+  const read = () =>
+    threads.map((threadId) => ({
+      messages: index.listMessages(threadId).map((message) => message.text),
+      before: index.listMessagePositionsBefore(threadId, 1).length,
+      total: index.countThreadMessages(threadId),
+    }));
+  const expected = read();
+  expect(expected.map((thread) => thread.total)).toEqual([2, 2]);
+  expect(expected[0]!.messages).toEqual(["deployment native", "deployment answer"]);
+
+  // SQLite fails when it reads this turn.
+  db.run("UPDATE native_records SET data_json='{' WHERE kind='turn' AND thread_id=?", [other.id]);
+  expect(read()).toEqual(expected);
+  expect(index.getMessagePosition("c1", "2")).toMatchObject({ threadId: threads[1], ordinal: 1 });
+});
+
+test("a DM with a turn that does not decode keeps its indexed windows", async () => {
+  now = Date.now() - 10 * 3_600_000;
+  const dm = native.ensureDirectThread("alice").unwrap();
+  sendNative(dm.id, "alice", "deployment first");
+  await service.runSummarization({ now: Date.now() });
+  const [windowId] = index.prepareSearch({});
+  now += 3 * 3_600_000;
+  sendNative(dm.id, "alice", "billing second");
+  db.run(
+    "UPDATE native_records SET data_json=json_set(data_json,'$.value.state','no such state') WHERE kind='turn' AND thread_id=?",
+    [dm.id],
+  );
+  const other = createNative("bob");
+  expect(index.prepareSearch({}).sort()).toEqual([windowId!, other.ref].sort());
+  expect(index.getSummary(windowId!).unwrap()).not.toBeNull();
+});
+
+test("a native refresh does not lock the native store that it reads", () => {
+  const item = createNative();
+  using writer = new Database(path.join(dir, "native.db"));
+  writer.run("BEGIN IMMEDIATE");
+  index.refreshNativeThreads();
+  writer.run("COMMIT");
+  expect(index.getThread(item.ref)).not.toBeNull();
+});
+
 test("both origins search one hybrid index and read globally without changing native grants", async () => {
   const alice = createNative();
   const bob = createNative("bob");
@@ -462,7 +554,7 @@ test("native revisions discard removed text, pending rewind and deletion disappe
     removed.ref,
   ]);
   expect(index.getSummary(removed.ref).unwrap()).toBeNull();
-  expect(await service.getAutoInjectRankingCorpusDocuments()).toEqual([]);
+  expect((await service.getAutoInjectRankingCorpus(rankingPlan)).documentCount).toBe(0);
 });
 test("a concurrent source change cannot publish a stale summary or embedding", async () => {
   const item = createNative();
@@ -536,20 +628,17 @@ test("non-content changes preserve recall while message edits remove old summari
   expect(index.getSummary(item.ref).unwrap()).toBeNull();
 });
 
-test("invalid native persisted versions and fields fail before summarization", async () => {
+test("native threads with an invalid version or field are not summarized", async () => {
   const item = createNative();
   db.run("UPDATE native_records SET format_version=99 WHERE id=?", [item.id]);
-  await expect(service.search({ query: "deployment" })).rejects.toMatchObject({
-    _tag: "UnsupportedVersion",
-  });
+  expect((await service.search({ query: "deployment" })).unwrap().results).toEqual([]);
+  expect((await service.runSummarization({ now: Date.now() })).eligible).toBe(0);
   db.run("UPDATE native_records SET format_version=1 WHERE id=?", [item.id]);
   db.run(
     "UPDATE native_records SET data_json=json_set(data_json,'$.value.messages[0].id',null) WHERE kind='turn' AND thread_id=?",
     [item.id],
   );
-  await expect(service.runSummarization({ now: Date.now() })).rejects.toMatchObject({
-    _tag: "CorruptPersistedFields",
-  });
+  expect((await service.runSummarization({ now: Date.now() })).eligible).toBe(0);
 });
 
 test("quiet timing uses the latest turn and excludes ephemeral conversations", async () => {
@@ -717,6 +806,11 @@ test("worker searches with an empty Telegram allowlist preserve Discord/native r
       })
     ).unwrap();
     expect(actual.results).toEqual(expected.results);
+    // The worker counts the words, so the summaries themselves do not reach the main thread.
+    expect(await workerService.getAutoInjectRankingCorpus(rankingPlan)).toEqual({
+      documentCount: 2,
+      documentFrequencies: new Map([["deployment", 2]]),
+    });
     expect(actual.results.map((hit) => hit.surface).sort()).toEqual(["discord", "native"]);
     for (const mode of ["lexical", "semantic"] as const) {
       const results = (
@@ -819,7 +913,7 @@ test("a thread with several subjects is recalled per entry and points at each st
   // An ordinal outside the transcript leaves the entry pointing at the thread start.
   expect(await search("vacation")).toMatchObject([{ threadId: ref, entryId: `${ref}#2` }]);
   expect((await search("vacation"))[0]).not.toHaveProperty("offset");
-  expect(await service.getAutoInjectRankingCorpusDocuments()).toHaveLength(3);
+  expect((await service.getAutoInjectRankingCorpus(rankingPlan)).documentCount).toBe(3);
   const semantic = (
     await service.search({
       query: "anything",
@@ -969,4 +1063,9 @@ test("an index reset keeps the Discord rebuild pending across restarts until it 
   expect(reopen()).toBe(true);
   index.completeDiscordRebuild();
   expect(reopen()).toBe(false);
+
+  const older = new Database(path.join(dir, "search.db"));
+  older.run("ALTER TABLE conversation_index_v3 DROP COLUMN discord_rebuild_pending");
+  older.close();
+  expect(reopen()).toBe(true);
 });

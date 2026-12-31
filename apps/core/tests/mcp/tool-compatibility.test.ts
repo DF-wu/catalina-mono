@@ -6,13 +6,18 @@ import type { JSONRPCMessage, ListToolsResult, MCPTransport } from "@ai-sdk/mcp"
 import { asSchema, type ToolSet } from "ai";
 import { executeAtomicToolCall } from "@stanley2058/lilac-agent/atomic-tool-execution";
 
-import { McpRegistry } from "../../src/mcp/registry";
+import { wrapMcpToolWithOutputValidation } from "../../../../packages/mcp/src/output-validation";
+import { McpRegistry } from "../../../../packages/mcp/src/registry";
 import { assignOpaqueTool } from "../../src/plugins/manager";
 import {
   createMcpBinaryResultMaterializer,
   wrapMcpToolWithBinaryMaterialization,
-} from "../../src/mcp/binary-result-materializer";
-import { configSnapshot, deferred, httpDefinition, mcpConfig } from "./fixtures/registry-fixture";
+} from "@stanley2058/lilac-mcp/binary-result-materializer";
+import {
+  configSnapshot,
+  httpDefinition,
+  mcpConfig,
+} from "../../../../packages/mcp/tests/fixtures/registry-fixture";
 
 class ToolTransport implements MCPTransport {
   supportsMcpToolParameterHeaders = true;
@@ -24,7 +29,7 @@ class ToolTransport implements MCPTransport {
   hasTools = true;
   result: Record<string, unknown> = { content: [{ type: "text", text: "ok" }] };
   definitions: ListToolsResult["tools"] = [{ name: "echo", inputSchema: { type: "object" } }];
-  callStarted = deferred<void>();
+  callStarted = Promise.withResolvers<void>();
   holdCall = false;
   heldReply?: () => void;
   lastArguments: unknown;
@@ -238,6 +243,29 @@ describe("MCP tool compatibility through registry and executor", () => {
       ).resolves.toMatchObject({ content: [{ text: "ok" }] });
     });
   }
+
+  it("compiles an output schema once, at the first call of its tool", async () => {
+    let compilations = 0;
+    const schema: NonNullable<ListToolsResult["tools"][number]["outputSchema"]> = {
+      type: "object",
+      get required() {
+        compilations += 1;
+        return ["count"];
+      },
+    };
+    const transport = new ToolTransport(true);
+    transport.result = { content: [], structuredContent: { count: 1 } };
+    const [entry] = (await connect(transport)).getTools();
+    const tool = wrapMcpToolWithOutputValidation(entry!.tool, schema);
+    expect(compilations).toBe(0);
+
+    const call = () => tool.execute?.({}, { toolCallId: "call", messages: [], context: {} });
+    expect(await call()).toMatchObject({ structuredContent: { count: 1 } });
+    const readsOfOneCompilation = compilations;
+    expect(readsOfOneCompilation).toBeGreaterThan(0);
+    await call();
+    expect(compilations).toBe(readsOfOneCompilation);
+  });
 
   it("does not fetch external schema references", async () => {
     let requests = 0;

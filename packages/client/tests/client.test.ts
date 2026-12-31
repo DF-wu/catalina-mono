@@ -5,10 +5,13 @@ import { RPCHandler } from "@orpc/server/bun-ws";
 import {
   nativeContract,
   type BootstrapReply,
+  type CatalogEvent,
   type Hydration,
   type NativeInput,
   type NativeRpcInputs,
+  type ReplayReply,
   type ThreadEvent,
+  type TurnPage,
 } from "@stanley2058/lilac-client-protocol";
 import { NativeClient, type ClientEvent } from "../src/client.ts";
 import { MemoryNativeCache, type CacheScope } from "../src/cache.ts";
@@ -58,7 +61,7 @@ function shortenRetryDelays(): number[] {
   const timer = spyOn(globalThis, "setTimeout").mockImplementation(
     Object.assign((...args: Parameters<typeof setTimeout>) => {
       const [callback, delay, ...values] = args;
-      if (delay === undefined || delay < reconnectDelay(0, () => 0) || delay > 1_000)
+      if (delay === undefined || delay < reconnectDelay(0, () => 0) || delay > 2_000)
         return originalTimeout(...args);
       delays.push(delay);
       return originalTimeout(callback, delay / 50, ...values);
@@ -78,6 +81,7 @@ function harness(
       signal?: AbortSignal,
     ) => AsyncGenerator<ThreadEvent>;
     threadWatch?: (signal?: AbortSignal) => AsyncGenerator<ThreadEvent>;
+    catalogWatch?: (signal?: AbortSignal) => AsyncGenerator<CatalogEvent>;
     delayedSubmit?: Promise<void>;
     rootReceipt?: import("@stanley2058/lilac-client-protocol").NativeInputReceipt;
     prepareConnection?: (request: { fresh: boolean }) => Promise<void>;
@@ -88,6 +92,8 @@ function harness(
     delayedCatalog?: Promise<void>;
     bootstrap?: () => Promise<BootstrapReply>;
     hydrate?: (input: NativeRpcInputs["streams"]["hydrate"]) => Promise<Hydration>;
+    turnPage?: (input: NativeRpcInputs["streams"]["turnPage"]) => Promise<TurnPage>;
+    sync?: () => Promise<ReplayReply>;
     networkUnavailable?: () => boolean;
   } = {},
 ) {
@@ -122,6 +128,10 @@ function harness(
     });
   });
   const catalog = implement(nativeContract.bootstrap.watch).handler(async function* ({ signal }) {
+    if (options.catalogWatch) {
+      yield* options.catalogWatch(signal);
+      return;
+    }
     if (options.delayedCatalog)
       yield { kind: "catalog-invalidated" as const, cursor: "changed", revision: "changed" };
     await new Promise<void>((resolve) => {
@@ -151,9 +161,17 @@ function harness(
     if (!options.hydrate) throw new ORPCError("NOT_FOUND");
     return options.hydrate(input);
   });
+  const turnPage = implement(nativeContract.streams.turnPage).handler(({ input }) => {
+    if (!options.turnPage) throw new ORPCError("NOT_FOUND");
+    return options.turnPage(input);
+  });
+  const sync = implement(nativeContract.streams.sync).handler(() => {
+    if (!options.sync) throw new ORPCError("NOT_FOUND");
+    return options.sync();
+  });
   const handler = new RPCHandler({
     connection: { reauthenticate },
-    streams: { watch, hydrate },
+    streams: { watch, hydrate, turnPage, sync },
     bootstrap: { watch: catalog },
     inputs: { submit },
     catalogs: { get: getCatalog },
@@ -554,6 +572,29 @@ test("the socket alone does not report recovery before bootstrap succeeds", asyn
   expect(test.client.connectionState).toBe("online");
 });
 
+test("the catalog watch precedes RPCs sent by online listeners", async () => {
+  const calls: string[] = [];
+  const subscribed = Promise.withResolvers<void>();
+  const read = Promise.withResolvers<unknown>();
+  const { client } = harness({
+    catalogWatch: async function* (signal) {
+      calls.push("watch");
+      subscribed.resolve();
+      await untilAborted(signal);
+    },
+    getCatalog: async () => {
+      calls.push("read");
+    },
+  });
+  client.subscribe((event) => {
+    if (event.kind === "connection" && event.state === "online")
+      read.resolve(client.rpc!.catalogs.get({}));
+  });
+  await client.start();
+  await Promise.all([subscribed.promise, read.promise]);
+  expect(calls).toEqual(["watch", "read"]);
+});
+
 test("retryable bootstrap failures use connection status without duplicate error events", async () => {
   const test = harness({
     bootstrap: async () => {
@@ -872,6 +913,54 @@ test("a connection check replaces a socket that stopped replying", async () => {
   expect(state.client.thread("thread").get("slot")).toBeDefined();
 });
 
+test("a resync without an answer does not keep a replaced socket open", async () => {
+  const syncing = Promise.withResolvers<void>();
+  let watches = 0;
+  const state = harness({
+    threadWatch: async function* (signal) {
+      yield { kind: "replay", reply: { kind: "unchanged", checkpoint } };
+      if (++watches === 1)
+        yield {
+          kind: "update",
+          update: {
+            checkpoint: {
+              ...checkpoint,
+              projectionRevision: checkpoint.projectionRevision + 5,
+              cursor: "later",
+            },
+            changes: [],
+          },
+        };
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) return resolve();
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+    },
+    sync: () => {
+      syncing.resolve();
+      return new Promise(() => {});
+    },
+  });
+  await state.client.start("thread");
+  await syncing.promise;
+  const closed = Promise.withResolvers<void>();
+  state.sockets[0]!.addEventListener("close", () => closed.resolve());
+  state.client.reconnect();
+  await closed.promise;
+  expect(state.events.filter((event) => event.kind === "error")).toEqual([]);
+});
+
+test("a catalog read without an answer does not keep a replaced socket open", async () => {
+  const state = harness({ delayedCatalog: new Promise(() => {}) });
+  await state.client.start("thread");
+  await state.fetchingCatalog;
+  const closed = Promise.withResolvers<void>();
+  state.sockets[0]!.addEventListener("close", () => closed.resolve());
+  state.client.reconnect();
+  await closed.promise;
+  expect(state.events.filter((event) => event.kind === "error")).toEqual([]);
+});
+
 test("a responsive connection check keeps the socket", async () => {
   const state = harness();
   await state.client.start("thread");
@@ -952,6 +1041,214 @@ test("a child shares the client store and reconnects from its checkpoint while t
   expect(child.size).toBe(0);
   expect(await h.cache.read(scope, "subagent:thread:wfrun:child")).toBeUndefined();
   unobserve();
+});
+
+test("a load keeps the open streams, which send what changes meanwhile", async () => {
+  const loading = Promise.withResolvers<void>();
+  const loaded = Promise.withResolvers<BootstrapReply>();
+  const changed = Promise.withResolvers<void>();
+  const applied = Promise.withResolvers<void>();
+  const listed = Promise.withResolvers<void>();
+  const at = (projectionRevision: number) => ({ ...checkpoint, projectionRevision });
+  let loads = 0;
+  let catalogWatches = 0;
+  const { client, events, watches } = harness({
+    bootstrap: async () => {
+      if (++loads === 1) return bootstrap;
+      loading.resolve();
+      return loaded.promise;
+    },
+    catalogWatch: async function* (signal) {
+      catalogWatches++;
+      yield { kind: "resync", cursor: "missed" };
+      yield { kind: "removed", threadId: "other", cursor: "next" };
+      await new Promise<void>((resolve) =>
+        signal?.addEventListener("abort", () => resolve(), { once: true }),
+      );
+    },
+    threadWatch: async function* (signal) {
+      yield { kind: "replay", reply: { kind: "unchanged", checkpoint } };
+      await changed.promise;
+      yield {
+        kind: "replay",
+        reply: { kind: "delta", fromRevision: 1, checkpoint: at(2), changes: [] },
+      };
+      await new Promise<void>((resolve) =>
+        signal?.addEventListener("abort", () => resolve(), { once: true }),
+      );
+    },
+  });
+  client.subscribe((event) => {
+    if (event.kind === "removed") listed.resolve();
+  });
+  const store = client.thread("thread");
+  store.subscribe(() => {
+    if (store.checkpoint?.projectionRevision === 2) applied.resolve();
+  });
+  await client.start("thread");
+  await loading.promise;
+  loaded.resolve({
+    ...bootstrap,
+    selectedThread: { kind: "window", checkpoint: at(5), slots: [] },
+  });
+  await listed.promise;
+  expect(client.thread("thread").checkpoint?.projectionRevision).toBe(1);
+  changed.resolve();
+  await applied.promise;
+  expect(client.thread("thread").size).toBe(1);
+  expect(loads).toBe(2);
+  expect(catalogWatches).toBe(1);
+  expect(watches).toHaveLength(1);
+  expect(events.filter((event) => event.kind === "error")).toEqual([]);
+});
+
+test("a change stream that ended opens again with the next load", async () => {
+  shortenRetryDelays();
+  const reopened = Promise.withResolvers<void>();
+  let catalogWatches = 0;
+  const { client } = harness({
+    catalogWatch: async function* (signal) {
+      if (++catalogWatches === 1) return;
+      reopened.resolve();
+      await new Promise<void>((resolve) =>
+        signal?.addEventListener("abort", () => resolve(), { once: true }),
+      );
+    },
+  });
+  await client.start("thread");
+  await reopened.promise;
+  expect(catalogWatches).toBe(2);
+});
+
+test("a thread stream that Core cannot read starts again by itself", async () => {
+  const delays = shortenRetryDelays();
+  const recovered = Promise.withResolvers<void>();
+  let starts = 0;
+  const { client, events, watches, cache, socketCount } = harness({
+    threadWatch: async function* (signal) {
+      if (++starts <= 3) throw new ORPCError("NOT_READY", { message: "Try again" });
+      yield { kind: "replay", reply: { kind: "unchanged", checkpoint } };
+      recovered.resolve();
+      await new Promise<void>((resolve) =>
+        signal?.addEventListener("abort", () => resolve(), { once: true }),
+      );
+    },
+  });
+  await client.selectThread("thread");
+  void client.start();
+  await recovered.promise;
+  expect(watches).toHaveLength(4);
+  expect(delays).toHaveLength(3);
+  expect(socketCount()).toBe(1);
+  expect(client.connectionState).toBe("online");
+  expect(await cache.read(scope, "thread")).toBeDefined();
+  expect(events.filter((event) => event.kind === "removed")).toEqual([]);
+  expect(events.filter((event) => event.kind === "bootstrap")).toHaveLength(1);
+  expect(events.filter((event) => event.kind === "error")).toHaveLength(1);
+});
+
+test("a stream that Core refuses keeps the thread and the connection", async () => {
+  const refused = Promise.withResolvers<ClientEvent>();
+  const { client, events, cache, watches } = harness({
+    threadWatch: async function* () {
+      throw new ORPCError("BAD_REQUEST", { message: "Input validation failed" });
+    },
+  });
+  client.subscribe((event) => {
+    if (event.kind === "error") refused.resolve(event);
+  });
+  await client.start("thread");
+  expect(await refused.promise).toMatchObject({
+    error: { kind: "rejected", message: "Input validation failed" },
+  });
+  expect(client.connectionState).toBe("online");
+  expect(client.thread("thread").get("slot")).toBeDefined();
+  expect(await cache.read(scope, "thread")).toBeDefined();
+  expect(watches).toHaveLength(1);
+  expect(events.filter((event) => event.kind === "removed")).toEqual([]);
+});
+
+test("a stream of a thread that is gone still removes the thread", async () => {
+  const removed = Promise.withResolvers<string>();
+  const { client, cache } = harness({
+    threadWatch: async function* () {
+      throw new ORPCError("NOT_FOUND");
+    },
+  });
+  client.subscribe((event) => {
+    if (event.kind === "removed") removed.resolve(event.threadId);
+  });
+  await client.start("thread");
+  expect(await removed.promise).toBe("thread");
+  expect(await cache.read(scope, "thread")).toBeUndefined();
+});
+
+test("a refused bootstrap is tried again", async () => {
+  shortenRetryDelays();
+  const recovered = Promise.withResolvers<void>();
+  let loads = 0;
+  const { client, events } = harness({
+    bootstrap: async () => {
+      if (++loads === 1) throw new ORPCError("BAD_REQUEST");
+      return bootstrap;
+    },
+  });
+  client.subscribe((event) => {
+    if (event.kind === "connection" && event.state === "online") recovered.resolve();
+  });
+  await client.start("thread");
+  expect(client.connectionState).toBe("offline");
+  await recovered.promise;
+  expect(events.filter((event) => event.kind === "error")).toEqual([]);
+});
+
+test("the delay between attempts grows until a stream delivers something", async () => {
+  const delays = shortenRetryDelays();
+  const settled = Promise.withResolvers<void>();
+  let starts = 0;
+  const { client } = harness({
+    threadWatch: async function* (signal) {
+      starts++;
+      if (starts === 4) yield { kind: "replay", reply: { kind: "unchanged", checkpoint } };
+      if (starts <= 4) throw new ORPCError("INTERNAL_SERVER_ERROR");
+      settled.resolve();
+      await untilAborted(signal);
+    },
+  });
+  await client.start("thread");
+  await settled.promise;
+  expect(delays).toHaveLength(4);
+  for (const [attempt, delay] of delays.slice(0, 3).entries())
+    expect(delay).toBeGreaterThanOrEqual(reconnectDelay(attempt, () => 0));
+  expect(delays[3]).toBeLessThanOrEqual(reconnectDelay(0, () => 1));
+});
+
+test("a message that Core refuses is rejected and not kept for a retry", async () => {
+  const { client } = harness();
+  await client.start("thread");
+  expect(await client.submit({ ...input, text: "x".repeat(65_537) })).toMatchObject({
+    kind: "rejected",
+    error: { kind: "rejected" },
+  });
+  expect(await client.retry(input.commandId)).toMatchObject({
+    error: { message: "Unknown command" },
+  });
+});
+
+test("a thread that is no longer selected does not start its stream again", async () => {
+  const failed = Promise.withResolvers<void>();
+  const { client, watches } = harness({
+    threadWatch: async function* () {
+      failed.resolve();
+      throw new ORPCError("NOT_READY");
+    },
+  });
+  await client.selectThread("thread");
+  void client.start();
+  await failed.promise;
+  await client.selectThread(undefined);
+  await client.dispose();
+  expect(watches).toHaveLength(1);
 });
 
 test("a jump to another turn replaces a pending jump into the same range", async () => {
@@ -1120,6 +1417,60 @@ test("stale history waits for a checkpoint that arrives after the rejection", as
   expect(revisions).toEqual([1, 2]);
   expect(store.get("slot_0")?.kind).toBe("ready");
   expect(store.observerCount).toBe(listeners);
+});
+
+test("the rest of a turn loads although the turn changes meanwhile", async () => {
+  const partialTurn = {
+    ...emptyTurn(0),
+    messages: [
+      {
+        id: "start",
+        role: "assistant" as const,
+        parts: [{ type: "text" as const, text: "start" }],
+      },
+    ],
+    partsCursor: "p_0_1",
+  };
+  const release = Promise.withResolvers<void>();
+  const revisions: number[] = [];
+  const { client, events } = harness({
+    bootstrap: async () => ({
+      ...bootstrap,
+      selectedThread: {
+        kind: "window",
+        checkpoint,
+        slots: [partialTurn],
+      },
+    }),
+    threadWatch: async function* (signal) {
+      await release.promise;
+      yield turnInserted(2);
+      await untilAborted(signal);
+    },
+    turnPage: async ({ projectionRevision }) => {
+      revisions.push(projectionRevision);
+      if (projectionRevision === 1) throw staleHistory();
+      return {
+        turnId: partialTurn.turnId,
+        historyGeneration: 0,
+        projectionRevision,
+        messages: [],
+        chunks: [{ messageId: "start", partIndex: 1, part: { type: "text", text: "rest" } }],
+      };
+    },
+  });
+  const store = client.thread("thread");
+  await client.start("thread");
+  const waiting = nextSubscription(store);
+  const loading = client.loadTurnPage("thread", partialTurn.slotId);
+  await waiting;
+  release.resolve();
+  await loading;
+  expect(revisions).toEqual([1, 2]);
+  expect(store.get(partialTurn.slotId)).toMatchObject({
+    messages: [{ parts: [{ text: "start" }, { text: "rest" }] }],
+  });
+  expect(events.filter((event) => event.kind === "error")).toEqual([]);
 });
 
 test("a closed socket ends a stale history load so the next connection can repeat it", async () => {

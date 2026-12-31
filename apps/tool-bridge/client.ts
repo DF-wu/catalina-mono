@@ -18,7 +18,13 @@ import {
   toolFlagField as kebabToCamelCase,
   toolFieldFlag as camelToKebabCase,
   type ToolPrimaryPositional as PrimaryPositional,
-} from "@stanley2058/lilac-core/tool-server/client-arguments";
+} from "@stanley2058/lilac-plugin-runtime/tool-server-client-arguments";
+
+import type {
+  ToolClientJsonObject as JsonObject,
+  ToolClientJsonValue as JsonValue,
+} from "@stanley2058/lilac-plugin-runtime/tool-server-client-protocol";
+import type { BuildInfo } from "@stanley2058/lilac-utils/build-info";
 
 import { readToolBuildId, readToolBuildInfo } from "./build-artifacts";
 
@@ -45,63 +51,33 @@ import {
 const DEFAULT_BACKEND_URL = "http://localhost:8080";
 const VERSION_FETCH_TIMEOUT_MS = 1_500;
 const DEFAULT_OPERATOR_TOKEN_FILE = "/run/lilac/operator-token";
-let wireCodecsPromise: Promise<typeof import("./wire-codecs")> | undefined;
+type WireCodecs = typeof import("./wire-codecs");
+let wireCodecsPromise: Promise<WireCodecs> | undefined;
 
-type ToolOutputFull = {
-  callableId: string;
-  name: string;
-  description: string;
-  shortInput: string[];
-  input: string[];
-  primaryPositional?: PrimaryPositional;
-  hidden?: boolean;
-};
-
-type BuildInfo = {
-  version: string;
-  commit: string;
-  dirty?: boolean;
-  builtAt?: string;
-};
+type ToolOutputFull = z.infer<WireCodecs["toolOutputFullSchema"]>;
 
 type LocalVersionInfo = BuildInfo & {
   build: string;
 };
 
-type JsonValue = string | number | boolean | null | JsonValue[] | JsonObject;
-type JsonObject = { [key: string]: JsonValue };
-
-type BackendVersionInfo = {
-  readonly ok: true;
-  readonly version: string;
-  readonly commit: string;
-  readonly dirty?: boolean;
-  readonly builtAt?: string;
-  readonly plugins?: { readonly loadedExternal: number };
-};
-
-type ToolCallPayload =
-  | { readonly status: "ok"; readonly value: JsonValue }
-  | { readonly status: "error"; readonly error: ServerToolFailure };
+type BackendVersionInfo = Readonly<z.infer<WireCodecs["backendVersionPayloadSchema"]>>;
+type ToolCallPayload = Readonly<z.infer<WireCodecs["toolCallPayloadSchema"]>>;
 
 export class BridgeArgumentInvalid extends TaggedError("BridgeArgumentInvalid")<{
   readonly message: string;
 }> {}
 
 export class BridgeExternalOperationFailed extends TaggedError("BridgeExternalOperationFailed")<{
-  readonly operation: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
 
 export class BridgeRequestCancelled extends TaggedError("BridgeRequestCancelled")<{
-  readonly operation: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
 
 export class BridgeResponseInvalid extends TaggedError("BridgeResponseInvalid")<{
-  readonly boundary: string;
   readonly cause: z.ZodError;
   readonly message: string;
 }> {}
@@ -113,7 +89,6 @@ export class BridgeJsonInvalid extends TaggedError("BridgeJsonInvalid")<{
 }> {}
 
 export class BridgeHttpFailed extends TaggedError("BridgeHttpFailed")<{
-  readonly action: string;
   readonly status: number;
   readonly message: string;
 }> {}
@@ -123,7 +98,6 @@ export class BridgeInternalFailure extends TaggedError("BridgeInternalFailure")<
 }> {}
 
 export class BridgeCleanupFailed extends TaggedError("BridgeCleanupFailed")<{
-  readonly operation: string;
   readonly cause: unknown;
   readonly message: string;
 }> {}
@@ -132,7 +106,6 @@ export class BridgeOperationAndCleanupFailed extends TaggedError(
   "BridgeOperationAndCleanupFailed",
 )<{
   readonly operationError: BridgeClientError;
-  readonly cleanupError: BridgeCleanupFailed;
   readonly message: string;
 }> {}
 
@@ -156,15 +129,6 @@ type CapturedBridgeFailure =
   | { readonly kind: "panic"; readonly panic: Panic }
   | { readonly kind: "ordinary"; readonly cause: Error };
 
-function resultOutcome<T, E>(
-  result: ResultType<T, E>,
-): { ok: true; value: T } | { ok: false; error: E } {
-  return result.match<{ ok: true; value: T } | { ok: false; error: E }>({
-    ok: (value) => ({ ok: true, value }),
-    err: (error) => ({ ok: false, error }),
-  });
-}
-
 function captureBridgeFailure(cause: unknown): CapturedBridgeFailure {
   if (Panic.is(cause)) return { kind: "panic", panic: cause };
   return {
@@ -182,14 +146,12 @@ function captureBridgeOperation<T, E>(
     try: operation,
     catch: captureBridgeFailure,
   });
-  const continueCapture = captured.match<() => ResultType<T, E>>({
-    ok: (value) => () => Result.ok(value),
-    err: (failure) => () => {
-      if (failure.kind === "panic") signalBridgeDefect(failure.panic);
-      return Result.err(mapError(failure.cause));
-    },
-  });
-  return continueCapture();
+  if (captured.isErr()) {
+    const failure = captured.error;
+    if (failure.kind === "panic") signalBridgeDefect(failure.panic);
+    return Result.err(mapError(failure.cause));
+  }
+  return Result.ok(captured.value);
 }
 
 async function captureBridgeOperationAsync<T, E>(
@@ -197,14 +159,12 @@ async function captureBridgeOperationAsync<T, E>(
   mapError: (cause: Error) => E,
 ): Promise<ResultType<T, E>> {
   const captured = await Result.tryPromise({ try: operation, catch: captureBridgeFailure });
-  const continueCapture = captured.match<() => ResultType<T, E>>({
-    ok: (value) => () => Result.ok(value),
-    err: (failure) => () => {
-      if (failure.kind === "panic") signalBridgeDefect(failure.panic);
-      return Result.err(mapError(failure.cause));
-    },
-  });
-  return continueCapture();
+  if (captured.isErr()) {
+    const failure = captured.error;
+    if (failure.kind === "panic") signalBridgeDefect(failure.panic);
+    return Result.err(mapError(failure.cause));
+  }
+  return Result.ok(captured.value);
 }
 
 function backendUrl(): string {
@@ -250,7 +210,6 @@ async function readFileText(
     (cause) =>
       new BridgeExternalOperationFailed({
         cause,
-        operation,
         message: `${operation} failed`,
       }),
   );
@@ -260,8 +219,8 @@ async function enableOperatorMode(): Promise<ResultType<void, BridgeClientError>
   const configuredTokenPath =
     runtimeEnv("LILAC_OPERATOR_TOKEN_FILE") || DEFAULT_OPERATOR_TOKEN_FILE;
   const tokenPath = resolve(runtimeCwd(), configuredTokenPath);
-  const tokenFile = resultOutcome(await readFileText(tokenPath, "read operator token"));
-  if (!tokenFile.ok) return Result.err(tokenFile.error);
+  const tokenFile = await readFileText(tokenPath, "read operator token");
+  if (tokenFile.isErr()) return Result.err(tokenFile.error);
   const token = tokenFile.value.trim();
   if (!/^[A-Za-z0-9_-]{43}$/u.test(token)) {
     return Result.err(
@@ -289,7 +248,6 @@ export async function warmCliWorker(): Promise<void> {
 
 function invalidResponse(boundary: string, cause: z.ZodError): BridgeResponseInvalid {
   return new BridgeResponseInvalid({
-    boundary,
     cause,
     message: `Backend returned an invalid ${boundary} response`,
   });
@@ -364,14 +322,12 @@ async function decodeJsonText(
   raw: string,
   source: string,
 ): Promise<ResultType<JsonValue, BridgeJsonInvalid>> {
-  const parsed = resultOutcome(
-    Result.try({
-      try: () => JSON.parse(raw),
-      catch: (cause) =>
-        new BridgeJsonInvalid({ cause, source, message: `${source} is not valid JSON` }),
-    }),
-  );
-  if (!parsed.ok) return Result.err(parsed.error);
+  const parsed = Result.try({
+    try: () => JSON.parse(raw),
+    catch: (cause) =>
+      new BridgeJsonInvalid({ cause, source, message: `${source} is not valid JSON` }),
+  });
+  if (parsed.isErr()) return Result.err(parsed.error);
   const { jsonValueSchema } = await loadWireCodecs();
   const decoded = jsonValueSchema.safeParse(parsed.value);
   if (!decoded.success) {
@@ -419,13 +375,11 @@ async function fetchRequest(
       if (request.signal.aborted) {
         return new BridgeRequestCancelled({
           cause,
-          operation,
           message: `${operation} was cancelled`,
         });
       }
       return new BridgeExternalOperationFailed({
         cause,
-        operation,
         message: `${operation} failed`,
       });
     },
@@ -453,13 +407,10 @@ async function listCallableIdsBestEffort(): Promise<string[]> {
   const response = await fetchRequest(`${backendUrl()}/list`, "fetch tools list", {
     headers: lilacRequestHeaders(),
   });
-  const res = response.match({ ok: (value) => value, err: () => undefined });
+  const res = response.unwrapOr(undefined);
   if (!res?.ok) return [];
 
-  const payload = (await readResponseJson(res, "tool list")).match({
-    ok: (value) => value,
-    err: () => undefined,
-  });
+  const payload = (await readResponseJson(res, "tool list")).unwrapOr(undefined);
   if (payload === undefined) return [];
   return (await decodeCallableIdListPayload(payload)).match({
     ok: (value) => [...value],
@@ -501,7 +452,6 @@ async function readResponseText(
     (cause) =>
       new BridgeExternalOperationFailed({
         cause,
-        operation,
         message: `${operation} failed`,
       }),
   );
@@ -512,10 +462,8 @@ async function readResponseJson(
   boundary: string,
 ): Promise<ResultType<JsonValue, BridgeExternalOperationFailed | BridgeJsonInvalid>> {
   const text = await readResponseText(response, `read ${boundary} response`);
-  const outcome = resultOutcome(text);
-  return outcome.ok
-    ? await decodeJsonText(outcome.value, `${boundary} response`)
-    : Result.err(outcome.error);
+  if (text.isErr()) return Result.err(text.error);
+  return decodeJsonText(text.value, `${boundary} response`);
 }
 
 async function readHttpErrorMessage(res: Response): Promise<string | undefined> {
@@ -651,64 +599,52 @@ async function buildCallableIdErrorMessage(params: {
 async function listTools(): Promise<
   ResultType<{ readonly tools: readonly Omit<ToolOutputFull, "input">[] }, BridgeClientError>
 > {
-  const fetched = resultOutcome(
-    await fetchRequest(`${backendUrl()}/list`, "fetch tools list", {
-      headers: lilacRequestHeaders(),
-    }),
-  );
-  if (!fetched.ok) return Result.err(fetched.error);
+  const fetched = await fetchRequest(`${backendUrl()}/list`, "fetch tools list", {
+    headers: lilacRequestHeaders(),
+  });
+  if (fetched.isErr()) return Result.err(fetched.error);
   const res = fetched.value;
   if (!res.ok) {
     const detail = await readHttpErrorMessage(res);
     return Result.err(
       new BridgeHttpFailed({
-        action: "fetch tools list",
         status: res.status,
         message: formatHttpFailure("fetch tools list", res, detail),
       }),
     );
   }
-  const payload = resultOutcome(await readResponseJson(res, "tool list"));
-  if (!payload.ok) return Result.err(payload.error);
+  const payload = await readResponseJson(res, "tool list");
+  if (payload.isErr()) return Result.err(payload.error);
   return await decodeListPayload(payload.value);
 }
 
 async function getBackendVersionInfoBestEffort(): Promise<BackendVersionInfo | null> {
   const response = (
     await fetchWithTimeout(`${backendUrl()}/versionz`, VERSION_FETCH_TIMEOUT_MS)
-  ).match({ ok: (value) => value, err: () => undefined });
+  ).unwrapOr(undefined);
   if (!response?.ok) return null;
 
-  const payload = (await readResponseJson(response, "version")).match({
-    ok: (value) => value,
-    err: () => undefined,
-  });
+  const payload = (await readResponseJson(response, "version")).unwrapOr(undefined);
   if (payload === undefined) return null;
-  return (await decodeBackendVersionPayload(payload)).match({
-    ok: (value) => value,
-    err: () => null,
-  });
+  return (await decodeBackendVersionPayload(payload)).unwrapOr(null);
 }
 
 async function toolHelp(
   callableId: string,
 ): Promise<ResultType<ToolOutputFull, BridgeClientError>> {
-  const fetched = resultOutcome(
-    await fetchRequest(
-      `${backendUrl()}/help/${encodeURIComponent(callableId)}`,
-      "fetch tool help",
-      {
-        headers: lilacRequestHeaders(),
-      },
-    ),
+  const fetched = await fetchRequest(
+    `${backendUrl()}/help/${encodeURIComponent(callableId)}`,
+    "fetch tool help",
+    {
+      headers: lilacRequestHeaders(),
+    },
   );
-  if (!fetched.ok) return Result.err(fetched.error);
+  if (fetched.isErr()) return Result.err(fetched.error);
   const res = fetched.value;
   if (!res.ok) {
     const detail = await readHttpErrorMessage(res);
     return Result.err(
       new BridgeHttpFailed({
-        action: "fetch tool help",
         status: res.status,
         message: await buildCallableIdErrorMessage({
           action: "fetch tool help",
@@ -719,8 +655,8 @@ async function toolHelp(
       }),
     );
   }
-  const payload = resultOutcome(await readResponseJson(res, "tool help"));
-  if (!payload.ok) return Result.err(payload.error);
+  const payload = await readResponseJson(res, "tool help");
+  if (payload.isErr()) return Result.err(payload.error);
   return await decodeToolHelpPayload(payload.value);
 }
 
@@ -730,23 +666,20 @@ async function callTool(
 ): Promise<ResultType<ToolCallPayload, BridgeClientError>> {
   const headers = lilacRequestHeaders(true);
 
-  const fetched = resultOutcome(
-    await fetchRequest(`${backendUrl()}/call`, "call tool", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        callableId,
-        input,
-      }),
+  const fetched = await fetchRequest(`${backendUrl()}/call`, "call tool", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      callableId,
+      input,
     }),
-  );
-  if (!fetched.ok) return Result.err(fetched.error);
+  });
+  if (fetched.isErr()) return Result.err(fetched.error);
   const res = fetched.value;
   if (!res.ok) {
     const detail = await readHttpErrorMessage(res);
     return Result.err(
       new BridgeHttpFailed({
-        action: "call tool",
         status: res.status,
         message: await buildCallableIdErrorMessage({
           action: "call tool",
@@ -757,8 +690,8 @@ async function callTool(
       }),
     );
   }
-  const payload = resultOutcome(await readResponseJson(res, "tool call"));
-  if (!payload.ok) return Result.err(payload.error);
+  const payload = await readResponseJson(res, "tool call");
+  if (payload.isErr()) return Result.err(payload.error);
   return await decodeToolCallPayload(payload.value);
 }
 
@@ -918,6 +851,10 @@ async function versionBanner() {
   return renderBanner(buildVersionTags(localVersion, backendVersion));
 }
 
+function isExampleLine(item: string): boolean {
+  return /^Example(?:\s*\([^)]+\))?:\s/u.test(item);
+}
+
 function formatBullets(
   items: string[],
   opts?: { indent?: number; dim?: boolean; withPrefix?: boolean },
@@ -929,6 +866,10 @@ function formatBullets(
 
   const out: string[] = [];
   for (const item of items) {
+    if (isExampleLine(item)) {
+      out.push(`${" ".repeat(indent)}${bulletPrefix}${item}`);
+      continue;
+    }
     const wrapped = wrapText(item, available);
     out.push(`${" ".repeat(indent)}${bulletPrefix}${wrapped[0] ?? ""}`);
     for (const cont of wrapped.slice(1)) {
@@ -1020,8 +961,8 @@ function buildUsageLinesForTool(
 
 async function main(): Promise<ResultType<void, BridgeClientError>> {
   const globalArgs = parseGlobalArgs();
-  const parsedCommand = resultOutcome(parseArgs(globalArgs.args));
-  if (!parsedCommand.ok) return Result.err(parsedCommand.error);
+  const parsedCommand = parseArgs(globalArgs.args);
+  if (parsedCommand.isErr()) return Result.err(parsedCommand.error);
   const command = parsedCommand.value;
   const isStaticHelp =
     command.type === "help" &&
@@ -1034,8 +975,8 @@ async function main(): Promise<ResultType<void, BridgeClientError>> {
       command.type === "call" ||
       (command.type === "help" && command.callableId !== undefined))
   ) {
-    const enabled = resultOutcome(await enableOperatorMode());
-    if (!enabled.ok) return Result.err(enabled.error);
+    const enabled = await enableOperatorMode();
+    if (enabled.isErr()) return Result.err(enabled.error);
   }
 
   switch (command.type) {
@@ -1075,8 +1016,8 @@ async function main(): Promise<ResultType<void, BridgeClientError>> {
       }
 
       if (command.callableId) {
-        const helped = resultOutcome(await toolHelp(command.callableId));
-        if (!helped.ok) return Result.err(helped.error);
+        const helped = await toolHelp(command.callableId);
+        if (helped.isErr()) return Result.err(helped.error);
         const tool = helped.value;
         writeLine(
           [
@@ -1147,8 +1088,8 @@ async function main(): Promise<ResultType<void, BridgeClientError>> {
       return Result.ok(undefined);
     }
     case "list": {
-      const listed = resultOutcome(await listTools());
-      if (!listed.ok) return Result.err(listed.error);
+      const listed = await listTools();
+      if (listed.isErr()) return Result.err(listed.error);
       const visibleTools = command.showHidden
         ? listed.value.tools
         : listed.value.tools.filter((tool) => tool.hidden !== true);
@@ -1192,45 +1133,34 @@ async function main(): Promise<ResultType<void, BridgeClientError>> {
 
       let primaryPositional: PrimaryPositional | undefined;
       if (command.positionalArgs.length > 0) {
-        const helped = resultOutcome(await toolHelp(command.callableId));
-        if (!helped.ok) return Result.err(helped.error);
+        const helped = await toolHelp(command.callableId);
+        if (helped.isErr()) return Result.err(helped.error);
         primaryPositional = helped.value.primaryPositional;
       }
-      const input = resultOutcome(await buildToolInput(command, primaryPositional));
-      if (!input.ok) return Result.err(input.error);
-      const continueCalled = (await callTool(command.callableId, input.value)).match<
-        () => ResultType<void, BridgeClientError>
-      >({
-        ok: (called) => () => {
-          if (called.status === "error") {
-            return Result.err(called.error);
-          }
-          writeLine(
-            JSON.stringify(
-              called.value,
-              null,
-              command.outputMode === "json-pretty" ? 2 : undefined,
-            ),
-          );
-          return Result.ok(undefined);
-        },
-        err: (error) => () => Result.err(error),
-      });
-      return continueCalled();
+      const input = await buildToolInput(command, primaryPositional);
+      if (input.isErr()) return Result.err(input.error);
+      const result = await callTool(command.callableId, input.value);
+      if (result.isErr()) {
+        return Result.err(result.error);
+      }
+      const called = result.value;
+      if (called.status === "error") {
+        return Result.err(called.error);
+      }
+      writeLine(
+        JSON.stringify(called.value, null, command.outputMode === "json-pretty" ? 2 : undefined),
+      );
+      return Result.ok(undefined);
     }
     case "onboard": {
-      const continueOnboarded = (await runOnboardingWizard(command)).match<
-        () => ResultType<void, BridgeClientError>
-      >({
-        ok: (onboarded) => () => {
-          writeLine(
-            JSON.stringify(onboarded, null, command.outputMode === "json-pretty" ? 2 : undefined),
-          );
-          return Result.ok(undefined);
-        },
-        err: (error) => () => Result.err(error),
-      });
-      return continueOnboarded();
+      const onboarded = await runOnboardingWizard(command);
+      if (onboarded.isErr()) {
+        return Result.err(onboarded.error);
+      }
+      writeLine(
+        JSON.stringify(onboarded.value, null, command.outputMode === "json-pretty" ? 2 : undefined),
+      );
+      return Result.ok(undefined);
     }
     case "unknown":
       return Result.err(new BridgeArgumentInvalid({ message: "Unknown command, try --help" }));
@@ -1426,11 +1356,11 @@ export function parseArgs(args = runtimeArgs()): ResultType<ParsedArgs, BridgeAr
       value: string,
       consumer: string,
     ): ResultType<JsonSource, BridgeArgumentInvalid> {
-      const parsed = resultOutcome(parseJsonSource(value));
-      if (!parsed.ok) return Result.err(parsed.error);
+      const parsed = parseJsonSource(value);
+      if (parsed.isErr()) return Result.err(parsed.error);
       if (parsed.value.kind !== "stdin") return Result.ok(parsed.value);
-      const claimed = resultOutcome(claimStdin(consumer));
-      if (!claimed.ok) return Result.err(claimed.error);
+      const claimed = claimStdin(consumer);
+      if (claimed.isErr()) return Result.err(claimed.error);
       return Result.ok(parsed.value);
     }
 
@@ -1463,7 +1393,7 @@ export function parseArgs(args = runtimeArgs()): ResultType<ParsedArgs, BridgeAr
       const k = eq === -1 ? a : a.slice(0, eq);
       const v = eq === -1 ? "" : a.slice(eq + 1);
       const hasValue = eq !== -1;
-      if (!k || k === "--") continue;
+      if (k === "--") continue;
 
       if (k === "--help") {
         const value = hasValue ? parseBooleanLike(v) : true;
@@ -1492,8 +1422,8 @@ export function parseArgs(args = runtimeArgs()): ResultType<ParsedArgs, BridgeAr
           return argumentError("Only one of --stdin/--input may be provided");
         }
         baseInput = { kind: "stdin" };
-        const claimed = resultOutcome(claimStdin("--stdin"));
-        if (!claimed.ok) return Result.err(claimed.error);
+        const claimed = claimStdin("--stdin");
+        if (claimed.isErr()) return Result.err(claimed.error);
         continue;
       }
 
@@ -1508,14 +1438,13 @@ export function parseArgs(args = runtimeArgs()): ResultType<ParsedArgs, BridgeAr
           return argumentError("Only one of --stdin/--input may be provided");
         }
 
-        const source = resultOutcome(parseClaimedJsonSource(v, "--input=@-"));
-        if (!source.ok) return Result.err(source.error);
+        const source = parseClaimedJsonSource(v, "--input=@-");
+        if (source.isErr()) return Result.err(source.error);
         baseInput = source.value;
         continue;
       }
 
       const fieldRaw = k.slice(2);
-      if (!fieldRaw) continue;
 
       if (fieldRaw.endsWith(":json")) {
         const rawField = fieldRaw.slice(0, -":json".length);
@@ -1538,8 +1467,8 @@ export function parseArgs(args = runtimeArgs()): ResultType<ParsedArgs, BridgeAr
           );
         }
 
-        const source = resultOutcome(parseClaimedJsonSource(v, `--${field}:json=@-`));
-        if (!source.ok) return Result.err(source.error);
+        const source = parseClaimedJsonSource(v, `--${field}:json=@-`);
+        if (source.isErr()) return Result.err(source.error);
         jsonFieldInputs.push({ field, source: source.value });
         continue;
       }
@@ -1589,16 +1518,14 @@ export async function buildToolInput(
   let input: JsonObject = {};
 
   if (parsed.baseInput) {
-    const baseInput = resultOutcome(
-      await readJsonObjectSource(parsed.baseInput, "--input/--stdin"),
-    );
-    if (!baseInput.ok) return Result.err(baseInput.error);
+    const baseInput = await readJsonObjectSource(parsed.baseInput, "--input/--stdin");
+    if (baseInput.isErr()) return Result.err(baseInput.error);
     input = baseInput.value;
   }
 
   for (const { field, source } of parsed.jsonFieldInputs) {
-    const decoded = resultOutcome(await readJsonSource(source, `--${field}:json`));
-    if (!decoded.ok) return Result.err(decoded.error);
+    const decoded = await readJsonSource(source, `--${field}:json`);
+    if (decoded.isErr()) return Result.err(decoded.error);
     input[field] = decoded.value;
   }
 
@@ -1644,7 +1571,6 @@ async function openPromptInterface(): Promise<
     return Result.err(
       new BridgeExternalOperationFailed({
         cause: new Error("Interactive prompts are unavailable through the resident worker"),
-        operation: "open onboarding prompt",
         message: "Interactive onboarding must run in the foreground",
       }),
     );
@@ -1657,7 +1583,6 @@ async function openPromptInterface(): Promise<
     (cause) =>
       new BridgeExternalOperationFailed({
         cause,
-        operation: "open onboarding prompt",
         message: "Failed to open onboarding prompt",
       }),
   );
@@ -1672,7 +1597,6 @@ async function askPrompt(
     (cause) =>
       new BridgeExternalOperationFailed({
         cause,
-        operation: "read onboarding prompt",
         message: "Failed to read onboarding prompt",
       }),
   );
@@ -1684,7 +1608,6 @@ function closePrompt(prompt: PromptInterface): ResultType<void, BridgeCleanupFai
     (cause) =>
       new BridgeCleanupFailed({
         cause,
-        operation: "close onboarding prompt",
         message: "Failed to close onboarding prompt",
       }),
   );
@@ -1693,12 +1616,11 @@ function closePrompt(prompt: PromptInterface): ResultType<void, BridgeCleanupFai
 function toolOutput(
   result: ResultType<ToolCallPayload, BridgeClientError>,
 ): ResultType<JsonValue, BridgeClientError> {
-  const outcome = resultOutcome(result);
-  if (!outcome.ok) return Result.err(outcome.error);
-  if (outcome.value.status === "error") {
-    return Result.err(outcome.value.error);
+  if (result.isErr()) return Result.err(result.error);
+  if (result.value.status === "error") {
+    return Result.err(result.value.error);
   }
-  return Result.ok(outcome.value.value);
+  return Result.ok(result.value.value);
 }
 
 async function runOnboardingOperation(
@@ -1712,8 +1634,8 @@ async function runOnboardingOperation(
     fallback: string,
   ): Promise<ResultType<string, BridgeExternalOperationFailed>> => {
     if (!prompt || parsed.yes) return Result.ok(fallback);
-    const answer = resultOutcome(await askPrompt(prompt, `${label} (${fallback}): `));
-    return answer.ok ? Result.ok(answer.value.trim() || fallback) : Result.err(answer.error);
+    const answer = await askPrompt(prompt, `${label} (${fallback}): `);
+    return answer.map((text) => text.trim() || fallback);
   };
 
   const askYesNo = async (
@@ -1722,8 +1644,8 @@ async function runOnboardingOperation(
   ): Promise<ResultType<boolean, BridgeExternalOperationFailed>> => {
     if (!prompt || parsed.yes) return Result.ok(fallback);
     const suffix = fallback ? "Y/n" : "y/N";
-    const answer = resultOutcome(await askPrompt(prompt, `${label} (${suffix}): `));
-    if (!answer.ok) return Result.err(answer.error);
+    const answer = await askPrompt(prompt, `${label} (${suffix}): `);
+    if (answer.isErr()) return Result.err(answer.error);
     const value = answer.value.trim().toLowerCase();
     if (value === "") return Result.ok(fallback);
     if (value === "y" || value === "yes" || value === "true") return Result.ok(true);
@@ -1733,83 +1655,75 @@ async function runOnboardingOperation(
 
   let userName = parsed.userName;
   if (userName === undefined) {
-    const answered = resultOutcome(await askText("Git user.name", defaultName));
-    if (!answered.ok) return Result.err(answered.error);
+    const answered = await askText("Git user.name", defaultName);
+    if (answered.isErr()) return Result.err(answered.error);
     userName = answered.value;
   }
   let userEmail = parsed.userEmail;
   if (userEmail === undefined) {
-    const answered = resultOutcome(await askText("Git user.email", defaultEmail));
-    if (!answered.ok) return Result.err(answered.error);
+    const answered = await askText("Git user.email", defaultEmail);
+    if (answered.isErr()) return Result.err(answered.error);
     userEmail = answered.value;
   }
   let sign = parsed.sign;
   if (sign === undefined) {
-    const answered = resultOutcome(
-      await askYesNo("Enable GPG commit signing (no-passphrase key)", true),
-    );
-    if (!answered.ok) return Result.err(answered.error);
+    const answered = await askYesNo("Enable GPG commit signing (no-passphrase key)", true);
+    if (answered.isErr()) return Result.err(answered.error);
     sign = answered.value;
   }
 
   const baseInput: JsonObject = parsed.dataDir ? { dataDir: parsed.dataDir } : {};
-  const bootstrap = resultOutcome(toolOutput(await callTool("onboarding.bootstrap", baseInput)));
-  if (!bootstrap.ok) return Result.err(bootstrap.error);
-  const vcs = resultOutcome(toolOutput(await callTool("onboarding.vcs_env", baseInput)));
-  if (!vcs.ok) return Result.err(vcs.error);
+  const bootstrap = toolOutput(await callTool("onboarding.bootstrap", baseInput));
+  if (bootstrap.isErr()) return Result.err(bootstrap.error);
+  const vcs = toolOutput(await callTool("onboarding.vcs_env", baseInput));
+  if (vcs.isErr()) return Result.err(vcs.error);
   const vcsEnv = vcs.value;
 
   let fingerprint: string | undefined;
   let publicKeyArmored: string | undefined;
   if (sign) {
-    const generated = resultOutcome(
-      toolOutput(
-        await callTool("onboarding.gnupg", {
-          ...baseInput,
-          mode: "generate",
-          userName,
-          userEmail,
-          uidComment: "lilac",
-        }),
-      ),
+    const generated = toolOutput(
+      await callTool("onboarding.gnupg", {
+        ...baseInput,
+        mode: "generate",
+        userName,
+        userEmail,
+        uidComment: "lilac",
+      }),
     );
-    if (!generated.ok) return Result.err(generated.error);
-    const decodedGenerate = resultOutcome(await decodeOnboardingGpgGenerate(generated.value));
-    if (!decodedGenerate.ok) return Result.err(decodedGenerate.error);
+    if (generated.isErr()) return Result.err(generated.error);
+    const decodedGenerate = await decodeOnboardingGpgGenerate(generated.value);
+    if (decodedGenerate.isErr()) return Result.err(decodedGenerate.error);
     fingerprint = decodedGenerate.value.fingerprint;
 
-    const exported = resultOutcome(
-      toolOutput(
-        await callTool("onboarding.gnupg", {
-          ...baseInput,
-          mode: "export_public",
-          fingerprint,
-        }),
-      ),
+    const exported = toolOutput(
+      await callTool("onboarding.gnupg", {
+        ...baseInput,
+        mode: "export_public",
+        fingerprint,
+      }),
     );
-    if (!exported.ok) return Result.err(exported.error);
-    const decodedExport = resultOutcome(await decodeOnboardingGpgExport(exported.value));
-    if (!decodedExport.ok) return Result.err(decodedExport.error);
+    if (exported.isErr()) return Result.err(exported.error);
+    const decodedExport = await decodeOnboardingGpgExport(exported.value);
+    if (decodedExport.isErr()) return Result.err(decodedExport.error);
     publicKeyArmored = decodedExport.value.publicKeyArmored;
   }
 
-  const configured = resultOutcome(
-    toolOutput(
-      await callTool("onboarding.git_identity", {
-        ...baseInput,
-        mode: "configure",
-        userName,
-        userEmail,
-        enableSigning: sign,
-        ...(sign ? { signingKey: fingerprint } : {}),
-      }),
-    ),
+  const configured = toolOutput(
+    await callTool("onboarding.git_identity", {
+      ...baseInput,
+      mode: "configure",
+      userName,
+      userEmail,
+      enableSigning: sign,
+      ...(sign ? { signingKey: fingerprint } : {}),
+    }),
   );
-  if (!configured.ok) return Result.err(configured.error);
-  const testResult = resultOutcome(
-    toolOutput(await callTool("onboarding.git_identity", { ...baseInput, mode: "test" })),
+  if (configured.isErr()) return Result.err(configured.error);
+  const testResult = toolOutput(
+    await callTool("onboarding.git_identity", { ...baseInput, mode: "test" }),
   );
-  if (!testResult.ok) return Result.err(testResult.error);
+  if (testResult.isErr()) return Result.err(testResult.error);
   const tested = testResult.value;
 
   let signing: OnboardingOutput["signing"] = { enabled: false };
@@ -1852,24 +1766,26 @@ async function runOnboardingWizard(
 
   let prompt: PromptInterface | null = null;
   if (!parsed.yes && runtimeStdinIsTTY()) {
-    const opened = resultOutcome(await openPromptInterface());
-    if (!opened.ok) return Result.err(opened.error);
+    const opened = await openPromptInterface();
+    if (opened.isErr()) return Result.err(opened.error);
     prompt = opened.value;
   }
 
   const operation = await runOnboardingOperation(parsed, prompt);
   if (!prompt) return operation;
-  const cleanup = resultOutcome(closePrompt(prompt));
-  if (cleanup.ok) return operation;
-  const operationOutcome = resultOutcome(operation);
-  if (operationOutcome.ok) return Result.err(cleanup.error);
-  return Result.err(
-    new BridgeOperationAndCleanupFailed({
-      operationError: operationOutcome.error,
-      cleanupError: cleanup.error,
-      message: "Onboarding and prompt cleanup both failed",
-    }),
-  );
+  const cleanup = closePrompt(prompt);
+  if (cleanup.isErr()) {
+    return operation
+      .mapError(
+        (operationError) =>
+          new BridgeOperationAndCleanupFailed({
+            operationError,
+            message: "Onboarding and prompt cleanup both failed",
+          }),
+      )
+      .andThen(() => Result.err(cleanup.error));
+  }
+  return operation;
 }
 
 function parseJsonSource(value: string): ResultType<JsonSource, BridgeArgumentInvalid> {
@@ -1897,8 +1813,8 @@ async function readJsonObjectSource(
   label: string,
 ): Promise<ResultType<JsonObject, BridgeClientError>> {
   const value = await readJsonSource(source, label);
-  const outcome = resultOutcome(value);
-  return outcome.ok ? await decodeJsonObject(outcome.value, label) : Result.err(outcome.error);
+  if (value.isErr()) return Result.err(value.error);
+  return decodeJsonObject(value.value, label);
 }
 
 async function readJsonSource(
@@ -1908,12 +1824,12 @@ async function readJsonSource(
   let raw: string;
 
   if (source.kind === "stdin") {
-    const read = resultOutcome(await readStdinText());
-    if (!read.ok) return Result.err(read.error);
+    const read = await readStdinText();
+    if (read.isErr()) return Result.err(read.error);
     raw = read.value;
   } else if (source.kind === "file") {
-    const read = resultOutcome(await readFileText(source.path, `read JSON file for ${label}`));
-    if (!read.ok) return Result.err(read.error);
+    const read = await readFileText(source.path, `read JSON file for ${label}`);
+    if (read.isErr()) return Result.err(read.error);
     raw = read.value;
   } else {
     raw = source.text;
@@ -1933,7 +1849,6 @@ async function readStdinText(): Promise<ResultType<string, BridgeExternalOperati
     (cause) =>
       new BridgeExternalOperationFailed({
         cause,
-        operation: "read stdin",
         message: "Failed to read stdin",
       }),
   );
@@ -2057,11 +1972,9 @@ async function reportMainResult(
   result: ResultType<void, BridgeClientError>,
   outputMode: OutputMode,
 ): Promise<void> {
-  const report = result.match<() => Promise<void>>({
-    ok: () => async () => undefined,
-    err: (error) => () => reportProjectedFailure(error, outputMode),
-  });
-  await report();
+  if (result.isErr()) {
+    await reportProjectedFailure(result.error, outputMode);
+  }
 }
 
 export function reportMainDefect(_cause: unknown, outputMode: OutputMode = "json"): void {
@@ -2077,12 +1990,14 @@ export async function runMainEntrypoint(): Promise<void> {
     try: main,
     catch: captureBridgeFailure,
   });
-  const report = result.match<() => Promise<void>>({
-    ok: (value) => () => reportMainResult(value, outputMode),
-    err: (failure) => async () =>
-      reportMainDefect(failure.kind === "panic" ? failure.panic : failure.cause, outputMode),
-  });
-  await report();
+  if (result.isErr()) {
+    reportMainDefect(
+      result.error.kind === "panic" ? result.error.panic : result.error.cause,
+      outputMode,
+    );
+    return;
+  }
+  await reportMainResult(result.value, outputMode);
 }
 
 export async function runCapturedCliInvocation(

@@ -11,6 +11,11 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Fixed — OpenAI 12-hour prompt cache.** Model aliases can set `promptCacheOptions.ttl: 12h` over SSE,
+  which the previous SDK rejected before sending the request. The default lifetime is unchanged.
+  [OpenAI prompt cache lifetime](docs/core-config.md#openai-prompt-cache-lifetime) ·
+  [#187](https://github.com/DF-wu/catalina-mono/pull/187).
+
 - **Fixed — Subagent retries.** Concurrent dispatches of one registration now share a run.
   After a restart, a missed automatic steer reaches its follow-up once. It cannot also steer
   the next child in the session. An interrupt also stops a delayed steer from starting a new

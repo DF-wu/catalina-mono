@@ -252,12 +252,17 @@ packages/utils/core-config/v1.ts  # v1 fallbacks for fork config keys
 packages/utils/core-config/v2.ts  # v2 schema includes fork config modules
 packages/utils/custom-command-manager.ts  # menu alias index and @target-aware command parsing
 packages/utils/index.ts  # re-exports the custom-command menu module
+packages/utils/model-provider-option-schema.generated.ts  # reflects the pinned SDK's prompt cache options
 packages/utils/model-provider.ts  # shares compatible endpoint selection with OpenAI web search
 packages/utils/openai-compatible-servers.ts  # shares upstream named endpoint selection with fork Responses web.search
+packages/utils/openai-decision-model.ts  # adapts raw ai decision state to the SDK's ordered parts and preserves image input
+packages/utils/package.json  # pins the first OpenAI SDK release with 12-hour Responses cache writes
 packages/utils/prompt-templates/TOOLS.md  # mentions Telegram t.me links for conversation tools
 packages/utils/tests/core-config.versioning.test.ts  # v1/v2 drift test for fork keys
 packages/utils/tests/core-config.web-search-provider.test.ts  # covers the openai provider config
+packages/utils/tests/model-provider-option-schema.test.ts  # covers supported and rejected cache lifetimes
 packages/utils/tests/openai-compatible-servers.test.ts  # verifies wrapped provider methods and upstream snapshot client caching
+packages/utils/tests/openai-decision-model.test.ts  # verifies the SDK's text input shape alongside concurrent image requests
 packages/web-tools/package.json  # exports OpenAI search and uses the workspace secret redactor
 packages/web-tools/src/web-search.ts  # exports OpenAIWebSearchProvider
 packages/web-tools/src/web-search/default-web-search-providers.ts  # registers the openai provider

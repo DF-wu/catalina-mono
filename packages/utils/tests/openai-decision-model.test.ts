@@ -65,7 +65,7 @@ describe("OpenAI decision images", () => {
       ),
     );
     expect(inputs).toEqual([
-      "message",
+      [{ role: "user", content: [{ type: "input_text", text: "message" }] }],
       [
         {
           role: "user",

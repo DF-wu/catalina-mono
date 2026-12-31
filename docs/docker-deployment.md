@@ -86,7 +86,11 @@ docker compose exec -T lilac /usr/local/bin/tools --operator workflow.run.list -
 
 Use the absolute path so root never resolves an agent-installed executable from `/data/bin`. Running with `--user lilac` (or the configured `CONTAINER_USER`) intentionally cannot load the operator token. The application tree, CLI bundle, and `/usr/local/bin/bun` are root-owned and not writable by the service account.
 
-External plugins are trusted in-process Core code loaded from `/data/plugins`. The operator token is not a hostile-agent boundary if an agent can install or modify those plugins; use this topology only with trusted agents or separately restrict plugin management.
+The image includes [T3 Code completion](../examples/plugins/t3-completion/README.md#setup-and-upgrades)
+by default. It needs an existing `t3code` MCP server. The image copy takes precedence over
+`/data/plugins/t3-completion` without changing it. To opt out, add `t3-completion` to `plugins.disabled`.
+
+External plugins, including those installed under `/data/plugins`, are trusted in-process Core code. The operator token is not a hostile-agent boundary if an agent can install or modify those plugins; use this topology only with trusted agents or separately restrict plugin management.
 
 ## Storage And UID
 

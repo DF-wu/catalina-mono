@@ -6,9 +6,12 @@ authority.
 
 ## Package Layout
 
-External plugins are discovered only from `DATA_DIR/plugins/*`.
+Install external plugins under `DATA_DIR/plugins`. Docker also ships
+[T3 Code completion](examples/plugins/t3-completion/README.md#setup-and-upgrades).
+The image copy takes precedence over a manual install with the same ID. Both follow
+`plugins.disabled`.
 
-Each plugin lives at:
+Each manual install lives at:
 
 ```text
 DATA_DIR/plugins/<plugin-id>/

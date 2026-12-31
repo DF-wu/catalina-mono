@@ -182,7 +182,7 @@ Agents may set provider options on `subagent_delegate`, `orchestrate send`, and 
 
 ### Level 2: Core Tool Server
 
-Level 2 is the Elysia service in `apps/core/src/tool-server`, called through the `tools` CLI in `apps/tool-bridge`. The same plugin manager owns both levels. External plugins are trusted process code under `${DATA_DIR}/plugins`.
+Level 2 is the Elysia service in `apps/core/src/tool-server`, called through the `tools` CLI in `apps/tool-bridge`. The same plugin manager owns both levels. External plugins are trusted process code from the [Docker image](docs/docker-deployment.md) or `${DATA_DIR}/plugins`.
 
 - A reload publishes a new plugin generation at once. The old one is destroyed after its last holder releases it, so a run may reload plugins while it uses them.
 - Callables settle with `better-result` Results. Expected failures use `ServerToolFailure`, raw returns are invalid, and throws are defects. A report that contains negative findings is still a success.

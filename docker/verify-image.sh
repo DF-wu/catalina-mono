@@ -163,6 +163,21 @@ mount_owner=$(docker exec "$container_name" /usr/bin/stat --format='%u:%g' /mnt/
 docker exec --user "$runtime_user" "$container_name" /usr/local/bin/bun -e \
   'await import("./packages/surface-native/src/runtime.ts")' >/dev/null || \
   fail "native runtime dependencies are incomplete"
+docker exec --user "$runtime_user" "$container_name" /usr/local/bin/bun -e '
+  const { createCoreToolPluginManager } = await import("./apps/core/src/plugins/manager.ts");
+  const { parseCoreConfigV1ToUniversal } = await import("./packages/utils/index.ts");
+  const manager = createCoreToolPluginManager({
+    dataDir: "/data",
+    runtime: { config: parseCoreConfigV1ToUniversal({ plugins: { disabled: ["web"] } }) },
+  });
+  (await manager.init()).unwrap();
+  const plugins = manager.getStatuses().filter(p => p.pluginId === "t3-completion");
+  if (plugins.length !== 1 || plugins[0].state !== "loaded" ||
+      plugins[0].source !== "external" || !plugins[0].level1Names.includes("attach")) {
+    throw new Error("expected one T3 completion plugin with attach");
+  }
+  (await manager.destroy()).unwrap();
+' >/dev/null || fail "bundled T3 completion plugin did not load"
 docker exec --user "$runtime_user" "$container_name" /usr/local/bin/bun -e \
   'const { parseWorkflowDefinition } = await import("./packages/workflow/src/workflow-parser.ts"); if (parseWorkflowDefinition("").status !== "ok") process.exit(1)' >/dev/null || \
   fail "workflow parser did not load"

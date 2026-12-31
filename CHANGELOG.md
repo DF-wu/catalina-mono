@@ -11,6 +11,10 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Changed — T3 Code completion.** Docker now enables the image copy by default and leaves
+  manual installs untouched. The attach tool requires an existing `t3code` MCP server.
+  [Setup, upgrades and opt-out](examples/plugins/t3-completion/README.md#setup-and-upgrades).
+
 - **Fixed — OpenAI 12-hour prompt cache.** Model aliases can set `promptCacheOptions.ttl: 12h` over SSE,
   which the previous SDK rejected before sending the request. The default lifetime is unchanged.
   [OpenAI prompt cache lifetime](docs/core-config.md#openai-prompt-cache-lifetime) ·

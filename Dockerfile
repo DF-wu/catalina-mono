@@ -303,6 +303,10 @@ FROM deps AS runtime
 WORKDIR /app
 COPY LICENSE bunfig.toml tsconfig.json ./
 COPY apps/core apps/core
+RUN --mount=type=bind,source=examples/plugins/t3-completion,target=/app/examples/plugins/t3-completion \
+    out=/app/apps/core/bundled-plugins/t3-completion \
+    && bun build examples/plugins/t3-completion/index.ts --target=bun --outfile="$out/index.js" \
+    && cp examples/plugins/t3-completion/package.json "$out/"
 COPY apps/tui apps/tui
 COPY packages/client packages/client
 COPY apps/tool-bridge apps/tool-bridge

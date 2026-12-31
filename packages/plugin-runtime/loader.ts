@@ -45,8 +45,10 @@ async function copyDirectoryTree(sourceDir: string, targetDir: string): Promise<
 async function createSnapshot(params: {
   entrypointPath: string;
   pluginDir?: string;
-  cacheBustKey: string;
+  cacheBustKey: string | null;
 }): Promise<string> {
+  // Image bundles are immutable and cannot host writable reload snapshots.
+  if (params.cacheBustKey === null) return params.entrypointPath;
   if (!params.pluginDir) {
     const parsedPath = path.parse(params.entrypointPath);
     const extension = parsedPath.ext || ".js";
@@ -75,7 +77,7 @@ export type ToolPluginLoaderError = ToolPluginModuleLoadError | ToolPluginCapabi
 export async function loadToolPluginModuleCapability<TRuntimeContext = unknown>(params: {
   entrypointPath: string;
   pluginDir?: string;
-  cacheBustKey: string;
+  cacheBustKey: string | null;
 }): Promise<ResultType<ToolPluginCapabilitySnapshot<TRuntimeContext>, ToolPluginLoaderError>> {
   const captured = await Result.tryPromise({
     try: async () => {

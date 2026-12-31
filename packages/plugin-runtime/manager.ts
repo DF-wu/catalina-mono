@@ -126,6 +126,7 @@ export type ToolPluginManagerOptions<
   runtime: TRuntimeContext;
   dataDir: string;
   configPath?: string;
+  bundledPluginsDir?: string;
   logger?: PluginLogger;
   builtinPlugins?: readonly LilacToolPlugin<TRuntimeContext, TLevel1, TLevel2>[];
   getDisabledPluginIds?: () => Promise<readonly string[]> | readonly string[];
@@ -433,10 +434,7 @@ export class ToolPluginManager<
 
   async ensureFresh(): Promise<ResultType<void, ToolPluginManagerError>> {
     if (!this.initialized) return this.init();
-    const nextKey = await buildExternalToolPluginFreshnessKey({
-      dataDir: this.options.dataDir,
-      configPath: this.options.configPath,
-    });
+    const nextKey = await buildExternalToolPluginFreshnessKey(this.options);
     if (nextKey.isErr()) return Result.err(nextKey.error);
     return nextKey.value === this.state.freshnessKey ? Result.ok() : this.reload();
   }
@@ -448,10 +446,7 @@ export class ToolPluginManager<
     if (disabled.isErr()) return Result.err(disabled.error);
     const disabledPluginIds = new Set(disabled.value);
 
-    const freshness = await buildExternalToolPluginFreshnessKey({
-      dataDir: this.options.dataDir,
-      configPath: this.options.configPath,
-    });
+    const freshness = await buildExternalToolPluginFreshnessKey(this.options);
     if (freshness.isErr()) return Result.err(freshness.error);
     const freshnessKey = freshness.value;
     const moduleCacheBustKey = options?.cacheBustToken
@@ -501,7 +496,7 @@ export class ToolPluginManager<
       statuses.push(this.loadedStatus(loadedOutcome.plugin, registered.value));
     }
 
-    const discovered = await discoverExternalToolPlugins({ dataDir: this.options.dataDir });
+    const discovered = await discoverExternalToolPlugins(this.options);
     if (discovered.isErr()) return this.failLoad(discovered.error, loaded);
     for (const entry of discovered.value) {
       if (entry.type === "invalid") {
@@ -535,7 +530,7 @@ export class ToolPluginManager<
       const module = await loadToolPluginModuleCapability<TRuntimeContext>({
         entrypointPath: entry.entrypointPath,
         pluginDir: entry.pluginDir,
-        cacheBustKey: moduleCacheBustKey,
+        cacheBustKey: entry.bundled ? null : moduleCacheBustKey,
       });
       if (module.isErr()) {
         statuses.push(this.failedExternalStatus(entry, module.error.message, disabledPluginIds));

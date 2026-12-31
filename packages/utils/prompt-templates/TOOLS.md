@@ -14,6 +14,10 @@
 
 ## Environment conventions
 
+### T3 Code completion
+
+`plugin_t3_completion_attach` (via `find_tools`) wakes this session when T3 finishes or needs input. Attach once per new run with the exact `threadId` and non-null `runId` from launch or send, plus `environmentId` for linked targets only. End the turn without polling. On `job_event`, use `t3_thread_read` to verify the result run against the task.
+
 ### Optional speech plugin
 
 Check `tools --list` for `speech.transcribe` and `speech.synthesize`. Each callable requires operator setup and a trusted request. Use `tools --help speech.transcribe` or `tools --help speech.synthesize` for the available inputs.

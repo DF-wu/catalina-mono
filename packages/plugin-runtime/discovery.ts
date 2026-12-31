@@ -15,6 +15,7 @@ import {
 
 export type DiscoveredExternalToolPlugin = {
   type: "plugin";
+  bundled: boolean;
   pluginId: string;
   pluginDir: string;
   packageJsonPath: string;
@@ -214,27 +215,29 @@ export function resolveExternalPluginsDir(dataDir: string): string {
 
 export async function discoverExternalToolPlugins(params: {
   dataDir: string;
+  bundledPluginsDir?: string;
 }): Promise<ResultType<readonly ExternalToolPluginDiscovery[], ToolPluginDiscoveryError>> {
-  const pluginsDir = resolveExternalPluginsDir(params.dataDir);
-  const readPlugins = await captureFileOperation<Dirent[]>({
-    operation: "read_plugins",
-    filePath: pluginsDir,
-    run: () => fs.readdir(pluginsDir, { withFileTypes: true }),
-  });
-  if (readPlugins.isErr()) {
-    if (isMissingPluginPathCode(readPlugins.error.code)) {
-      return Result.ok([]);
+  // Resolve collisions before reading or fingerprinting a superseded installation.
+  const roots = new Map<string, string>();
+  for (const pluginsDir of [resolveExternalPluginsDir(params.dataDir), params.bundledPluginsDir]) {
+    if (!pluginsDir) continue;
+    const readPlugins = await captureFileOperation<Dirent[]>({
+      operation: "read_plugins",
+      filePath: pluginsDir,
+      run: () => fs.readdir(pluginsDir, { withFileTypes: true }),
+    });
+    if (readPlugins.isErr()) {
+      if (isMissingPluginPathCode(readPlugins.error.code)) continue;
+      return Result.err(readPlugins.error);
     }
-    return Result.err(readPlugins.error);
+    for (const dirent of readPlugins.value) {
+      if (dirent.isDirectory()) roots.set(dirent.name, pluginsDir);
+    }
   }
-  const pluginDirents = readPlugins.value;
 
   const entries: ExternalToolPluginDiscovery[] = [];
-  for (const dirent of [...pluginDirents].sort((a, b) => a.name.localeCompare(b.name))) {
-    if (!dirent.isDirectory()) continue;
-
-    const pluginId = dirent.name;
-    const pluginDir = path.join(pluginsDir, pluginId);
+  for (const [pluginId, root] of [...roots].sort(([a], [b]) => a.localeCompare(b))) {
+    const pluginDir = path.join(root, pluginId);
     const packageJsonPath = path.join(pluginDir, "package.json");
     const packageStat = await captureFileOperation({
       operation: "fingerprint_plugins",
@@ -305,6 +308,7 @@ export async function discoverExternalToolPlugins(params: {
 
     entries.push({
       type: "plugin",
+      bundled: root === params.bundledPluginsDir,
       pluginId,
       pluginDir,
       packageJsonPath,
@@ -320,8 +324,9 @@ export async function discoverExternalToolPlugins(params: {
 export async function buildExternalToolPluginFreshnessKey(params: {
   dataDir: string;
   configPath?: string;
+  bundledPluginsDir?: string;
 }): Promise<ResultType<string, ToolPluginDiscoveryError>> {
-  const discovered = await discoverExternalToolPlugins({ dataDir: params.dataDir });
+  const discovered = await discoverExternalToolPlugins(params);
   if (discovered.isErr()) return Result.err(discovered.error);
   const discoveredEntries = discovered.value;
 

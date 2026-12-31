@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { McpRunScope } from "@stanley2058/lilac-mcp/registry-types";
 import { bindMcpToolToSession } from "@stanley2058/lilac-mcp/session-context";
 import type { ToolSet } from "ai";
@@ -190,6 +191,7 @@ export function createCoreToolPluginManager(params: {
   discordSearch?: Parameters<typeof createBuiltinCoreToolPlugins>[0];
   runtime: CoreToolPluginRuntime;
   dataDir: string;
+  bundledPluginsDir?: string;
 }) {
   const logger = createLogger({
     module: "tool-plugin-manager",
@@ -652,6 +654,8 @@ export function createCoreToolPluginManager(params: {
   const manager = new ToolPluginManager<CoreToolPluginRuntime, CoreLevel1ToolSpec, ServerTool>({
     runtime: params.runtime,
     dataDir: params.dataDir,
+    bundledPluginsDir:
+      params.bundledPluginsDir ?? path.resolve(import.meta.dir, "../../bundled-plugins"),
     configPath: resolveCoreConfigPath({ dataDir: params.dataDir }),
     logger,
     builtinPlugins: createBuiltinCoreToolPlugins(params.discordSearch),

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
-import { mkdtemp, rm, copyFile, mkdir } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { asSchema } from "ai";
@@ -28,6 +28,7 @@ import {
   createCoreToolPluginManager,
   type BuildLevel1ToolsetParams,
 } from "../../src/plugins/manager";
+import type { CoreToolPluginRuntime } from "../../src/plugins/types";
 import {
   configSnapshot,
   httpDefinition,
@@ -68,6 +69,7 @@ let store: SqliteJobStore;
 let jobs: JobService;
 let registry: McpRegistry;
 let manager: ReturnType<typeof createCoreToolPluginManager>;
+let runtime: CoreToolPluginRuntime;
 let calls: unknown[];
 let wait: (signal: AbortSignal) => Promise<object>;
 let wake: PromiseWithResolvers<Wake>;
@@ -89,9 +91,11 @@ function openJobs() {
       },
     },
   });
+  runtime = { config, jobs, mcpRegistry: registry };
   manager = createCoreToolPluginManager({
     dataDir: dir,
-    runtime: { config, jobs, mcpRegistry: registry },
+    bundledPluginsDir: path.join(dir, "image"),
+    runtime,
   });
 }
 
@@ -213,8 +217,8 @@ it("an external launch alone creates no Mono job or wake, even with notifyOnComp
 const name = "plugin_t3_completion_attach";
 const source = path.resolve(import.meta.dir, "../../../../examples/plugins/t3-completion");
 
-async function install() {
-  const outdir = path.join(dir, "plugins", "t3-completion");
+async function install(root = "plugins") {
+  const outdir = path.join(dir, root, "t3-completion");
   await mkdir(outdir, { recursive: true });
   await copyFile(path.join(source, "package.json"), path.join(outdir, "package.json"));
   const built = await Bun.build({
@@ -224,6 +228,59 @@ async function install() {
   });
   if (!built.success) throw new AggregateError(built.logs);
 }
+
+it("loads the image plugin once across reloads and leaves a manual install untouched", async () => {
+  await install("image");
+  const image = path.join(dir, "image", "t3-completion");
+  const legacy = path.join(dir, "plugins", "t3-completion");
+  const statuses = () => manager.getStatuses().filter((p) => p.pluginId === "t3-completion");
+  const tools = await build();
+  expect(tools.tools[name]).toBeDefined();
+  expect(await Bun.file(path.join(legacy, "index.js")).exists()).toBeFalse();
+  await tools.release();
+
+  await install();
+  const stale = 'throw new Error("stale plugin imported");';
+  await writeFile(path.join(legacy, "index.js"), stale);
+  expect((await manager.reload()).isOk()).toBeTrue();
+  expect(statuses()).toHaveLength(1);
+  expect(statuses()).toMatchObject([
+    { source: "external", pluginDir: image, state: "loaded", level1Names: ["attach"] },
+  ]);
+  const reloaded = await build();
+  expect(reloaded.tools[name]).toBeDefined();
+  await reloaded.release();
+  expect(await readFile(path.join(legacy, "index.js"), "utf8")).toBe(stale);
+  for (const folder of [image, legacy]) {
+    expect((await readdir(folder)).sort()).toEqual(["index.js", "package.json"]);
+  }
+});
+
+it("keeps the image and manual copies disabled together", async () => {
+  await install("image");
+  await install();
+  const disabled = parseCoreConfigV1ToUniversal({});
+  disabled.plugins.disabled.push("t3-completion");
+  runtime.config = disabled;
+  const tools = await build();
+  expect(tools.tools[name]).toBeUndefined();
+  expect(manager.getStatuses().filter((p) => p.pluginId === "t3-completion")).toMatchObject([
+    { state: "disabled", pluginDir: path.join(dir, "image", "t3-completion") },
+  ]);
+  await tools.release();
+});
+
+it("loads safely without an MCP registry and offers no attach tool", async () => {
+  await install("image");
+  runtime.mcpRegistry = undefined;
+  const tools = await build();
+  expect(manager.getStatuses()).toContainEqual(
+    expect.objectContaining({ pluginId: "t3-completion", state: "loaded" }),
+  );
+  expect(tools.tools[name]).toBeUndefined();
+  expect(jobs.list(native.sessionId)).toEqual(Result.ok([]));
+  await tools.release();
+});
 
 async function client(context: Context = native) {
   const tools = await build(context);
@@ -330,7 +387,7 @@ for (const context of [native, discord]) {
 }
 
 it("does not allow borrowed authority, unsupported requests, restricted profiles or caller-selected owners", async () => {
-  await install();
+  await install("image");
   for (const override of [
     { requestInitiatorSessionId: "other" },
     { serverOwnedRequest: false },
@@ -595,7 +652,7 @@ it("passes the host Panic to Core without retrying or delivering an ordinary fai
 });
 
 it("a real Native turn can discover and attach, finish, then receive the job event on the same thread", async () => {
-  await install();
+  await install("image");
   const finish = Promise.withResolvers<void>();
   const received = Promise.withResolvers<string>();
   wait = async () => {

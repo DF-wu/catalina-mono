@@ -1,8 +1,8 @@
 # T3 Code completion for Catalina Mono
 
-Install this optional Level 1 plugin if Mono hands work to T3 Code over MCP and should resume
-when the work finishes. T3's `notifyOnCompletion` wakes a T3 caller. An external Mono request
-can finish without receiving that notification.
+Catalina Mono Docker images enable this Level 1 plugin by default. It lets Mono resume when
+a T3 Code run finishes. T3's `notifyOnCompletion` wakes a T3 caller, so an external Mono
+request needs its own watch.
 
 ## Handoff
 
@@ -45,14 +45,23 @@ In that case, attach is unavailable. Wait for a fresh authorized user turn in th
 session. In either recovery case, check `job` list first. If no watch is active and you still need
 a wake, attach the exact existing receipt with a new tool call. Never relaunch or resend the work.
 
-## Install or remove
+## Setup and upgrades
 
-Use Core with the existing T3 Code MCP server registered as `t3code` and exposing
-`t3_thread_wait` and `t3_thread_read`. Keep credentials in Core's MCP setup. Install only for trusted users with
-access to that server. An ID identifies a run and does not prove who launched it. T3 enforces
-access under the configured MCP identity. The plugin accepts only trusted primary native and
+Docker loads the copy shipped in the image, even with an existing data volume. A manual
+`DATA_DIR/plugins/t3-completion` install stays untouched and is ignored, including on reload.
+Updating the image updates the plugin. Rolling back to an image without the bundle makes
+the manual copy eligible again unless disabled.
+
+The image does not configure T3. The attach tool stays hidden unless Core has a `t3code` MCP
+server exposing both `t3_thread_wait` and `t3_thread_read`. Keep credentials in Core's MCP
+setup and grant access only to trusted users. An ID identifies a run and does not prove who
+launched it. T3 enforces access under the configured MCP identity.
+The plugin accepts only trusted primary native and
 Discord requests with a matching authenticated origin, delivery and current message.
-Keep `builtin-job` and `builtin-local-tools` enabled.
+Keep `builtin-job` and `builtin-local-tools` enabled. Confirm the tool appears through
+`find_tools` in a new eligible request.
+
+### Manual installation for source checkouts
 
 From a [prepared checkout](../../../DEVELOPMENT.md#set-up-the-workspace), build a directory
 containing only the manifest and bundled entry point. The build uses Core's installed Zod.
@@ -65,13 +74,15 @@ cp examples/plugins/t3-completion/package.json "$out/"
 ```
 
 Copy that directory to `DATA_DIR/plugins/t3-completion` and
-[reload tools](../../../PLUGIN_AUTHORING.md#runtime-notes). Confirm the tool appears through
-`find_tools` in a new eligible request.
+[reload tools](../../../PLUGIN_AUTHORING.md#runtime-notes).
 
-Before removal, use `job` to list and stop active watches **in each session that attached them**.
-The tool can only see and stop jobs in its own session. Remove the directory or add
-`t3-completion` to `plugins.disabled`, then reload. Reload leaves running watches intact for up
-to the four-hour service limit. If you cannot reach every session, restarting Core also ends
+### Disable the plugin
+
+Use `job` to list and stop active watches **in each session that attached them**.
+The tool can only see and stop jobs in its own session. Add `t3-completion` to
+`plugins.disabled` in `core-config.yaml`, then reload. This disables both copies.
+Removing a manual copy alone leaves the Docker bundle enabled. Reload leaves running watches
+intact for up to the four-hour service limit. If you cannot reach every session, restarting Core also ends
 the waits, but marks all active jobs `lost` and can wake their owners. T3 work continues.
 
 ## What wakes the session

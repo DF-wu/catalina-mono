@@ -13,7 +13,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Changed — T3 Code completion.** Docker now enables the image copy by default and leaves
   manual installs untouched. The attach tool requires an existing `t3code` MCP server.
-  [Setup, upgrades and opt-out](examples/plugins/t3-completion/README.md#setup-and-upgrades).
+  [Setup, upgrades and opt-out](examples/plugins/t3-completion/README.md#setup-and-upgrades) ·
+  [#188](https://github.com/DF-wu/catalina-mono/pull/188).
 
 - **Fixed — OpenAI 12-hour prompt cache.** Model aliases can set `promptCacheOptions.ttl: 12h` over SSE,
   which the previous SDK rejected before sending the request. The default lifetime is unchanged.

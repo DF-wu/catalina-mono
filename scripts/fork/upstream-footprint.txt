@@ -12,6 +12,7 @@ DEVELOPMENT.md  # Catalina Mono lifecycle, predecessor selection and release com
 Dockerfile  # container identity variants (CONTAINER_USER/UID build args) and the LICENSE copy in the runtime image
 LICENSE  # adds MITNC-1.1 for fork contributions above the unchanged upstream MIT text
 MIGRATIONS.md  # F16/F23: offline historical blob cutover, current compatibility and rollback boundaries
+PLUGIN_AUTHORING.md  # documents image precedence and opt-out for manual T3 completion installs
 PROJECT.md  # Catalina Mono project identity, fork surfaces/providers, and imported Result and tool-call containment guidance
 README.md  # Catalina Mono entry point, upstream attribution, fork features and maintenance
 __tests__/docker-build-script.test.ts  # covers the container identity variants
@@ -23,6 +24,7 @@ apps/core/scripts/generate-config-schemas.ts  # fail-closed Zod conversion and v
 apps/core/scripts/generate-design-tool-activities.ts  # includes the existing fork workflow content format in generated fixture types
 apps/core/src/generated/config-schemas/config-fields.ts  # derives typed editor paths for retained Telegram and OpenAI search configuration
 apps/core/src/generated/config-schemas/core-config.schema.json  # generated from fork input schemas including Telegram and OpenAI search
+apps/core/src/plugins/manager.ts  # supplies the image plugin directory to Core's external plugin manager
 apps/core/src/runtime/compose-builtin-surface-runtimes.ts  # includes the Telegram runtime descriptor entry
 apps/core/src/runtime/create-core-runtime.ts  # constructs and registers the Telegram surface module; collects worker isolate memory and starts the memory sampler; supplies Native delivery receipts
 apps/core/src/runtime/main.ts  # settles Core creation/start Results through the fork-owned startCoreRuntime helper
@@ -205,6 +207,9 @@ packages/fs/tests/read-byte-prefix.test.ts  # checks bounded reads and prefixes 
 packages/native-store/src/store-surface.ts  # remaps checkpoint provenance on reaction refresh
 packages/native-store/src/store.ts  # committed display notifications, durable Discord child routing, ordered and revoked-steer admission, assistant attribution, and surface edit provenance
 packages/native-store/tests/store.test.ts  # covers queue withdrawal racing preparation and checks its scope and receipt
+packages/plugin-runtime/discovery.ts  # selects image plugins before reading or fingerprinting a same-ID data install
+packages/plugin-runtime/loader.ts  # imports immutable image bundles without writing reload snapshots
+packages/plugin-runtime/manager.ts  # keeps image precedence consistent across initial load, reload and freshness checks
 packages/plugin-runtime/types.ts  # originSessionId / requestInitiator in RequestContext
 packages/request-delivery/tests/helpers/real-core-bus.ts  # lets Native recovery tests exercise Core’s per-session publication order
 packages/surface-contracts/package.json  # exports Telegram guards, IDs, protocol and tool targets

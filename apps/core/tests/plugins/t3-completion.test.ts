@@ -64,6 +64,8 @@ type Context = NonNullable<BuildLevel1ToolsetParams["requestContext"]>;
 type Wake = Parameters<JobWakePort["deliver"]>[0];
 const config = parseCoreConfigV1ToUniversal({});
 let serverId: string;
+let serverUrl: string;
+let advertised: string[];
 let dir: string;
 let store: SqliteJobStore;
 let jobs: JobService;
@@ -120,9 +122,7 @@ async function fakeT3(request: Request) {
     });
   if (method === "tools/list")
     return reply({
-      tools: ["t3_thread_launch", "t3_thread_wait", "t3_thread_read"].map((name) =>
-        mcpToolDefinition(name),
-      ),
+      tools: advertised.map((name) => mcpToolDefinition(name)),
       ttlMs: 0,
       cacheScope: "private",
     });
@@ -146,6 +146,8 @@ beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), "t3-completion-"));
   calls = [];
   serverId = "t3code";
+  serverUrl = "https://example.invalid/mcp";
+  advertised = ["t3_thread_launch", "t3_thread_wait", "t3_thread_read", "t3_workflow"];
   read = {
     content: [],
     structuredContent: {
@@ -159,10 +161,10 @@ beforeEach(async () => {
       throw error;
     },
     dependencies: {
-      readConfig: async () => configSnapshot(mcpConfig([httpDefinition(serverId)])),
+      readConfig: async () => configSnapshot(mcpConfig([httpDefinition(serverId, serverUrl)])),
       createTransport: () => ({
         type: "http",
-        url: "https://example.invalid/mcp",
+        url: serverUrl,
         fetch: Object.assign(
           async (...args: Parameters<typeof fetch>) => fakeT3(new Request(...args)),
           { preconnect() {} },
@@ -202,6 +204,7 @@ async function build(context: Context = native) {
 it("an external launch alone creates no Mono job or wake, even with notifyOnCompletion", async () => {
   const tools = await build();
   expect(tools.tools[name]).toBeUndefined();
+  expect(tools.tools[workflowName]).toBeUndefined();
   const launch = tools.tools["mcp_t3code_t3_thread_launch"]!;
   await launch.execute!(
     { projectId: "project", message: "test", notifyOnCompletion: true },
@@ -215,6 +218,20 @@ it("an external launch alone creates no Mono job or wake, even with notifyOnComp
 });
 
 const name = "plugin_t3_completion_attach";
+const workflowName = "plugin_t3_completion_watch_workflow";
+const workflow = { runId: "abc123ef".repeat(4) };
+const finished = {
+  ...workflow,
+  status: "completed",
+  retired: false,
+  resumesAt: null,
+  endedAt: "2027-01-01T00:00:00.000Z",
+  result: "private answer",
+};
+const waiting = { ...finished, status: "waiting", endedAt: null };
+function snapshot(run: object, steps: object[] = []) {
+  return { content: [{ type: "text", text: "private answer" }], structuredContent: { run, steps } };
+}
 const source = path.resolve(import.meta.dir, "../../../../examples/plugins/t3-completion");
 
 async function install(root = "plugins") {
@@ -245,7 +262,12 @@ it("loads the image plugin once across reloads and leaves a manual install untou
   expect((await manager.reload()).isOk()).toBeTrue();
   expect(statuses()).toHaveLength(1);
   expect(statuses()).toMatchObject([
-    { source: "external", pluginDir: image, state: "loaded", level1Names: ["attach"] },
+    {
+      source: "external",
+      pluginDir: image,
+      state: "loaded",
+      level1Names: ["attach", "watch_workflow"],
+    },
   ]);
   const reloaded = await build();
   expect(reloaded.tools[name]).toBeDefined();
@@ -264,6 +286,7 @@ it("keeps the image and manual copies disabled together", async () => {
   runtime.config = disabled;
   const tools = await build();
   expect(tools.tools[name]).toBeUndefined();
+  expect(tools.tools[workflowName]).toBeUndefined();
   expect(manager.getStatuses().filter((p) => p.pluginId === "t3-completion")).toMatchObject([
     { state: "disabled", pluginDir: path.join(dir, "image", "t3-completion") },
   ]);
@@ -278,19 +301,21 @@ it("loads safely without an MCP registry and offers no attach tool", async () =>
     expect.objectContaining({ pluginId: "t3-completion", state: "loaded" }),
   );
   expect(tools.tools[name]).toBeUndefined();
+  expect(tools.tools[workflowName]).toBeUndefined();
   expect(jobs.list(native.sessionId)).toEqual(Result.ok([]));
   await tools.release();
 });
 
-async function client(context: Context = native) {
+async function client(context: Context = native, toolName = name) {
   const tools = await build(context);
-  const tool = tools.tools[name];
+  const tool = tools.tools[toolName];
   if (!tool?.execute) throw new Error("T3 attach missing");
   expect(await asSchema(tool.inputSchema).jsonSchema).toMatchObject({
-    required: ["threadId", "runId"],
+    required: toolName === name ? ["threadId", "runId"] : ["runId"],
     additionalProperties: false,
   });
   return {
+    release: tools.release,
     attach: async (
       target: unknown = receipt,
       toolCallId: string = crypto.randomUUID(),
@@ -402,6 +427,7 @@ it("does not allow borrowed authority, unsupported requests, restricted profiles
   ]) {
     const tools = await build({ ...native, ...override });
     expect(tools.tools[name]).toBeUndefined();
+    expect(tools.tools[workflowName]).toBeUndefined();
     await tools.release();
   }
   const { attach, settle } = await client();
@@ -419,6 +445,7 @@ it("does not route a receipt to a different server advertising the same tool", a
   const tools = await build();
   expect(tools.tools["mcp_other_t3_thread_wait"]).toBeDefined();
   expect(tools.tools[name]).toBeUndefined();
+  expect(tools.tools[workflowName]).toBeUndefined();
   await tools.release();
 });
 
@@ -451,19 +478,10 @@ it("handles immediate results, input, invalid correlation and MCP errors without
       isError: result === null,
       structuredContent: result ?? completed,
     });
-    const done = Promise.withResolvers<void>();
-    const unsubscribe = jobs.subscribe(() => {
-      if (jobs.hasPendingEvents(native.sessionId)) done.resolve();
-    });
-    const { jobId } = await attach({ threadId: receipt.threadId, runId: receipt.runId });
-    await done.promise;
-    unsubscribe();
-    const [event] = await jobs.pendingEvents(native.sessionId);
-    expect(event!.job.jobId).toBe(jobId);
-    expect(event!.job.exitCode).toBe(code);
-    expect(event!.outputTail).toContain(text);
-    expect(event!.outputTail).not.toContain("private");
-    jobs.acknowledgeEvents([jobId]);
+    const event = await nextJobEvent(() => attach({ threadId, runId: receipt.runId }));
+    expect(event.job.exitCode).toBe(code);
+    expect(event.outputTail).toContain(text);
+    expect(event.outputTail).not.toContain("private");
   }
   await settle();
 });
@@ -651,10 +669,159 @@ it("passes the host Panic to Core without retrying or delivering an ordinary fai
   }
 });
 
+it("discovers each T3 capability independently and only accepts an exact workflow receipt", async () => {
+  await install();
+  advertised = ["t3_thread_wait", "t3_thread_read"];
+  (await registry.reload()).unwrap();
+  const threads = await build();
+  expect(threads.tools[name]).toBeDefined();
+  expect(threads.tools[workflowName]).toBeUndefined();
+  await threads.release();
+  advertised = ["t3_workflow"];
+  (await registry.reload()).unwrap();
+  const { attach, settle } = await client(native, workflowName);
+  for (const input of [
+    receipt,
+    { runId: receipt.runId },
+    { ...workflow, action: "cancel" },
+    { ...workflow, environmentId: "other" },
+  ])
+    await expect(attach(input)).rejects.toThrow("Copy only");
+  await expect(attach(workflow, "borrowed", discord)).rejects.toThrow("trusted primary");
+  expect(calls).toEqual([]);
+  await settle();
+});
+
+async function nextJobEvent(start: () => Promise<{ jobId: string }>) {
+  const done = Promise.withResolvers<void>();
+  const unsubscribe = jobs.subscribe(() => {
+    if (jobs.hasPendingEvents(native.sessionId)) done.resolve();
+  });
+  const { jobId } = await start();
+  await done.promise;
+  unsubscribe();
+  const [event] = await jobs.pendingEvents(native.sessionId);
+  expect(event!.job.jobId).toBe(jobId);
+  jobs.acknowledgeEvents([jobId]);
+  return event!;
+}
+
+it("returns only actionable workflow state, failing closed on inconsistent and unknown reads", async () => {
+  await install();
+  const { attach, settle } = await client(native, workflowName);
+  const ask = { kind: "ask", status: "running", name: "private answer" };
+  for (const [value, code, text] of [
+    [snapshot(finished, [{ ...ask, status: "completed" }]), 0, "completed"],
+    ...["stopped", "cancelled", "skipped"].map(
+      (status) => [snapshot({ ...finished, status }), 1, status] as const,
+    ),
+    [snapshot(waiting, [ask]), 2, "input"],
+    [snapshot({ ...waiting, status: "running" }, [ask]), 2, "input"],
+    [snapshot({ ...waiting, status: "paused" }), 2, "paused"],
+    [
+      snapshot({
+        ...waiting,
+        status: "paused",
+        resumesAt: "2000-01-01T00:00:00.000Z",
+      }),
+      2,
+      "paused",
+    ],
+    [snapshot({ ...waiting, retired: true }), 2, "retired"],
+    [snapshot({ ...finished, runId: "f".repeat(32) }), 1, "verify"],
+    [snapshot({ ...finished, status: "unknown" }), 1, "verify"],
+    [snapshot({ ...waiting, status: "paused", resumesAt: "broken" }), 1, "verify"],
+    [snapshot({ ...finished, endedAt: null }), 1, "verify"],
+    [snapshot({ ...finished, resumesAt: finished.endedAt }), 1, "verify"],
+    [snapshot(finished, [ask]), 1, "verify"],
+    [snapshot(waiting, [{ ...ask, kind: "unknown" }]), 1, "verify"],
+    [{ ...snapshot(finished), isError: true }, 1, "verify"],
+    [{ content: [], structuredContent: { run: finished } }, 1, "verify"],
+  ] as const) {
+    wait = async () => value;
+    const event = await nextJobEvent(() => attach(workflow));
+    expect(event.job.mode).toBe("await");
+    expect(event.job.exitCode).toBe(code);
+    expect(event.outputTail).toContain(text);
+    expect(JSON.stringify(buildJobEventMessage(event))).not.toContain("private answer");
+  }
+  await settle();
+});
+
+it("does not follow a replaced t3code server to a matching workflow ID", async () => {
+  await install();
+  const { attach, settle } = await client(native, workflowName);
+  wait = async () => {
+    if (calls.length > 1) return snapshot(finished);
+    serverUrl = "https://replacement.invalid/mcp";
+    (await registry.reload()).unwrap();
+    return snapshot(waiting, [{ kind: "sleep", status: "running" }]);
+  };
+  const event = await nextJobEvent(() => attach(workflow));
+  expect(event.job.exitCode).toBe(1);
+  expect(event.outputTail).toContain("verify");
+  expect(calls).toHaveLength(1);
+  await settle();
+});
+
+it("detaches workflow reads on stop, recovers lost watches and never restarts T3", async () => {
+  await install();
+  const first = await client(native, workflowName);
+  const blocked = block();
+  const stopped = await first.attach(workflow);
+  const signal = await blocked;
+  (await jobs.stop(native.sessionId, stopped.jobId)).unwrap();
+  expect(signal.aborted).toBeTrue();
+  expect(jobs.hasPendingEvents(native.sessionId)).toBeFalse();
+  const pending = block();
+  const lost = await first.attach(workflow, "original");
+  await pending;
+  await expect(first.attach({ runId: "f".repeat(32) }, "original")).rejects.toThrow("replay");
+  await first.release();
+  await closeJobs();
+  openJobs();
+  const [event] = await jobs.pendingEvents(native.sessionId);
+  expect(event!.job).toMatchObject({ jobId: lost.jobId, status: "lost", mode: "await" });
+  expect(event!.job.label).toContain(workflow.runId);
+  jobs.acknowledgeEvents([lost.jobId]);
+  const second = await client(native, workflowName);
+  expect((await second.attach(workflow, "original")).status).toBe("lost");
+  wait = async () => snapshot(finished);
+  expect((await nextJobEvent(() => second.attach(workflow))).job.exitCode).toBe(0);
+  expect(calls).toMatchObject(
+    Array(3).fill({ name: "t3_workflow", arguments: { action: "read", ...workflow } }),
+  );
+  await second.settle();
+});
+
+it("separate thread service completions spend ten idle wakes and hold the eleventh", async () => {
+  await install();
+  const { attach, settle } = await client();
+  for (let i = 1; i <= 10; i++) {
+    wake = Promise.withResolvers<Wake>();
+    const target = { ...receipt, runId: runId(i) };
+    wait = async () => ({ content: [], structuredContent: { ...completed, ...target } });
+    const { jobId } = await attach(target);
+    expect((await wake.promise).jobs.map((job) => job.jobId)).toEqual([jobId]);
+    jobs.acknowledgeEvents([jobId]);
+  }
+  const held = Promise.withResolvers<void>();
+  const claim = store.claimWake.bind(store);
+  spyOn(store, "claimWake").mockImplementation((input) => {
+    const result = claim(input);
+    if (!result.unwrap()) held.resolve();
+    return result;
+  });
+  wait = async () => ({ content: [], structuredContent: { ...completed, runId: runId(11) } });
+  await attach({ ...receipt, runId: runId(11) });
+  await held.promise;
+  expect(jobs.hasPendingEvents(native.sessionId)).toBeTrue();
+  await settle();
+}, 10_000);
+
 it("a real Native turn can discover and attach, finish, then receive the job event on the same thread", async () => {
   await install("image");
   const finish = Promise.withResolvers<void>();
-  const received = Promise.withResolvers<string>();
   wait = async () => {
     await finish.promise;
     return {
@@ -666,6 +833,42 @@ it("a real Native turn can discover and attach, finish, then receive the job eve
       },
     };
   };
+  await nativeWatch(name, receipt, finish, runId(4));
+}, 15_000);
+
+it("parks one Native request through twelve steps, a timer and automatic retry, then resumes once", async () => {
+  await install("image");
+  const finish = Promise.withResolvers<void>();
+  const steps = Array.from({ length: 12 }, () => ({ kind: "step", status: "completed" }));
+  wait = async () => {
+    await finish.promise;
+    if (calls.length === 1)
+      return snapshot(waiting, [
+        ...steps,
+        ...["sleep", "queue", "wait", "agent"].map((kind) => ({ kind, status: "running" })),
+      ]);
+    if (calls.length === 2)
+      return snapshot(
+        { ...waiting, status: "paused", resumesAt: new Date(Date.now() + 60_000).toISOString() },
+        [...steps, { kind: "step", status: "failed" }],
+      );
+    return snapshot(finished, steps);
+  };
+  await nativeWatch(workflowName, workflow, finish, workflow.runId);
+  expect(calls).toMatchObject(
+    Array(3).fill({ name: "t3_workflow", arguments: { action: "read", ...workflow } }),
+  );
+}, 15_000);
+
+async function nativeWatch(
+  toolName: string,
+  target: object,
+  finish: PromiseWithResolvers<void>,
+  expected: string,
+) {
+  const received = Promise.withResolvers<string>();
+  const yielded = Promise.withResolvers<void>();
+  let deliveries = 0;
   let step = 0;
   const fixture = await createNativeIntegrationFixture({
     realBus: true,
@@ -674,6 +877,7 @@ it("a real Native turn can discover and attach, finish, then receive the job eve
     model: new MockLanguageModelV4({
       doStream: async ({ prompt }) => {
         step++;
+        if (step === 3) yielded.resolve();
         if (step > 3) received.resolve(JSON.stringify(prompt));
         if (step > 2) return nativeFixtureTextResponse("NO_REPLY");
         const search = step === 1;
@@ -683,8 +887,8 @@ it("a real Native turn can discover and attach, finish, then receive the job eve
               {
                 type: "tool-call" as const,
                 toolCallId: search ? "search" : "attach",
-                toolName: search ? "find_tools" : name,
-                input: JSON.stringify(search ? { query: `select:${name}` } : receipt),
+                toolName: search ? "find_tools" : toolName,
+                input: JSON.stringify(search ? { query: `select:${toolName}` } : target),
               },
               {
                 type: "finish" as const,
@@ -704,42 +908,51 @@ it("a real Native turn can discover and attach, finish, then receive the job eve
     jobs.startWakes({
       isSessionBusy: fixture.runner.isSessionBusy,
       port: {
-        deliver: async ({ wakeId, sessionId, jobs }) =>
-          fixture.runtime.deliverJobWake({
+        deliver: async ({ wakeId, sessionId, jobs }) => {
+          deliveries++;
+          return fixture.runtime.deliverJobWake({
             wakeId,
             threadId: nativeThreadId(sessionId),
             userId: jobs[0]!.userId,
             text: formatJobWakeText(jobs),
-          }),
+          });
+        },
       },
     });
     const { client } = fixture.connect();
     const thread = await client.threads.create({ commandId: crypto.randomUUID(), title: "T3" });
     const input = await client.inputs.submit(nativePrompt(thread.id, "Attach"));
-    await inputCompleted(fixture.store, input.inputId);
+    await yielded.promise;
     const idle = () =>
       waitForStore(
         fixture.store,
         () => fixture.store.getThreadRecord(thread.id).unwrap().activeRunId === undefined,
       );
-    await idle();
+    if (toolName === name) {
+      await inputCompleted(fixture.store, input.inputId);
+      await idle();
+    }
     const [job] = jobs.list(nativeSessionId(thread.id)).unwrap();
     expect(job).toMatchObject({
       status: "running",
       userId: thread.starterId,
       toolCallId: "attach",
     });
+    expect(job!.mode).toBe(toolName === name ? "service" : "await");
     expect(step).toBe(3);
     finish.resolve();
     const prompt = await received.promise;
     expect(prompt).toContain(job!.jobId);
-    expect(prompt).toContain(runId(4));
+    expect(prompt).toContain(expected);
+    if (toolName === workflowName) expect(prompt).toContain("completed");
     expect(prompt).not.toContain("private answer");
     await idle();
+    expect(step).toBe(4);
+    expect(deliveries).toBe(toolName === name ? 1 : 0);
     expect(fixture.fatalErrors).toEqual([]);
     expect(jobs.hasPendingEvents(nativeSessionId(thread.id))).toBeFalse();
   } finally {
     finish.resolve();
     await fixture.close();
   }
-}, 15_000);
+}

@@ -4,7 +4,49 @@ Catalina Mono Docker images enable this Level 1 plugin by default. It lets Mono 
 a T3 Code run finishes. T3's `notifyOnCompletion` wakes a T3 caller, so an external Mono
 request needs its own watch.
 
-## Handoff
+## Watch a durable workflow
+
+Starting with plugin 1.1.0, a trusted primary Native or Discord request can opt into one
+watch for an existing [T3 workflow](https://t3.codes/docs/workflows). This requires
+Workflows enabled under Labs on the target server and `t3_workflow` on Core's `t3code` MCP
+server. Discovery alone does not prove that Labs is enabled. The plugin changes no settings.
+If unavailable, use the [thread handoff](#thread-handoff) for individual launches or sends.
+Keep explicit supervision for any workflow you cannot watch.
+
+1. From the authorized `t3_workflow` start receipt, keep `run.runId` and the original server.
+   Use `find_tools` to discover `plugin_t3_completion_watch_workflow`. Call it once with
+   `{"runId":"0123456789abcdef0123456789abcdef"}`, substituting the exact 32 lowercase hex
+   digits. No thread ID, environment override, action or code is accepted.
+2. Keep the job ID and yield without polling. The `await` job parks the request for up to
+   four hours. Leave it open. The job calls only `t3_workflow({action:"read", runId})`
+   with a 45-second attempt timeout and one retry on thrown errors. T3 v0.1.18 has no
+   workflow wait operation. Reads back off from one to 30 seconds. A read includes the
+   full run and steps, so large histories cost bandwidth. The job reports only the receipt,
+   status or a fixed diagnostic. Keep the server and identity stable. Workflow IDs can
+   repeat across servers. Replacing the MCP tool during a watch, even by refreshing its
+   catalog, invalidates the watch. Verify the original target before reattaching.
+3. On `job_event`, verify the same run against the brief. Exit 0 requires `completed`,
+   an end time and all reported steps completed. Exit 1 covers `stopped`, `skipped`,
+   `cancelled`, failed reads, unknown states and inconsistent receipts. Exit 2 asks for
+   attention on a running `ask` step, a retired definition or a pause without a scheduled
+   retry (also one overdue by more than a minute). Verify an open question in T3 before
+   answering. A question may already have closed.
+
+Timers, queues, ordinary signal waits and scheduled retries stay inside the job. Use
+`ask` for human decisions in the watched run. The read cannot identify human intent in a
+generic wait or reveal every blocked child or agent. A short-lived state can pass between
+reads. Only the selected run is watched. One normal completion resumes the coordinator
+once without spending an idle wake. This does not bound work inside T3, model cost or
+additional turns for questions, timeouts and recovery.
+
+Stopping the job or ending the request detaches the watch. T3 keeps running. On restart,
+an interrupted watch becomes `lost` and its event waits for request recovery or the next
+turn in the session. It cannot wake an idle session. If the job timed out, was lost or
+needs reattaching after intervention, check `job` list and T3 first. Use a fresh tool call
+with the same receipt only when no watch remains. Replay of the original tool call returns
+the original job. Never restart the workflow to restore a watch.
+
+## Thread handoff
 
 Give the coordinating agent this instruction whenever it uses T3 for work that needs a follow-up.
 
@@ -83,9 +125,9 @@ The tool can only see and stop jobs in its own session. Add `t3-completion` to
 `plugins.disabled` in `core-config.yaml`, then reload. This disables both copies.
 Removing a manual copy alone leaves the Docker bundle enabled. Reload leaves running watches
 intact for up to the four-hour service limit. If you cannot reach every session, restarting Core also ends
-the waits, but marks all active jobs `lost` and can wake their owners. T3 work continues.
+the waits, but marks all active jobs `lost` and can wake service job owners. T3 work continues.
 
-## What wakes the session
+## What wakes the session for a thread
 
 The plugin calls `t3_thread_wait` in a separate MCP run scope owned by an in-process
 `service` job. With T3 Code v0.1.18 it sets `untilDelegatedWorkSettled: true` and repeats

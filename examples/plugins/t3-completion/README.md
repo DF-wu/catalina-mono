@@ -22,7 +22,9 @@ Keep explicit supervision for any workflow you cannot watch.
    with a 45-second attempt timeout and one retry on thrown errors. T3 v0.1.18 has no
    workflow wait operation. Reads back off from one to 30 seconds. A read includes the
    full run and steps, so large histories cost bandwidth. The job reports only the receipt,
-   status or a fixed diagnostic.
+   status or a fixed diagnostic. Keep the server and identity stable. Workflow IDs can
+   repeat across servers. Replacing the MCP tool during a watch, even by refreshing its
+   catalog, invalidates the watch. Verify the original target before reattaching.
 3. On `job_event`, verify the same run against the brief. Exit 0 requires `completed`,
    an end time and all reported steps completed. Exit 1 covers `stopped`, `skipped`,
    `cancelled`, failed reads, unknown states and inconsistent receipts. Exit 2 asks for

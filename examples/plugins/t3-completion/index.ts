@@ -97,16 +97,24 @@ function rethrowPanic(error: unknown) {
   if (error instanceof Error && "_tag" in error && error._tag === "Panic") throw error;
 }
 
-async function call(execute: Execute, input: Record<string, unknown>, signal: AbortSignal) {
+async function call(
+  execute: Execute,
+  input: Record<string, unknown>,
+  signal: AbortSignal,
+  isCurrent?: () => boolean,
+) {
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
+    if (isCurrent && !isCurrent()) return;
     try {
-      return await execute(input, {
+      const value = await execute(input, {
         toolCallId: crypto.randomUUID(),
         messages: [],
         context: {},
         abortSignal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
       });
+      if (isCurrent && !isCurrent()) return;
+      return value;
     } catch (error) {
       rethrowPanic(error);
       if (signal.aborted || attempt > 0) throw error;
@@ -210,9 +218,14 @@ function readWorkflow(value: unknown, runId: string) {
   return null;
 }
 
-async function waitForWorkflow(read: Execute, runId: string, signal: AbortSignal) {
+async function waitForWorkflow(
+  read: Execute,
+  runId: string,
+  signal: AbortSignal,
+  isCurrent: () => boolean,
+) {
   for (let ms = 1_000; ; ms = Math.min(ms * 2, 30_000)) {
-    const value = await call(read, { action: "read", runId }, signal);
+    const value = await call(read, { action: "read", runId }, signal, isCurrent);
     const result = readWorkflow(value, runId);
     if (result) return result;
     await delay(ms, undefined, { signal });
@@ -235,7 +248,10 @@ async function watch(
       if ("workflow" in tools) {
         const read = scope.bindTool(tools.workflow).execute;
         if (!read) return unavailable;
-        return await waitForWorkflow(read, target.runId, signal);
+        // The registry can retarget a bound tool on reload. Workflow IDs are server-local.
+        return await waitForWorkflow(read, target.runId, signal, () =>
+          registry.getTools().includes(tools.workflow),
+        );
       }
       if (!("threadId" in target)) return unavailable;
       const wait = scope.bindTool(tools.wait).execute;

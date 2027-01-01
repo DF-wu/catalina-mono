@@ -64,6 +64,7 @@ type Context = NonNullable<BuildLevel1ToolsetParams["requestContext"]>;
 type Wake = Parameters<JobWakePort["deliver"]>[0];
 const config = parseCoreConfigV1ToUniversal({});
 let serverId: string;
+let serverUrl: string;
 let advertised: string[];
 let dir: string;
 let store: SqliteJobStore;
@@ -145,6 +146,7 @@ beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), "t3-completion-"));
   calls = [];
   serverId = "t3code";
+  serverUrl = "https://example.invalid/mcp";
   advertised = ["t3_thread_launch", "t3_thread_wait", "t3_thread_read", "t3_workflow"];
   read = {
     content: [],
@@ -159,10 +161,10 @@ beforeEach(async () => {
       throw error;
     },
     dependencies: {
-      readConfig: async () => configSnapshot(mcpConfig([httpDefinition(serverId)])),
+      readConfig: async () => configSnapshot(mcpConfig([httpDefinition(serverId, serverUrl)])),
       createTransport: () => ({
         type: "http",
-        url: "https://example.invalid/mcp",
+        url: serverUrl,
         fetch: Object.assign(
           async (...args: Parameters<typeof fetch>) => fakeT3(new Request(...args)),
           { preconnect() {} },
@@ -743,6 +745,22 @@ it("returns only actionable workflow state, failing closed on inconsistent and u
     expect(event.outputTail).toContain(text);
     expect(JSON.stringify(buildJobEventMessage(event))).not.toContain("private answer");
   }
+  await settle();
+});
+
+it("does not follow a replaced t3code server to a matching workflow ID", async () => {
+  await install();
+  const { attach, settle } = await client(native, workflowName);
+  wait = async () => {
+    if (calls.length > 1) return snapshot(finished);
+    serverUrl = "https://replacement.invalid/mcp";
+    (await registry.reload()).unwrap();
+    return snapshot(waiting, [{ kind: "sleep", status: "running" }]);
+  };
+  const event = await nextJobEvent(() => attach(workflow));
+  expect(event.job.exitCode).toBe(1);
+  expect(event.outputTail).toContain("verify");
+  expect(calls).toHaveLength(1);
   await settle();
 });
 

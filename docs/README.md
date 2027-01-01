@@ -37,7 +37,7 @@ Language: [`English (primary / canonical)`](../README.md) · [`Traditional Chine
 | [`generate-image-openai-compatible.md`](./generate-image-openai-compatible.md) | The `generate.image` script runner, its providers, and the fork's OpenAI-compatible provider and recipe |
 | [`web-search-openai.md`](./web-search-openai.md) | `web.search` through the OpenAI Responses `web_search` tool: what the mediator model receives, what the conversation model gets back, configuration, and limitations |
 | [`../PLUGIN_AUTHORING.md`](../PLUGIN_AUTHORING.md) | Level 1/Level 2 external plugin contract, lifecycle, and permissions |
-| [T3 Code completion](../examples/plugins/t3-completion/README.md) | Attach a Mono service job to an existing T3 run and resume the originating session |
+| [T3 Code completion](../examples/plugins/t3-completion/README.md) | Resume Mono after a T3 thread run or watch one durable T3 workflow |
 | [`../examples/plugins/custom-media/README.md`](../examples/plugins/custom-media/README.md) | Deployable OpenAI-compatible image/video plugin example |
 | [Core speech tools](./core-speech.md) · [繁體中文](./core-speech.zh-TW.md) | Ask for a transcript or audio reply in chat, install the plugin, and configure the ASR and TTS services |
 | [Speech requirements](./core-speech-requirements.md) · [Architecture](./core-speech-design.md) · [Development](./core-speech-development.md) · [Verification](./core-speech-verification.md) | Scope, technical decisions, build steps and acceptance evidence for the Core plugin |

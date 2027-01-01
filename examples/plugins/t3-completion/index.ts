@@ -147,10 +147,82 @@ async function waitForRun(wait: Execute, read: Execute, target: Receipt, signal:
   }
 }
 
+const workflowReceipt = z.strictObject({
+  runId: z
+    .string()
+    .regex(/^[a-f0-9]{32}$/)
+    .describe("Exact run.runId from t3_workflow start."),
+});
+const workflowResponse = z.object({
+  isError: z.literal(false).optional(),
+  structuredContent: z.object({
+    run: z.object({
+      runId: workflowReceipt.shape.runId,
+      status: z.enum([
+        "running",
+        "waiting",
+        "paused",
+        "completed",
+        "stopped",
+        "skipped",
+        "cancelled",
+      ]),
+      retired: z.boolean(),
+      resumesAt: z.iso.datetime().nullable(),
+      endedAt: z.iso.datetime().nullable(),
+    }),
+    steps: z.array(
+      z.object({
+        kind: z.enum(["step", "wait", "agent", "ask", "sleep", "queue"]),
+        status: z.enum(["running", "completed", "failed"]),
+      }),
+    ),
+  }),
+});
+
+function readWorkflow(value: unknown, runId: string) {
+  const parsed = workflowResponse.safeParse(value);
+  const invalid = outcome(
+    "Cannot verify T3 workflow state. Check the run in T3 before reattaching.",
+  );
+  if (!parsed.success) return invalid;
+  const { run, steps } = parsed.data.structuredContent;
+  if (run.runId !== runId) return invalid;
+  const active = run.status === "running" || run.status === "waiting" || run.status === "paused";
+  if (active !== (run.endedAt === null) || (run.status !== "paused" && run.resumesAt !== null))
+    return invalid;
+  if (run.retired) return outcome("T3 workflow definition retired. Check the run in T3.", 2);
+  if (run.status === "completed" && steps.some((step) => step.status !== "completed"))
+    return invalid;
+  if (!active)
+    return outcome(
+      JSON.stringify({ runId, status: run.status }),
+      run.status === "completed" ? 0 : 1,
+    );
+  if (steps.some((step) => step.kind === "ask" && step.status === "running"))
+    return outcome("T3 workflow needs input. Verify the open question in T3.", 2);
+  // A failed step can pause the run until T3's scheduled retry.
+  if (
+    run.status === "paused" &&
+    (!run.resumesAt || Date.parse(run.resumesAt) + 60_000 < Date.now())
+  )
+    return outcome("T3 workflow paused. Check the run and retry schedule in T3.", 2);
+  return null;
+}
+
+async function waitForWorkflow(read: Execute, runId: string, signal: AbortSignal) {
+  for (let ms = 1_000; ; ms = Math.min(ms * 2, 30_000)) {
+    const value = await call(read, { action: "read", runId }, signal);
+    const result = readWorkflow(value, runId);
+    if (result) return result;
+    await delay(ms, undefined, { signal });
+  }
+}
+
 async function watch(
   registry: McpRegistryApi,
-  tools: { wait: McpCatalogTool; read: McpCatalogTool },
-  target: Receipt,
+  tools: { wait: McpCatalogTool; read: McpCatalogTool } | { workflow: McpCatalogTool },
+  target: Receipt | z.infer<typeof workflowReceipt>,
   signal: AbortSignal,
 ) {
   const unavailable = outcome(
@@ -160,6 +232,12 @@ async function watch(
     const scope = registry.acquireRun?.(crypto.randomUUID());
     if (!scope) return unavailable;
     try {
+      if ("workflow" in tools) {
+        const read = scope.bindTool(tools.workflow).execute;
+        if (!read) return unavailable;
+        return await waitForWorkflow(read, target.runId, signal);
+      }
+      if (!("threadId" in target)) return unavailable;
       const wait = scope.bindTool(tools.wait).execute;
       const read = scope.bindTool(tools.read).execute;
       if (!wait || !read) return unavailable;
@@ -225,87 +303,101 @@ function ownerFor({
   };
 }
 
-function t3Tools(registry?: McpRegistryApi) {
+function t3Tools(workflowRun: boolean, registry?: McpRegistryApi) {
   const entries = registry?.getTools().filter((entry) => entry.serverId === "t3code");
+  if (workflowRun) {
+    const workflow = entries?.find((entry) => entry.rawName === "t3_workflow");
+    return workflow ? { workflow } : undefined;
+  }
   const wait = entries?.find((entry) => entry.rawName === "t3_thread_wait");
   const read = entries?.find((entry) => entry.rawName === "t3_thread_read");
   return wait && read ? { wait, read } : undefined;
 }
 
-const attach: CoreLevel1ToolSpec = {
-  name: "attach",
-  isEnabled(run) {
-    const { jobs, config, mcpRegistry } = run.runtime;
-    const disabled = config?.plugins.disabled ?? [];
-    return !!(
-      ownerFor(run) &&
-      jobs &&
-      !disabled.includes("builtin-job") &&
-      !disabled.includes("builtin-local-tools") &&
-      mcpRegistry?.acquireRun &&
-      t3Tools(mcpRegistry)
-    );
-  },
-  createTool(run) {
-    const { jobs, mcpRegistry } = run.runtime;
-    return {
-      description:
-        "Attach once per T3 run after launch or send. A new call starts a new watch through delegated completion. Returns a service job. End the request without polling. On job_event verify the result with t3_thread_read. If lost, reattach the same receipt, never relaunch. Job stop only detaches.",
-      inputSchema: receipt,
-      async execute(
-        input: unknown,
-        options: { toolCallId: string; context: unknown; abortSignal?: AbortSignal },
-      ) {
-        const owner = ownerFor(run);
-        const tools = t3Tools(mcpRegistry);
-        if (
-          !owner ||
-          !jobs ||
-          !mcpRegistry ||
-          !tools ||
-          !run.getLevel1ToolSpecs().has("job") ||
-          options.context !== run.requestContext ||
-          !options.toolCallId ||
-          options.abortSignal?.aborted
-        )
-          throw new Error(
-            "T3 attach requires a trusted primary request with service jobs and T3 available.",
-          );
-        const parsed = receipt.safeParse(input);
-        if (!parsed.success)
-          throw new Error("Copy only the threadId, runId and optional environmentId from T3.");
-        const target = parsed.data;
-        const label = `T3 attach (if lost, reattach without relaunching) ${JSON.stringify(target)}`;
-        const started = await jobs.start({
-          owner,
-          toolCallId: options.toolCallId,
-          mode: "service",
-          label,
-          launch: {
-            kind: "in-process",
-            cwd: run.cwd,
-            redactedCommand: "t3_thread_wait",
-            run: (signal) => watch(mcpRegistry, tools, target, signal),
-          },
-        });
-        if (started.isErr())
-          throw new Error("T3 watch could not start. Check job capacity before reattaching.");
-        const job = started.value;
-        if (
-          job.label !== label ||
-          job.sessionId !== owner.sessionId ||
-          job.userId !== owner.userId ||
-          job.originMessageId !== owner.originMessageId ||
-          job.requestDeliveryId !== owner.requestDeliveryId
-        )
-          throw new Error("Job replay does not match this T3 receipt or origin.");
-        return { jobId: job.jobId, status: job.status };
-      },
-    };
-  },
-};
+function completionTool(name: "attach" | "watch_workflow"): CoreLevel1ToolSpec {
+  const workflow = name === "watch_workflow";
+  const inputSchema = workflow ? workflowReceipt : receipt;
+  return {
+    name,
+    isEnabled(run) {
+      const { jobs, config, mcpRegistry } = run.runtime;
+      const disabled = config?.plugins.disabled ?? [];
+      return !!(
+        ownerFor(run) &&
+        jobs &&
+        !disabled.includes("builtin-job") &&
+        !disabled.includes("builtin-local-tools") &&
+        mcpRegistry?.acquireRun &&
+        t3Tools(workflow, mcpRegistry)
+      );
+    },
+    createTool(run) {
+      const { jobs, mcpRegistry } = run.runtime;
+      return {
+        description: workflow
+          ? "Watch one existing local T3 workflow by run.runId. Await job keeps this request open. Yield without polling. On job_event verify the run or question in T3. Stop only detaches. Reattach a lost watch without restarting work."
+          : "Attach once per T3 run after launch or send. A new call starts a new watch through delegated completion. Returns a service job. End the request without polling. On job_event verify the result with t3_thread_read. If lost, reattach the same receipt, never relaunch. Job stop only detaches.",
+        inputSchema,
+        async execute(
+          input: unknown,
+          options: { toolCallId: string; context: unknown; abortSignal?: AbortSignal },
+        ) {
+          const owner = ownerFor(run);
+          const tools = t3Tools(workflow, mcpRegistry);
+          if (
+            !owner ||
+            !jobs ||
+            !mcpRegistry ||
+            !tools ||
+            !run.getLevel1ToolSpecs().has("job") ||
+            options.context !== run.requestContext ||
+            !options.toolCallId ||
+            options.abortSignal?.aborted
+          )
+            throw new Error(
+              "T3 completion requires a trusted primary request with jobs and T3 available.",
+            );
+          const parsed = inputSchema.safeParse(input);
+          if (!parsed.success)
+            throw new Error(
+              workflow
+                ? "Copy only run.runId from t3_workflow."
+                : "Copy only the threadId, runId and optional environmentId from T3.",
+            );
+          const target = parsed.data;
+          const label = `T3 ${name} (if lost, reattach without relaunching) ${JSON.stringify(target)}`;
+          const started = await jobs.start({
+            owner,
+            toolCallId: options.toolCallId,
+            mode: workflow ? "await" : "service",
+            timeoutMs: workflow ? 4 * 60 * 60 * 1000 : undefined,
+            label,
+            launch: {
+              kind: "in-process",
+              cwd: run.cwd,
+              redactedCommand: workflow ? "t3_workflow read" : "t3_thread_wait",
+              run: (signal) => watch(mcpRegistry, tools, target, signal),
+            },
+          });
+          if (started.isErr())
+            throw new Error("T3 watch could not start. Check job capacity before reattaching.");
+          const job = started.value;
+          if (
+            job.label !== label ||
+            job.sessionId !== owner.sessionId ||
+            job.userId !== owner.userId ||
+            job.originMessageId !== owner.originMessageId ||
+            job.requestDeliveryId !== owner.requestDeliveryId
+          )
+            throw new Error("Job replay does not match this T3 receipt or origin.");
+          return { jobId: job.jobId, status: job.status };
+        },
+      };
+    },
+  };
+}
 
 export default {
   meta: { id: "t3-completion", name: "T3 completion" },
-  create: () => ({ level1: [attach] }),
+  create: () => ({ level1: [completionTool("attach"), completionTool("watch_workflow")] }),
 } satisfies CoreToolPlugin;

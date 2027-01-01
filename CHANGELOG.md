@@ -11,6 +11,10 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 ## Recent changes
 
+- **Added — T3 workflow completion.** A trusted coordinator can watch one durable T3 workflow
+  through timers and retries without spending idle wakes.
+  [Usage and limits](examples/plugins/t3-completion/README.md#watch-a-durable-workflow).
+
 - **Changed — T3 Code completion.** Docker now enables the image copy by default and leaves
   manual installs untouched. The attach tool requires an existing `t3code` MCP server.
   [Setup, upgrades and opt-out](examples/plugins/t3-completion/README.md#setup-and-upgrades) ·

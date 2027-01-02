@@ -1,0 +1,18 @@
+scenario: core
+cases: 600
+parameters: extra=schedules, lookups=fail, heartbeat=off
+Core gives up on every run that it cannot hand over for half an hour, also on the last one of a schedule. A
+one-time reminder is then lost. `scheduled-run-is-not-dropped` must notice.
+
+diff --git a/packages/workflow/src/schedules/schedule-service.ts b/packages/workflow/src/schedules/schedule-service.ts
+--- a/packages/workflow/src/schedules/schedule-service.ts
++++ b/packages/workflow/src/schedules/schedule-service.ts
+@@ -799,7 +799,7 @@
+     const extended =
+       schedule.timing.kind === "at" && (run.reason === "due" || run.reason === "check_failing");
+     const delay =
+-      this.#retryDelaysMs[attempt] ?? (extended ? this.#retryDelaysMs.at(-1) : undefined);
++      this.#retryDelaysMs[attempt];
+     const startedAt = run.text === null ? now : (run.retry?.startedAt ?? run.dueAt);
+     return { attempt: attempt + 1, at: delay === undefined ? null : now + delay, startedAt };
+   }

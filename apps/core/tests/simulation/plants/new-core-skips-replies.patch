@@ -1,0 +1,16 @@
+scenario: workflow
+cases: 600
+parameters: plan=reply, adapter=up, redis=blips, runs=1, overlap=coalesce, finale=none
+A new Core does not read the messages that arrived while no Core ran. `reply-counts` must notice an answer that was lost.
+
+diff --git a/packages/workflow/src/workflow-wait-resolver.ts b/packages/workflow/src/workflow-wait-resolver.ts
+index f12124f..f5e5d5b 100644
+--- a/packages/workflow/src/workflow-wait-resolver.ts
++++ b/packages/workflow/src/workflow-wait-resolver.ts
+@@ -170,5 +170,5 @@ export class WorkflowWaitResolver {
+         {
+           mode: "tail",
+-          offset: checkpoint ? { type: "cursor", cursor: checkpoint } : { type: "begin" },
++          offset: { type: checkpoint ? "now" : "begin" },
+           batch: { maxWaitMs: 500 },
+         },

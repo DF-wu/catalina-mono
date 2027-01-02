@@ -7,6 +7,7 @@ import {
   lilacEventTypes,
   type NativeOutputEvent,
 } from "@stanley2058/lilac-event-bus";
+import { NativeStoreFailure } from "@stanley2058/lilac-native-store/errors";
 import { createNativeBusOutputSink } from "@stanley2058/lilac-surface-native/output";
 import { projectNativeOutput } from "@stanley2058/lilac-surface-native/output-projection";
 import { SqliteTranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
@@ -531,6 +532,68 @@ describe("native runtime integration", () => {
     }
   });
 
+  test("output waits for a store that has no room, and a stop ends the wait", async () => {
+    const fixture = await createNativeIntegrationFixture();
+    const { store, runtime } = fixture;
+    const projecting = spyOn(store, "projectTurn");
+    const sleeping = spyOn(Bun, "sleep").mockResolvedValue(undefined);
+    try {
+      const thread = store.createThread("owner", { commandId: "full" }).unwrap();
+      const { inputId } = store.acceptInput("owner", nativePrompt(thread.id, "Question")).unwrap();
+      const { requestId } = store.getInput(inputId).unwrap();
+      store.settleInput(inputId, "admitted").unwrap();
+      const attempt = store.beginOutputAttempt(requestId).unwrap();
+      const publish = (sequence: number, text: string) =>
+        createNativeBusOutputSink(fixture.bus)({
+          threadId: thread.id,
+          turnId: attempt.turnId,
+          generation: attempt.generation,
+          requestId,
+          attemptId: attempt.attemptId,
+          sequence,
+          ordinal: sequence,
+          eventId: `full-${sequence}`,
+          occurredAt: 100,
+          payload: {
+            type: "text",
+            stepId: "step",
+            position: 1,
+            partId: "part",
+            phase: "final_answer",
+            text,
+            incomplete: false,
+          },
+        });
+      const shown = () => JSON.stringify(store.sync("owner", thread.id).unwrap());
+      const full = Result.err(
+        new NativeStoreFailure({ code: "sqlite", message: "SQLITE_FULL", temporary: true }),
+      );
+
+      // One more than the bus delivers an event before it gives the event up.
+      for (let refused = 0; refused < 6; refused += 1) projecting.mockReturnValueOnce(full);
+      (await publish(1, "Kept.")).unwrap();
+      expect(shown()).toContain("Kept.");
+      expect(projecting).toHaveBeenCalledTimes(7);
+
+      const waiting = Promise.withResolvers<void>();
+      sleeping.mockImplementation(() => {
+        waiting.resolve();
+        return new Promise<void>(() => {});
+      });
+      projecting.mockReturnValueOnce(full);
+      const published = publish(2, "Later.");
+      await waiting.promise;
+      await runtime.stopOutput();
+      (await published).unwrap();
+      expect(shown()).not.toContain("Later.");
+      expect(fixture.fatalErrors).toEqual([]);
+    } finally {
+      sleeping.mockRestore();
+      projecting.mockRestore();
+      await fixture.close();
+    }
+  });
+
   test("an attachment on its way to a kept turn is shown after a rewind", async () => {
     const fixture = await createNativeIntegrationFixture();
     try {
@@ -939,6 +1002,8 @@ test("a deleted published attachment only fails its queued follow-up", async () 
 });
 
 test("two sockets deliver only the selected follow-up to the active run", async () => {
+  const received = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const prompts: string[] = [];
@@ -947,6 +1012,10 @@ test("two sockets deliver only the selected follow-up to the active run", async 
     model: new MockLanguageModelV4({
       doStream: async ({ prompt }) => {
         prompts.push(JSON.stringify(prompt.at(-1)));
+        if (prompts.length === 2) {
+          received.resolve();
+          await finish.promise;
+        }
         started.resolve();
         await release.promise;
         return nativeFixtureTextResponse("Done.");
@@ -960,6 +1029,7 @@ test("two sockets deliver only the selected follow-up to the active run", async 
     const initial = await first.inputs.submit(nativePrompt(thread.id, "Begin"));
     await started.promise;
     const earlier = await first.inputs.submit(nativePrompt(thread.id, "Earlier", "followup"));
+    const later = await first.inputs.submit(nativePrompt(thread.id, "Later", "followup"));
     const text = "Full queued message. ".repeat(220) + "Keep the tail.";
     const bytes = new TextEncoder().encode("Native queue attachment");
     const upload = await first.resources.reserve({
@@ -973,39 +1043,25 @@ test("two sockets deliver only the selected follow-up to the active run", async 
       ...nativePrompt(thread.id, text, "followup"),
       attachmentIds: [upload.id],
     });
-    const later = await first.inputs.submit(nativePrompt(thread.id, "Later", "followup"));
     const input = fixture.store.getInput(selected.inputId).unwrap();
     const runId = fixture.store.getInput(initial.inputId).unwrap().requestId;
     expect(selected.state).toBe("uploading");
     expect(
-      (await first.runs.queue({ threadId: thread.id, includeSendNow: true })).items[1]?.canSendNow,
+      (await first.runs.queue({ threadId: thread.id, includeSendNow: true })).items[2]?.canSendNow,
     ).toBeUndefined();
-    const events = await second.threads.watch({ threadId: thread.id });
-    await events.next();
-    const queued = (async () => {
-      for await (const event of events)
-        if (
-          event.kind === "input" &&
-          event.receipt.inputId === selected.inputId &&
-          event.receipt.state === "queued"
-        )
-          return;
-      throw new Error("Queue subscription ended before upload completion");
-    })();
     const response = await fetch(new URL(`api/uploads/${upload.id}`, fixture.url), {
       method: "PUT",
       headers: { authorization: `Bearer ${fixture.token}` },
       body: bytes,
     });
     expect(response.status).toBe(200);
-    await queued;
     const { items } = await first.runs.queue({ threadId: thread.id, includeSendNow: true });
-    expect(items[1]).toMatchObject({
+    expect(items[2]).toMatchObject({
       inputId: selected.inputId,
       text: text.slice(0, 4096),
       canSendNow: true,
     });
-    expect((await first.runs.queue({ threadId: thread.id })).items[1]?.canSendNow).toBeUndefined();
+    expect((await first.runs.queue({ threadId: thread.id })).items[2]?.canSendNow).toBeUndefined();
 
     const bus = fixture.realBus!;
     const published = Promise.withResolvers<string>();
@@ -1038,6 +1094,15 @@ test("two sockets deliver only the selected follow-up to the active run", async 
     await bus.waitForCommit(streamId, "cmd.request");
     bus.publisher.publish = publish;
     release.resolve();
+    await withBusDeadline(received.promise, "selected message reached the active model");
+    expect(prompts).toEqual([expect.stringContaining("Begin"), expect.stringContaining(text)]);
+    expect(fixture.store.getThreadRecord(thread.id).unwrap().activeRunId).toBe(runId);
+    expect(fixture.store.getInput(initial.inputId).unwrap().completedAt).toBeUndefined();
+    expect(
+      (await first.runs.queue({ threadId: thread.id })).items.map((item) => item.inputId),
+    ).toEqual([earlier.inputId, later.inputId]);
+    expect(fixture.store.getInput(selected.inputId).unwrap().attachmentIds).toEqual([upload.id]);
+    finish.resolve();
     await withBusDeadline(completed(fixture.store, later.inputId), "remaining follow-ups", 2500);
     expect(fixture.store.getInput(selected.inputId).unwrap()).toMatchObject({
       deliveryId: input.deliveryId,
@@ -1053,6 +1118,7 @@ test("two sockets deliver only the selected follow-up to the active run", async 
     ]);
     expect(fixture.fatalErrors).toEqual([]);
   } finally {
+    finish.resolve();
     release.resolve();
     await fixture.close();
   }
@@ -1122,9 +1188,9 @@ async function failStoredBlobRead(
 const preparationCases = [
   "missing",
   "retry follow-up",
-  "receipt busy",
+  "delivery lookup",
   "blob read",
-  "receipt",
+  "completed",
   "retry",
   "direct steer",
   "shutdown",
@@ -1143,7 +1209,7 @@ test.each(preparationCases)(
       await started.promise;
       const prepare = bus.store.prepare.bind(bus.store);
       const retryFollowUp = state === "retry follow-up";
-      const readFault = state === "receipt busy" || state === "blob read";
+      const readFault = state === "delivery lookup" || state === "blob read";
       const targetEnds = state === "missing" || retryFollowUp || readFault;
       bus.store.prepare = (input) => {
         if (!retryFollowUp && input.envelope.data.queue !== "steer") return prepare(input);
@@ -1173,13 +1239,13 @@ test.each(preparationCases)(
       expect((await fixture.runtime.execution.kick(thread.id)).isErr()).toBeTrue();
       expect(bus.store.state(deliveryId).isErr()).toBeTrue();
       expect(bus.store.hasReceipt(deliveryId).unwrap()).toBeFalse();
-      const hasReceipt = bus.store.hasReceipt.bind(bus.store);
+      const lookup = bus.store.state.bind(bus.store);
       const open = bus.blobs.open.bind(bus.blobs);
-      if (state === "receipt busy") {
-        bus.store.hasReceipt = (id) =>
+      if (state === "delivery lookup") {
+        bus.store.state = (id) =>
           id === deliveryId
             ? Result.err(new RequestDeliverySqliteFailure({ code: "SQLITE_BUSY", message: state }))
-            : hasReceipt(id);
+            : lookup(id);
       }
       if (state === "blob read")
         await failStoredBlobRead(
@@ -1187,17 +1253,6 @@ test.each(preparationCases)(
           fixture.store.getInput(initial.inputId).unwrap().requestId,
         );
       if (!targetEnds) bus.store.prepare = prepare;
-      if (state === "receipt") {
-        const terminalize = bus.coordinator.terminalize.bind(bus.coordinator);
-        bus.coordinator.terminalize = async (request) => {
-          const result = await terminalize(request);
-          if (request.requestDeliveryId === deliveryId) {
-            // Prune between consumption and Native settlement, as on restart with only a receipt.
-            bus.store.deleteEligibleTombstones({ endedBefore: Number.MAX_SAFE_INTEGER }).unwrap();
-          }
-          return result;
-        };
-      }
       if (state === "shutdown") {
         const entered = Promise.withResolvers<void>();
         const unblock = Promise.withResolvers<void>();
@@ -1248,15 +1303,20 @@ test.each(preparationCases)(
         if (readFault) {
           expect(fixture.warnings).toContainEqual(
             expect.objectContaining({
-              message: "Native input admission deferred",
+              message:
+                state === "delivery lookup"
+                  ? "Native input could not be moved on"
+                  : "Native input admission deferred",
               error: expect.objectContaining({ message: state }),
             }),
           );
           expect(prompts).toEqual([expect.stringContaining("Begin")]);
           expect(fixture.store.getInput(selected.inputId).unwrap().state).toBe("admitted");
           const retry = await fixture.runtime.execution.kick(thread.id);
-          expect(retry.match({ ok: () => null, err: (error) => error.message })).toBe(state);
-          bus.store.hasReceipt = hasReceipt;
+          expect(retry.match({ ok: () => null, err: (error) => error.message })).toBe(
+            state === "delivery lookup" ? null : state,
+          );
+          bus.store.state = lookup;
           bus.blobs.open = open;
         }
         expect(fixture.runner.getActiveLevel1Work()).toHaveLength(0);
@@ -1269,12 +1329,13 @@ test.each(preparationCases)(
       (await fixture.runtime.maintain()).unwrap();
       expect(fixture.fatalErrors).toEqual([]);
       const final = fixture.store.getInput(selected.inputId).unwrap();
-      if (state === "receipt") {
-        expect(bus.store.state(deliveryId).isErr()).toBeTrue();
+      expect(final.completedAt).toBeDefined();
+      if (state === "completed") {
+        expect(bus.store.state(deliveryId).unwrap()).toMatchObject({
+          state: "terminal",
+          outcome: { kind: "completed" },
+        });
         expect(bus.store.hasReceipt(deliveryId).unwrap()).toBeTrue();
-        expect(final.state).toBe("target-ended");
-      } else {
-        expect(final.completedAt).toBeDefined();
       }
       if (targetEnds) {
         expect(final.mode).toBe("followup");
@@ -1300,7 +1361,7 @@ test.each([
   "prepared second",
   "both pending",
   "accepted",
-  "second promotion",
+  "second steer",
   "parked",
 ] as const)("Send Now preserves queue order while delivery is unresolved (%s)", async (state) => {
   const { fixture, started, release, prompts } = await createPausedNativeRun();
@@ -1373,7 +1434,7 @@ test.each([
     expect(bus.store.state(deliveryId).unwrap().state).toBe(
       prepared || state === "parked" ? "prepared" : "accepted",
     );
-    if (state === "second promotion") {
+    if (state === "second steer") {
       const complete = fixture.store.markInputCompleted.bind(fixture.store);
       fixture.store.markInputCompleted = (id) => {
         if (id === initial.inputId) {

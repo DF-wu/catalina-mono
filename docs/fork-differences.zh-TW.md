@@ -52,21 +52,22 @@ Core 啟動時必須載入上游的 [Rust 工作流程解析器](../DEVELOPMENT.
   回滾資訊和 Discord 錄製。Web 整合上游閱讀位置與分頁修正，並保留[觸控提問導覽](./native-surface.md#conversation-behavior)。
 - 內容完全相同的 schema 共用檔案。展開後與 Catalina 前版逐位元組相同。[升級注意事項](../MIGRATIONS.md#upstream-sync-176)
 
+## 上游同步 189
+
+[Catalina #189](https://github.com/DF-wu/catalina-mono/pull/189) 整合 Catalina `3a72dd38` 與 Lilac `27f4706a`。
+前文保留各版本的歷史紀錄。Core 採用上游啟動與復原流程、排程權限、工作流程操作、持久化本機登入、
+檔案快照與[模型目錄更新](./core-config.md#model-capability-overrides)。受信任的對話共用心跳工作階段。
+升級前請檢查[權限及切換風險](../MIGRATIONS.md#upstream-sync-189)。
+
+[Send Now](./native-surface.md#send-now) 將選取的排隊訊息送入目前執行中的回合，保留草稿與其餘訊息順序。
+T3 服務作業不再受十次喚醒上限限制。停止後須等使用者再次輸入。選用的工作流程監看會保持原本的請求，
+需要在 Labs 啟用 Workflows。
+
 ## Subagent 自動引導訊息
 
-新的自動引導訊息若錯過工作流程的子代理執行，Core 會用已受理的投遞識別碼建立或找回同一次
-後續執行。重新啟動時，即使目標還在傳送最後的回覆，Core 也會先檢查後續執行的呼叫收據。
-若尚未建立後續執行，仍在執行的子代理會收到原本的引導訊息，已中斷的子代理則維持取消狀態。
-即使訊息在中斷後才送達，或在重新啟動後才再次投遞，也適用這項規則。Core 在提交新的後續執行前會再次檢查目標狀態。
-若派送暫時失敗，訊息會保持已受理狀態，待下次啟動時重試。即使內容相同，每次傳送仍有獨立的識別碼。
-
-只有新版的自動引導訊息使用 UUIDv7。舊版投遞（v4 或 v8）可能已啟動後續執行卻沒有收據，
-因此沿用原本的復原方式。強制引導的行為不變。
-
-同一筆子代理委派紀錄即使同時派送或重試，也只會傳回原本的執行紀錄。
-即使在同一個工作階段委派相同的任務，每次新委派仍會取得獨立的子請求識別碼。
-兩種情況都沿用既有的工作流程呼叫收據，收據與執行紀錄一同保留，執行結束後仍有效。
-[回滾](../MIGRATIONS.md#automatic-subagent-steer-recovery) · [重新啟動測試](../apps/core/tests/workflow/workflow-subagent-replay.test.ts)
+自動與強制引導均採上游作法。子代理未讀取的已接受訊息會以投遞識別碼建立後續執行，
+不受一般容量上限限制。無法啟動時會記錄失敗。舊版 UUIDv7、獨立註冊收據與取消檢查已退役。
+[升級說明](../MIGRATIONS.md#automatic-subagent-steer-recovery) · [派送器](../packages/workflow/src/workflow-subagent-dispatcher.ts)
 
 ## 路線圖摘要
 
@@ -112,12 +113,12 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 | OpenAI 提示詞快取 | 使用 SSE 時，`openai/` Responses 模型別名可指定快取至少保留 12 小時。省略期限就沿用供應商的預設值。 | 更新 OpenAI SDK 時，請確認[決策模型轉接器](../packages/utils/openai-decision-model.ts)仍與已安裝的 `ai` 版本相容。[設定與寫入費用](./core-config.md#openai-prompt-cache-lifetime) |
 | Agent 與相容 provider | 遇到 `other` 等非標準停止原因仍執行已解析的本機工具呼叫，並記錄 provider 回報的用量。 | [Adapter](../packages/agent/adapters/ai-sdk/adapter.ts) |
 | 來源 session 權限與 Orchestrate 路由 | 有範圍限制的工具採用請求發起者的 session。使用 `context` 讀取、列出及搜尋對話。傳送與中斷 thread 使用該 run 自己的 surface。Native run 有已連結的 Discord 帳號時，可讀取、列出及搜尋 Discord 內容。Discord 讀取只回傳頻道內已發送的訊息，並拒絕以單則訊息為目標的 transcript 讀取。Catalina 省略 Lilac 讓 Discord agent 經 relay 讀取 Native 的路徑。 | 整合上游時，逐項確認操作的呼叫端與允許的 surface。[工具權限](../apps/core/src/tool-server/request-control-authority.ts) · [Discord 讀取](../packages/surface-discord/src/discord-thread-control.ts) · [Orchestrate](../apps/core/src/tools/orchestrate.ts) |
-| 投遞與重試 | Native Send Now 共用投遞流程。目標執行結束後，未送出的訊息會回到原本的排隊位置。後續回合須等候執行器處理完前面的引導訊息。目前的 subagent 行為請參閱[自動引導訊息](#subagent-自動引導訊息)。 | [Send Now](./native-surface.md#send-now) · [投遞](../packages/request-delivery/src/coordinator.ts) |
+| 投遞與重試 | Native Send Now 共用投遞流程。目標執行結束後，未送出的訊息會回到原本的排隊位置。後續回合會等待 Send Now 投遞結果。目前的 subagent 行為請參閱[自動引導訊息](#subagent-自動引導訊息)。 | [Send Now](./native-surface.md#send-now) · [投遞](../packages/request-delivery/src/coordinator.ts) |
 | GitHub 發布與替換 | Issue 與 review 提示詞說明系統會自動發布最終回覆，並要求自行發布或成功執行 `gh pr review` 後回傳 `NO_REPLY`。替換提示詞持久化後，尚未完成的中斷仍可在重送時重試。 | 發布指引取決於模型是否遵循。保留未完成中斷的重送測試。[Webhook](../packages/surface-github/src/webhook/github-webhook-server.ts) · [持久投遞測試](../packages/surface-github/tests/github-webhook-durable-delivery.test.ts) |
 | Native HTML 預覽 | 共用的單檔預覽在 Catalina 有本機擷取檢查，並使用產生該檔案的 session 暫存路徑。Visualize helper 解碼本機路徑的跳脫字元，並拒絕 `<base href>`。 | 同步預覽功能時比對檔案存取與資產內嵌。[預覽擷取](../packages/surface-native/src/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
 | SSH 與檔案系統 | Catalina 保留位元組讀取上限修正。SSH 執行與工作目錄沿用上游。 | [SSH 執行](../packages/execution/src/ssh/ssh-exec.ts) · [Runner 位元組讀取](../apps/remote-runner/src/files/read.rs) |
 | 建置與相容性工具 | [升級測試](../DEVELOPMENT.md#end-to-end-agent-scenarios) 即使使用快取也會重新建置所選 Catalina 前版的原生相依元件。遠端 runner 的 macOS 交叉建置在 Cargo 快取中重用穩定的 Zig linker 路徑。前一版協定的 schema 匯出會先暫存檔案，再取代基準。 | 更新發行工具時確認快取重用與匯出失敗的行為。[Runner 建置](../scripts/build-remote-runner.ts) · [Schema 匯出程式](../apps/core/scripts/generate-client-protocol-compat.ts) |
-| Core 診斷與錯誤處理 | Worker 探針在記憶體事件加入各 isolate heap 計數，定期取樣包含 RSS 與峰值。Catalina 有自己的啟動 Result 邊界，並在 Bash 輸出清理期間保留延後拋出的 Panic。 | 沿用上游 watchdog 重啟策略，更新 runtime 時確認 worker 回應及錯誤保留。[記憶體診斷](./docker-deployment.md#core-memory-diagnostics) · [啟動](../apps/core/src/runtime/start-core-runtime.ts) · [輸出清理](../packages/execution/src/bash-output-sanitizer.ts) |
+| Core 診斷與錯誤處理 | Worker 探針在記憶體事件加入各 isolate heap 計數，定期取樣包含 RSS 與峰值。Catalina 採用上游啟動流程，並在 Bash 輸出清理期間保留延後拋出的 Panic。 | 沿用上游 watchdog 重啟策略，更新 runtime 時確認 worker 回應及錯誤保留。[記憶體診斷](./docker-deployment.md#core-memory-diagnostics) · [啟動](../apps/core/src/runtime/main.ts) · [輸出清理](../packages/execution/src/bash-output-sanitizer.ts) |
 
 ## 上游貢獻
 
@@ -177,7 +178,7 @@ Send Now 條目納入固定版本之後的 [Catalina #165](https://github.com/DF
 | 來源 session 權限與 Orchestrate | — | `tool-server/create-tool-server.ts`、`request-control-authority.ts`、`tools/surface.ts`、`tools/bash-impl.ts`、`apps/tool-bridge/client.ts` 與 `packages/plugin-runtime/types.ts` 傳遞或使用發起者的 session。`tools/orchestrate.ts` 與 `surface/discord/discord-thread-control.ts` 負責路由及已發送訊息的讀取限制。 |
 | GitHub 發布與替換 | — | `github/webhook/github-webhook-server.ts` 負責發布提示詞與重送檢查。`github/github-state.ts` 追蹤待完成的中斷。Permalink 與 UUID 產生方式繼承自上游 PR #35 和 #36。 |
 | Agent 與投遞 | — | `packages/agent/adapters/ai-sdk/adapter.ts` 處理本機工具呼叫與用量。`packages/request-delivery` 協調投遞，`packages/event-bus/redis-streams-bus.ts` 處理訂閱關閉。 |
-| Core 啟動與記憶體診斷 | `runtime/start-core-runtime.ts` 負責啟動 Result 收束。`shared/isolate-memory.ts` 負責探測與收集，`runtime/memory-sampler.ts` 負責定期取樣。 | `runtime/main.ts` 委派啟動流程，`create-core-runtime.ts` 接入收集器、事件診斷與取樣器。`thread-search-worker.ts`、`thread-materializer-worker-isolate.ts` 與 `thread-summarization-worker.ts` 安裝回應程式。重啟 watchdog 政策與上游共用。 |
+| Core 啟動與記憶體診斷 | `runtime/main.ts` 負責啟動 Result 收束。`shared/isolate-memory.ts` 負責探測與收集，`runtime/memory-sampler.ts` 負責定期取樣。 | `runtime/main.ts` 委派啟動流程，`create-core-runtime.ts` 接入收集器、事件診斷與取樣器。`thread-search-worker.ts`、`thread-materializer-worker-isolate.ts` 與 `thread-summarization-worker.ts` 安裝回應程式。重啟 watchdog 政策與上游共用。 |
 | 架構檢查 | — | `scripts/architecture/manifest.ts`、`precise-exception-identities.ts` 與 `core-final-boundary-identities.ts` 註冊 Catalina 的邊界。`architecture.test.ts` 涵蓋 Telegram router consumer 的註冊。 |
 
 較早的整合證據見 [11 月 11 日盤點](./fork-integration-20261111/README.md) 與 [10 月維護審查](./fork-review-2026-10-22.md)。

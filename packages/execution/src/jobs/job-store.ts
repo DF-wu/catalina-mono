@@ -13,6 +13,7 @@ import {
 } from "@stanley2058/lilac-utils/tool-result-adapters";
 import {
   JOB_LIMITS,
+  isJobActive,
   jobDeliverySchema,
   jobModeSchema,
   jobPlatformSchema,
@@ -48,6 +49,7 @@ export type JobRow = {
   stop_reason: string | null;
   delivery: string;
   wake_id: string | null;
+  wake_accepted: number;
   output_bytes: number;
   output_truncated: number;
   deadline_at: number;
@@ -65,6 +67,12 @@ export class JobStoreCorrupt extends TaggedError("JobStoreCorrupt")<{
 }> {}
 
 export type JobStoreError = JobStoreFailed | JobStoreCorrupt;
+
+export type JobListFilter = {
+  readonly status?: JobStatus | "active";
+  readonly mode?: JobMode;
+  readonly cursor?: Pick<JobRecord, "createdAt" | "jobId">;
+};
 
 function storeFailure(operation: string, cause: Error): JobStoreFailed | undefined {
   const classified = classifyBunSqliteError(cause);
@@ -129,6 +137,7 @@ export function decodeJobRow(row: JobRow): ResultType<JobRecord, JobStoreCorrupt
     stopReason: stopReason?.data ?? null,
     delivery: delivery.data,
     wakeId: row.wake_id,
+    wakeAccepted: row.wake_accepted !== 0,
     outputBytes: row.output_bytes,
     outputTruncated: row.output_truncated !== 0,
     deadlineAt: row.deadline_at,
@@ -164,10 +173,14 @@ export type FinishJobInput = {
   readonly outputTruncated: boolean;
 };
 
+// Older releases stored counts up to 10 and reserved 11 for an explicit Stop.
+const STOP_HOLD = 11;
+
 const ACTIVE_STATES = "('starting','running')";
 
 export class SqliteJobStore {
   readonly #database: Database;
+  #closed = false;
   readonly #now: () => number;
 
   constructor(input: { readonly dbPath: string; readonly now?: () => number }) {
@@ -215,6 +228,14 @@ export class SqliteJobStore {
         definition: "platform IN ('discord', 'native', 'github', 'unknown')",
       }),
     );
+    const hasAcceptance = this.#database
+      .query("SELECT 1 FROM pragma_table_info('background_jobs') WHERE name = 'wake_accepted'")
+      .get();
+    if (!hasAcceptance) {
+      this.#database.run(
+        "ALTER TABLE background_jobs ADD COLUMN wake_accepted INTEGER NOT NULL DEFAULT 0",
+      );
+    }
     this.#database.run(`
       CREATE INDEX IF NOT EXISTS background_jobs_session_idx
         ON background_jobs(session_id, created_at);
@@ -225,8 +246,13 @@ export class SqliteJobStore {
     `);
   }
 
+  get closed(): boolean {
+    return this.#closed;
+  }
+
   close(): void {
     this.#database.close();
+    this.#closed = true;
   }
 
   reserve(input: ReserveJobInput): ResultType<ReserveJobResult, JobStoreError> {
@@ -302,6 +328,7 @@ export class SqliteJobStore {
     });
   }
 
+  /** An event that was suppressed while the job still ran stays so. */
   finish(jobId: string, input: FinishJobInput): ResultType<JobRecord | null, JobStoreError> {
     return runBunSqliteTransaction(
       this.#database,
@@ -314,7 +341,8 @@ export class SqliteJobStore {
                 this.#database
                   .query(
                     `UPDATE background_jobs
-                     SET status = ?, exit_code = ?, stop_reason = ?, delivery = ?, output_bytes = ?,
+                     SET status = ?, exit_code = ?, stop_reason = ?, output_bytes = ?,
+                         delivery = CASE delivery WHEN 'suppressed' THEN delivery ELSE ? END,
                          output_truncated = ?, ended_at = ?
                      WHERE job_id = ? AND status IN ${ACTIVE_STATES}`,
                   )
@@ -322,8 +350,8 @@ export class SqliteJobStore {
                     input.status,
                     input.exitCode,
                     input.stopReason,
-                    input.delivery,
                     input.outputBytes,
+                    input.delivery,
                     input.outputTruncated ? 1 : 0,
                     this.#now(),
                     jobId,
@@ -345,11 +373,31 @@ export class SqliteJobStore {
     ).andThen((row) => (row ? decodeJobRow(row) : Result.ok(null)));
   }
 
-  listForSession(sessionId: string, limit: number): ResultType<JobRecord[], JobStoreError> {
+  listForSession(
+    sessionId: string,
+    { status, mode, cursor }: JobListFilter,
+    limit: number,
+  ): ResultType<JobRecord[], JobStoreError> {
+    const conditions = ["session_id = ?"];
+    const params: (string | number)[] = [sessionId];
+    if (status === "active") conditions.push(`status IN ${ACTIVE_STATES}`);
+    else if (status) {
+      conditions.push("status = ?");
+      params.push(status);
+    }
+    if (mode) {
+      conditions.push("mode = ?");
+      params.push(mode);
+    }
+    if (cursor) {
+      conditions.push("(created_at < ? OR (created_at = ? AND job_id > ?))");
+      params.push(cursor.createdAt, cursor.createdAt, cursor.jobId);
+    }
     return this.list(
       "listForSession",
-      "SELECT * FROM background_jobs WHERE session_id = ? ORDER BY created_at DESC, job_id LIMIT ?",
-      [sessionId, limit],
+      `SELECT * FROM background_jobs WHERE ${conditions.join(" AND ")}
+       ORDER BY created_at DESC, job_id LIMIT ?`,
+      [...params, limit],
     );
   }
 
@@ -408,18 +456,6 @@ export class SqliteJobStore {
     );
   }
 
-  hasPending(sessionId: string): ResultType<boolean, JobStoreError> {
-    return captureStoreOperation(
-      "hasPending",
-      () =>
-        this.#database
-          .query<{ found: number }, [string]>(
-            "SELECT 1 AS found FROM background_jobs WHERE session_id = ? AND delivery = 'pending' LIMIT 1",
-          )
-          .get(sessionId) !== null,
-    );
-  }
-
   acknowledge(jobIds: readonly string[]): ResultType<void, JobStoreError> {
     return captureStoreOperation("acknowledge", () => {
       const statement = this.#database.query(
@@ -438,6 +474,21 @@ export class SqliteJobStore {
     });
   }
 
+  /** Returns the jobs that still run. */
+  suppressForRequests(
+    sessionId: string,
+    requestIds: readonly string[],
+  ): ResultType<JobRecord[], JobStoreError> {
+    return this.list(
+      "suppressForRequests",
+      `UPDATE background_jobs SET delivery = 'suppressed'
+       WHERE session_id = ? AND request_id IN (SELECT value FROM json_each(?))
+         AND (delivery = 'pending' OR status IN ${ACTIVE_STATES})
+       RETURNING *`,
+      [sessionId, JSON.stringify(requestIds)],
+    ).map((jobs) => jobs.filter((job) => isJobActive(job.status)));
+  }
+
   suppressPendingForSession(sessionId: string): ResultType<void, JobStoreError> {
     return captureStoreOperation("suppressPendingForSession", () => {
       this.#database
@@ -448,6 +499,7 @@ export class SqliteJobStore {
     });
   }
 
+  /** Stop holds even an undelivered wake until the next user message. */
   claimWake(input: {
     readonly sessionId: string;
     readonly jobIds: readonly string[];
@@ -465,18 +517,10 @@ export class SqliteJobStore {
                 )
                 .get(input.sessionId),
             );
-            const spent = budget?.consecutive_wakes ?? 0;
-            if (spent >= JOB_LIMITS.maxConsecutiveWakes) return Result.ok(false);
+            if (budget?.consecutive_wakes === STOP_HOLD) return Result.ok(false);
             yield* captureStoreOperation("claimWake.write", () => {
-              this.#database
-                .query(
-                  `INSERT INTO background_job_wake_budgets (session_id, consecutive_wakes)
-                   VALUES (?, 1)
-                   ON CONFLICT(session_id) DO UPDATE SET consecutive_wakes = consecutive_wakes + 1`,
-                )
-                .run(input.sessionId);
               const statement = this.#database.query(
-                "UPDATE background_jobs SET wake_id = ? WHERE job_id = ? AND wake_id IS NULL",
+                "UPDATE background_jobs SET wake_id = ? WHERE job_id = ?",
               );
               for (const jobId of input.jobIds) statement.run(input.wakeId, jobId);
             });
@@ -487,8 +531,27 @@ export class SqliteJobStore {
     );
   }
 
-  resetWakeBudget(sessionId: string): ResultType<void, JobStoreError> {
-    return captureStoreOperation("resetWakeBudget", () => {
+  acceptWake(sessionId: string, wakeId: string): ResultType<void, JobStoreError> {
+    return captureStoreOperation("acceptWake", () => {
+      this.#database
+        .query("UPDATE background_jobs SET wake_accepted = 1 WHERE session_id = ? AND wake_id = ?")
+        .run(sessionId, wakeId);
+    });
+  }
+
+  holdWakes(sessionId: string): ResultType<void, JobStoreError> {
+    return captureStoreOperation("holdWakes", () => {
+      this.#database
+        .query(
+          `INSERT INTO background_job_wake_budgets (session_id, consecutive_wakes) VALUES (?, ?)
+           ON CONFLICT(session_id) DO UPDATE SET consecutive_wakes = excluded.consecutive_wakes`,
+        )
+        .run(sessionId, STOP_HOLD);
+    });
+  }
+
+  releaseWakes(sessionId: string): ResultType<void, JobStoreError> {
+    return captureStoreOperation("releaseWakes", () => {
       this.#database
         .query("DELETE FROM background_job_wake_budgets WHERE session_id = ?")
         .run(sessionId);

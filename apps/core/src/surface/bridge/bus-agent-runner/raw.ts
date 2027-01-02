@@ -1,3 +1,4 @@
+import { scheduledWakeSchema } from "@stanley2058/lilac-surface-contracts/events";
 import { z } from "zod";
 import type { MsgRefFor } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
 import {
@@ -48,6 +49,15 @@ function normalizeStringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry) => typeof entry === "string") : [];
 }
 const stringArraySchema = z.preprocess(normalizeStringArray, z.array(z.string()));
+function normalizeWholeStringArray(value: unknown): string[] | undefined {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string")
+    ? value
+    : undefined;
+}
+const wholeStringArraySchema = z.preprocess(
+  normalizeWholeStringArray,
+  z.array(z.string()).optional(),
+);
 function normalizeBooleanTrue(value: unknown): boolean {
   return value === true;
 }
@@ -83,6 +93,7 @@ const modelReasoningEffortSchema = z.preprocess(
 
 const routerRawSchema = z
   .object({
+    scheduledWake: scheduledWakeSchema.optional(),
     sessionMode: sessionModeSchema,
     sessionConfigId: optionalNonEmptyStringSchema,
     parentChannelId: optionalNonEmptyStringSchema,
@@ -90,6 +101,7 @@ const routerRawSchema = z
     modelOverride: optionalNonEmptyStringSchema,
     bufferedForActiveRequestId: optionalNonEmptyStringSchema,
     chainMessageIds: stringArraySchema,
+    promptMessageIds: wholeStringArraySchema,
     participantUserIds: stringArraySchema,
   })
   .loose();
@@ -157,6 +169,10 @@ export function parseWorkflowRequestHintFromRaw(raw: unknown): WorkflowRequestHi
 function parseRouterRaw(raw: unknown): z.infer<typeof routerRawSchema> | null {
   const parsed = routerRawSchema.safeParse(raw);
   return parsed.success ? parsed.data : null;
+}
+
+export function scheduledWakeFrom(raw: AgentRunnerRaw | undefined) {
+  return parseRouterRaw(raw)?.scheduledWake;
 }
 
 export function parseRouterSessionModeFromRaw(raw: unknown): "mention" | "active" | null {
@@ -303,14 +319,20 @@ export function getChainMessageIdsFromRaw(raw: unknown): readonly string[] {
   return parseRouterRaw(raw)?.chainMessageIds ?? [];
 }
 
+/** Undefined for a request of an older version, and when the router cannot tell. */
+export function getPromptMessageIdsFromRaw(raw: unknown): readonly string[] | undefined {
+  return parseRouterRaw(raw)?.promptMessageIds;
+}
+
 export function getParticipantUserIdsFromRaw(raw: unknown): readonly string[] {
   const value = parseRouterRaw(raw)?.participantUserIds;
   if (!value) return [];
   return [...new Set(value.map((id) => id.trim()).filter((id) => id.length > 0))];
 }
 
-export function requestRawReferencesMessage(raw: unknown, messageId: string): boolean {
-  return getChainMessageIdsFromRaw(raw).includes(messageId);
+/** Whether the message began the request. Its other messages can be the conversation before it. */
+export function isRequestOfMessage(raw: unknown, messageId: string): boolean {
+  return parseDiscordInputRefFromRaw(raw)?.messageId === messageId;
 }
 
 function isSubagentProfile(value: unknown): value is SubagentProfile {

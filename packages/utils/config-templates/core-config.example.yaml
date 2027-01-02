@@ -9,6 +9,21 @@ surface:
     allowedGuildIds: []
     botName: lilac
 models:
+  # Optional v3 examples only. Verify limits for the exact provider/model.
+  # Overrides win over live catalog fields. inherit selects another base first.
+  # Without a base, supply limit.context and complete any cost or modality patch.
+  # See docs/core-config.md#model-capability-overrides for details.
+  # capability:
+  #   overrides:
+  #     "codex/gpt-6.3-astra":
+  #       limit: { context: 128000, default: 96000 }
+  #     "openai-compatible/demo/private-chat":
+  #       limit: { context: 65536, output: 4096 }
+  #       attachment: false
+  #       modalities: { input: [text], output: [text] }
+  #     "openai-compatible/demo/private-chat-long":
+  #       inherit: openai-compatible/demo/private-chat
+  #       limit: { context: 131072, default: 98304 }
   main:
     model: openrouter/openai/gpt-4o
   fast:

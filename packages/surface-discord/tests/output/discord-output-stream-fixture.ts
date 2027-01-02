@@ -1,29 +1,59 @@
-import type { Client } from "discord.js";
+import {
+  Collection,
+  MessageFlagsBitField,
+  type APIEmbed,
+  type ActionRowBuilder,
+  type ButtonBuilder,
+  type Client,
+  type EmbedBuilder,
+} from "discord.js";
 import type { SurfaceAttachment } from "@stanley2058/lilac-surface-contracts/types";
 import { DiscordOutputStream } from "../../src/output/discord-output-stream";
+
+const BOT_ID = "bot";
 
 export function createFakeDiscordClient(opts?: {
   failEdit?: boolean;
   editFailure?: unknown;
   failEditWithFiles?: boolean;
+  /** Discord attaches the files, but its answer does not arrive. */
+  loseFileEditAnswer?: boolean;
   sendFailure?: unknown;
   failSendAt?: number;
   /** Discord stores the message of this attempt, but its answer does not arrive. */
   loseSendAnswerAt?: number;
+  /** Runs before the client repeats its first creation, whose nonce Discord has forgotten by then. */
+  onLateRepeat?: () => void;
+  onSend?: (attempt: number) => void;
   failReplyAt?: number;
+  /** As `loseSendAnswerAt`, for a reply. */
+  loseReplyAnswerAt?: number;
   onReply?: (attempt: number) => void;
   replyFailure?: unknown;
   failResumeFetch?: boolean;
+  /** What the cache of the client still has of each message. Only a forced fetch asks Discord. */
+  cachedEmbeds?: readonly APIEmbed[];
   /** The next message fetches fail with these errors, in order. */
   messageFetchFailures?: Error[];
+  /** So many messages of others are newer that the newest page has only these. */
+  behindOthers?: boolean;
   onEdit?: (options: unknown) => void;
   guildPremiumTier?: number;
 }): {
   client: Client;
   createdMessageIds: string[];
   deletedMessageIds: string[];
+  /** Discord knows a nonce for some minutes only. */
+  forgetNonces(): void;
+  embedsOf(messageId: string): readonly APIEmbed[];
+  attachedFiles(): string[][];
+  deleteMessage(id: string): Promise<void>;
+  /** The messages that still have a button. */
+  messagesWithButton(): string[];
   sendAttempts: unknown[];
   replyAttemptOptions: unknown[];
+  /** After which message each read of the channel looked, or null for the newest ones. */
+  channelReads: (string | null)[];
   operations: Array<{
     kind: "send" | "reply" | "edit";
     messageId: string;
@@ -41,7 +71,13 @@ export function createFakeDiscordClient(opts?: {
   type FakeMessage = {
     readonly id: string;
     readonly channelId: string;
-    readonly attachments: Map<string, { id: string }>;
+    readonly attachments: Map<string, { id: string; name?: string }>;
+    readonly author: { readonly id: string };
+    readonly reference: { readonly messageId: string } | null;
+    readonly flags: MessageFlagsBitField;
+    content: string;
+    embeds: readonly APIEmbed[];
+    components: readonly object[];
     edit(options: unknown): Promise<FakeMessage>;
     reply(options: unknown): Promise<FakeMessage>;
     delete(): Promise<void>;
@@ -57,6 +93,7 @@ export function createFakeDiscordClient(opts?: {
   let replyAttempts = 0;
   const sendAttempts: unknown[] = [];
   const replyAttemptOptions: unknown[] = [];
+  const channelReads: (string | null)[] = [];
   const channelId = "chan";
 
   const fileCountFromOptions = (options: unknown): number => {
@@ -80,12 +117,25 @@ export function createFakeDiscordClient(opts?: {
     return keep;
   };
 
-  const appendNewAttachments = (message: FakeMessage, count: number): void => {
-    for (let i = 0; i < count; i++) {
+  const appendNewAttachments = (message: FakeMessage, options: unknown): void => {
+    const names = uploadedFileNames(options);
+    for (let i = 0; i < fileCountFromOptions(options); i++) {
       const id = `att_${nextAttachmentId++}`;
-      message.attachments.set(id, { id });
+      message.attachments.set(id, { id, name: names[i] });
     }
   };
+
+  const showOptions = (message: FakeMessage, options: unknown): void => {
+    const { content, embeds } = options as {
+      content?: string | null;
+      embeds?: readonly EmbedBuilder[];
+    };
+    if (content !== undefined) message.content = content ?? "";
+    if (embeds) message.embeds = embeds.map((embed) => embed.toJSON());
+  };
+
+  const replyTargetOf = (options: unknown): string | undefined =>
+    (options as { reply?: { messageReference?: string } } | undefined)?.reply?.messageReference;
 
   const applyEditAttachments = (message: FakeMessage, options: unknown): void => {
     const keep = keepAttachmentIdsFromOptions(options);
@@ -101,8 +151,17 @@ export function createFakeDiscordClient(opts?: {
       }
     }
 
-    const newFileCount = fileCountFromOptions(options);
-    appendNewAttachments(message, newFileCount);
+    appendNewAttachments(message, options);
+  };
+
+  const componentsFromOptions = (options: unknown): readonly object[] | undefined => {
+    const { components } = options as { components?: readonly ActionRowBuilder<ButtonBuilder>[] };
+    return components?.map((row) => ({
+      type: row.data.type,
+      components: row.components.map(({ data }) => ({
+        customId: "custom_id" in data ? data.custom_id : null,
+      })),
+    }));
   };
 
   const createMessage = (params?: {
@@ -113,12 +172,19 @@ export function createFakeDiscordClient(opts?: {
     const id = `m_${nextMessageId++}`;
     createdMessageIds.push(id);
 
-    const attachments = new Map<string, { id: string }>();
+    const attachments = new Map<string, { id: string; name?: string }>();
+    const repliesTo = params?.parentId ?? replyTargetOf(params?.options);
 
     const message: FakeMessage = {
       id,
       channelId,
       attachments,
+      author: { id: BOT_ID },
+      reference: repliesTo ? { messageId: repliesTo } : null,
+      flags: new MessageFlagsBitField((params?.options as { flags?: number } | undefined)?.flags),
+      content: "",
+      embeds: [],
+      components: componentsFromOptions(params?.options ?? {}) ?? [],
       edit: async (options) => {
         operations.push({ kind: "edit", messageId: id, options });
         opts?.onEdit?.(options);
@@ -128,6 +194,11 @@ export function createFakeDiscordClient(opts?: {
           throw new Error("edit failed");
         }
         applyEditAttachments(message, options);
+        showOptions(message, options);
+        message.components = componentsFromOptions(options) ?? message.components;
+        if (opts?.loseFileEditAnswer && fileCountFromOptions(options) > 0) {
+          throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+        }
         return message;
       },
       reply: async (options) => {
@@ -137,7 +208,11 @@ export function createFakeDiscordClient(opts?: {
         if (replyAttempts === opts?.failReplyAt) {
           throw opts.replyFailure ?? new Error("reply failed");
         }
-        return createMessage({ operation: "reply", parentId: id, options });
+        const created = createMessage({ operation: "reply", parentId: id, options });
+        if (replyAttempts === opts?.loseReplyAnswerAt) {
+          throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+        }
+        return created;
       },
       delete: async () => {
         deletedMessageIds.push(id);
@@ -152,7 +227,8 @@ export function createFakeDiscordClient(opts?: {
         parentId: params.parentId,
         options: params.options,
       });
-      appendNewAttachments(message, fileCountFromOptions(params.options));
+      appendNewAttachments(message, params.options);
+      showOptions(message, params.options);
     }
 
     messages.set(id, message);
@@ -166,28 +242,51 @@ export function createFakeDiscordClient(opts?: {
     send: async (options: unknown) => {
       if (opts?.sendFailure) throw opts.sendFailure;
       sendAttempts.push(options);
+      opts?.onSend?.(sendAttempts.length);
       if (sendAttempts.length === opts?.failSendAt) {
         throw Object.assign(new Error("send unavailable"), { status: 503 });
       }
       const { nonce } = options as { nonce?: string };
       const message = messagesByNonce.get(nonce) ?? createMessage({ operation: "send", options });
       if (nonce) messagesByNonce.set(nonce, message);
+      if (sendAttempts.length === 1 && opts?.onLateRepeat) {
+        opts.onLateRepeat();
+        return createMessage({ operation: "send", options });
+      }
       if (sendAttempts.length === opts?.loseSendAnswerAt) {
         throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
       }
       return message;
     },
     messages: {
-      fetch: async (messageId: string) => {
+      fetch: async (
+        options:
+          | { readonly message: string; readonly force?: boolean }
+          | { readonly after?: string; readonly limit: number },
+      ) => {
         const failure = opts?.messageFetchFailures?.shift();
         if (failure) throw failure;
         if (opts?.failResumeFetch) throw new Error("resume fetch failed");
-        return messages.get(messageId) ?? null;
+        if (!("message" in options)) {
+          channelReads.push(options.after ?? null);
+          if (!opts?.behindOthers || options.after) return new Collection(messages);
+          return new Collection(
+            Array.from({ length: 100 }, (_, index) => {
+              const other = { id: `other_${index}`, author: { id: "other" } };
+              return [other.id, other];
+            }),
+          );
+        }
+        const message = messages.get(options.message);
+        if (!message) return null;
+        if (options.force || !opts?.cachedEmbeds) return message;
+        return { ...message, embeds: opts.cachedEmbeds };
       },
     },
   };
 
   const client = {
+    user: { id: BOT_ID },
     channels: {
       fetch: async (id: string) => (id === channelId ? channel : null),
     },
@@ -197,8 +296,18 @@ export function createFakeDiscordClient(opts?: {
     client: client as unknown as Client,
     createdMessageIds,
     deletedMessageIds,
+    forgetNonces: () => messagesByNonce.clear(),
+    messagesWithButton: () =>
+      [...messages.values()].filter(({ components }) => components.length > 0).map(({ id }) => id),
+    embedsOf: (messageId) => messages.get(messageId)?.embeds ?? [],
+    attachedFiles: () =>
+      [...messages.values()].map((message) =>
+        [...message.attachments.values()].map(({ name }) => name ?? ""),
+      ),
+    deleteMessage: (id) => messages.get(id)!.delete(),
     sendAttempts,
     replyAttemptOptions,
+    channelReads,
     operations,
   };
 }

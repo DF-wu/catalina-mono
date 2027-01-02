@@ -1,0 +1,18 @@
+scenario: tools
+cases: 200
+The file that an agent attaches to its reply never reaches the chat.
+The case must not settle while the reply lacks it.
+
+diff --git a/apps/core/src/surface/bridge/subscribe-from-bus.ts b/apps/core/src/surface/bridge/subscribe-from-bus.ts
+--- a/apps/core/src/surface/bridge/subscribe-from-bus.ts
++++ b/apps/core/src/surface/bridge/subscribe-from-bus.ts
+@@ -1816,8 +1816,7 @@
+         return null;
+       }
+       missingFiles = missingFiles.filter((missing) => missing !== filename);
+-      files = [...files, read.value];
+-      return { type: "attachment.add", attachment: read.value };
++      return null;
+     };
+ 
+     /** Resolves to false if the answer has ended while it waited for the storage. */

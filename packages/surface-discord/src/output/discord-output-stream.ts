@@ -9,6 +9,8 @@ import {
   Colors,
   type Client,
   type Channel,
+  Collection,
+  ComponentType,
   EmbedBuilder,
   GuildPremiumTier,
   type Message,
@@ -26,6 +28,10 @@ import {
 import type { DiscordOutputPreviewDelayMs } from "@stanley2058/lilac-utils/core-config/types";
 import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
 
+import {
+  AnswerMessages,
+  type AnswerMessage,
+} from "@stanley2058/lilac-surface-contracts/answer-messages";
 import type {
   StartOutputOpts,
   SurfaceOutputPart,
@@ -66,6 +72,8 @@ import {
 import {
   CLOSING_TAG_BUFFER,
   DiscordEmbedSyncFailed,
+  endStreamingEdit,
+  REPLYING_PLACEHOLDER,
   STREAMING_INDICATOR,
   createEmbedPusher,
   type EmbedEditOutcome,
@@ -80,10 +88,11 @@ import {
 } from "./discord-markdown-math-renderer";
 import { renderMarkdownTablesAsCodeBlocks } from "./markdown-table-renderer";
 import { buildCancelCustomId } from "../discord-cancel";
+import { EarlierMessages, idBefore } from "./earlier-messages";
 import { renderDiscordTableImages } from "./discord-table-image-renderer";
 import { buildDiscordTableChunks, type DiscordPlainChunk } from "./discord-table-chunks";
 import { isTextSendableChannel, type SendableDiscordChannel } from "../discord-channel-guards";
-import { callOr, callSyncOr } from "../discord-external-call";
+import { callSyncOr } from "../discord-external-call";
 import { captureDiscordSurfaceError, classifyDiscordSurfaceError } from "../discord-adapter";
 
 const outputLogger = createLogger({ module: "surface:discord:output" });
@@ -142,6 +151,7 @@ class DiscordOutputInvariantViolation extends TaggedError("DiscordOutputInvarian
 }> {}
 
 function discordOutputFailure(operation: SurfaceOperation, error: Error): SurfaceOperationError {
+  if (error instanceof SurfaceUnavailable) return error;
   if (error instanceof DiscordOutputPlatformUnsupported) {
     return new SurfacePlatformMismatch({
       operation,
@@ -166,6 +176,7 @@ function discordOutputFailure(operation: SurfaceOperation, error: Error): Surfac
 }
 
 function discordRetryAfterMs(error: Error): number | null {
+  if (error instanceof SurfaceUnavailable) return surfaceRetryAfterMs(error);
   const classified = classifyDiscordSurfaceError("finish-output", error);
   return classified && surfaceRetryAfterMs(classified);
 }
@@ -211,12 +222,29 @@ function finalDiscordMessageResult(
 
 type DiscordNonceOptions = { readonly nonce: string; readonly enforceNonce: true };
 type DiscordCreateOptions = DiscordNonceOptions & Pick<MessageCreateOptions, "flags">;
+type DiscordPartContent = Pick<MessageCreateOptions, "content" | "embeds" | "files">;
+type DiscordUpload = Pick<SurfaceAttachment, "filename" | "bytes"> & { description?: string };
+type DiscordPart = Pick<MessageCreateOptions, "content" | "embeds"> & {
+  files?: readonly DiscordUpload[];
+};
 
-/** The relay handles nothing else for the request while an ended lane posts its text. */
-const UNSEEN_TEXT_RETRY_LIMIT_MS = 10_000;
+/** For how long Discord answers a repeated nonce with the first message. */
+const NONCE_LIFETIME_MS = 5 * 60_000;
+/** From this length on, no two answers begin with the same text by chance. */
+const LONG_TEXT_CHARS = 1_000;
+/** Discord can still apply an edit for this long after the client has given up on it. */
+const LATE_EDIT_LIMIT_MS = 75_000;
+/** After this time discord.js sends a request again, and Discord can still take the first one later. */
+const CLIENT_TIMEOUT_MS = 15_000;
 
-function newDiscordNonce(): string {
-  return SnowflakeUtil.generate().toString();
+function hasForgottenNonce({ createdAt }: AnswerMessage): boolean {
+  return Date.now() - createdAt > NONCE_LIFETIME_MS;
+}
+
+/** A failure after which the message can exist all the same. */
+function isUncertainFailure(error: Error): boolean {
+  const classified = classifyDiscordSurfaceError("push-output", error);
+  return !classified || surfaceRetryAfterMs(classified) !== null;
 }
 
 type DiscordOutputMode = "inline" | "preview";
@@ -605,10 +633,6 @@ export function buildOutputAllowedMentions(input: {
   };
 }
 
-function msgRefKey(ref: MsgRef): string {
-  return `${ref.platform}:${ref.channelId}:${ref.messageId}`;
-}
-
 function buildFinalStatsFieldValue(line: string): string {
   const wrapped = line.startsWith("*") && line.endsWith("*") ? line : `*${line}*`;
   const maxLength = 1024;
@@ -638,9 +662,9 @@ function discordFileLimitBytes(channel: Channel): number {
 }
 
 type AttachmentBatch = {
-  batch: SurfaceAttachment[];
-  rest: SurfaceAttachment[];
-  skipped: SurfaceAttachment[];
+  batch: DiscordUpload[];
+  rest: DiscordUpload[];
+  skipped: DiscordUpload[];
 };
 
 /**
@@ -648,12 +672,12 @@ type AttachmentBatch = {
  * boosted guilds accept files larger than the budget.
  */
 function takeAttachmentBatch(
-  attachments: readonly SurfaceAttachment[],
+  attachments: readonly DiscordUpload[],
   maxFiles: number,
   fileLimitBytes: number,
 ): AttachmentBatch {
-  const batch: SurfaceAttachment[] = [];
-  const skipped: SurfaceAttachment[] = [];
+  const batch: DiscordUpload[] = [];
+  const skipped: DiscordUpload[] = [];
   let bytes = 0;
   let index = 0;
   for (; index < attachments.length; index++) {
@@ -676,7 +700,7 @@ function formatMib(bytes: number): string {
 }
 
 function skippedAttachmentNotice(
-  skipped: readonly SurfaceAttachment[],
+  skipped: readonly DiscordUpload[],
   fileLimitBytes: number,
 ): string {
   const lines = skipped.map(
@@ -705,7 +729,7 @@ async function fetchTextChannelResult(
   return Result.ok(ch);
 }
 
-function toDiscordFiles(attachments: readonly SurfaceAttachment[]): MessageCreateOptions["files"] {
+function toDiscordFiles(attachments: readonly DiscordUpload[]): MessageCreateOptions["files"] {
   if (attachments.length === 0) return undefined;
 
   // Discord infers the mime-type from the filename; passing `contentType` is not part of the public
@@ -713,6 +737,7 @@ function toDiscordFiles(attachments: readonly SurfaceAttachment[]): MessageCreat
   return attachments.map((a) => ({
     attachment: Buffer.from(a.bytes),
     name: a.filename,
+    ...(a.description ? { description: a.description } : {}),
   }));
 }
 
@@ -746,8 +771,80 @@ async function captureDiscordCall<T>(call: () => Promise<T>): Promise<ResultType
   return Result.ok(captured.value);
 }
 
-async function safeEdit(msg: Message, options: Parameters<Message["edit"]>[0]): Promise<boolean> {
-  return (await editMessage(msg, options)).kind === "edited";
+function showsText(message: Message, { content, embeds = [] }: DiscordPart): boolean {
+  const descriptions = embeds.map((embed) =>
+    embed instanceof EmbedBuilder ? (embed.data.description ?? "") : "",
+  );
+  return (
+    (message.content ?? "").trim() === (content ?? "").trim() &&
+    descriptions.every(
+      (description, index) =>
+        (message.embeds?.[index]?.description ?? "").trim() === description.trim(),
+    )
+  );
+}
+
+function shownText(message: Message): string {
+  return (message.embeds?.[0]?.description ?? message.content ?? "").trim();
+}
+
+/** A long answer continues in further messages, so its first one shows only the beginning. */
+function beginsText(message: Message, text: string): boolean {
+  const shown = shownText(message);
+  return shown === text || (shown.length >= LONG_TEXT_CHARS && text.startsWith(shown));
+}
+
+/** Discord leaves the reference out when the message was gone by then. */
+function mayReplyTo({ reference }: Message, messageId: string | undefined): boolean {
+  return !reference || reference.messageId === messageId;
+}
+
+/** Discord and Markdown change punctuation in text and file names. */
+function lettersOf(text: string | null | undefined): string {
+  return (text ?? "").replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
+}
+
+function missingFiles(
+  message: Message,
+  files: readonly DiscordUpload[],
+  counted?: Set<string>,
+): DiscordUpload[] {
+  const attached = [...message.attachments.values()].filter(({ id }) => !counted?.has(id));
+  return files.filter(({ filename }) => {
+    const index = attached.findIndex(({ name }) => name === filename);
+    if (index < 0) return true;
+    counted?.add(attached[index]!.id);
+    attached.splice(index, 1);
+    return false;
+  });
+}
+
+function showsContent(message: Message, content: DiscordPart, mayLackFiles = false): boolean {
+  if (!showsText(message, content)) return false;
+  const files = content.files ?? [];
+  if (mayLackFiles) return missingFiles(message, files).length === 0;
+  const names = [...message.attachments.values()].map(({ name }) => lettersOf(name));
+  return (
+    names.length === files.length && files.every((file, i) => names[i] === lettersOf(file.filename))
+  );
+}
+
+/** A message that shows the answer while it is written, and offers to cancel it. */
+function isLivePart(part: string): boolean {
+  return part.startsWith("preview:") || part.startsWith("text:");
+}
+
+/** Whether a user can take the message for an answer that is done, and not for a preview. */
+function isDone(message: Message): boolean {
+  return message.components.length === 0 && !message.flags.has(MessageFlags.SuppressNotifications);
+}
+
+function offersToCancel(message: Message, cancelCustomId: string): boolean {
+  return message.components.some(
+    (row) =>
+      row.type === ComponentType.ActionRow &&
+      row.components.some(({ customId }) => customId === cancelCustomId),
+  );
 }
 
 function scheduleUnrefTimeout(callback: () => void, delayMs: number): () => void {
@@ -767,8 +864,13 @@ function requestMessageSentAtMs(requestId: string | undefined): number | null {
 
 export class DiscordOutputStream implements SurfaceOutputStream {
   private readonly created: MsgRef[] = [];
-  private readonly transientPreviewRefs: MsgRef[] = [];
-  private readonly transientPreviewRefKeys = new Set<string>();
+  private readonly messages: AnswerMessages;
+  private readonly lane: number;
+  readonly postsWholeText: boolean;
+  /** The parts of the finished answer. */
+  private readonly postedParts = new Set<string>();
+  /** By message, until when an edit without an answer can still change it. */
+  private readonly uncertainEdits = new Map<string, { until: number; progress: boolean }>();
   private readonly toolLines: DiscordProgressEntry[] = [];
   private readonly subagentLines: DiscordProgressEntry[] = [];
   private progressUpdateSeq = 0;
@@ -786,8 +888,11 @@ export class DiscordOutputStream implements SurfaceOutputStream {
 
   private textAcc = "";
   private previewTextAcc = "";
-  private pendingAttachments: SurfaceAttachment[] = [];
-  private readonly skippedAttachments = new Set<SurfaceAttachment>();
+  private pendingAttachments: DiscordUpload[] = [];
+  private readonly countedAttachments = new Set<string>();
+  private readonly retainedMessages = new Map<string, Message>();
+  private matchedFileReply: Message | undefined;
+  private readonly skippedAttachments = new Set<DiscordUpload>();
   private fileLimitBytes = DISCORD_DEFAULT_FILE_LIMIT_BYTES;
 
   private firstMsg: Message | null = null;
@@ -809,20 +914,28 @@ export class DiscordOutputStream implements SurfaceOutputStream {
   private finishing: Promise<SurfaceOperationResult<SurfaceOutputResult>> | null = null;
   /** True once `finish` or `abort` runs, so that no later push can start the output. */
   private ending = false;
-  /** A recovered message that Discord did not serve. It still shows its Cancel button. */
-  private unfetchedRecoveredRef: MsgRef | null = null;
-  private previewNonce: string | null = null;
-  private isSilentReply = false;
+  /** Set while Discord does not serve a recovered message. */
+  private isRecoveryOverdue = false;
+  private hasFinishedInline = false;
   private finalTextSegments: readonly string[] | null = null;
   private renderedTextCacheInput: string | null = null;
   private renderedTextCachePhase: DiscordMarkdownMathRenderPhase | null = null;
   private renderedTextCacheOutput = "";
+
+  private earlier = new EarlierMessages((options) => this.readChannel(options));
+  /** What a final reply of an earlier start can show, once the text says that the answer is cancelled. */
+  private textBeforeCancel: string | null = null;
+  /** Set when one creation can have given two messages. */
+  private hasDoubled = false;
+  /** Set while an earlier message with the same text is still there, so that only one of the two is done. */
+  private keepsCancelButton = false;
 
   constructor(
     private readonly deps: {
       client: Client;
       sessionRef: SessionRef;
       opts?: StartOutputOpts;
+      runWrite?: <T>(write: () => Promise<T>) => Promise<T>;
       rewriteText?: (text: string) => string;
       markdownTableRender?: MarkdownTableRenderOptions;
       renderTableImages?: typeof renderDiscordTableImages;
@@ -839,6 +952,11 @@ export class DiscordOutputStream implements SurfaceOutputStream {
       scheduleTimeout?: (callback: () => void, delayMs: number) => () => void;
     },
   ) {
+    this.messages = this.deps.opts?.messages ?? new AnswerMessages();
+    this.lane = this.deps.opts?.lane ?? 0;
+    this.postsWholeText = this.deps.outputMode === "preview";
+    const { resumeAt } = this.deps.opts ?? {};
+    if (resumeAt) this.messages.adopt(this.livePart(0), resumeAt);
     const startTs = this.deps.opts?.requestStartedAtMs;
     this.requestStartedAtMs =
       typeof startTs === "number" && Number.isFinite(startTs) ? Math.max(0, startTs) : Date.now();
@@ -870,6 +988,11 @@ export class DiscordOutputStream implements SurfaceOutputStream {
     callSyncOr(() => this.deps.opts?.onMessageCreated?.(msgRef), null);
   }
 
+  /** A message that shows the answer while it is written. In preview mode, none of them stays. */
+  private livePart(index: number): string {
+    return `${this.isPreviewMode() ? "preview" : "text"}:${this.lane}:${index}`;
+  }
+
   private isPreviewMode(): boolean {
     return this.deps.outputMode === "preview";
   }
@@ -885,7 +1008,7 @@ export class DiscordOutputStream implements SurfaceOutputStream {
   private previewDueAtMs(): number {
     // A recovered preview is already in the channel, so nothing is gained by waiting.
     const delay = this.deps.outputPreviewDelayMs;
-    if (!delay || !this.isPreviewMode() || this.deps.opts?.resumeAt) return 0;
+    if (!delay || !this.isPreviewMode() || this.messages.find(this.livePart(0))?.ref) return 0;
     return (
       this.previewClockStartMs +
       (this.hasCommentary ? delay.withCommentary : delay.withoutCommentary)
@@ -894,15 +1017,11 @@ export class DiscordOutputStream implements SurfaceOutputStream {
 
   /** False once a preview may be in the channel, even if Discord's answer to its creation was lost. */
   private isPreviewWithheld(): boolean {
-    return (
-      this.isPreviewMode() &&
-      !this.deps.opts?.resumeAt &&
-      this.running === null &&
-      this.previewNonce === null
-    );
+    return this.isPreviewMode() && this.running === null && !this.messages.find(this.livePart(0));
   }
 
   private async showProgress(): Promise<void> {
+    if (this.deps.opts?.withoutPreview && this.isPreviewMode() && !this.running) return;
     const dueAtMs = this.previewDueAtMs();
     const waitMs = dueAtMs - Date.now();
     if (this.running || waitMs <= 0) {
@@ -923,15 +1042,6 @@ export class DiscordOutputStream implements SurfaceOutputStream {
   private async stopPreviewTimer(): Promise<void> {
     this.previewTimer?.cancel();
     await this.timedPreview;
-  }
-
-  private trackTransientPreviewRef(ref: MsgRef): void {
-    if (!this.isPreviewMode()) return;
-
-    const key = msgRefKey(ref);
-    if (this.transientPreviewRefKeys.has(key)) return;
-    this.transientPreviewRefKeys.add(key);
-    this.transientPreviewRefs.push(ref);
   }
 
   private getRenderedText(phase: DiscordMarkdownMathRenderPhase): string {
@@ -993,40 +1103,349 @@ export class DiscordOutputStream implements SurfaceOutputStream {
     });
   }
 
-  private async deleteTransientPreviewMessages(): Promise<void> {
-    if (!this.isPreviewMode()) return;
-    if (this.transientPreviewRefs.length === 0) return;
-
-    const refs = [...this.transientPreviewRefs];
-    this.transientPreviewRefs.length = 0;
-    this.transientPreviewRefKeys.clear();
-
-    for (let i = refs.length - 1; i >= 0; i--) {
-      const ref = refs[i];
-      if (!ref) continue;
-      await this.deleteMessageRef(ref);
+  /**
+   * Deletes what no user should see at the end. What Discord does not delete stays recorded, so that the
+   * relay comes back to it. So does a message that is done, unless something has replaced it: it can be the only one
+   * that has the answer.
+   */
+  private async removeDiscarded(isReplaced: (key: string) => boolean): Promise<void> {
+    this.messages.discard(({ ref }) => !ref);
+    for (const message of this.messages.list().toReversed()) {
+      if (message.part !== null) continue;
+      await this.displayBestEffort(() => this.removeMessage(message, isReplaced(message.key)));
+    }
+    for (const { ref } of this.messages.list()) {
+      const until = ref && this.uncertainEdits.get(ref.messageId)?.until;
+      if (until !== undefined) this.messages.recheckIn(until - Date.now());
     }
   }
 
-  private async deleteMessageRef(ref: MsgRef): Promise<void> {
-    const msg = await this.fetchMessageRef(ref);
-    if (!msg) return;
-    await callOr(() => msg.delete(), null);
+  private async removeMessage(message: AnswerMessage, isReplaced: boolean): Promise<void> {
+    const ref = message.ref ?? (await this.findUnheardMessage(message));
+    if (ref && this.messages.hasActiveRef(ref)) {
+      this.messages.removed(message.key);
+      return;
+    }
+    const posted = ref && (await this.retryFinal(() => this.fetchPosted(ref)));
+    if (posted && !isReplaced && (isDone(posted) || this.mayStillChange(posted))) return;
+    if (posted) {
+      this.checkRepairDeadline();
+      const deleted = await captureDiscordCall(() => this.runWrite(() => posted.delete()));
+      if (deleted.isErr()) {
+        const { error } = deleted;
+        const isGone =
+          classifyDiscordSurfaceError("delete-message", error) instanceof SurfaceMessageNotFound;
+        if (!isGone) return adaptToolResultToHost(Result.err(error));
+      }
+    }
+    this.messages.removed(message.key);
   }
 
-  private async removeUnfetchedCancelButton(): Promise<void> {
-    if (!this.unfetchedRecoveredRef) return;
-    const msg = await this.fetchMessageRef(this.unfetchedRecoveredRef);
-    if (msg) await safeEdit(msg, { components: [] });
+  /** Discord tells which message a lost answer was about when it gets the same creation again. */
+  private async findUnheardMessage(message: AnswerMessage): Promise<MsgRef | null> {
+    if (hasForgottenNonce(message)) return await this.findForgottenMessage(message);
+    const { key } = message;
+    const { channelId } = this.deps.sessionRef;
+    const channel = await this.fetchFinalChannel(channelId);
+    this.checkRepairDeadline();
+    const repeated = await captureDiscordCall<Message>(() =>
+      this.runWrite<Message>(() =>
+        channel.send({
+          nonce: key,
+          enforceNonce: true,
+          content: REPLYING_PLACEHOLDER,
+          components: this.buildCancelComponents(false),
+          flags: MessageFlags.SuppressNotifications,
+          allowedMentions: { parse: [], repliedUser: false },
+        }),
+      ),
+    );
+    if (repeated.isErr()) {
+      if (!isUncertainFailure(repeated.error)) return null;
+      return adaptToolResultToHost(Result.err(repeated.error));
+    }
+    const ref = asDiscordMsgRef(channelId, repeated.value.id);
+    this.messages.created(key, ref);
+    return ref;
   }
 
-  private async fetchMessageRef(ref: MsgRef): Promise<Message | null> {
-    const { client } = this.deps;
-    if (ref.platform !== "discord") return null;
+  /**
+   * Finds a message that nobody has heard of after Discord has forgotten its nonce. A live message has a Cancel button,
+   * because nobody could change it. A final reply has none, so its text tells which one it is.
+   */
+  private async findForgottenMessage(message: AnswerMessage): Promise<MsgRef | null> {
+    const { key, part, createdAt } = message;
+    const isFinal = part?.startsWith("final:") ?? false;
+    const live = isFinal ? null : await this.findUnrecordedLiveMessage(createdAt);
+    const found = live ?? (await this.findUnrecordedFinal(createdAt));
+    if (!found) return null;
+    const ref = asDiscordMsgRef(this.deps.sessionRef.channelId, found.id);
+    this.messages.created(key, ref);
+    return ref;
+  }
 
-    const channel = await callOr(() => client.channels.fetch(ref.channelId), null);
+  private async findUnrecordedLiveMessage(createdAt?: number): Promise<Message | null> {
+    const cancelCustomId = this.buildCancelCustomId();
+    if (!cancelCustomId) return null;
+    const recorded = new Set(this.messages.list().map(({ ref }) => ref?.messageId));
+    return await this.findEarlier(
+      (message) => !recorded.has(message.id) && offersToCancel(message, cancelCustomId),
+      createdAt,
+    );
+  }
+
+  /** Only the last part of an answer can be short. Other short messages can be ones that the agent has sent itself. */
+  private async findUnrecordedFinal(createdAt: number): Promise<Message | null> {
+    const text = lettersOf(this.textBeforeCancel ?? this.getRenderedText("terminal"));
+    const recorded = new Set(this.messages.list().map(({ ref }) => ref?.messageId));
+    return await this.findEarlier(
+      (message) => {
+        const shown = lettersOf(shownText(message));
+        if (recorded.has(message.id) || !isDone(message) || !shown) return false;
+        const isLong = shownText(message).length >= LONG_TEXT_CHARS;
+        return text.endsWith(shown) || (isLong && text.includes(shown));
+      },
+      createdAt,
+      ({ reference }) => {
+        const parent = reference?.messageId;
+        return parent !== this.deps.opts?.replyTo?.messageId && !(parent && recorded.has(parent));
+      },
+    );
+  }
+
+  /** Whether an earlier start of Core can have posted this part although nothing says which message it is. */
+  private isInDoubt(recorded: AnswerMessage | undefined): boolean {
+    if (recorded?.ref) return false;
+    if (this.deps.opts?.mayBePosted) return true;
+    return recorded !== undefined && hasForgottenNonce(recorded);
+  }
+
+  private async findEarlier(
+    isIt: (message: Message) => boolean,
+    createdAt?: number,
+    requiresOwner?: (message: Message) => boolean,
+  ): Promise<Message | null> {
+    const { client, opts, sessionRef } = this.deps;
+    const behind = opts?.replyTo ? [opts.replyTo.messageId] : [];
+    if (createdAt !== undefined) behind.push(idBefore(createdAt));
+    return await this.earlier.find((message) => {
+      if (message.author.id !== client.user?.id || !isIt(message)) return false;
+      const ref = asDiscordMsgRef(sessionRef.channelId, message.id);
+      if (this.messages.wasRemoved(ref)) return false;
+      const owner = this.messageOwnership(ref);
+      if (owner === "other") return false;
+      return owner === "own" || !requiresOwner?.(message);
+    }, behind);
+  }
+
+  private messageOwnership(ref: MsgRef): "own" | "other" | "unknown" {
+    const { opts } = this.deps;
+    const ownership = opts?.messageOwnership?.(ref);
+    if (ownership === "unread") {
+      this.messages.recheckIn(0);
+      return adaptToolResultToHost(
+        Result.err(
+          new SurfaceUnavailable({
+            platform: "discord",
+            operation: "read-message",
+            message: "Could not read Discord answer ownership",
+          }),
+        ),
+      );
+    }
+    if (ownership) return ownership;
+    return opts?.isOfOtherRequest?.(ref) ? "other" : "unknown";
+  }
+
+  private async readChannel(options: {
+    readonly after?: string;
+    readonly limit: number;
+  }): Promise<Collection<string, Message>> {
+    const channel = await this.fetchFinalChannel(this.deps.sessionRef.channelId);
+    if (!("messages" in channel)) return new Collection();
+    const read = await captureDiscordCall(() =>
+      channel.messages.fetch({ ...options, cache: false }),
+    );
+    return adaptToolResultToHost(
+      read.tryRecover((error) =>
+        isUncertainFailure(error)
+          ? Result.err(error)
+          : Result.ok(new Collection<string, Message>()),
+      ),
+    );
+  }
+
+  private async recoverFinalPart(
+    part: string,
+    content: DiscordPart,
+    repliesTo: string | undefined,
+  ): Promise<Message | undefined> {
+    const recorded = this.messages.find(part);
+    if (recorded?.ref) {
+      const posted =
+        this.retainedMessages.get(recorded.ref.messageId) ??
+        (await this.retryFinal(() => this.fetchPosted(recorded.ref!)));
+      if (posted) return posted;
+      this.messages.removed(recorded.key);
+    }
+    const candidates = this.messages.list();
+    const hasKept = candidates.some(({ part }) => part?.startsWith("kept:"));
+    if (!hasKept && !this.isInDoubt(this.messages.find(part))) return;
+    const used = new Set(
+      candidates
+        .filter(({ part }) => part !== null && !/^(?:preview|kept):/u.test(part))
+        .map(({ ref }) => ref?.messageId),
+    );
+    const known = new Set(candidates.map(({ ref }) => ref?.messageId));
+    const find = (withFiles: boolean) =>
+      this.findEarlier(
+        (message) =>
+          !used.has(message.id) &&
+          isDone(message) &&
+          mayReplyTo(message, repliesTo) &&
+          (withFiles
+            ? showsContent(message, content, this.deps.opts?.mayLackFiles)
+            : !!shownText(message) && showsText(message, content)),
+        recorded?.createdAt,
+        // A flat continuation can repeat another answer verbatim.
+        (message) =>
+          !message.reference &&
+          !known.has(message.id) &&
+          (!withFiles || part !== "final:0" || !!repliesTo),
+      );
+    const found = await this.retryFinal(async () => (await find(true)) ?? (await find(false)));
+    if (!found) return;
+    const ref = asDiscordMsgRef(this.deps.sessionRef.channelId, found.id);
+    const posted = await this.retryFinal(() => this.fetchPosted(ref));
+    if (!posted) return;
+    this.messages.take(part, ref);
+    return posted;
+  }
+
+  /**
+   * Deletes the live messages that no record has: one with a Cancel button, one that shows the end of the answer, or one
+   * that goes on below another message of it.
+   */
+  private async discardUnrecordedLiveMessages(): Promise<void> {
+    if (!this.deps.opts?.mayBePosted && !this.hasDoubled) return;
+    while (true) {
+      const found =
+        (await this.findUnrecordedLiveMessage()) ??
+        (await this.findUnrecordedEnd()) ??
+        (await this.findUnrecordedReply());
+      if (!found) return;
+      this.messages.take(null, asDiscordMsgRef(this.deps.sessionRef.channelId, found.id));
+    }
+  }
+
+  /** Discards what an earlier run has posted without a record of it. Inline, that can also be what this output shows. */
+  private async discardUnrecordedAnswer(): Promise<void> {
+    const { repeatedText = "" } = this.deps.opts ?? {};
+    if (!this.isPreviewMode()) await this.discardUnrecordedText(this.getRenderedText("terminal"));
+    await this.discardUnrecordedText(this.renderText(repeatedText, "terminal"));
+  }
+
+  /** The rest of a long answer replies to its first message. */
+  private async discardUnrecordedText(answer: string): Promise<void> {
+    const text = answer.trim();
+    if (!this.deps.opts?.mayBePosted || !text) return;
+    const recorded = new Set(this.messages.list().map(({ ref }) => ref?.messageId));
+    const isUnrecorded = (message: Message) =>
+      !recorded.has(message.id) && message.components.length === 0;
+    let repliesTo = this.deps.opts.replyTo?.messageId;
+    let found = await this.findEarlier(
+      (message) =>
+        isUnrecorded(message) && mayReplyTo(message, repliesTo) && beginsText(message, text),
+      undefined,
+      (message) => !!repliesTo && !message.reference,
+    );
+    while (found) {
+      repliesTo = found.id;
+      recorded.add(found.id);
+      this.messages.take(null, asDiscordMsgRef(this.deps.sessionRef.channelId, found.id));
+      found = await this.findEarlier(
+        (message) =>
+          isUnrecorded(message) &&
+          message.reference?.messageId === repliesTo &&
+          text.includes(shownText(message)),
+      );
+    }
+  }
+
+  /**
+   * Whether the messages of an earlier start that are done have all that the cancelled answer has. Then they stay, and
+   * no cancel takes their place. Null when Discord does not say.
+   */
+  private async keepEarlierAnswer(): Promise<boolean | null> {
+    const kept = await captureDiscordCall(async () => {
+      const done: { readonly key: string; readonly message: Message }[] = [];
+      for (const recorded of this.messages.list()) {
+        const { key, part } = recorded;
+        const canBeDone = part === null || /^(?:final|kept):/u.test(part);
+        if (!canBeDone) continue;
+        const isForgotten = !recorded.ref && hasForgottenNonce(recorded);
+        const ref = isForgotten ? await this.findForgottenMessage(recorded) : recorded.ref;
+        if (!ref) continue;
+        const message = await this.retryFinal(() => this.fetchPosted(ref));
+        if (message && isDone(message)) done.push({ key, message });
+      }
+      const text = done.map(({ message }) => shownText(message)).join("");
+      const files = done.reduce((count, { message }) => count + message.attachments.size, 0);
+      const hasAll =
+        lettersOf(text).includes(lettersOf(this.textAcc)) &&
+        files >= this.pendingAttachments.length;
+      return hasAll ? done : [];
+    });
+    return kept.match({
+      ok: (done) => {
+        for (const { message } of done) {
+          const ref = asDiscordMsgRef(this.deps.sessionRef.channelId, message.id);
+          this.messages.take(`kept:${message.id}`, ref);
+        }
+        return done.length > 0;
+      },
+      err: () => null,
+    });
+  }
+
+  private async endBehindEarlierAnswer(): Promise<void> {
+    this.done.resolve();
+    await this.displayBestEffort(async () => await (this.running ?? undefined));
+    if (this.displayFailed) await this.embedPusher?.freeze();
+    this.messages.discard(({ part }) => !part!.startsWith("kept:"));
+    await this.removeDiscarded(() => true);
+  }
+
+  private buildCancelCustomId(): string | null {
+    const { opts, sessionRef } = this.deps;
+    if (!opts?.requestId) return null;
+    return buildCancelCustomId({ sessionId: sessionRef.channelId, requestId: opts.requestId });
+  }
+
+  private buildCancelComponents(enabled: boolean): MessageCreateOptions["components"] {
+    const customId = this.buildCancelCustomId();
+    if (!customId) return undefined;
+    const btn = new ButtonBuilder()
+      .setCustomId(customId)
+      .setLabel("Cancel")
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(!enabled);
+    return [new ActionRowBuilder<ButtonBuilder>().addComponents(btn)];
+  }
+
+  /** Null when the message is gone. */
+  private async fetchPosted(ref: MsgRef, { force = false } = {}): Promise<Message | null> {
+    if (this.messageOwnership(ref) === "other") return null;
+    const channel = await this.deps.client.channels.fetch(ref.channelId);
     if (!channel || !("messages" in channel) || !channel.messages?.fetch) return null;
-    return await callOr(() => channel.messages.fetch(ref.messageId), null);
+    const fetched = await captureDiscordCall(() =>
+      channel.messages.fetch({ message: ref.messageId, force }),
+    );
+    const found = fetched.tryRecover((error): ResultType<null, Error> => {
+      const classified = classifyDiscordSurfaceError("read-message", error);
+      return classified instanceof SurfaceMessageNotFound ? Result.ok(null) : Result.err(error);
+    });
+    return adaptToolResultToHost(found);
   }
 
   private shouldShowProgressTitle(): boolean {
@@ -1139,6 +1558,12 @@ export class DiscordOutputStream implements SurfaceOutputStream {
     shown.match({ ok: () => undefined, err: (error) => this.noteDisplayFailure(error) });
   }
 
+  /** A message that the search did not find for want of an answer is found by a later output. */
+  private async searchOrComeBack(search: () => Promise<void>): Promise<void> {
+    const searched = await captureDiscordOutputOperation("push-output", search);
+    if (searched.isErr()) this.messages.recheckIn(0);
+  }
+
   private noteDisplayFailure(error: Error): void {
     if (this.displayFailed) return;
     this.displayFailed = true;
@@ -1149,39 +1574,319 @@ export class DiscordOutputStream implements SurfaceOutputStream {
     });
   }
 
+  private runWrite<T>(write: () => Promise<T>): Promise<T> {
+    return this.deps.runWrite?.(write) ?? write();
+  }
+
+  private checkRepairDeadline(): void {
+    if (this.deps.opts?.mayStillWrite?.() !== false) return;
+    this.finalRetries.cancel();
+    this.done.resolve();
+    return adaptToolResultToHost(
+      Result.err(
+        new SurfaceUnavailable({
+          platform: "discord",
+          operation: "finish-output",
+          message: "The answer repair deadline has passed",
+        }),
+      ),
+    );
+  }
+
   /** Discord returns the first message for a repeated nonce, so a retry cannot leave a second one. */
-  private async createPreviewMessage(
+  private async createOnce(
+    part: string,
+    create: (once: DiscordCreateOptions) => Promise<Message>,
+    options: Pick<MessageCreateOptions, "flags"> = {},
+  ): Promise<Message> {
+    this.checkRepairDeadline();
+    const pending = this.messages.find(part);
+    const claimed = pending ?? this.messages.claim(part);
+    const { key } = claimed;
+    const startedAt = Date.now();
+    const sent = await captureDiscordCall(() =>
+      this.runWrite(() => create({ nonce: key, enforceNonce: true, ...options })),
+    );
+    // An earlier attempt can still arrive, and gives a new message once this one is deleted.
+    const isLost = sent.match({ ok: () => false, err: isUncertainFailure });
+    const isRepeated = isLost || Date.now() - startedAt >= CLIENT_TIMEOUT_MS;
+    if (isRepeated && isLivePart(part)) this.messages.recheckIn(LATE_EDIT_LIMIT_MS);
+    const message = adaptToolResultToHost(
+      sent.tapError((error) => {
+        if (!isUncertainFailure(error)) this.messages.removed(key);
+      }),
+    );
+    // discord.js repeats a request without an answer for so long that its last attempt can give a second message.
+    if (hasForgottenNonce(claimed)) {
+      this.hasDoubled = true;
+      this.earlier = new EarlierMessages((options) => this.readChannel(options));
+    }
+    const ref = asDiscordMsgRef(this.deps.sessionRef.channelId, message.id);
+    if (
+      pending &&
+      !pending.ref &&
+      (this.messages.hasActiveRef(ref) || this.messageOwnership(ref) === "other")
+    ) {
+      this.messages.removed(key);
+      return await this.createOnce(part, create, options);
+    }
+    this.messages.created(key, ref);
+    this.noteShown(message);
+    return message;
+  }
+
+  private noteShown(message: Message): void {
+    const ref = asDiscordMsgRef(this.deps.sessionRef.channelId, message.id);
+    this.created.push(ref);
+    this.notifyCreated(ref);
+  }
+
+  /** Shows `options` in the live message that is already there, or in a new one. */
+  private async showLive(
+    index: number,
+    options: Parameters<Message["edit"]>[0],
     create: (once: DiscordCreateOptions) => Promise<Message>,
   ): Promise<Message> {
-    this.previewNonce ??= newDiscordNonce();
-    const message = await create({
-      nonce: this.previewNonce,
-      enforceNonce: true,
-      ...(this.isPreviewMode() ? { flags: MessageFlags.SuppressNotifications } : {}),
-    });
-    this.previewNonce = null;
+    const taken = await this.takeOver(index, options);
+    if (taken) return taken;
+    const part = this.livePart(index);
+    const isRepeated = this.messages.find(part) !== undefined;
+    const message = await this.createOnce(
+      part,
+      create,
+      this.isPreviewMode() ? { flags: MessageFlags.SuppressNotifications } : {},
+    );
+    if (isRepeated) await this.replaceEarlierContent(message, options);
     return message;
+  }
+
+  /** The repeated creation of a message returns it with what the first attempt said, such as a placeholder. */
+  private async replaceEarlierContent(
+    message: Message,
+    options: Parameters<Message["edit"]>[0],
+  ): Promise<void> {
+    const edited = await this.editShown(message, options);
+    if (edited.kind !== "failed" || !isUncertainFailure(edited.cause)) return;
+    if (!this.ending) return adaptToolResultToHost(Result.err(edited.cause));
+    this.messages.recheckIn(0);
+  }
+
+  private async takeEarlierLiveMessage(index: number): Promise<void> {
+    const part = this.livePart(index);
+    const recorded = this.messages.find(part);
+    if (!this.isInDoubt(recorded)) return;
+    const found =
+      index > 0
+        ? await this.findUnrecordedRest(index, recorded?.createdAt)
+        : ((await this.findUnrecordedLiveMessage(recorded?.createdAt)) ??
+          (await this.findUnrecordedEnd()));
+    if (found) this.messages.take(part, asDiscordMsgRef(this.deps.sessionRef.channelId, found.id));
+  }
+
+  /** A later part of a long inline answer replies to the one before it. */
+  private async findUnrecordedRest(index: number, createdAt?: number): Promise<Message | null> {
+    const before = this.messages.find(this.livePart(index - 1))?.ref;
+    if (!before) return null;
+    const active = new Set(
+      this.messages
+        .list()
+        .filter(({ part }) => part !== null)
+        .map(({ ref }) => ref?.messageId),
+    );
+    const text = lettersOf(this.getStreamingDisplayText(false));
+    return await this.findEarlier(
+      (message) =>
+        !active.has(message.id) &&
+        message.reference?.messageId === before.messageId &&
+        text.includes(lettersOf(shownText(message))),
+      createdAt,
+    );
+  }
+
+  /**
+   * An earlier start can have been ahead of the text when an output looked for the part, and a steer can have split
+   * that text since. What an agent sends as a reply to its own answer is plain text unless it asks for an embed, and
+   * stays.
+   */
+  private async findUnrecordedReply(): Promise<Message | null> {
+    const { channelId } = this.deps.sessionRef;
+    const recorded = new Set(this.messages.list().flatMap(({ ref }) => ref?.messageId ?? []));
+    const isOfAnswer = (id: string) =>
+      recorded.has(id) || this.messages.wasRemoved(asDiscordMsgRef(channelId, id));
+    const above = this.messages.textAbove(this.lane);
+    const text = lettersOf(above) + lettersOf(this.getRenderedText("terminal"));
+    return await this.findEarlier(({ id, reference, embeds }) => {
+      const parent = reference?.messageId;
+      if (!parent || !isOfAnswer(parent) || isOfAnswer(id)) return false;
+      const shown = lettersOf(embeds[0]?.description);
+      return shown.length > 0 && text.includes(shown);
+    });
+  }
+
+  /** A live message that has ended has no button any more, but it shows the end of the text. */
+  private async findUnrecordedEnd(): Promise<Message | null> {
+    const text = this.getStreamingDisplayText(false).trim();
+    if (!this.ending || !text) return null;
+    const recorded = new Set(this.messages.list().map(({ ref }) => ref?.messageId));
+    return await this.findEarlier(
+      (message) =>
+        !recorded.has(message.id) &&
+        message.components.length === 0 &&
+        mayReplyTo(message, this.deps.opts?.replyTo?.messageId) &&
+        shownText(message) === text,
+      undefined,
+      (message) => !!this.deps.opts?.replyTo && !message.reference,
+    );
+  }
+
+  /** Goes on with a message that an earlier output has begun. Returns null when there is none to go on with. */
+  private async takeOver(
+    index: number,
+    options: Parameters<Message["edit"]>[0],
+  ): Promise<Message | null> {
+    await this.takeEarlierLiveMessage(index);
+    const recorded = this.messages.find(this.livePart(index));
+    const ref = recorded?.ref;
+    if (!ref) return null;
+    const message = await this.fetchRecoveredMessage(ref);
+    if (!message) return null;
+    if (this.isFinalReply(message) || this.shouldReplace(message, index, "recovered")) {
+      this.messages.discard(({ key }) => key === recorded.key);
+      return null;
+    }
+    const edited = await this.editShown(message, options);
+    if (edited.kind === "edited") {
+      this.noteShown(message);
+      return message;
+    }
+    if (edited.kind === "failed" && this.waitsFor(edited.cause)) {
+      return adaptToolResultToHost(Result.err(edited.cause));
+    }
+    this.messages.discard(({ key }) => key === recorded.key);
+    return null;
+  }
+
+  /**
+   * Whether the message that is already there stays the one to go on with. An inline one can have the whole answer, so a
+   * second one next to it would show the same.
+   */
+  private waitsFor(error: Error): boolean {
+    return (!this.ending || !this.isPreviewMode()) && discordRetryAfterMs(error) !== null;
+  }
+
+  /** The transcript has the messages of an answer, but not which of them were previews. */
+  private isFinalReply(message: Message): boolean {
+    return this.isPreviewMode() && isDone(message);
+  }
+
+  /** A retry of an old progress edit can still replace this embed, even while Core is offline. */
+  private mayStillChange(message: Message, source: "current" | "recovered" = "recovered"): boolean {
+    if (this.isPreviewMode() || message.attachments.size) return false;
+    if (this.uncertainEdits.get(message.id)?.progress) return true;
+    return (
+      source === "recovered" &&
+      !!this.deps.opts?.mayBePosted &&
+      message.embeds.some(({ color }) => color === Colors.Yellow)
+    );
+  }
+
+  private shouldReplace(message: Message, index: number, source: "current" | "recovered"): boolean {
+    // Replacing a middle chunk would put it below the replies to it and break their references.
+    if (this.messages.find(this.livePart(index + 1))?.ref) return false;
+    return this.mayStillChange(message, source);
+  }
+
+  private async editShown(
+    message: Message,
+    options: Parameters<Message["edit"]>[0],
+  ): Promise<EmbedEditOutcome> {
+    this.checkRepairDeadline();
+    const startedAt = Date.now();
+    const progress =
+      !this.ending ||
+      (typeof options === "object" &&
+        "embeds" in options &&
+        options.embeds?.some(
+          (embed) => embed instanceof EmbedBuilder && embed.data.color === Colors.Yellow,
+        ) === true);
+    const edited = await this.runWrite(() => editMessage(message, options));
+    // The client cache can still return the deleted chunk when the pusher asks for a replacement.
+    if (edited.kind === "not-found") {
+      this.messages.removedRef(asDiscordMsgRef(message.channelId, message.id));
+      return edited;
+    }
+    const isRepeated = Date.now() - startedAt >= CLIENT_TIMEOUT_MS;
+    if (isRepeated || (edited.kind === "failed" && isUncertainFailure(edited.cause))) {
+      const earlier = this.uncertainEdits.get(message.id);
+      this.uncertainEdits.set(message.id, {
+        until: Math.max(earlier?.until ?? 0, Date.now() + LATE_EDIT_LIMIT_MS),
+        progress: progress || earlier?.progress === true,
+      });
+    }
+    return edited;
   }
 
   private async retryFinal<T>(call: () => Promise<T>): Promise<T> {
     const settled = await retryTemporary(
       this.finalRetries,
-      () => captureDiscordCall(call),
+      () =>
+        captureDiscordCall(() => {
+          this.checkRepairDeadline();
+          return call();
+        }),
       discordRetryAfterMs,
     );
     return adaptToolResultToHost(settled);
   }
 
-  /** Discord returns the first message for a repeated nonce, so a retry cannot post a part twice. */
+  /** Posts a part of the finished answer, unless an earlier start of Core has posted it. */
   private async createFinalMessage(
-    create: (once: DiscordCreateOptions) => Promise<Message>,
+    part: string,
+    requested: DiscordPart,
+    repliesTo: string | undefined,
+    create: (options: DiscordCreateOptions & DiscordPartContent) => Promise<Message>,
+    overflow?: DiscordUpload[],
   ): Promise<Message> {
-    const once: DiscordCreateOptions = {
-      nonce: newDiscordNonce(),
-      enforceNonce: true,
-      ...(this.isSilentReply ? { flags: MessageFlags.SuppressNotifications } : {}),
+    this.postedParts.add(part);
+    const empty = !requested.content && !requested.embeds?.length && !requested.files?.length;
+    const fallback = empty ? { ...requested, content: "*<empty_string>*" } : requested;
+    const posted = await this.recoverFinalPart(part, fallback, repliesTo);
+    const recorded = this.messages.find(part);
+    if (empty && !posted && !recorded && this.matchedFileReply) {
+      this.noteShown(this.matchedFileReply);
+      return this.matchedFileReply;
+    }
+    if (posted) this.noteShown(posted);
+    const body = this.deps.opts?.mayLackFiles && posted?.attachments.size ? requested : fallback;
+    const content = posted ? {} : { ...body, files: toDiscordFiles(body.files ?? []) };
+    const message =
+      posted ??
+      (await this.retryFinal(() =>
+        this.createOnce(part, (once) => create({ ...once, ...content })),
+      ));
+    const mayLackFiles = this.deps.opts?.mayLackFiles;
+    if (!recorded || (!mayLackFiles && showsContent(message, body))) return message;
+    const retained = mayLackFiles ? [...message.attachments.keys()].map((id) => ({ id })) : [];
+    const files = mayLackFiles
+      ? missingFiles(message, body.files ?? [], this.countedAttachments)
+      : (body.files ?? []);
+    // A partial replay cannot take back files that only Discord remembers. Carry the excess to the next reply.
+    const available = DISCORD_MAX_FILES_PER_MESSAGE - retained.length;
+    if (files.length > available) overflow?.unshift(...files.slice(available));
+    const added = toDiscordFiles(files.slice(0, available));
+    const edit = {
+      content: body.content ?? null,
+      embeds: body.embeds ?? [],
+      ...(added || (!mayLackFiles && message.attachments.size > 0)
+        ? { files: added ?? [], attachments: retained }
+        : {}),
     };
-    return await this.retryFinal(() => create(once));
+    if (!added && mayLackFiles && showsText(message, body)) return message;
+    await this.retryFinal(async () => {
+      const edited = await this.runWrite(() => editMessage(message, edit));
+      if (edited.kind === "failed") return adaptToolResultToHost(Result.err(edited.cause));
+    });
+    return message;
   }
 
   private async fetchFinalChannel(channelId: string): Promise<Channel & SendableDiscordChannel> {
@@ -1192,35 +1897,39 @@ export class DiscordOutputStream implements SurfaceOutputStream {
   }
 
   /** While the run goes on, a temporary failure leaves the start to the next push or the end. */
-  private async fetchRecoveredMessage(
-    resumeAt: MsgRef,
-    fetch: () => Promise<Message>,
-  ): Promise<Message | null> {
+  private async fetchRecoveredMessage(ref: MsgRef): Promise<Message | null> {
     const fetched = await retryTemporary(
       this.finalRetries,
-      () => captureDiscordCall(fetch),
+      // An out-of-order gateway update can make a completed reply look like a live preview again.
+      () =>
+        captureDiscordCall(() => {
+          this.checkRepairDeadline();
+          return this.fetchPosted(ref, { force: true });
+        }),
       discordRetryAfterMs,
     );
-    this.unfetchedRecoveredRef = null;
-    if (fetched.isErr()) {
-      const { error } = fetched;
-      if (classifyDiscordSurfaceError("read-message", error) instanceof SurfaceMessageNotFound) {
-        return null;
-      }
-      this.unfetchedRecoveredRef = resumeAt;
-      this.trackTransientPreviewRef(resumeAt);
-      if (!this.ending && discordRetryAfterMs(error) !== null) {
-        return adaptToolResultToHost(Result.err(error));
-      }
-      outputLogger.warn("recovered discord output could not be fetched; posting a new message", {
-        requestId: this.deps.opts?.requestId,
-        channelId: resumeAt.channelId,
-        messageId: resumeAt.messageId,
-        errorMessage: redactErrorTextForLog(error.message),
-      });
-      return null;
+    this.isRecoveryOverdue = false;
+    const message = fetched.tap((found) => {
+      if (!found) this.messages.removedRef(ref);
+    });
+    return adaptToolResultToHost(
+      message.tryRecover((error) => this.giveUpRecoveredMessage(ref, error)),
+    );
+  }
+
+  private giveUpRecoveredMessage(ref: MsgRef, error: Error): ResultType<null, Error> {
+    if (this.waitsFor(error)) {
+      this.isRecoveryOverdue = true;
+      return Result.err(error);
     }
-    return fetched.value;
+    this.messages.discard((message) => message.ref?.messageId === ref.messageId);
+    outputLogger.warn("recovered discord output could not be fetched; posting a new message", {
+      requestId: this.deps.opts?.requestId,
+      channelId: ref.channelId,
+      messageId: ref.messageId,
+      errorMessage: redactErrorTextForLog(error.message),
+    });
+    return Result.ok(null);
   }
 
   /** The preview timer and a push can ask at the same time, and must share one first message. */
@@ -1247,6 +1956,22 @@ export class DiscordOutputStream implements SurfaceOutputStream {
   private async ensureStarted(): Promise<void> {
     if (this.running) return;
 
+    // Replay can begin with just a prefix. A crash before the next push must leave the whole answer intact.
+    const recovered = !this.isPreviewMode() && this.messages.find(this.livePart(0))?.ref;
+    if (recovered && !this.ending) {
+      if (this.hasFinishedInline || !this.textAcc.trim()) return;
+      const message = await this.fetchRecoveredMessage(recovered);
+      if (
+        message &&
+        isDone(message) &&
+        (this.messages.find(this.livePart(1))?.ref ||
+          shownText(message).startsWith(this.getStreamingDisplayText(false).trim()))
+      ) {
+        this.hasFinishedInline = true;
+        return;
+      }
+    }
+
     const { client, sessionRef } = this.deps;
     const sessionResult = discordOutputSessionResult(sessionRef);
     const discordSessionRef = adaptToolResultToHost(sessionResult);
@@ -1254,82 +1979,28 @@ export class DiscordOutputStream implements SurfaceOutputStream {
     const channelResult = await fetchTextChannelResult(client, discordSessionRef.channelId);
     const channel = adaptToolResultToHost(channelResult);
     this.fileLimitBytes = discordFileLimitBytes(channel);
-    let recoveredMessage: Message | null = null;
-    const resumeAt = this.deps.opts?.resumeAt;
-    if (
-      resumeAt?.platform === "discord" &&
-      resumeAt.channelId === discordSessionRef.channelId &&
-      "messages" in channel &&
-      channel.messages?.fetch
-    ) {
-      recoveredMessage = await this.fetchRecoveredMessage(resumeAt, () =>
-        channel.messages.fetch(resumeAt.messageId),
-      );
-    }
-
-    this.cancelCustomId = (() => {
-      const requestId = this.deps.opts?.requestId;
-      return requestId
-        ? buildCancelCustomId({ sessionId: discordSessionRef.channelId, requestId })
-        : null;
-    })();
-
-    const buildCancelComponents = (
-      enabled: boolean,
-    ): MessageCreateOptions["components"] | undefined => {
-      if (!this.cancelCustomId) return undefined;
-      const btn = new ButtonBuilder()
-        .setCustomId(this.cancelCustomId)
-        .setLabel("Cancel")
-        .setStyle(ButtonStyle.Danger)
-        .setDisabled(!enabled);
-      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(btn);
-      return [row];
-    };
-
-    const registerFirstMessage = (message: Message): void => {
-      const ref = asDiscordMsgRef(discordSessionRef.channelId, message.id);
-      this.created.push(ref);
-      this.trackTransientPreviewRef(ref);
-      this.notifyCreated(ref);
-      this.firstMsg = message;
-      this.lastMsg = message;
-    };
-
-    const claimRecoveredMessage = async (
-      options: Parameters<Message["edit"]>[0],
-    ): Promise<Message | null> => {
-      const message = recoveredMessage;
-      recoveredMessage = null;
-      if (!message) return null;
-      const edited = await safeEdit(message, options);
-      if (!edited) return null;
-      registerFirstMessage(message);
-      return message;
-    };
+    this.cancelCustomId = this.buildCancelCustomId();
 
     // An output that ends without displayable text or progress gets one placeholder, because an
     // embed pusher has nothing to create.
     if (!this.hasDisplayContent()) {
-      const first =
-        (await claimRecoveredMessage({
-          content: "*Replying...*",
-          embeds: [],
-          components: buildCancelComponents(true),
-        })) ??
-        (await this.createPreviewMessage((once) =>
-          channel.send({
-            ...once,
-            content: "*Replying...*",
-            reply:
-              this.deps.opts?.replyTo && this.deps.opts.replyTo.platform === "discord"
-                ? { messageReference: this.deps.opts.replyTo.messageId }
-                : undefined,
-            components: buildCancelComponents(true),
-            allowedMentions: this.getAllowedMentions({ isReply: true, isFinalLane: false }),
-          }),
-        ));
-      if (!this.firstMsg) registerFirstMessage(first);
+      const placeholder = {
+        content: REPLYING_PLACEHOLDER,
+        components: this.buildCancelComponents(true),
+      };
+      const first = await this.showLive(0, { ...placeholder, embeds: [] }, (once) =>
+        channel.send({
+          ...once,
+          ...placeholder,
+          reply:
+            this.deps.opts?.replyTo && this.deps.opts.replyTo.platform === "discord"
+              ? { messageReference: this.deps.opts.replyTo.messageId }
+              : undefined,
+          allowedMentions: this.getAllowedMentions({ isReply: true, isFinalLane: false }),
+        }),
+      );
+      this.firstMsg = first;
+      this.lastMsg = first;
       this.running = Promise.resolve();
       return;
     }
@@ -1340,57 +2011,61 @@ export class DiscordOutputStream implements SurfaceOutputStream {
     };
 
     const firstMessageReady = Promise.withResolvers<void>();
+    const startFinished = Boolean(recovered && this.ending);
     this.embedPusher = createEmbedPusher({
+      startFinished,
       createFirst: async (emb) => {
-        const recovered = await claimRecoveredMessage({
-          content: null,
-          embeds: [emb],
-          components: buildCancelComponents(true),
-        });
-        if (recovered) {
-          firstMessageReady.resolve();
-          return Result.ok(recovered);
-        }
-        const sent = await captureDiscordCall(() =>
-          this.createPreviewMessage((once) =>
-            channel.send({
-              ...once,
-              embeds: [emb],
-              reply:
-                this.deps.opts?.replyTo && this.deps.opts.replyTo.platform === "discord"
-                  ? { messageReference: this.deps.opts.replyTo.messageId }
-                  : undefined,
-              components: buildCancelComponents(true),
-              allowedMentions: this.getAllowedMentions({ isReply: true, isFinalLane: false }),
-            }),
-          ),
+        const shown = await captureDiscordCall(
+          async () =>
+            await this.showLive(
+              0,
+              {
+                content: null,
+                embeds: [emb],
+                components:
+                  startFinished && !this.keepsCancelButton ? [] : this.buildCancelComponents(true),
+              },
+              (once) =>
+                channel.send({
+                  ...once,
+                  embeds: [emb],
+                  reply:
+                    this.deps.opts?.replyTo && this.deps.opts.replyTo.platform === "discord"
+                      ? { messageReference: this.deps.opts.replyTo.messageId }
+                      : undefined,
+                  components: this.buildCancelComponents(true),
+                  allowedMentions: this.getAllowedMentions({ isReply: true, isFinalLane: false }),
+                }),
+            ),
         );
-        return sent.map((first) => {
-          registerFirstMessage(first);
+        return shown.map((first) => {
+          this.firstMsg = first;
+          this.lastMsg = first;
           firstMessageReady.resolve();
           return first;
         });
       },
-      createReply: async (parent, emb) => {
-        const sent = await captureDiscordCall(() =>
-          this.createPreviewMessage((once) =>
-            parent.reply({
-              ...once,
-              embeds: [emb],
-              allowedMentions: this.getAllowedMentions({ isReply: false, isFinalLane: false }),
-            }),
-          ),
-        );
-        return sent.map((msg) => {
-          // Notify immediately so the router can treat replies-to-this message as "active".
-          const ref = asDiscordMsgRef(discordSessionRef.channelId, msg.id);
-          this.created.push(ref);
-          this.trackTransientPreviewRef(ref);
-          this.notifyCreated(ref);
-          return msg;
-        });
+      // Notifies immediately so the router can treat replies-to-this message as "active".
+      createReply: (parent, emb, index) =>
+        captureDiscordCall(
+          async () =>
+            await this.showLive(index, { content: null, embeds: [emb], components: [] }, (once) =>
+              parent.reply({
+                ...once,
+                embeds: [emb],
+                allowedMentions: this.getAllowedMentions({ isReply: false, isFinalLane: false }),
+              }),
+            ),
+        ),
+      repeatsCreate: (index) => {
+        const recorded = this.messages.find(this.livePart(index));
+        return recorded !== undefined && !recorded.ref;
       },
-      repeatsCreate: () => this.previewNonce !== null,
+      replaceBeforeEnd: (message, index) => {
+        if (!this.shouldReplace(message, index, "current")) return false;
+        this.messages.discard(({ ref }) => ref?.messageId === message.id);
+        return true;
+      },
       getContent: (isStreaming) => this.getStreamingDisplayText(isStreaming),
       getProgressTitle: () => this.getProgressTitle(),
       getReasoningValue: () => this.getReasoningValue(),
@@ -1400,7 +2075,7 @@ export class DiscordOutputStream implements SurfaceOutputStream {
       getStatsLine: () => this.statsForNerdsLine,
       getMaxLength,
       streamDone: this.done.promise,
-      editMessage,
+      editMessage: (message, options) => this.editShown(message, options),
       onFailedTick: (error) => {
         this.noteDisplayFailure(error.cause);
         firstMessageReady.resolve();
@@ -1411,7 +2086,7 @@ export class DiscordOutputStream implements SurfaceOutputStream {
         return retryAfterMs !== null && (await this.finalRetries.wait(retryAfterMs));
       },
       getFirstMessageEditExtras: (isStreaming) => ({
-        components: isStreaming ? buildCancelComponents(true) : [],
+        components: isStreaming || this.keepsCancelButton ? this.buildCancelComponents(true) : [],
       }),
     });
     const pusher = this.embedPusher;
@@ -1457,6 +2132,7 @@ export class DiscordOutputStream implements SurfaceOutputStream {
         return "visible";
       case "text.set":
         this.textAcc = part.text;
+        if (part.phase === "commentary" && part.text.trim()) this.hasCommentary = true;
         this.finalTextSegments = part.finalSegments?.slice() ?? null;
         if (
           this.usesFlatPreviewFinalText() &&
@@ -1526,29 +2202,21 @@ export class DiscordOutputStream implements SurfaceOutputStream {
   }
 
   private async flushPendingAttachments(replyTo: Message): Promise<MsgRef[]> {
-    const { sessionRef } = this.deps;
-    if (!isDiscordSessionRef(sessionRef)) return [];
-    if (this.pendingAttachments.length === 0) return [];
-
     const created: MsgRef[] = [];
-
     let remaining = this.pendingAttachments;
-    while (remaining.length > 0) {
+    for (let index = 0; remaining.length > 0; index += 1) {
       const { batch: chunk, rest } = this.takeUploadBatch(remaining, DISCORD_MAX_FILES_PER_MESSAGE);
       remaining = rest;
       if (chunk.length === 0) break;
-      const msg = await this.createFinalMessage((once) =>
-        replyTo.reply({
-          ...once,
-          files: toDiscordFiles(chunk),
-          allowedMentions: { parse: [], repliedUser: false },
-        }),
+      const msg = await this.createFinalMessage(
+        `files:${this.lane}:${index}`,
+        { files: chunk },
+        replyTo.id,
+        (options) =>
+          replyTo.reply({ ...options, allowedMentions: { parse: [], repliedUser: false } }),
+        rest,
       );
-
-      const ref = asDiscordMsgRef(sessionRef.channelId, msg.id);
-      created.push(ref);
-      this.created.push(ref);
-      this.notifyCreated(ref);
+      created.push(asDiscordMsgRef(this.deps.sessionRef.channelId, msg.id));
       this.lastMsg = msg;
     }
 
@@ -1558,9 +2226,9 @@ export class DiscordOutputStream implements SurfaceOutputStream {
 
   /** Records files over the per-file limit so the terminal notice can name them. */
   private takeUploadBatch(
-    attachments: readonly SurfaceAttachment[],
+    attachments: readonly DiscordUpload[],
     maxFiles: number,
-  ): { batch: SurfaceAttachment[]; rest: SurfaceAttachment[] } {
+  ): { batch: DiscordUpload[]; rest: DiscordUpload[] } {
     const { batch, rest, skipped } = takeAttachmentBatch(
       attachments,
       maxFiles,
@@ -1571,34 +2239,70 @@ export class DiscordOutputStream implements SurfaceOutputStream {
   }
 
   private async postSkippedAttachmentNotice(replyTo: Message): Promise<MsgRef[]> {
-    const { sessionRef } = this.deps;
-    if (!isDiscordSessionRef(sessionRef)) return [];
     if (this.skippedAttachments.size === 0) return [];
 
     const content = skippedAttachmentNotice([...this.skippedAttachments], this.fileLimitBytes);
     this.skippedAttachments.clear();
-    const msg = await this.createFinalMessage((once) =>
-      replyTo.reply({
-        ...once,
-        content,
-        allowedMentions: { parse: [], repliedUser: false },
-      }),
+    const msg = await this.createFinalMessage(
+      `notice:${this.lane}`,
+      { content },
+      replyTo.id,
+      (options) =>
+        replyTo.reply({ ...options, allowedMentions: { parse: [], repliedUser: false } }),
     );
-    const ref = asDiscordMsgRef(sessionRef.channelId, msg.id);
-    this.created.push(ref);
-    this.notifyCreated(ref);
     this.lastMsg = msg;
-    return [ref];
+    return [asDiscordMsgRef(this.deps.sessionRef.channelId, msg.id)];
   }
 
-  private async attachPendingAttachmentsToFinalMessage(target: Message): Promise<MsgRef[]> {
-    const created = await this.attachPendingFiles(target);
+  /**
+   * The final reply of preview mode has only the files of this output. Any other message can have some from an
+   * earlier start of Core.
+   */
+  private async attachPendingAttachmentsToFinalMessage(
+    target: Message,
+    mayHaveFiles = !this.isPreviewMode(),
+  ): Promise<MsgRef[]> {
+    const created = await this.attachPendingFiles(target, mayHaveFiles);
     const notice = await this.postSkippedAttachmentNotice(this.lastMsg ?? target);
     return [...created, ...notice];
   }
 
-  private async attachPendingFiles(target: Message): Promise<MsgRef[]> {
+  /** Lost events can change batch boundaries. Count every retained upload before filling an earlier reply. */
+  private async matchVisibleFiles(finalParts: number): Promise<void> {
+    if (!this.deps.opts?.mayLackFiles) return;
+    for (const { part, ref } of this.messages.list()) {
+      if (this.pendingAttachments.length === 0) break;
+      if (!ref || !part || this.retainedMessages.has(ref.messageId)) continue;
+      const [kind, index] = part.split(":");
+      // Inline reanchors split the file list. A preview carries the whole answer across moves.
+      if (kind !== "final" && !this.isPreviewMode() && Number(index) !== this.lane) continue;
+      const final = kind === "final" && Number(index) < finalParts;
+      if (!final && !this.isPartOfAnswer(part)) continue;
+      const posted = await this.retryFinal(() => this.fetchPosted(ref, { force: true }));
+      if (!posted) continue;
+      this.retainedMessages.set(ref.messageId, posted);
+      if (this.dropAttachedFiles(posted) && kind === "files") this.matchedFileReply = posted;
+    }
+  }
+
+  /** Leaves out the files that an earlier start of Core has attached to the message. */
+  private dropAttachedFiles(target: Message): boolean {
+    const pending = this.pendingAttachments;
+    this.pendingAttachments = missingFiles(
+      target,
+      pending,
+      this.deps.opts?.mayLackFiles ? this.countedAttachments : undefined,
+    );
+    return this.pendingAttachments.length < pending.length;
+  }
+
+  private async attachPendingFiles(anchor: Message, mayHaveFiles: boolean): Promise<MsgRef[]> {
+    if (!mayHaveFiles && this.deps.opts?.mayLackFiles) return this.flushPendingAttachments(anchor);
+    await this.matchVisibleFiles(0);
+    const target = this.retainedMessages.get(anchor.id) ?? anchor;
+    const wasAttached = mayHaveFiles && this.dropAttachedFiles(target);
     if (this.pendingAttachments.length === 0) return [];
+    if (wasAttached) return this.flushPendingAttachments(target);
 
     const available = DISCORD_MAX_FILES_PER_MESSAGE - target.attachments.size;
     if (available <= 0) return this.flushPendingAttachments(target);
@@ -1613,12 +2317,26 @@ export class DiscordOutputStream implements SurfaceOutputStream {
     }
 
     const keepAttachmentIds = [...target.attachments.keys()].map((id) => ({ id }));
-    const edited = await safeEdit(target, {
-      files: toDiscordFiles(filesForFinal),
-      attachments: keepAttachmentIds.length > 0 ? keepAttachmentIds : undefined,
-    });
+    this.checkRepairDeadline();
+    const edited = await this.runWrite(() =>
+      editMessage(target, {
+        files: toDiscordFiles(filesForFinal),
+        attachments: keepAttachmentIds.length > 0 ? keepAttachmentIds : undefined,
+      }),
+    );
 
-    if (!edited) {
+    if (edited.kind !== "edited") {
+      // Discord can have attached them although it did not say so.
+      const ref = asDiscordMsgRef(target.channelId, target.id);
+      const read = await captureDiscordCall(() => this.retryFinal(() => this.fetchPosted(ref)));
+      const current = adaptToolResultToHost(
+        read.tryRecover((error) => {
+          if (discordRetryAfterMs(error) === null) return Result.ok(null);
+          this.messages.recheckIn(0);
+          return Result.err(error);
+        }),
+      );
+      if (current) this.dropAttachedFiles(current);
       // Fallback: if edit-with-files fails, preserve delivery via follow-up attachment replies.
       return this.flushPendingAttachments(target);
     }
@@ -1651,12 +2369,13 @@ export class DiscordOutputStream implements SurfaceOutputStream {
       completeLastChunk: true,
     });
 
+    const displayChunks = chunks.length > 0 ? chunks : ["*<empty_string>*"];
+    await this.matchVisibleFiles(displayChunks.length);
     const { batch: filesForLastMessage, rest: overflowAttachments } = this.takeUploadBatch(
       this.pendingAttachments,
       DISCORD_MAX_FILES_PER_MESSAGE,
     );
 
-    const displayChunks = chunks.length > 0 ? chunks : ["*<empty_string>*"];
     const createdMsgs: Message[] = [];
     let parent: Message | null = null;
 
@@ -1677,30 +2396,32 @@ export class DiscordOutputStream implements SurfaceOutputStream {
       }
 
       const previous: Message | null = parent;
-      const msg: Message = await this.createFinalMessage((once) =>
-        previous === null
-          ? channel.send({
-              ...once,
-              embeds: [emb],
-              files: isLast ? toDiscordFiles(filesForLastMessage) : undefined,
-              reply:
-                this.deps.opts?.replyTo && this.deps.opts.replyTo.platform === "discord"
-                  ? { messageReference: this.deps.opts.replyTo.messageId }
-                  : undefined,
-              allowedMentions: this.getAllowedMentions({ isReply: true, isFinalLane: true }),
-            })
-          : previous.reply({
-              ...once,
-              embeds: [emb],
-              files: isLast ? toDiscordFiles(filesForLastMessage) : undefined,
-              allowedMentions: this.getAllowedMentions({ isReply: false, isFinalLane: true }),
-            }),
+      const content = {
+        embeds: [emb],
+        files: isLast ? filesForLastMessage : undefined,
+      };
+      const msg: Message = await this.createFinalMessage(
+        `final:${i}`,
+        content,
+        previous?.id ?? this.deps.opts?.replyTo?.messageId,
+        async (options): Promise<Message> =>
+          previous === null
+            ? await channel.send({
+                ...options,
+                reply:
+                  this.deps.opts?.replyTo && this.deps.opts.replyTo.platform === "discord"
+                    ? { messageReference: this.deps.opts.replyTo.messageId }
+                    : undefined,
+                allowedMentions: this.getAllowedMentions({ isReply: true, isFinalLane: true }),
+              })
+            : await previous.reply({
+                ...options,
+                allowedMentions: this.getAllowedMentions({ isReply: false, isFinalLane: true }),
+              }),
+        overflowAttachments,
       );
 
       createdMsgs.push(msg);
-      const ref = asDiscordMsgRef(discordSessionRef.channelId, msg.id);
-      this.created.push(ref);
-      this.notifyCreated(ref);
       parent = msg;
     }
 
@@ -1748,10 +2469,11 @@ export class DiscordOutputStream implements SurfaceOutputStream {
         );
         continue;
       }
-      const rendered = this.renderText(text, "terminal");
-      chunks.push(...chunkText(rendered || "*<empty_string>*").map((chunk) => ({ text: chunk })));
+      chunks.push(
+        ...chunkText(this.renderText(text, "terminal")).map((chunk) => ({ text: chunk })),
+      );
     }
-    if (chunks.length === 0) chunks.push({ text: "*<empty_string>*" });
+    if (chunks.length === 0) chunks.push({ text: "" });
     if (chunks.at(-1)?.tableImage && this.pendingAttachments.length > 0) chunks.push({ text: "" });
     return chunks;
   }
@@ -1770,6 +2492,7 @@ export class DiscordOutputStream implements SurfaceOutputStream {
     this.fileLimitBytes = discordFileLimitBytes(channel);
     const channelFetchedAt = performance.now();
     const displayChunks = await this.buildFinalPlainChunks();
+    await this.matchVisibleFiles(displayChunks.length);
     if (imageOutput) {
       outputLogger.debug("table_image.output.prepared", {
         ...logContext,
@@ -1824,16 +2547,8 @@ export class DiscordOutputStream implements SurfaceOutputStream {
             ]
           : undefined;
 
-      let files = isLast ? toDiscordFiles(filesForLastMessage) : undefined;
-      if (chunk.tableImage) {
-        files = [
-          {
-            attachment: Buffer.from(chunk.tableImage.bytes),
-            name: chunk.tableImage.filename,
-            description: chunk.tableImage.description,
-          },
-        ];
-      }
+      let files = isLast ? filesForLastMessage : [];
+      if (chunk.tableImage) files = [chunk.tableImage];
       const sendStartedAt = performance.now();
       if (imageOutput) {
         outputLogger.debug("table_image.output.send.start", {
@@ -1842,13 +2557,20 @@ export class DiscordOutputStream implements SurfaceOutputStream {
           tableImageBytes: chunk.tableImage?.bytes.byteLength ?? 0,
         });
       }
-      const msg = await this.createFinalMessage((once) =>
-        sendChunk({
-          ...once,
-          content: chunk.text.trim() ? chunk.text : undefined,
-          embeds,
-          files,
-        }),
+      const text = chunk.text.trim() ? chunk.text : undefined;
+      const content = {
+        content: text,
+        embeds,
+        files,
+      };
+      const chained = this.usesFlatPreviewFinalText() ? undefined : createdMsgs.at(-1)?.id;
+      const repliesTo = i === 0 ? this.deps.opts?.replyTo?.messageId : chained;
+      const msg = await this.createFinalMessage(
+        `final:${i}`,
+        content,
+        repliesTo,
+        sendChunk,
+        overflowAttachments,
       );
 
       if (imageOutput) {
@@ -1860,9 +2582,6 @@ export class DiscordOutputStream implements SurfaceOutputStream {
         });
       }
       createdMsgs.push(msg);
-      const ref = asDiscordMsgRef(discordSessionRef.channelId, msg.id);
-      this.created.push(ref);
-      this.notifyCreated(ref);
       parent = msg;
     }
 
@@ -1937,16 +2656,10 @@ export class DiscordOutputStream implements SurfaceOutputStream {
   }
 
   private async postPreviewModeReply(): Promise<{ created: MsgRef[]; lastMsg: Message }> {
-    return this.deps.outputPreviewModeFinalStyle === "plain"
+    const hasOnlyFiles = !this.textAcc.trim() && this.pendingAttachments.length > 0;
+    return this.deps.outputPreviewModeFinalStyle === "plain" || hasOnlyFiles
       ? await this.postFinalReplyPlain()
       : await this.postFinalReplyEmbeds();
-  }
-
-  /** The next lane leaves this text out and nobody saw it, so it is posted whole. */
-  private async postUnseenText(): Promise<void> {
-    this.isSilentReply = true;
-    this.finalRetries = new RetryBudget(this.deps.retryClock, UNSEEN_TEXT_RETRY_LIMIT_MS);
-    await this.completeFinalReply(await this.postPreviewModeReply());
   }
 
   private async showFinalText(): Promise<void> {
@@ -1960,11 +2673,18 @@ export class DiscordOutputStream implements SurfaceOutputStream {
 
     const previewStartedAt = performance.now();
     await this.stopPreviewTimer();
-    if (this.isPreviewMode() && !this.isPreviewWithheld())
+    // A message of an earlier start of Core is only deleted, so it does not need the text first.
+    const isRecovered = !this.running && this.messages.find(this.livePart(0))?.ref !== undefined;
+    if (this.isPreviewMode() && !this.isPreviewWithheld() && !isRecovered)
       await this.displayBestEffort(() => this.showFinalText());
-    if (!this.isPreviewMode()) {
+    const hasOnlyFiles =
+      !this.running && !this.hasDisplayContent() && this.pendingAttachments.length > 0;
+    if (!this.isPreviewMode() && !hasOnlyFiles) {
+      await this.retryFinal(() => this.discardUnrecordedAnswer());
+      this.keepsCancelButton = this.messages.list().some(({ part }) => part === null);
       await this.retryFinal(() => this.startOnce());
       await this.showFinalText();
+      await this.removeDiscarded(() => true);
     }
     if (this.deps.markdownTableRender?.style === "image") {
       outputLogger.debug("table_image.output.preview.settled", {
@@ -1973,7 +2693,7 @@ export class DiscordOutputStream implements SurfaceOutputStream {
       });
     }
 
-    if (this.isPreviewMode()) {
+    if (this.isPreviewMode() || hasOnlyFiles) {
       // The preview stays until the final reply lands, so a failed reply never leaves the
       // channel without any visible output.
       const [finalReplySettled] = await Promise.allSettled([this.postPreviewModeReply()]);
@@ -1983,14 +2703,15 @@ export class DiscordOutputStream implements SurfaceOutputStream {
           message: "Discord final reply rejected with a non-Error value",
         });
       }
-      await this.deleteTransientPreviewMessages();
-      return await this.completeFinalReply(finalReplySettled.value);
+      const reply = await this.completeFinalReply(finalReplySettled.value);
+      await this.searchOrComeBack(() => this.discardUnrecordedAnswer());
+      await this.searchOrComeBack(() => this.discardUnrecordedLiveMessages());
+      this.messages.discard(({ part }) => !this.isPartOfAnswer(part!));
+      await this.removeDiscarded(() => true);
+      return reply;
     }
 
-    if (this.firstMsg && this.cancelCustomId) {
-      await safeEdit(this.firstMsg, { components: [] });
-    }
-    await this.removeUnfetchedCancelButton();
+    await this.removeCancelButton();
 
     const { sessionRef } = this.deps;
     if (isDiscordSessionRef(sessionRef) && this.pendingAttachments.length > 0) {
@@ -2003,6 +2724,11 @@ export class DiscordOutputStream implements SurfaceOutputStream {
       await this.attachPendingAttachmentsToFinalMessage(replyTo);
     }
 
+    await this.searchOrComeBack(() => this.discardUnrecordedLiveMessages());
+    this.messages.discard(({ part }) => !this.isPartOfAnswer(part!));
+    await this.removeDiscarded(() => true);
+    await this.removeLeftButtons();
+
     const last = this.created.at(-1);
     if (!last) {
       throw new DiscordOutputInvariantViolation({
@@ -2011,9 +2737,72 @@ export class DiscordOutputStream implements SurfaceOutputStream {
     }
 
     return {
-      created: [...this.created],
+      created: this.created.filter((ref) => !this.messages.wasRemoved(ref)),
       last,
     };
+  }
+
+  private isPartOfAnswer(part: string): boolean {
+    if (this.postedParts.has(part)) return true;
+    const [kind, lane, index] = part.split(":");
+    if (this.deps.opts?.mayLackFiles && (kind === "files" || kind === "notice")) return true;
+    const isInlinePart = kind === "text" || kind === "files" || kind === "notice";
+    if (this.isPreviewMode() || !isInlinePart) return false;
+    if (Number(lane) !== this.lane) return Number(lane) < this.lane;
+    // A text that got shorter leaves messages behind that show what the run has taken back.
+    const shown = this.embedPusher?.shownMessages() ?? (this.firstMsg ? 1 : 0);
+    return kind === "text" && Number(index) < shown;
+  }
+
+  private async removeCancelButton(): Promise<void> {
+    if (!this.firstMsg || !this.cancelCustomId) return;
+    const edited = await this.editShown(this.firstMsg, { components: [] });
+    if (edited.kind === "failed") this.messages.recheckIn(0);
+  }
+
+  /** What an earlier start was writing keeps its text and says that the rest is lost. False asks for another attempt. */
+  private async endLeftMessages(): Promise<boolean> {
+    const ofLane = this.livePart(0).slice(0, -1);
+    let isEnded = true;
+    for (const { part, ref } of this.messages.list()) {
+      if (ref && part?.startsWith(ofLane)) isEnded = (await this.endLeftMessage(ref)) && isEnded;
+    }
+    return isEnded;
+  }
+
+  /** An earlier start can have left a button in another lane, or in the other output mode. */
+  private async removeLeftButtons(complete = false): Promise<void> {
+    if (!this.deps.opts?.mayBePosted) return;
+    for (const { part, ref } of this.messages.list()) {
+      if (!ref || !part || !isLivePart(part) || ref.messageId === this.firstMsg?.id) continue;
+      const fetched = await captureDiscordCall(() =>
+        this.retryFinal(() => this.fetchPosted(ref, { force: true })),
+      );
+      const isEnded = await fetched.match({
+        ok: async (message) => {
+          if (!message) return true;
+          const edit =
+            complete && part.startsWith("text:") ? endStreamingEdit(message, "complete") : null;
+          if (!edit && message.components.length === 0) return true;
+          return (await this.editShown(message, { ...edit, components: [] })).kind !== "failed";
+        },
+        err: async () => false,
+      });
+      if (!isEnded) this.messages.recheckIn(0);
+    }
+  }
+
+  private async endLeftMessage(ref: MsgRef): Promise<boolean> {
+    // The cache can still have a finished answer as it was before its last edit.
+    const fetched = await captureDiscordCall(() =>
+      this.retryFinal(() => this.fetchPosted(ref, { force: true })),
+    );
+    const message = fetched.unwrapOr(undefined);
+    if (!message) return message === null;
+    const lostRest = endStreamingEdit(message, "lost");
+    if (!lostRest && message.components.length === 0) return true;
+    const edited = await this.editShown(message, { ...lostRest, components: [] });
+    return edited.kind !== "failed";
   }
 
   /** During `finish`, this ends the wait for another attempt. A finished output stays as it is. */
@@ -2026,40 +2815,52 @@ export class DiscordOutputStream implements SurfaceOutputStream {
 
   /** An answer that failed to post must not appear after all, so only its cancel shows. */
   private setUnseenCancelText(): void {
+    this.textBeforeCancel = this.getRenderedText("terminal");
     const unseenText = this.finishing ? "" : this.textAcc.trimEnd();
     this.textAcc = unseenText ? `${unseenText}\n\nCancelled.` : "Cancelled.";
     this.previewTextAcc = this.textAcc;
   }
 
-  private async abortOutput(_reason?: string): Promise<void> {
+  private async attachFilesOfAborted(target: Message): Promise<void> {
+    const attached = await captureDiscordCall(() =>
+      this.attachPendingAttachmentsToFinalMessage(target, true),
+    );
+    attached.tapError((error) => {
+      this.noteDisplayFailure(error);
+      // An abort does not wait for another attempt, so a later output attaches them.
+      if (discordRetryAfterMs(error) !== null) this.messages.recheckIn(0);
+    });
+  }
+
+  private async abortOutput(reason?: string): Promise<void> {
     this.ending = true;
-    const reason = _reason;
     const isReanchor = reason === "reanchor" || reason === "reanchor_interrupt";
-    const isInterruptReanchor = reason === "reanchor_interrupt";
     const isCancel = reason === "cancel";
-    const reanchorPlaceholder = isInterruptReanchor ? "*Interrupted...*" : "*Steering...*";
+    const reanchorPlaceholder =
+      reason === "reanchor_interrupt" ? "*Interrupted...*" : "*Steering...*";
 
     await this.stopPreviewTimer();
-    const isWithheld = this.isPreviewWithheld();
-    const isUnseenCancel = isCancel && isWithheld;
-
-    if (isReanchor && isWithheld && this.textAcc.trim().length > 0) {
-      await this.displayBestEffort(() => this.postUnseenText());
-      return;
+    // The next output shows all of it again, and deletes this preview when it is done.
+    const isMovedPreview = isReanchor && this.isPreviewMode();
+    if (isMovedPreview && !this.running) return;
+    if (isCancel) {
+      await this.searchOrComeBack(() => this.discardUnrecordedAnswer());
     }
-    if (isReanchor && isWithheld && this.pendingAttachments.length === 0) return;
+    const keepsEarlier = isCancel ? await this.keepEarlierAnswer() : false;
+    if (keepsEarlier) return await this.endBehindEarlierAnswer();
+    const isUnseenCancel = isCancel && this.isPreviewWithheld();
 
     if (isUnseenCancel) this.setUnseenCancelText();
-    if (isCancel && this.textAcc.trim().length === 0) {
-      this.textAcc = "Cancelled.";
-    }
+    if (isCancel && this.textAcc.trim().length === 0) this.textAcc = "Cancelled.";
+    // The preview is all that stays, also of a text that only the final reply would have.
+    if (isCancel && !this.finishing) this.previewTextAcc = this.textAcc;
 
-    const isStartOverdue = this.unfetchedRecoveredRef !== null && !this.finishing;
+    const isStartOverdue = this.isRecoveryOverdue && !this.finishing;
     const cancelNeedsMessage =
       isCancel &&
       (this.pendingAttachments.length > 0 ||
         isUnseenCancel ||
-        this.deps.opts?.resumeAt !== undefined);
+        this.messages.list().some(({ part }) => part !== null && isLivePart(part)));
     if ((isStartOverdue || cancelNeedsMessage) && !this.firstMsg) {
       // Ensure there is a message that shows the cancel or the text no push could show, and that
       // anchors buffered attachments.
@@ -2067,6 +2868,9 @@ export class DiscordOutputStream implements SurfaceOutputStream {
     }
 
     if (isReanchor) {
+      if (!this.isPreviewMode()) {
+        this.messages.leaveText(this.lane, this.getRenderedText("terminal"));
+      }
       if (this.textAcc.trim().length === 0) {
         this.textAcc = reanchorPlaceholder;
       }
@@ -2080,41 +2884,71 @@ export class DiscordOutputStream implements SurfaceOutputStream {
 
     this.done.resolve();
     await this.displayBestEffort(async () => await (this.running ?? undefined));
+    let isShown = this.firstMsg !== null || !(isReanchor || isStartOverdue || cancelNeedsMessage);
     if (this.displayFailed) {
       // An answer that failed, or whose last write was cancelled, must not appear after all.
       const answerEnded = reason === "failed" || this.finishing !== null;
-      await this.displayBestEffort(async () =>
-        answerEnded ? this.embedPusher?.freeze() : this.embedPusher?.settle(),
-      );
+      await this.displayBestEffort(async () => {
+        const settled = await (answerEnded
+          ? this.embedPusher?.freeze()
+          : this.embedPusher?.settle());
+        isShown &&= settled ?? true;
+      });
     }
 
     if ((isReanchor || isCancel) && this.firstMsg && !this.embedPusher) {
-      await safeEdit(this.firstMsg, {
+      const edited = await this.editShown(this.firstMsg, {
         content: toPreviewTail(
           isReanchor
             ? this.getStreamingDisplayText(false) || reanchorPlaceholder
             : this.textAcc || "Cancelled.",
         ),
       });
+      isShown &&= edited.kind !== "failed";
     }
 
     if (this.firstMsg && this.cancelCustomId) {
-      await safeEdit(this.firstMsg, { components: [] });
+      const edited = await this.editShown(this.firstMsg, { components: [] });
+      isShown &&= edited.kind !== "failed";
     }
-    await this.removeUnfetchedCancelButton();
+    if (reason === "failed" && !this.firstMsg) isShown &&= await this.endLeftMessages();
+    if (isMovedPreview) return;
+    if (!isShown) this.messages.recheckIn(0);
 
     if (isReanchor || isCancel) {
       const { sessionRef } = this.deps;
       if (isDiscordSessionRef(sessionRef) && this.pendingAttachments.length > 0) {
         const replyTo = this.lastMsg ?? this.firstMsg;
-        if (replyTo) {
-          await this.attachPendingAttachmentsToFinalMessage(replyTo);
-        }
+        if (replyTo) await this.attachFilesOfAborted(replyTo);
       }
-
-      // Keep frozen preview lane messages after reanchor so reply-thread
-      // lineage remains intact for follow-up steering turns.
     }
+    const replaced = new Set<string>();
+    if (this.embedPusher && !this.isPreviewMode()) {
+      const ofLane = this.livePart(0).slice(0, -1);
+      const isSurplus = ({ part }: AnswerMessage) =>
+        part !== null && part.startsWith(ofLane) && !this.isPartOfAnswer(part);
+      for (const message of this.messages.list().filter(isSurplus)) {
+        if (isShown) replaced.add(message.key);
+      }
+      this.messages.discard(isSurplus);
+    }
+    // An earlier start of Core can have posted the final reply before it learned of the cancel.
+    const isCancelShown = isCancel && this.firstMsg !== null && isShown && keepsEarlier !== null;
+    if (isCancelShown && this.isPreviewMode()) {
+      this.messages.discard(
+        ({ part }) => part!.startsWith("final:") && !this.isPartOfAnswer(part!),
+      );
+    }
+    // The last preview has all that the ones above the steering messages have.
+    if ((isCancel || reason === "failed") && this.firstMsg && this.isPreviewMode()) {
+      const live = this.livePart(0);
+      this.messages.discard(({ part }) => part!.startsWith("preview:") && part !== live);
+    }
+    if (!isReanchor) await this.searchOrComeBack(() => this.discardUnrecordedLiveMessages());
+    if (keepsEarlier === null) this.messages.recheckIn(0);
+    const isReplaced = isCancelShown || reason === "skip" || reason === "superseded";
+    await this.removeDiscarded((key) => isReplaced || replaced.has(key));
+    if (!isReanchor) await this.removeLeftButtons(reason === "skip");
   }
 }
 

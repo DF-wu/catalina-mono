@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { expect, spyOn, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Result } from "better-result";
 import { WebPushError, type sendNotification } from "web-push";
@@ -247,6 +247,51 @@ test("expired subscriptions are removed", async () => {
   await Promise.resolve();
   await f.push.stop();
   expect(f.db.query("SELECT endpoint FROM native_push_subscriptions").all()).toHaveLength(0);
+  f.db.close();
+});
+
+test.each(["native_push_subscriptions", "native_push_keys"])(
+  "a failed read of %s costs a notification and nothing else",
+  async (table) => {
+    const send = mock(async () => ({ statusCode: 201, headers: {}, body: "" }));
+    const f = fixture(send);
+    f.finish();
+    await Promise.resolve();
+    send.mockClear();
+    f.db.run(`ALTER TABLE ${table} RENAME TO unreadable`);
+    const post = () =>
+      Result.gen(function* () {
+        yield* Result.ok();
+        f.push.posted(f.thread.id);
+        return Result.ok("posted");
+      });
+    expect(post().unwrap()).toBe("posted");
+    expect(send).not.toHaveBeenCalled();
+
+    f.db.run(`ALTER TABLE unreadable RENAME TO ${table}`);
+    expect(post().unwrap()).toBe("posted");
+    expect(send).toHaveBeenCalledTimes(1);
+    await f.push.stop();
+    f.db.close();
+  },
+);
+
+test("an expired subscription stays when the store refuses to remove it", async () => {
+  const f = fixture(async () => {
+    throw new WebPushError("gone", 410, {}, "", "https://fcm.googleapis.com/x");
+  });
+  f.db.run(
+    "CREATE TRIGGER refuse BEFORE DELETE ON native_push_subscriptions BEGIN SELECT RAISE(ABORT, 'database is full'); END",
+  );
+  await Promise.resolve();
+  f.finish("failed");
+  await Promise.resolve();
+  await f.push.stop();
+  expect(f.push.unsubscribe("alice", f.subscription.endpoint)).toMatchObject({
+    status: "error",
+    error: { code: "sqlite" },
+  });
+  expect(f.db.query("SELECT endpoint FROM native_push_subscriptions").all()).toHaveLength(1);
   f.db.close();
 });
 

@@ -87,6 +87,7 @@ function openJobs() {
   jobs.startWakes({
     isSessionBusy: () => false,
     port: {
+      isUnfinished: () => Result.ok(false),
       deliver: async (input) => {
         wake.resolve(input);
         return Result.ok("accepted" as const);
@@ -213,7 +214,7 @@ it("an external launch alone creates no Mono job or wake, even with notifyOnComp
   await tools.release();
   await jobs.onRunSettled({ ...native, isPrimary: true });
   expect(calls).toHaveLength(1);
-  expect(jobs.list(native.sessionId)).toEqual(Result.ok([]));
+  expect(jobs.list(native.sessionId)).toEqual(Result.ok({ jobs: [] }));
   expect(jobs.hasPendingEvents(native.sessionId)).toBeFalse();
 });
 
@@ -302,7 +303,7 @@ it("loads safely without an MCP registry and offers no attach tool", async () =>
   );
   expect(tools.tools[name]).toBeUndefined();
   expect(tools.tools[workflowName]).toBeUndefined();
-  expect(jobs.list(native.sessionId)).toEqual(Result.ok([]));
+  expect(jobs.list(native.sessionId)).toEqual(Result.ok({ jobs: [] }));
   await tools.release();
 });
 
@@ -402,7 +403,7 @@ for (const context of [native, discord]) {
       },
       expected,
     ]);
-    const [event] = await jobs.pendingEvents(context.sessionId);
+    const [event] = (await jobs.pendingEvents(context.sessionId))!;
     expect(event!.outputTail).toContain(runId(2));
     const message = JSON.stringify(buildJobEventMessage(event!));
     expect(message).not.toContain("worker prose");
@@ -567,7 +568,7 @@ it("retries a dropped connection once and reports persistent transport failure s
   const [job] = (await wake.promise).jobs;
   expect(job!.exitCode).toBe(1);
   expect(calls).toHaveLength(2);
-  const [event] = await jobs.pendingEvents(native.sessionId);
+  const [event] = (await jobs.pendingEvents(native.sessionId))!;
   expect(event!.outputTail).toContain("unavailable");
   expect(event!.outputTail).not.toContain("private");
 });
@@ -601,7 +602,7 @@ it("surfaces a pending request only for the watched thread and run after a timeo
     await attach();
     const [job] = (await wake.promise).jobs;
     expect(job!.exitCode).toBe(code);
-    const [event] = await jobs.pendingEvents(native.sessionId);
+    const [event] = (await jobs.pendingEvents(native.sessionId))!;
     expect(event!.outputTail).not.toContain("private");
     if (code === 2) expect(event!.outputTail).toContain("pending input");
     jobs.acknowledgeEvents([job!.jobId]);
@@ -620,7 +621,7 @@ it("gives a candidate receipt for a transferred or continued run without accepti
   await attach();
   await settle();
   expect((await wake.promise).jobs[0]!.exitCode).toBe(1);
-  const [event] = await jobs.pendingEvents(native.sessionId);
+  const [event] = (await jobs.pendingEvents(native.sessionId))!;
   expect(event!.outputTail).toContain(JSON.stringify(candidate));
   expect(event!.outputTail).not.toContain("private");
   expect(calls).toHaveLength(1);
@@ -700,7 +701,7 @@ async function nextJobEvent(start: () => Promise<{ jobId: string }>) {
   const { jobId } = await start();
   await done.promise;
   unsubscribe();
-  const [event] = await jobs.pendingEvents(native.sessionId);
+  const [event] = (await jobs.pendingEvents(native.sessionId))!;
   expect(event!.job.jobId).toBe(jobId);
   jobs.acknowledgeEvents([jobId]);
   return event!;
@@ -780,7 +781,7 @@ it("detaches workflow reads on stop, recovers lost watches and never restarts T3
   await first.release();
   await closeJobs();
   openJobs();
-  const [event] = await jobs.pendingEvents(native.sessionId);
+  const [event] = (await jobs.pendingEvents(native.sessionId))!;
   expect(event!.job).toMatchObject({ jobId: lost.jobId, status: "lost", mode: "await" });
   expect(event!.job.label).toContain(workflow.runId);
   jobs.acknowledgeEvents([lost.jobId]);
@@ -794,10 +795,10 @@ it("detaches workflow reads on stop, recovers lost watches and never restarts T3
   await second.settle();
 });
 
-it("separate thread service completions spend ten idle wakes and hold the eleventh", async () => {
+it("twelve consecutive service completions wake the same idle thread until Stop", async () => {
   await install();
   const { attach, settle } = await client();
-  for (let i = 1; i <= 10; i++) {
+  for (let i = 1; i <= 12; i++) {
     wake = Promise.withResolvers<Wake>();
     const target = { ...receipt, runId: runId(i) };
     wait = async () => ({ content: [], structuredContent: { ...completed, ...target } });
@@ -805,6 +806,7 @@ it("separate thread service completions spend ten idle wakes and hold the eleven
     expect((await wake.promise).jobs.map((job) => job.jobId)).toEqual([jobId]);
     jobs.acknowledgeEvents([jobId]);
   }
+  jobs.holdWakes(native.sessionId);
   const held = Promise.withResolvers<void>();
   const claim = store.claimWake.bind(store);
   spyOn(store, "claimWake").mockImplementation((input) => {
@@ -812,8 +814,8 @@ it("separate thread service completions spend ten idle wakes and hold the eleven
     if (!result.unwrap()) held.resolve();
     return result;
   });
-  wait = async () => ({ content: [], structuredContent: { ...completed, runId: runId(11) } });
-  await attach({ ...receipt, runId: runId(11) });
+  wait = async () => ({ content: [], structuredContent: { ...completed, runId: runId(13) } });
+  await attach({ ...receipt, runId: runId(13) });
   await held.promise;
   expect(jobs.hasPendingEvents(native.sessionId)).toBeTrue();
   await settle();
@@ -908,6 +910,8 @@ async function nativeWatch(
     jobs.startWakes({
       isSessionBusy: fixture.runner.isSessionBusy,
       port: {
+        isUnfinished: ({ wakeId, sessionId }) =>
+          fixture.runtime.isJobWakeUnfinished({ wakeId, threadId: nativeThreadId(sessionId) }),
         deliver: async ({ wakeId, sessionId, jobs }) => {
           deliveries++;
           return fixture.runtime.deliverJobWake({
@@ -932,7 +936,7 @@ async function nativeWatch(
       await inputCompleted(fixture.store, input.inputId);
       await idle();
     }
-    const [job] = jobs.list(nativeSessionId(thread.id)).unwrap();
+    const [job] = jobs.list(nativeSessionId(thread.id)).unwrap().jobs;
     expect(job).toMatchObject({
       status: "running",
       userId: thread.starterId,

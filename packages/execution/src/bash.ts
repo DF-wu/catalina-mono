@@ -13,11 +13,16 @@ import {
   type BashBackgroundFields,
   type BashBackgroundOptions,
 } from "./bash-background";
-import { executeBash, type BashEnvironmentProvider, type BashToolInput } from "./bash-impl";
+import {
+  executeBash,
+  type BashEnvironmentProvider,
+  type BashToolInput,
+  type BashToolOutput,
+} from "./bash-impl";
 import { jobSummarySchema } from "./job";
 import { executeRestrictedBash } from "./restricted-bash";
 
-export { bashInputSchema };
+export { bashInputSchema, executeBash, type BashToolOutput };
 
 const bashExecutionErrorSchema = z.discriminatedUnion("type", [
   z.object({
@@ -100,7 +105,7 @@ type BashExecutionContext = {
 };
 
 const BASH_FOREGROUND_DESCRIPTION =
-  "Run Bash locally or over SSH. Foreground commands time out after 3m without output. When truncated and truncation.completeOutputRetained is true, inspect truncation.artifactUri with read or grep.";
+  "Run Bash locally or over SSH. When truncated and truncation.completeOutputRetained is true, inspect truncation.artifactUri with read or grep.";
 
 const BASH_RESTRICTED_FOREGROUND_DESCRIPTION =
   "Run restricted Bash (no streaming; 3m wall-clock cap). When truncated and truncation.completeOutputRetained is true, inspect truncation.artifactUri with read.";
@@ -140,11 +145,16 @@ export function bashToolWithCwd(
       "cwd" in bashInput && typeof bashInput.cwd === "string" ? bashInput.cwd : undefined;
     const payload = { ...bashInput, cwd: suppliedCwd ?? defaultCwd };
     const restricted =
-      context?.safetyMode === "restricted" || opts.nativeProfile?.execution === "restricted";
+      opts.restricted === true ||
+      context?.safetyMode === "restricted" ||
+      opts.nativeProfile?.execution === "restricted";
     const restrictedContext = {
       ...context,
       controlCapability: opts.controlCapability,
-      workspaceWritable: opts.nativeProfile?.workspaceWrites ?? true,
+      workspaceWritable:
+        context?.safetyMode !== "restricted" &&
+        opts.restricted !== true &&
+        (opts.nativeProfile?.workspaceWrites ?? false),
       subagentProfile: opts.nativeProfile?.name,
     };
     if (background && opts.background) {

@@ -297,6 +297,25 @@ function resetAttempt(
   };
 }
 
+/** A schedule card arrives with the first output and leaves when that output is withdrawn. */
+function removeLoneScheduleCard(output: ProjectedTurn): ProjectedTurn {
+  const { slot, changes } = output;
+  const [card] = slot.messages;
+  if (
+    slot.messages.length !== 1 ||
+    card?.role !== "system" ||
+    card.parts[0]?.type !== "data-schedule"
+  )
+    return output;
+  return {
+    slot: { ...slot, messages: [] },
+    changes: [
+      ...changes,
+      { kind: "remove-message", turnId: slot.turnId, position: slot.position, messageId: card.id },
+    ],
+  };
+}
+
 function settleTurn(
   slot: ReadyTurnSlot,
   event: NativeOutputEvent,
@@ -323,7 +342,7 @@ function settleTurn(
 function projectEvent(slot: ReadyTurnSlot, event: NativeOutputEvent): ProjectedTurn {
   const payload = event.payload;
   if (payload.type === "model") return { slot, changes: [] };
-  if (payload.type === "reset") return resetAttempt(slot, event, payload);
+  if (payload.type === "reset") return removeLoneScheduleCard(resetAttempt(slot, event, payload));
   if (payload.type === "terminal") return settleTurn(slot, event, payload);
   const startedAt = slot.startedAt ?? Math.floor(event.occurredAt);
   let projection: ProjectedTurn =
@@ -501,7 +520,28 @@ function recordProjection(
         : message,
     );
   }
-  return { version: 1, messages };
+  return {
+    ...prior,
+    ...(event.payload.type === "terminal" ? { completedRun: event.run ?? 0 } : {}),
+    messages: recordLinkedUploads(messages, event),
+  };
+}
+
+function recordLinkedUploads(
+  messages: NativeOutputProjectionState["messages"],
+  event: NativeOutputEvent,
+) {
+  const { payload, ordinal } = event;
+  if (payload.type !== "text" || !payload.linkedUploadIds?.length) return messages;
+  const messageId = messageIdentity(event, payload);
+  const ids = payload.linkedUploadIds;
+  return messages.map((entry) => {
+    if (entry.messageId !== messageId) return entry;
+    const previous = entry.linkedUploads ?? [];
+    const known = new Set(previous.map((link) => link.id));
+    const added = ids.filter((id) => !known.has(id));
+    return { ...entry, linkedUploads: [...previous, ...added.map((id) => ({ id, ordinal }))] };
+  });
 }
 
 function retainedPart(
@@ -652,9 +692,28 @@ function rollbackToFrontier(
       ...(provenance.initialPhase ? { phase: provenance.initialPhase } : {}),
       incomplete: retained.some((part) => part.kind === "text" && part.incomplete === true),
     });
-    messages.push({ ...provenance, parts: retained });
+    messages.push({
+      ...provenance,
+      parts: retained,
+      ...(provenance.linkedUploads
+        ? {
+            linkedUploads: provenance.linkedUploads.filter((link) => link.ordinal <= ordinal),
+          }
+        : {}),
+    });
   }
-  if (requestCanceled) return { ...output, projection: { version: 1, messages } };
+  output = removeLoneScheduleCard(output);
+  if (requestCanceled) {
+    const { turnId, position, settledAt } = slot;
+    return {
+      slot: { ...output.slot, state: "canceled" },
+      changes: [
+        ...output.changes,
+        { kind: "turn-state", turnId, position, state: "canceled", settledAt },
+      ],
+      projection: { ...prior, messages },
+    };
+  }
   const { settledAt: _settledAt, usage: _usage, ...runningSlot } = output.slot;
   return {
     slot: { ...runningSlot, state: "running" },
@@ -662,7 +721,7 @@ function rollbackToFrontier(
       ...output.changes,
       { kind: "turn-state", turnId: slot.turnId, position: slot.position, state: "running" },
     ],
-    projection: { version: 1, messages },
+    projection: { ...prior, messages },
   };
 }
 
@@ -770,7 +829,12 @@ export function projectNativeOutput(
 ): NativeOutputProjection {
   if (slot.turnId !== event.turnId) return { slot, changes: [], projection: prior };
   if (event.payload.type === "reset" && event.payload.retainThroughOrdinal !== undefined)
-    return rollbackToFrontier(slot, prior, event.payload.retainThroughOrdinal, requestCanceled);
+    return rollbackToFrontier(
+      slot,
+      requestCanceled ? { ...prior, completedRun: event.run ?? 0 } : prior,
+      event.payload.retainThroughOrdinal,
+      requestCanceled,
+    );
   if (event.payload.type === "text" && event.payload.text.length === 0)
     return { slot, changes: [], projection: prior };
   let output = projectEvent(slot, event);

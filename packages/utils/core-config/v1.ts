@@ -122,18 +122,19 @@ export const subagentProfileSchema = z
     }
   });
 
+export const subagentMaxDepthSchema = z
+  .number()
+  .int()
+  .min(0)
+  .default(2)
+  .describe(
+    "Maximum delegation depth, with the primary agent at 0. Children also need `delegation: true` in their permission profile.\n\nDefault: `2`.",
+  );
+
 export const subagentsSchema = z
   .object({
     enabled: z.boolean().default(true).describe("Enable delegated child agents. Defaults to true."),
-    maxDepth: z
-      .number()
-      .int()
-      .min(0)
-      .max(2)
-      .default(2)
-      .describe(
-        "Maximum delegation depth, with the primary agent at 0. Allowed range: 0 to 2. Children also need `delegation: true` in their permission profile.\n\nDefault: `2`.",
-      ),
+    maxDepth: subagentMaxDepthSchema,
     defaultTimeoutMs: z
       .number()
       .int()
@@ -499,7 +500,7 @@ export const modelCapabilityCostPatchSchema = z.object({
   context_over_200k: modelCapabilityOver200kCostPatchSchema
     .optional()
     .describe(
-      "Pricing overrides for the over-200k context tier. Affects cost estimation only; does not change limit.context.",
+      "Pricing overrides for the first long-context tier. They apply above that tier's own threshold, or above 200k when the model has no tier. Affects cost estimation only; does not change limit.context.",
     ),
 });
 
@@ -510,6 +511,14 @@ export const modelCapabilityLimitPatchSchema = z.object({
     .positive()
     .optional()
     .describe("Model context-window size in tokens. Must be positive."),
+  default: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe(
+      "Context size in tokens that Lilac compacts for when it is smaller than context. Set it to the context size to use the full window. Omit to use Lilac's default for the model, or the full window when it has none.",
+    ),
   output: z
     .number()
     .int()

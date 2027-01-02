@@ -66,6 +66,54 @@ The generated JSON Schema can also be read directly without an LSP client.
 
 See [configuration migrations](core-config-migrations.md) before changing a file's version.
 
+## Model capability overrides
+
+Core seeds its catalog from the bundled models.dev snapshot and refreshes it in the background.
+Lilac overlays [curated metadata](../packages/utils/model-catalog-curated.v1.json) on that registry.
+The refresh also reads this file from the upstream GitHub main branch. A valid cached publication
+with a revision at least as new as the bundled copy wins. Exact harness entries can override shared
+vendor values. See [catalog updates](core-config-migrations.md#model-catalog-and-option-rules).
+
+Use `models.capability.overrides` to pin selected metadata. Match the exact resolved
+`provider/model` string, including any named server. Aliases and `models.rules` globs do not
+match here. An override for `openai/gpt-6.3-astra` does not cover `codex/gpt-6.3-astra`.
+An override can add a picker entry for an enabled provider. It supplies neither credentials
+nor a model endpoint.
+
+Merge these illustrative limits into the existing `models` mapping only after verifying them
+with your provider. The two private models use a fictional server named `demo`.
+
+```yaml
+configVersion: 3
+models:
+  capability:
+    overrides:
+      "codex/gpt-6.3-astra":
+        limit: { context: 128000, default: 96000 }
+      "openai-compatible/demo/private-chat":
+        limit: { context: 65536, output: 4096 }
+        attachment: false
+        modalities: { input: [text], output: [text] }
+      "openai-compatible/demo/private-chat-long":
+        inherit: openai-compatible/demo/private-chat
+        limit: { context: 131072, default: 98304 }
+```
+
+1. Without `inherit`, the base is the model's own catalog entry. Registry lookup is disabled
+   for `models.capability.forceUnknownProviders` (by default `[openai-compatible]`).
+   With `inherit`, Core resolves that other spec and its overrides instead. Cycles fail.
+2. Supplied fields win. Omitted fields keep their base values. Each modality array replaces the
+   matching array. In v2 and v3 partial patches are allowed, but resolution still needs
+   `limit.context`. Without a base, supply `input` and `output` for each cost definition
+   you provide, and `input` for modalities. The v1 schema checks completeness earlier.
+3. `limit.default` caps the window used for compaction at the smaller of that value and
+   `limit.context`, before token reserves. Set both to the verified maximum to replace a smaller
+   curated default. `limit.output` describes the output limit. `cost.context_over_200k` patches
+   the first price tier while keeping its actual threshold.
+
+Validate the full configuration and resolve each spec. A syntactically valid patch can still fail
+if its base is missing.
+
 ## OpenAI prompt cache lifetime
 
 GPT-5.6 and later models keep cached prompt prefixes for at least 30 minutes by default. For runs

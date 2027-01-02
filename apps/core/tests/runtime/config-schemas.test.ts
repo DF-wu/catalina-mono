@@ -258,7 +258,7 @@ test("Core publishes schemas and names the cause when invalid config prevents st
     ]);
     expect(exit).toBe(1);
     expect(stdout + stderr).toMatch(
-      /Failed to start core runtime \{\s+errorTag: 'CoreRuntimeCreateFailed',\s+errorMessage: 'Failed to parse core-config\.yaml: YAML Parse error/,
+      /Failed to start core runtime \{\s+error: 'Failed to parse core-config\.yaml: YAML Parse error/,
     );
     expect(
       JSON.parse(await readFile(path.join(directory, ".schemas/core-config.schema.json"), "utf8")),

@@ -14,7 +14,7 @@ Language: [`English (primary / canonical)`](../README.md) · [`Traditional Chine
 | [`fork-review-2026-10-22.md`](./fork-review-2026-10-22.md) | Fork maintenance review against upstream `4f7eedb8`: retained extensions, retired patches, fixes, and verification limits |
 | [`../PROJECT.md`](../PROJECT.md) | Durable Core architecture, terminology, workspace ownership, trust boundaries, and persistence guide |
 | [`../MIGRATIONS.md`](../MIGRATIONS.md) | Core configuration and storage-format migration contract |
-| [`core-config-migrations.md`](./core-config-migrations.md) | Manual `core-config.yaml` upgrades between config versions, including the fork's v2 keys |
+| [`core-config-migrations.md`](./core-config-migrations.md) | [Model capability overrides](./core-config.md#model-capability-overrides) and manual `core-config.yaml` upgrades between config versions, including the fork's v2 keys |
 | [`architecture-blob-publication-design.md`](./architecture-blob-publication-design.md) | Design record for recoverable workflow artifact publication: ownership and concurrency decisions |
 
 ## Deployment and Surfaces
@@ -25,7 +25,7 @@ Language: [`English (primary / canonical)`](../README.md) · [`Traditional Chine
 | [`native-surface.md`](./native-surface.md) | Native Web surface: authentication, configuration, operation, and the temporary operator console |
 | [`safari-ime-draft-loss.md`](./safari-ime-draft-loss.md) | Safari/Zhuyin draft loss: root cause, native reproduction, transaction regression, and verification limits |
 | [`native-discord-mirror.md`](./native-discord-mirror.md) | Optional Native conversation recording, Discord child routing, and delivery limits |
-| [`heartbeat.md`](./heartbeat.md) | Proactive follow-ups: setup, legacy inbox migration, supported destinations, delivery verification, and scheduling limits |
+| [`heartbeat.md`](./heartbeat.md) | Shared heartbeat, schedules, migration of timed watches, delivery checks and limits |
 | [`telegram-surface.md`](./telegram-surface.md) | BotFather, allowlists, groups, forum topics, workflows, conversation memory, verification, and limitations |
 | [`telegram-feature-parity.md`](./telegram-feature-parity.md) | Telegram versus Discord capability matrix: what the router rewrite aligned, every remaining gap with its reason and the change needed, and Telegram-only strengths |
 | [`github-reply-permalinks.md`](./github-reply-permalinks.md) | GitHub issue/PR body and comment reply permalink contract (accepted upstream in PR #35) |

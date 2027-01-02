@@ -14,7 +14,7 @@
 | [`fork-review-2026-10-22.md`](./fork-review-2026-10-22.md) | 對照 upstream `4f7eedb8` 的 fork 維護審查：保留的擴充、移除的補丁、修正與驗證限制 |
 | [`../PROJECT.md`](../PROJECT.md) | Core 的持久架構、名詞、workspace 擁有權、信任邊界與持久化指南 |
 | [`../MIGRATIONS.md`](../MIGRATIONS.md) | Core config 與儲存格式的 migration contract |
-| [`core-config-migrations.md`](./core-config-migrations.md) | 跨 config 版本的手動 `core-config.yaml` 升級，含本 fork 的 v2 keys |
+| [`core-config-migrations.md`](./core-config-migrations.md) | [模型能力覆寫](./core-config.md#model-capability-overrides)與跨 config 版本的手動 `core-config.yaml` 升級，含本 fork 的 v2 keys |
 | [`architecture-blob-publication-design.md`](./architecture-blob-publication-design.md) | 可恢復的 workflow artifact publication 設計紀錄：擁有權與並行決策 |
 
 ## Deployment 與 Surfaces
@@ -25,7 +25,7 @@
 | [`native-surface.md`](./native-surface.md) | Native Web surface：認證、設定、操作與臨時 operator console |
 | [`safari-ime-draft-loss.md`](./safari-ime-draft-loss.md) | Safari 注音確認後草稿消失：根因、原生重現、交易層回歸測試與驗證限制 |
 | [`native-discord-mirror.md`](./native-discord-mirror.md) | 選用的 Native 對話錄製、Discord 子討論串路由與投遞限制 |
-| [`heartbeat.md`](./heartbeat.md) | 主動追蹤：設定、舊 inbox 遷移、支援的通知目的地、實際投遞驗證與排程限制 |
+| [`heartbeat.md`](./heartbeat.md) | 共用心跳、排程、舊追蹤項目遷移、投遞驗證與限制 |
 | [`telegram-surface.md`](./telegram-surface.md) | BotFather、allowlists、群組、forum topics、workflow、對話記憶、驗證與限制 |
 | [`telegram-feature-parity.zh-TW.md`](./telegram-feature-parity.zh-TW.md) | Telegram 與 Discord 的能力對照：router 重寫對齊了什麼、每個剩餘差異的原因與所需改動，以及 Telegram 獨有的優勢 |
 | [`github-reply-permalinks.md`](./github-reply-permalinks.md) | GitHub issue/PR body 與 comment reply permalink contract（已於 upstream PR #35 被接收） |

@@ -1,0 +1,16 @@
+scenario: core
+cases: 100
+An orderly stop closes the request store before it drains, so a run that ends during the drain cannot be recorded.
+The next start goes on with such a run, but the drain does not come to its end. The invariant stop-ends-in-time must
+notice.
+
+diff --git a/apps/core/src/runtime/request-pipeline-stop.ts b/apps/core/src/runtime/request-pipeline-stop.ts
+index b48c717dc..a80c34a82 100644
+--- a/apps/core/src/runtime/request-pipeline-stop.ts
++++ b/apps/core/src/runtime/request-pipeline-stop.ts
+@@ -413,4 +413,5 @@ async function stopParts(input: StopInput): Promise<void> {
+   const blobStore = pass === "full" ? (input.takeBlobStore?.() ?? null) : null;
+   await stopRouterOfInterruptedStart(input);
++  await cleanup.run("requestDeliveryStore.close", input.releases["requestDeliveryStore.close"]);
+   await drain(input);
+   publicationRetries.endNow();

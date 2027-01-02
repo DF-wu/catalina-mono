@@ -42,7 +42,13 @@ import {
   PendingJobOutput,
   decodeOutputPage,
 } from "./job-output-log";
-import type { JobStoreError, ReserveJobInput, SqliteJobStore } from "./job-store";
+import type {
+  FinishJobInput,
+  JobListFilter,
+  JobStoreError,
+  ReserveJobInput,
+  SqliteJobStore,
+} from "./job-store";
 
 const logger = createLogger({ module: "background-jobs" });
 
@@ -153,6 +159,12 @@ export type JobOutputRead = {
   readonly captureTruncated: boolean;
 };
 
+/** The run that asks for events, with the ones that it has read but not acknowledged. */
+export type JobEventReader = {
+  readonly requestId: string;
+  readonly read: ReadonlySet<string>;
+};
+
 export type JobWakeDelivery = "accepted" | "unavailable" | "abandon";
 
 /** Job events reach the model from the job store. */
@@ -162,6 +174,12 @@ export type JobWakePort = {
     readonly sessionId: string;
     readonly jobs: readonly JobRecord[];
   }) => Promise<ResultType<JobWakeDelivery, Error>>;
+  /** Whether the run of an accepted wake is still to come or has not ended. */
+  readonly isUnfinished: (input: {
+    readonly wakeId: string;
+    readonly sessionId: string;
+    readonly platform: JobRecord["platform"];
+  }) => ResultType<boolean, Error>;
 };
 
 type RequestedStop = {
@@ -174,6 +192,18 @@ const DEADLINE_STOP: RequestedStop = {
   status: "timed_out",
   stopReason: "time_limit",
   delivery: "pending",
+};
+
+type WakeTimer = {
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly isRetry: boolean;
+};
+
+/** The last wake of a session whose jobs it has not told of yet. */
+type SessionWake = {
+  readonly wakeId: string;
+  state: "sending" | "unavailable" | "saving" | "accepted";
+  refusals: number;
 };
 
 /** A command whose host has not answered yet. */
@@ -266,11 +296,18 @@ export class JobService {
   readonly #starting = new Map<string, StartingJob>();
   readonly #running = new Map<string, RunningJob>();
   readonly #listeners = new Set<() => void>();
-  readonly #wakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  readonly #wakeRetries = new Map<string, number>();
+  readonly #wakeTimers = new Map<string, WakeTimer>();
+  readonly #wakes = new Map<string, SessionWake>();
   readonly #wakeRetryDelaysMs: readonly number[];
   readonly #maxOutputBytes: number;
   readonly #reportPanic: (panic: Panic) => void;
+  readonly #unfinishedRequestIds: () => ResultType<readonly string[], Error>;
+  /** The jobs of this process, which are not lost while the store still has those of the last one. */
+  readonly #ownJobIds = new Set<string>();
+  readonly #unstoredEnds = new Map<string, { readonly job: JobRecord; ending: FinishJobInput }>();
+  #hasUnreadLosses = false;
+  #hasUnreadSessions = false;
+  #storeRetryTimer: ReturnType<typeof setTimeout> | null = null;
   #wakePort: JobWakePort | null = null;
   #isSessionBusy: (sessionId: string) => boolean = () => false;
   #closing = false;
@@ -283,7 +320,10 @@ export class JobService {
     readonly wakeRetryDelaysMs?: readonly number[];
     readonly maxOutputBytes?: number;
     readonly reportPanic?: (panic: Panic) => void;
+    /** The requests whose end is not stored. Only they hear of the end of their await jobs. */
+    readonly unfinishedRequestIds?: () => ResultType<readonly string[], Error>;
   }) {
+    this.#unfinishedRequestIds = input.unfinishedRequestIds ?? (() => Result.ok([]));
     this.#reportPanic =
       input.reportPanic ?? ((panic) => logger.error("job defect", formatTaggedErrorForLog(panic)));
     this.#wakeRetryDelaysMs = input.wakeRetryDelaysMs ?? JOB_LIMITS.wakeRetryDelaysMs;
@@ -304,32 +344,61 @@ export class JobService {
    * A launch that crashed before recording its PID cannot be identified and may leave an orphan.
    */
   reconcileAfterRestart(): void {
-    const active = this.#store
-      .listActive()
-      .match({ ok: (jobs) => jobs, err: (error) => (logStoreFailure("reconcile", error), []) });
+    this.#endLostJobs();
+    this.#deletePendingLogs();
+    this.#deleteExpired();
+  }
+
+  #endLostJobs(): void {
+    const active = this.#store.listActive().match({
+      ok: (jobs) => jobs,
+      err: (error) => (logStoreFailure("reconcile", error), null),
+    });
+    this.#hasUnreadLosses = active === null;
+    if (active === null) return this.#scheduleStoreRetry();
     for (const job of active) {
+      if (this.#ownJobIds.has(job.jobId) || this.#unstoredEnds.has(job.jobId)) continue;
       const identified =
         job.pid !== null &&
         job.processStartTicks !== null &&
         readProcessStartTicks(job.pid) === job.processStartTicks;
       if (identified && job.pid !== null) signalProcessGroup(job.pid, "SIGKILL");
       logger.warn("job lost after restart", { ...jobLogFields(job), killed: identified });
-      this.#store
-        .finish(job.jobId, {
-          status: "lost",
-          exitCode: null,
-          stopReason: "core_restart",
-          delivery: "pending",
-          outputBytes: job.outputBytes,
-          outputTruncated: job.outputTruncated,
-        })
-        .match({
-          ok: () => undefined,
-          err: (error) => logStoreFailure("reconcile-finish", error),
-        });
+      this.#storeEnd(job, {
+        status: "lost",
+        exitCode: null,
+        stopReason: "core_restart",
+        delivery: "pending",
+        outputBytes: job.outputBytes,
+        outputTruncated: job.outputTruncated,
+      });
     }
-    this.#deletePendingLogs();
-    this.#deleteExpired();
+  }
+
+  /** Repeats the write until the store takes it, because a request can wait for the end. */
+  #storeEnd(job: JobRecord, ending: FinishJobInput): void {
+    const finished = this.#store.finish(job.jobId, ending);
+    if (finished.isErr()) {
+      if (!this.#unstoredEnds.has(job.jobId)) logStoreFailure("finish", finished.error);
+      this.#unstoredEnds.set(job.jobId, { job, ending });
+      this.#scheduleStoreRetry();
+      return;
+    }
+    this.#unstoredEnds.delete(job.jobId);
+    this.#notify();
+    if (ending.delivery === "pending") this.#scheduleWake(job.sessionId);
+  }
+
+  #scheduleStoreRetry(): void {
+    if (this.#closing || this.#storeRetryTimer) return;
+    this.#storeRetryTimer = setTimeout(() => {
+      this.#storeRetryTimer = null;
+      if (this.#closing) return;
+      if (this.#hasUnreadLosses) this.#endLostJobs();
+      if (this.#hasUnreadSessions) this.#recoverWakes();
+      for (const { job, ending } of [...this.#unstoredEnds.values()]) this.#storeEnd(job, ending);
+    }, JOB_LIMITS.storeRetryMs);
+    this.#storeRetryTimer.unref?.();
   }
 
   /** Runs once the runner and surfaces can accept a wake. */
@@ -341,17 +410,23 @@ export class JobService {
     this.#retentionTimer.unref?.();
     this.#wakePort = input.port;
     this.#isSessionBusy = input.isSessionBusy;
+    this.#recoverWakes();
+  }
+
+  #recoverWakes(): void {
     const sessions = this.#store.listSessionsWithPending().match({
       ok: (values) => values,
-      err: (error) => (logStoreFailure("wake-recovery", error), []),
+      err: (error) => (logStoreFailure("wake-recovery", error), null),
     });
+    this.#hasUnreadSessions = sessions === null;
+    if (sessions === null) return this.#scheduleStoreRetry();
     for (const sessionId of sessions) this.#scheduleWake(sessionId);
   }
 
   async start(input: StartJobInput): Promise<ResultType<JobRecord, JobServiceError>> {
     const timeoutMs = resolveJobTimeoutMs(input.mode, input.timeoutMs);
     const reservation = this.#reserve({
-      jobId: createJobId(),
+      jobId: this.#createJobId(),
       owner: input.owner,
       toolCallId: input.toolCallId,
       mode: input.mode,
@@ -369,8 +444,14 @@ export class JobService {
     );
   }
 
-  createCandidate(): JobCandidate {
+  #createJobId(): string {
     const jobId = createJobId();
+    this.#ownJobIds.add(jobId);
+    return jobId;
+  }
+
+  createCandidate(): JobCandidate {
+    const jobId = this.#createJobId();
     const pendingLogPath = path.join(this.#logDir, jobLogFileName(jobId) + PENDING_LOG_SUFFIX);
     let handle: FileHandle | null = null;
     let log: JobOutputLog | null = null;
@@ -477,8 +558,17 @@ export class JobService {
     });
   }
 
-  list(sessionId: string): ResultType<JobRecord[], JobServiceError> {
-    return this.#store.listForSession(sessionId, 50);
+  list(
+    sessionId: string,
+    options: JobListFilter & { readonly limit?: number } = {},
+  ): ResultType<{ jobs: JobRecord[]; nextCursor?: JobListFilter["cursor"] }, JobServiceError> {
+    const limit = options.limit ?? JOB_LIMITS.listPageSize;
+    return this.#store.listForSession(sessionId, options, limit + 1).map((rows) => {
+      if (rows.length <= limit) return { jobs: rows };
+      const jobs = rows.slice(0, limit);
+      const { createdAt, jobId } = jobs[limit - 1]!;
+      return { jobs, nextCursor: { createdAt, jobId } };
+    });
   }
 
   async read(
@@ -510,23 +600,23 @@ export class JobService {
     );
   }
 
-  /** The request cannot finish while this holds, so the runner parks it. */
-  hasActiveAwait(requestId: string): boolean {
+  /** Only a confirmed false lets the runner finish. A null lookup must be retried. */
+  hasActiveAwait(requestId: string): boolean | null {
     return this.#store.hasActiveAwait(requestId).match({
       ok: (value) => value,
-      err: (error) => (logStoreFailure("has-active-await", error), false),
+      err: (error) => (logStoreFailure("has-active-await", error), null),
     });
   }
 
-  hasPendingEvents(sessionId: string): boolean {
-    return this.#store.hasPending(sessionId).match({
-      ok: (value) => value,
-      err: (error) => (logStoreFailure("has-pending", error), false),
-    });
+  hasPendingEvents(sessionId: string, reader?: JobEventReader): boolean {
+    const pending = this.#listUnread(sessionId, reader);
+    return pending === null || pending.length > 0;
   }
 
-  async pendingEvents(sessionId: string): Promise<JobEvent[]> {
-    const pending = this.#listPending(sessionId, "list-pending");
+  /** Null means a store could not yet say what this model needs to hear. */
+  async pendingEvents(sessionId: string, reader?: JobEventReader): Promise<JobEvent[] | null> {
+    const pending = this.#listUnread(sessionId, reader);
+    if (!pending) return null;
     const events: JobEvent[] = [];
     for (const job of pending) {
       const read = await this.#readOutput(job, { tailBytes: JOB_LIMITS.eventTailBytes });
@@ -547,19 +637,27 @@ export class JobService {
     return events;
   }
 
-  acknowledgeEvents(jobIds: readonly string[]): void {
-    if (jobIds.length === 0) return;
-    this.#store.acknowledge(jobIds).match({
-      ok: () => undefined,
-      err: (error) => logStoreFailure("acknowledge", error),
+  /** Call it once a conversation that contains the events is stored. False when the store refused. */
+  acknowledgeEvents(jobIds: readonly string[]): boolean {
+    if (jobIds.length === 0) return true;
+    return this.#store.acknowledge(jobIds).match({
+      ok: () => true,
+      err: (error) => (logStoreFailure("acknowledge", error), false),
     });
   }
 
-  /** Only input that a person wrote ends a run of wakes. */
   noteUserInput(sessionId: string): void {
-    this.#store.resetWakeBudget(sessionId).match({
+    this.#store.releaseWakes(sessionId).match({
       ok: () => undefined,
-      err: (error) => logStoreFailure("reset-wake-budget", error),
+      err: (error) => logStoreFailure("release-wakes", error),
+    });
+  }
+
+  /** After a person has stopped the agent, events wait for the next input of a person. */
+  holdWakes(sessionId: string): void {
+    this.#store.holdWakes(sessionId).match({
+      ok: () => undefined,
+      err: (error) => logStoreFailure("hold-wakes", error),
     });
   }
 
@@ -568,17 +666,21 @@ export class JobService {
     return () => this.#listeners.delete(listener);
   }
 
+  activeAwaitJobs(requestId: string): ResultType<JobRecord[], JobStoreError> {
+    return this.#store
+      .listActiveForRequest(requestId)
+      .map((jobs) => jobs.filter((job) => job.mode === "await"));
+  }
+
   async stopAwaitJobs(requestId: string, stopReason: JobStopReason): Promise<void> {
-    const jobs = this.#store.listActiveForRequest(requestId).match({
+    const jobs = this.activeAwaitJobs(requestId).match({
       ok: (values) => values,
       err: (error) => (logStoreFailure("list-request", error), []),
     });
     await Promise.all(
-      jobs
-        .filter((job) => job.mode === "await")
-        .map((job) =>
-          this.#stopRunning(job.jobId, { status: "stopped", stopReason, delivery: "suppressed" }),
-        ),
+      jobs.map((job) =>
+        this.#stopRunning(job.jobId, { status: "stopped", stopReason, delivery: "suppressed" }),
+      ),
     );
   }
 
@@ -613,28 +715,64 @@ export class JobService {
     this.#scheduleWake(input.sessionId);
   }
 
-  /** Discards undelivered events without telling the agent. */
-  async stopSession(sessionId: string, stopReason: JobStopReason): Promise<void> {
-    await this.#stopSessionJobs(sessionId, stopReason, () => true);
-    this.#store.suppressPendingForSession(sessionId).match({
-      ok: () => undefined,
-      err: (error) => logStoreFailure("suppress-session", error),
+  /** An unfinished request waits for its await jobs, so no other one hears of them before. */
+  #listUnread(sessionId: string, reader?: JobEventReader): JobRecord[] | null {
+    if (this.#hasUnreadLosses) return null;
+    for (const { job, ending } of this.#unstoredEnds.values())
+      if (job.sessionId === sessionId && ending.delivery === "pending") return null;
+    const stored = this.#readPending(sessionId, "list-pending");
+    if (!stored) return null;
+    const pending = stored.filter((job) => !reader?.read.has(job.jobId));
+    const isOfOther = (job: JobRecord) =>
+      job.mode === "await" && job.requestId !== reader?.requestId;
+    if (!pending.some(isOfOther)) return pending;
+    const unfinished = this.#unfinishedRequestIds().match({
+      ok: (requestIds) => new Set(requestIds),
+      err: (error) => {
+        logger.error("unfinished requests could not be read", { error: error.message });
+        return null;
+      },
     });
+    if (!unfinished) return null;
+    return pending.filter((job) => !isOfOther(job) || !unfinished.has(job.requestId));
   }
 
-  async stopSessionJobsSince(
+  /** Discards undelivered events without telling the agent. After an error, some jobs can still run or be heard of. */
+  async stopSession(
     sessionId: string,
-    createdAtOrAfter: number,
     stopReason: JobStopReason,
-  ): Promise<void> {
-    await this.#stopSessionJobs(sessionId, stopReason, (job) => job.createdAt >= createdAtOrAfter);
-    const pending = this.#listPending(sessionId, "list-pending");
-    this.#store
-      .suppress(pending.filter((job) => job.createdAt >= createdAtOrAfter).map((job) => job.jobId))
-      .match({
-        ok: () => undefined,
-        err: (error) => logStoreFailure("suppress-rewind", error),
-      });
+  ): Promise<ResultType<void, JobServiceError>> {
+    const active = this.#store.listActiveForSession(sessionId);
+    await Promise.all(
+      active
+        .unwrapOr([])
+        .map((job) =>
+          this.#stopRunning(job.jobId, { status: "stopped", stopReason, delivery: "suppressed" }),
+        ),
+    );
+    const suppressed = this.#store.suppressPendingForSession(sessionId);
+    const stopped = active.andThen(() => suppressed);
+    if (stopped.isErr()) logStoreFailure("stop-session", stopped.error);
+    return stopped;
+  }
+
+  /** Stops the jobs of these requests. After an error, the agent can still hear of them. */
+  async discardRequestJobs(
+    sessionId: string,
+    requestIds: readonly string[],
+    stopReason: JobStopReason,
+  ): Promise<ResultType<void, JobServiceError>> {
+    return Result.gen(
+      async function* (this: JobService) {
+        const active = yield* this.#store.suppressForRequests(sessionId, requestIds);
+        await Promise.all(
+          active.map((job) =>
+            this.#stopRunning(job.jobId, { status: "stopped", stopReason, delivery: "suppressed" }),
+          ),
+        );
+        return Result.ok(undefined);
+      }.bind(this),
+    );
   }
 
   /**
@@ -645,7 +783,9 @@ export class JobService {
     this.#closing = true;
     if (this.#retentionTimer) clearInterval(this.#retentionTimer);
     this.#retentionTimer = null;
-    for (const timer of this.#wakeTimers.values()) clearTimeout(timer);
+    if (this.#storeRetryTimer) clearTimeout(this.#storeRetryTimer);
+    this.#storeRetryTimer = null;
+    for (const { timer } of this.#wakeTimers.values()) clearTimeout(timer);
     this.#wakeTimers.clear();
     const running = [...this.#running.values()];
     for (const job of running) {
@@ -657,10 +797,10 @@ export class JobService {
     await Promise.all([...running, ...starting].map((job) => job.done));
   }
 
-  #listPending(sessionId: string, operation: string): JobRecord[] {
+  #readPending(sessionId: string, operation: string): JobRecord[] | null {
     return this.#store.listPending(sessionId).match({
       ok: (values) => values,
-      err: (error) => (logStoreFailure(operation, error), []),
+      err: (error) => (logStoreFailure(operation, error), null),
     });
   }
 
@@ -671,25 +811,12 @@ export class JobService {
     });
   }
 
-  async #stopSessionJobs(
-    sessionId: string,
-    stopReason: JobStopReason,
-    selected: (job: JobRecord) => boolean,
-  ): Promise<void> {
-    const jobs = this.#store.listActiveForSession(sessionId).match({
-      ok: (values) => values,
-      err: (error) => (logStoreFailure("list-session", error), []),
-    });
-    await Promise.all(
-      jobs
-        .filter(selected)
-        .map((job) =>
-          this.#stopRunning(job.jobId, { status: "stopped", stopReason, delivery: "suppressed" }),
-        ),
-    );
-  }
-
   async #stopRunning(jobId: string, stop: RequestedStop): Promise<void> {
+    const unstored = this.#unstoredEnds.get(jobId);
+    if (unstored && stop.delivery === "suppressed") {
+      unstored.ending = { ...unstored.ending, delivery: "suppressed" };
+      return;
+    }
     const starting = this.#starting.get(jobId);
     if (starting) {
       starting.requestedStop ??= stop;
@@ -847,15 +974,8 @@ export class JobService {
   ): ResultType<JobRecord, JobServiceError> {
     if (!stop || this.#closing) return this.#currentJob(job.jobId);
     logger.info("job stopped before it started", jobLogFields(job));
-    const finished = this.#store.finish(job.jobId, {
-      ...stop,
-      exitCode: null,
-      outputBytes: 0,
-      outputTruncated: false,
-    });
-    this.#notify();
-    if (stop.delivery === "pending") this.#scheduleWake(job.sessionId);
-    return finished.andThen(() => this.#currentJob(job.jobId));
+    this.#storeEnd(job, { ...stop, exitCode: null, outputBytes: 0, outputTruncated: false });
+    return this.#currentJob(job.jobId);
   }
 
   async #runProcess(input: {
@@ -949,16 +1069,15 @@ export class JobService {
     isLost = false,
   ): ResultType<JobRecord, JobServiceError> {
     logger.error("job spawn failed", { ...jobLogFields(job), errorMessage: message });
-    return this.#store
-      .finish(job.jobId, {
-        status: isLost ? "lost" : "failed",
-        exitCode: null,
-        stopReason: isLost ? "connection_lost" : "spawn_failed",
-        delivery: "suppressed",
-        outputBytes: 0,
-        outputTruncated: false,
-      })
-      .andThen(() => Result.err(new JobSpawnFailed({ message })));
+    this.#storeEnd(job, {
+      status: isLost ? "lost" : "failed",
+      exitCode: null,
+      stopReason: isLost ? "connection_lost" : "spawn_failed",
+      delivery: "suppressed",
+      outputBytes: 0,
+      outputTruncated: false,
+    });
+    return Result.err(new JobSpawnFailed({ message }));
   }
 
   async #superviseProcess(input: {
@@ -1077,11 +1196,6 @@ export class JobService {
       outputBytes: log.bytes,
       outputTruncated: log.isTruncated,
     } as const;
-    const finished = this.#store.finish(job.jobId, ending);
-    finished.match({
-      ok: () => undefined,
-      err: (error) => logStoreFailure("finish", error),
-    });
     const endFields = {
       ...jobLogFields(job),
       ...ending,
@@ -1092,8 +1206,7 @@ export class JobService {
     } else {
       logger.warn("job ended", endFields);
     }
-    this.#notify();
-    if (ending.delivery === "pending") this.#scheduleWake(job.sessionId);
+    this.#storeEnd(job, ending);
   }
 
   #openLog(handle: FileHandle): JobOutputLog {
@@ -1166,50 +1279,74 @@ export class JobService {
     for (const listener of this.#listeners) listener();
   }
 
-  #scheduleWake(sessionId: string, delayMs: number = JOB_LIMITS.wakeDebounceMs): void {
-    if (this.#closing || !this.#wakePort || this.#wakeTimers.has(sessionId)) return;
-    // Jobs that finish together share one wake.
+  #scheduleWake(sessionId: string, retryDelayMs?: number): void {
+    if (this.#closing || !this.#wakePort) return;
+    const scheduled = this.#wakeTimers.get(sessionId);
+    const isRetry = retryDelayMs !== undefined;
+    // Jobs that finish together share one wake. A new end does not wait for the retry of another.
+    if (scheduled && (isRetry || !scheduled.isRetry)) return;
+    clearTimeout(scheduled?.timer);
     const timer = setTimeout(() => {
       this.#wakeTimers.delete(sessionId);
       void this.#flushWake(sessionId);
-    }, delayMs);
+    }, retryDelayMs ?? JOB_LIMITS.wakeDebounceMs);
     timer.unref?.();
-    this.#wakeTimers.set(sessionId, timer);
+    this.#wakeTimers.set(sessionId, { timer, isRetry });
+  }
+
+  #wakeRetryDelayMs(attempt: number): number {
+    const delays = this.#wakeRetryDelaysMs;
+    return delays[attempt] ?? delays.at(-1) ?? JOB_LIMITS.storeRetryMs;
   }
 
   async #flushWake(sessionId: string): Promise<void> {
     const port = this.#wakePort;
     // A busy session drains events at its next turn boundary. Its settlement reschedules this.
     if (!port || this.#closing || this.#isSessionBusy(sessionId)) return;
-    const pending = this.#listPending(sessionId, "wake-list");
+    const last = this.#wakes.get(sessionId);
+    if (last?.state === "sending") return this.#scheduleWake(sessionId, this.#wakeRetryDelayMs(0));
+    if (last?.state === "saving" && !this.#saveAcceptance(sessionId, last)) return;
+    const pending = this.#readPending(sessionId, "wake-list");
+    if (pending === null) return this.#scheduleWake(sessionId, JOB_LIMITS.storeRetryMs);
     // Only service jobs report after their request. An await job's event, including one lost in a
     // restart, waits for its recovered request or the session's next run, as do events on platforms
     // that cannot start a turn.
     const wakeable = pending.filter(
       (job) =>
-        job.runProfile === "primary" && job.mode === "service" && canWakeJobPlatform(job.platform),
+        !job.wakeAccepted &&
+        job.runProfile === "primary" &&
+        job.mode === "service" &&
+        canWakeJobPlatform(job.platform),
     );
-    if (wakeable.length === 0) return;
-
-    const unclaimed = wakeable.filter((job) => job.wakeId === null);
-    const previousWakeId = wakeable.find((job) => job.wakeId !== null)?.wakeId ?? null;
-    // After a restart an already claimed wake is retried under its own ID, which spends no budget.
-    const wakeId = unclaimed.length === 0 && previousWakeId ? previousWakeId : crypto.randomUUID();
-    if (unclaimed.length > 0) {
-      const claimed = this.#store
-        .claimWake({ sessionId, jobIds: unclaimed.map((job) => job.jobId), wakeId })
-        .match({
-          ok: (value) => value,
-          err: (error) => (logStoreFailure("claim-wake", error), false),
-        });
-      // A spent budget leaves the events pending for the next message a person sends.
-      if (!claimed) {
-        logger.info("job wake held back by the consecutive wake limit", { sessionId });
-        return;
-      }
+    if (wakeable.length === 0) {
+      this.#wakes.delete(sessionId);
+      return;
     }
 
-    const delivered = await port.deliver({ wakeId, sessionId, jobs: wakeable });
+    // A delivery may have reached the surface before we lost its reply. Retry the same
+    // batch under its original ID, keeping later completions for the next run.
+    const storedId = wakeable.find((job) => job.wakeId !== null)?.wakeId;
+    if (!storedId && this.#hasUnfinishedWake(port, sessionId, pending)) {
+      return this.#scheduleWake(sessionId, this.#wakeRetryDelayMs(0));
+    }
+    const batch = storedId ? wakeable.filter((job) => job.wakeId === storedId) : wakeable;
+    const wakeId = storedId ?? crypto.randomUUID();
+    const jobIds = batch.map((job) => job.jobId);
+    const claimed = this.#store.claimWake({ sessionId, jobIds, wakeId }).match({
+      ok: (value) => value,
+      err: (error) => (logStoreFailure("claim-wake", error), null),
+    });
+    if (claimed === null) return this.#scheduleWake(sessionId, JOB_LIMITS.storeRetryMs);
+    if (!claimed) {
+      this.#wakes.delete(sessionId);
+      return;
+    }
+    const refusals = last?.wakeId === wakeId ? last.refusals : 0;
+    const current: SessionWake = { wakeId, state: "sending", refusals };
+    this.#wakes.set(sessionId, current);
+    const delivered = await port.deliver({ wakeId, sessionId, jobs: batch });
+    // Shutdown stops new wakes before the store closes. Keep receipts that arrive in between.
+    if (this.#store.closed) return;
     const outcome = delivered.match<JobWakeDelivery>({
       ok: (value) => value,
       err: (error) => {
@@ -1217,36 +1354,71 @@ export class JobService {
         return "unavailable";
       },
     });
-    const jobIds = wakeable.map((job) => job.jobId).join(",");
-    if (outcome === "unavailable") {
-      logger.info("job wake unavailable", { sessionId, wakeId, jobIds });
-      this.#scheduleWakeRetry(sessionId);
-      return;
+    const fields = { sessionId, wakeId, jobIds: jobIds.join(",") };
+    if (outcome !== "unavailable" && batch.length < wakeable.length) this.#scheduleWake(sessionId);
+    switch (outcome) {
+      case "unavailable":
+        logger.info("job wake unavailable", fields);
+        return this.#retryWake(sessionId, current);
+      case "accepted":
+        logger.info("job wake delivered", fields);
+        this.#saveAcceptance(sessionId, current);
+        return;
+      case "abandon":
+        logger.info("job wake abandoned", fields);
+        return this.#abandonWakes(sessionId, jobIds);
     }
-    if (outcome === "accepted") logger.info("job wake delivered", { sessionId, wakeId, jobIds });
-    else logger.info("job wake abandoned", { sessionId, wakeId, jobIds });
-    this.#wakeRetries.delete(sessionId);
-    if (outcome !== "abandon") return;
-    this.#store.suppress(wakeable.map((job) => job.jobId)).match({
+  }
+
+  #retryWake(sessionId: string, wake: SessionWake): void {
+    wake.state = "unavailable";
+    const delay = this.#wakeRetryDelayMs(wake.refusals);
+    wake.refusals += 1;
+    this.#scheduleWake(sessionId, delay);
+  }
+
+  #saveAcceptance(sessionId: string, wake: SessionWake): boolean {
+    const saved = this.#store.acceptWake(sessionId, wake.wakeId);
+    if (saved.isErr()) {
+      logStoreFailure("accept-wake", saved.error);
+      wake.state = "saving";
+      this.#scheduleWake(sessionId, JOB_LIMITS.storeRetryMs);
+      return false;
+    }
+    wake.state = "accepted";
+    return true;
+  }
+
+  #abandonWakes(sessionId: string, jobIds: readonly string[]): void {
+    this.#wakes.delete(sessionId);
+    this.#store.suppress(jobIds).match({
       ok: () => undefined,
       err: (error) => logStoreFailure("wake-abandon", error),
     });
   }
 
-  /**
-   * A retry finds its jobs already claimed, so it reuses the wake ID and spends no budget. Once the
-   * delays run out, the event waits for the session's next run or the next restart.
-   */
-  #scheduleWakeRetry(sessionId: string): void {
-    const attempt = this.#wakeRetries.get(sessionId) ?? 0;
-    const delayMs = this.#wakeRetryDelaysMs[attempt];
-    if (delayMs === undefined) {
-      this.#wakeRetries.delete(sessionId);
-      logger.warn("job wake retries exhausted", { sessionId });
-      return;
-    }
-    this.#wakeRetries.set(sessionId, attempt + 1);
-    this.#scheduleWake(sessionId, delayMs);
+  #hasUnfinishedWake(
+    port: JobWakePort,
+    sessionId: string,
+    wakeable: readonly JobRecord[],
+  ): boolean {
+    const wakeIds = new Set([
+      this.#wakes.get(sessionId)?.wakeId,
+      ...wakeable.map((job) => job.wakeId),
+    ]);
+    const platform = wakeable[0]?.platform;
+    if (!platform) return false;
+    return [...wakeIds].some(
+      (wakeId) =>
+        wakeId &&
+        port.isUnfinished({ wakeId, sessionId, platform }).match({
+          ok: (isUnfinished) => isUnfinished,
+          err: (error) => {
+            logger.warn("job wake could not be looked up", { sessionId, error: error.message });
+            return true;
+          },
+        }),
+    );
   }
 
   /** A crash leaves the output of commands that had not become jobs. */

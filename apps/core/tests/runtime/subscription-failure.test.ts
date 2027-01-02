@@ -105,6 +105,7 @@ const startLiveParentBridge: Start = async (bus, reportFatalError) => {
     bus,
     store: await workflowStore(),
     subscriptionId: "live-parents",
+    unfinishedRequestIds: () => Result.ok([]),
     blobStore: (await createMemoryBlobStore()).unwrap(),
     reportFatalError,
   });
@@ -118,6 +119,9 @@ const startHeartbeat: Start = async (bus, reportFatalError) => {
       bus,
       subscriptionId: "heartbeat",
       config: parseCoreConfigV2ToUniversal({}),
+      schedules: { syncHeartbeatDiscovery: () => Result.ok(undefined) },
+      hasFinishedWake: () => true,
+      hasUnfinishedRequest: () => Result.ok(true),
       reportFatalError,
     })
   ).unwrap();

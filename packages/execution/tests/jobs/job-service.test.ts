@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, jest, spyOn } from "bun:test";
 import {
   existsSync,
@@ -12,7 +13,7 @@ import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { localRunner, RunnerFailure, RunnerProcess } from "@stanley2058/lilac-remote-runner";
-import { Panic, Result } from "better-result";
+import { Panic, Result, type Result as ResultType } from "better-result";
 
 import { LOCAL_TARGET } from "../../src/command-target";
 import { JOB_LIMITS, type JobOwner, type JobRecord } from "../../src/jobs/job-domain";
@@ -51,6 +52,8 @@ function launch(command: string, literalSecrets: readonly string[] = []) {
   };
 }
 
+const diskFull = () => new JobStoreFailed({ code: "SQLITE_FULL", message: "disk full" });
+
 describe("JobService", () => {
   let dir: string;
   let store: SqliteJobStore;
@@ -58,7 +61,7 @@ describe("JobService", () => {
   const services: JobService[] = [];
 
   function createService(
-    options: { now?: () => number; reportPanic?: (panic: Panic) => void } = {},
+    options: Partial<ConstructorParameters<typeof JobService>[0]> = {},
   ): JobService {
     const created = new JobService({ store, logDir: path.join(dir, "logs"), ...options });
     services.push(created);
@@ -210,7 +213,10 @@ describe("JobService", () => {
     const intervals = spyOn(globalThis, "setInterval");
     try {
       retained.startWakes({
-        port: { deliver: async () => Result.ok<JobWakeDelivery>("accepted") },
+        port: {
+          deliver: async () => Result.ok<JobWakeDelivery>("accepted"),
+          isUnfinished: () => Result.ok(false),
+        },
         isSessionBusy: () => true,
       });
       const retentionTick = intervals.mock.calls[0]?.[0];
@@ -230,7 +236,7 @@ describe("JobService", () => {
     expect(ended.status).toBe("exited");
     expect(ended.exitCode).toBe(3);
     expect(service.hasActiveAwait(owner.requestId)).toBe(false);
-    const events = await service.pendingEvents(owner.sessionId);
+    const events = (await service.pendingEvents(owner.sessionId))!;
     expect(events.map((event) => event.job.jobId)).toEqual([job.jobId]);
     expect(events[0]?.outputTail).toContain("done");
   });
@@ -317,7 +323,7 @@ describe("JobService", () => {
       expect(log.byteLength).toBeLessThanOrEqual(
         maxOutputBytes + note.length + 2 * JOB_LIMITS.outputEndBytes,
       );
-      const [event] = (await capped.pendingEvents(owner.sessionId)).filter(
+      const [event] = (await capped.pendingEvents(owner.sessionId))!.filter(
         (pending) => pending.job.jobId === job.jobId,
       );
       expect(event?.outputTail).toEndWith(last);
@@ -398,7 +404,7 @@ describe("JobService", () => {
       expect(output).not.toContain("\ufffd");
       expect(text).toEndWith(output);
     }
-    const [event] = await service.pendingEvents(owner.sessionId);
+    const [event] = (await service.pendingEvents(owner.sessionId))!;
     expect(event?.outputTail).not.toContain("\ufffd");
   });
 
@@ -685,15 +691,131 @@ describe("JobService", () => {
     expect(service.hasPendingEvents(owner.sessionId)).toBe(false);
   });
 
-  it("stops only jobs from the rewound turns", async () => {
-    const earlier = (await start(service, "sleep 60", { mode: "service" })).unwrap();
-    const later = (await start(service, "sleep 60", { mode: "service" })).unwrap();
-    const cutoff = later.createdAt + 1;
-    await service.stopSessionJobsSince(owner.sessionId, cutoff, "thread_rewound");
-    expect(store.get(earlier.jobId).unwrap()?.status).toBe("running");
+  it("discards only the jobs of the given requests", async () => {
+    const discardedOwner = { ...owner, requestId: "request-2" };
+    const kept = (await start(service, "sleep 60", { mode: "service" })).unwrap();
+    const running = (
+      await start(service, "sleep 60", { mode: "service", owner: discardedOwner })
+    ).unwrap();
+    const ended = (
+      await start(service, "true", { mode: "service", owner: discardedOwner })
+    ).unwrap();
+    await untilEnded(service, ended.jobId);
 
-    await service.stopSessionJobsSince(owner.sessionId, later.createdAt, "thread_rewound");
-    expect(store.get(later.jobId).unwrap()?.stopReason).toBe("thread_rewound");
+    (await service.discardRequestJobs(owner.sessionId, ["request-2"], "thread_rewound")).unwrap();
+
+    expect(store.get(kept.jobId).unwrap()?.status).toBe("running");
+    expect(store.get(running.jobId).unwrap()).toMatchObject({
+      stopReason: "thread_rewound",
+      delivery: "suppressed",
+    });
+    expect(store.get(ended.jobId).unwrap()).toMatchObject({
+      status: "exited",
+      delivery: "suppressed",
+    });
+  });
+
+  it("does not report a discarded job that a restart finds lost", async () => {
+    const job = (await start(service, "sleep 60", { mode: "service" })).unwrap();
+    using _finish = spyOn(store, "finish").mockReturnValue(Result.err(diskFull()));
+    (
+      await service.discardRequestJobs(owner.sessionId, [owner.requestId], "thread_rewound")
+    ).unwrap();
+    _finish.mockRestore();
+    await service.close();
+
+    createService().reconcileAfterRestart();
+
+    expect(store.get(job.jobId).unwrap()).toMatchObject({ status: "lost", delivery: "suppressed" });
+  });
+
+  it("says so when it cannot discard the jobs of a request", async () => {
+    const job = (await start(service, "true", { mode: "service" })).unwrap();
+    await untilEnded(service, job.jobId);
+    using _suppress = spyOn(store, "suppressForRequests").mockReturnValue(Result.err(diskFull()));
+
+    const discarded = await service.discardRequestJobs(
+      owner.sessionId,
+      [owner.requestId],
+      "thread_rewound",
+    );
+
+    expect(discarded.isErr()).toBeTrue();
+  });
+
+  describe("when the store refuses a write or a read once", () => {
+    it("keeps a failed await lookup distinct from a confirmed end", () => {
+      using _read = spyOn(store, "hasActiveAwait").mockReturnValueOnce(Result.err(diskFull()));
+      expect(service.hasActiveAwait(owner.requestId)).toBeNull();
+      expect(service.hasActiveAwait(owner.requestId)).toBe(false);
+    });
+
+    it("distinguishes a failed pending event lookup from an empty list", async () => {
+      using _read = spyOn(store, "listPending")
+        .mockReturnValueOnce(Result.err(diskFull()))
+        .mockReturnValueOnce(Result.err(diskFull()));
+      expect(service.hasPendingEvents(owner.sessionId)).toBe(true);
+      expect(await service.pendingEvents(owner.sessionId)).toBeNull();
+      expect(await service.pendingEvents(owner.sessionId)).toEqual([]);
+    });
+
+    it("stores the end of an await job later, so that its request goes on", async () => {
+      using finish = spyOn(store, "finish").mockReturnValueOnce(Result.err(diskFull()));
+      const job = (await start(service, "exit 3")).unwrap();
+      const ended = await untilEnded(service, job.jobId);
+
+      expect(finish).toHaveBeenCalledTimes(2);
+      expect(ended).toMatchObject({ status: "exited", exitCode: 3, delivery: "pending" });
+      expect(service.hasActiveAwait(owner.requestId)).toBe(false);
+    });
+
+    it("keeps the end silent when its request stops before it is stored", async () => {
+      const refused = Promise.withResolvers<void>();
+      using _finish = spyOn(store, "finish").mockImplementationOnce(() => {
+        refused.resolve();
+        return Result.err(diskFull());
+      });
+      const job = (await start(service, "true")).unwrap();
+      await refused.promise;
+      await service.stopAwaitJobs(owner.requestId, "user_stop");
+
+      expect(await untilEnded(service, job.jobId)).toMatchObject({ delivery: "suppressed" });
+    });
+
+    it("reports the jobs lost that it could not read at its start, and no new ones", async () => {
+      const lost = (await start(service, "sleep 300", { mode: "service" })).unwrap();
+      const restarted = createService();
+      using _active = spyOn(store, "listActive").mockReturnValueOnce(Result.err(diskFull()));
+      restarted.reconcileAfterRestart();
+      const own = (await start(restarted, "sleep 300", { mode: "service" })).unwrap();
+
+      expect(await untilEnded(restarted, lost.jobId)).toMatchObject({
+        status: "lost",
+        delivery: "pending",
+      });
+      expect(store.get(own.jobId).unwrap()?.status).toBe("running");
+    });
+  });
+
+  it("tells no other request of an await job while its own request is unfinished", async () => {
+    let unfinished: ResultType<readonly string[], Error> = Result.ok([owner.requestId]);
+    const shared = createService({ unfinishedRequestIds: () => unfinished });
+    const job = (await start(shared, "true")).unwrap();
+    await untilEnded(shared, job.jobId);
+    const own = { requestId: owner.requestId, read: new Set<string>() };
+    const other = { requestId: "request-2", read: new Set<string>() };
+    const heardBy = async (reader: typeof own) =>
+      (await shared.pendingEvents(owner.sessionId, reader))?.map((event) => event.job.jobId);
+
+    expect(await heardBy(own)).toEqual([job.jobId]);
+    expect(await heardBy(other)).toEqual([]);
+    expect(shared.hasPendingEvents(owner.sessionId, other)).toBe(false);
+
+    unfinished = Result.err(new Error("disk I/O error"));
+    expect(await shared.pendingEvents(owner.sessionId, other)).toBeNull();
+
+    unfinished = Result.ok([]);
+    expect(await heardBy(other)).toEqual([job.jobId]);
   });
 
   describe("after a restart", () => {
@@ -832,14 +954,26 @@ describe("JobService", () => {
       );
     }
 
-    function wakeService(input: { busy?: () => boolean; outcome?: JobWakeDelivery }): {
+    async function untilWakeAccepted(jobId: string) {
+      while (!store.get(jobId).unwrap()?.wakeAccepted) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+
+    function wakeService(input: {
+      busy?: () => boolean;
+      outcome?: JobWakeDelivery;
+      isUnfinished?: (wakeId: string) => ResultType<boolean, Error>;
+      wakeRetryDelaysMs?: readonly number[];
+    }): {
       service: JobService;
       delivered: Delivered[];
       next: () => Promise<Delivered>;
     } {
       const delivered: Delivered[] = [];
       const waiters: ((value: Delivered) => void)[] = [];
-      const created = createService();
+      const { wakeRetryDelaysMs } = input;
+      const created = createService(wakeRetryDelaysMs ? { wakeRetryDelaysMs } : {});
       created.startWakes({
         isSessionBusy: input.busy ?? (() => false),
         port: {
@@ -849,6 +983,7 @@ describe("JobService", () => {
             waiters.shift()?.(entry);
             return Result.ok(input.outcome ?? "accepted");
           },
+          isUnfinished: ({ wakeId }) => input.isUnfinished?.(wakeId) ?? Result.ok(false),
         },
       });
       return {
@@ -898,27 +1033,19 @@ describe("JobService", () => {
       expect((await received).jobIds).toEqual([job.jobId]);
     });
 
-    it("holds events back after ten wakes in a row until a person writes", async () => {
+    it("keeps waking for new completions beyond the old limit, even from a spent database", async () => {
       shortenWakeDebounce();
+      const db = new Database(path.join(dir, "jobs.db"));
+      db.query("INSERT INTO background_job_wake_budgets VALUES (?, 10)").run(owner.sessionId);
+      db.close();
       const wakes = wakeService({});
-      const sessionId = owner.sessionId;
-      for (let index = 0; index < JOB_LIMITS.maxConsecutiveWakes; index += 1) {
-        expect(store.claimWake({ sessionId, jobIds: [], wakeId: `wake-${index}` }).unwrap()).toBe(
-          true,
-        );
+      for (let index = 0; index < 12; index++) {
+        const received = wakes.next();
+        const job = (await start(wakes.service, "true", { mode: "service" })).unwrap();
+        expect((await received).jobIds).toEqual([job.jobId]);
+        expect(wakes.service.acknowledgeEvents([job.jobId])).toBe(true);
       }
-      expect(store.claimWake({ sessionId, jobIds: [], wakeId: "over" }).unwrap()).toBe(false);
-
-      const job = (await start(wakes.service, "true", { mode: "service" })).unwrap();
-      await untilEnded(wakes.service, job.jobId);
-      await wakes.service.onRunSettled({ requestId: "r", sessionId, isPrimary: true });
-      expect(wakes.delivered).toEqual([]);
-      expect(wakes.service.hasPendingEvents(sessionId)).toBe(true);
-
-      wakes.service.noteUserInput(sessionId);
-      const received = wakes.next();
-      await wakes.service.onRunSettled({ requestId: "r", sessionId, isPrimary: true });
-      expect((await received).jobIds).toEqual([job.jobId]);
+      expect(new Set(wakes.delivered.map((wake) => wake.wakeId)).size).toBe(12);
     });
 
     it("drops the event when the destination is gone for good", async () => {
@@ -961,77 +1088,303 @@ describe("JobService", () => {
       expect(wakes.service.hasPendingEvents(owner.sessionId)).toBe(true);
     });
 
-    it("retries a wake that could not be delivered, without spending more budget", async () => {
+    it("leaves an unanswered event pending until another job wakes the session", async () => {
       shortenWakeDebounce();
-      const deliveries: string[] = [];
-      const delivered = Promise.withResolvers<void>();
-      const created = new JobService({
-        store,
-        logDir: path.join(dir, "logs"),
-        wakeRetryDelaysMs: [1, 1],
+      const checked = Promise.withResolvers<void>();
+      let settled = false;
+      const wakes = wakeService({
+        busy: () => {
+          if (settled) checked.resolve();
+          return false;
+        },
       });
-      services.push(created);
+      const received = wakes.next();
+      const first = (await start(wakes.service, "true", { mode: "service" })).unwrap();
+      const original = await received;
+      settled = true;
+      await wakes.service.onRunSettled({
+        sessionId: owner.sessionId,
+        requestId: original.wakeId,
+        isPrimary: true,
+      });
+      await checked.promise;
+      expect(wakes.delivered).toHaveLength(1);
+      expect(store.get(first.jobId).unwrap()?.delivery).toBe("pending");
+      const ordinaryTurn = { requestId: "next-prompt", read: new Set<string>() };
+      expect(await wakes.service.pendingEvents(owner.sessionId, ordinaryTurn)).toMatchObject([
+        { job: { jobId: first.jobId } },
+      ]);
+      const next = wakes.next();
+      const second = (await start(wakes.service, "true", { mode: "service" })).unwrap();
+      const later = await next;
+      expect(later.wakeId).not.toBe(original.wakeId);
+      expect(later.jobIds).toEqual([second.jobId]);
+      const events = (await wakes.service.pendingEvents(owner.sessionId))!;
+      expect(new Set(events.map(({ job }) => job.jobId))).toEqual(
+        new Set([first.jobId, second.jobId]),
+      );
+    });
+
+    it("makes no other wake until the run of the last one has ended", async () => {
+      shortenWakeDebounce();
+      let answer: ResultType<boolean, Error> = Result.ok(true);
+      let looks = 0;
+      const looked = Promise.withResolvers<void>();
+      const failed = Promise.withResolvers<void>();
+      const wakes = wakeService({
+        wakeRetryDelaysMs: [1],
+        busy: () => {
+          looks += 1;
+          if (looks === 5) looked.resolve();
+          if (looks === 10) failed.resolve();
+          return false;
+        },
+        isUnfinished: () => answer,
+      });
+      const first = wakes.next();
+      (await start(wakes.service, "true", { mode: "service" })).unwrap();
+      const { wakeId } = await first;
+
+      const later = (await start(wakes.service, "true", { mode: "service" })).unwrap();
+      await untilEnded(wakes.service, later.jobId);
+      await looked.promise;
+      answer = Result.err(new Error("disk I/O error"));
+      await failed.promise;
+      expect(wakes.delivered.map((wake) => wake.wakeId)).toEqual([wakeId]);
+
+      const second = wakes.next();
+      answer = Result.ok(false);
+      expect((await second).jobIds).toContain(later.jobId);
+      expect(wakes.delivered[1]?.wakeId).not.toBe(wakeId);
+    });
+
+    it("waits after a restart for the wake of one job before it wakes for another", async () => {
+      shortenWakeDebounce();
+      const wakes = wakeService({});
+      const received = wakes.next();
+      (await start(wakes.service, "true", { mode: "service" })).unwrap();
+      const original = await received;
+      await untilWakeAccepted(original.jobIds[0]!);
+      await wakes.service.close();
+      const unwoken = (await start(service, "true", { mode: "service" })).unwrap();
+      await untilEnded(service, unwoken.jobId);
+
+      const asked: string[] = [];
+      const again = Promise.withResolvers<void>();
+      const restarted = wakeService({
+        wakeRetryDelaysMs: [1],
+        isUnfinished: (wakeId) => {
+          asked.push(wakeId);
+          if (asked.length === 3) again.resolve();
+          return Result.ok(asked.length <= 3);
+        },
+      });
+      const next = restarted.next();
+      await again.promise;
+      expect(restarted.delivered).toEqual([]);
+      expect(new Set(asked)).toEqual(new Set([original.wakeId]));
+      expect((await next).wakeId).not.toBe(original.wakeId);
+    });
+
+    it("retries unavailable delivery under one ID and keeps using the longest delay", async () => {
+      const setTimer = globalThis.setTimeout;
+      const wakeRetryDelaysMs = [1_001, 1_002, 1_003];
+      const delays: number[] = [];
+      const shorten = (handler: () => void, delayMs = 0) => {
+        const isRetry = wakeRetryDelaysMs.includes(delayMs);
+        if (isRetry) delays.push(delayMs);
+        const isWake = isRetry || delayMs === JOB_LIMITS.wakeDebounceMs;
+        return setTimer(handler, isWake ? 0 : delayMs);
+      };
+      timers = spyOn(globalThis, "setTimeout").mockImplementation(Object.assign(shorten, setTimer));
+      const created = createService({ wakeRetryDelaysMs });
+      const fifth = Promise.withResolvers<void>();
+      const ids: string[] = [];
       created.startWakes({
         isSessionBusy: () => false,
         port: {
           deliver: async ({ wakeId }) => {
-            deliveries.push(wakeId);
-            if (deliveries.length < 3) return Result.ok("unavailable");
-            delivered.resolve();
+            ids.push(wakeId);
+            if (ids.length < 5) return Result.ok("unavailable");
+            fifth.resolve();
             return Result.ok("accepted");
           },
+          isUnfinished: () => Result.ok(false),
         },
       });
 
       (await start(created, "true", { mode: "service" })).unwrap();
-      await delivered.promise;
+      await fifth.promise;
 
-      expect(new Set(deliveries).size).toBe(1);
-      for (let index = 1; index < JOB_LIMITS.maxConsecutiveWakes; index += 1) {
-        expect(
-          store.claimWake({ sessionId: owner.sessionId, jobIds: [], wakeId: `w${index}` }).unwrap(),
-        ).toBe(true);
-      }
-      const spent = store
-        .claimWake({ sessionId: owner.sessionId, jobIds: [], wakeId: "over" })
-        .unwrap();
-      expect(spent).toBe(false);
+      expect(new Set(ids).size).toBe(1);
+      expect(delays).toEqual([1_001, 1_002, 1_003, 1_003]);
     });
 
-    it("stops retrying after its delays and leaves the event pending", async () => {
+    it("does not wake a session whose user stopped it until a person writes", async () => {
       shortenWakeDebounce();
-      let attempts = 0;
-      const exhausted = Promise.withResolvers<void>();
-      const created = new JobService({
-        store,
-        logDir: path.join(dir, "logs"),
-        wakeRetryDelaysMs: [1],
+      const wakes = wakeService({});
+      wakes.service.holdWakes(owner.sessionId);
+      const job = (await start(wakes.service, "true", { mode: "service" })).unwrap();
+      await untilEnded(wakes.service, job.jobId);
+      // A wake of another session scheduled afterwards fires after the held one would have.
+      const other = wakes.next();
+      await start(wakes.service, "true", {
+        mode: "service",
+        owner: { ...owner, sessionId: "native:other" },
       });
-      services.push(created);
-      created.startWakes({
-        isSessionBusy: () => false,
-        port: {
-          deliver: async () => {
-            attempts += 1;
-            if (attempts === 2) exhausted.resolve();
-            return Result.ok("unavailable");
-          },
-        },
-      });
+      expect((await other).sessionId).toBe("native:other");
+      expect(wakes.service.hasPendingEvents(owner.sessionId)).toBe(true);
 
-      const job = (await start(created, "true", { mode: "service" })).unwrap();
-      await exhausted.promise;
-      await untilEnded(created, job.jobId);
-      expect(created.hasPendingEvents(owner.sessionId)).toBe(true);
-      expect(attempts).toBe(2);
+      wakes.service.noteUserInput(owner.sessionId);
+      const received = wakes.next();
+      await wakes.service.onRunSettled({
+        requestId: "r",
+        sessionId: owner.sessionId,
+        isPrimary: true,
+      });
+      expect((await received).jobIds).toEqual([job.jobId]);
     });
 
-    it("retries an accepted wake under the same ID after a restart", async () => {
+    it("keeps the hold of a stopped session over a restart", async () => {
+      shortenWakeDebounce();
+      const wakes = wakeService({ outcome: "unavailable" });
+      const received = wakes.next();
+      (await start(wakes.service, "true", { mode: "service" })).unwrap();
+      await received;
+      wakes.service.holdWakes(owner.sessionId);
+      await wakes.service.close();
+
+      const restarted = wakeService({});
+      const other = restarted.next();
+      await start(restarted.service, "true", {
+        mode: "service",
+        owner: { ...owner, sessionId: "native:other" },
+      });
+      expect((await other).sessionId).toBe("native:other");
+      expect(restarted.delivered).toHaveLength(1);
+    });
+
+    it.each(["listPending", "claimWake"] as const)(
+      "wakes after %s failed once",
+      async (operation) => {
+        const setTimer = globalThis.setTimeout;
+        const shortened: readonly unknown[] = [JOB_LIMITS.wakeDebounceMs, JOB_LIMITS.storeRetryMs];
+        const shorten = (handler: () => void, delayMs?: number) =>
+          setTimer(handler, shortened.includes(delayMs) ? 0 : delayMs);
+        timers = spyOn(globalThis, "setTimeout").mockImplementation(
+          Object.assign(shorten, setTimer),
+        );
+        const wakes = wakeService({});
+        const received = wakes.next();
+        using refused = spyOn(store, operation).mockImplementationOnce(() =>
+          Result.err(diskFull()),
+        );
+        const job = (await start(wakes.service, "true", { mode: "service" })).unwrap();
+        expect((await received).jobIds).toEqual([job.jobId]);
+        expect(refused).toHaveBeenCalled();
+      },
+    );
+
+    it("does not redeliver an accepted wake after restart even without a surface receipt", async () => {
       shortenWakeDebounce();
       const wakes = wakeService({});
       const received = wakes.next();
+      const first = (await start(wakes.service, "true", { mode: "service" })).unwrap();
+      await received;
+      await untilWakeAccepted(first.jobId);
+      await wakes.service.close();
+      expect(store.get(first.jobId).unwrap()).toMatchObject({
+        delivery: "pending",
+        wakeAccepted: true,
+      });
+
+      const restarted = wakeService({});
+      const receivedOther = restarted.next();
+      (
+        await start(restarted.service, "true", {
+          mode: "service",
+          owner: { ...owner, sessionId: "native:other" },
+        })
+      ).unwrap();
+      expect((await receivedOther).sessionId).toBe("native:other");
+      expect(restarted.service.hasPendingEvents(owner.sessionId)).toBe(true);
+    });
+
+    it("retries storing acceptance without sending the wake again", async () => {
+      shortenWakeDebounce();
+      const stored = Promise.withResolvers<void>();
+      const save = store.acceptWake.bind(store);
+      using refused = spyOn(store, "acceptWake")
+        .mockReturnValueOnce(Result.err(diskFull()))
+        .mockImplementation((sessionId, wakeId) => {
+          const result = save(sessionId, wakeId);
+          stored.resolve();
+          return result;
+        });
+      const wakes = wakeService({});
+      const job = (await start(wakes.service, "true", { mode: "service" })).unwrap();
+      await stored.promise;
+      expect(refused).toHaveBeenCalledTimes(2);
+      expect(wakes.delivered).toHaveLength(1);
+      expect(store.get(job.jobId).unwrap()?.wakeAccepted).toBe(true);
+    });
+
+    it("stores an in-flight acceptance during shutdown while the store is open", async () => {
+      shortenWakeDebounce();
+      const sending = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<ResultType<JobWakeDelivery, Error>>();
+      const created = createService({});
+      created.startWakes({
+        isSessionBusy: () => false,
+        port: {
+          deliver: () => {
+            sending.resolve();
+            return reply.promise;
+          },
+          isUnfinished: () => Result.ok(false),
+        },
+      });
+      const job = (await start(created, "true", { mode: "service" })).unwrap();
+      await sending.promise;
+      const closing = created.close();
+      reply.resolve(Result.ok("accepted"));
+      await closing;
+      expect(store.get(job.jobId).unwrap()?.wakeAccepted).toBe(true);
+    });
+
+    it.each(["accepted", "abandon"] as const)(
+      "keeps later jobs separate when a retry returns %s",
+      async (outcome) => {
+        shortenWakeDebounce();
+        const input: { outcome: JobWakeDelivery } = { outcome: "unavailable" };
+        const wakes = wakeService(input);
+        const received = wakes.next();
+        const first = (await start(wakes.service, "true", { mode: "service" })).unwrap();
+        const original = await received;
+        input.outcome = outcome;
+        const retry = wakes.next();
+        const next = wakes.next();
+        const later = (await start(wakes.service, "true", { mode: "service" })).unwrap();
+        expect(await retry).toEqual(original);
+        input.outcome = "accepted";
+        expect(original.jobIds).toEqual([first.jobId]);
+        const fresh = await next;
+        expect(fresh.wakeId).not.toBe(original.wakeId);
+        expect(fresh.jobIds).toEqual([later.jobId]);
+        await untilWakeAccepted(later.jobId);
+        expect(store.get(first.jobId).unwrap()?.delivery).toBe(
+          outcome === "abandon" ? "suppressed" : "pending",
+        );
+      },
+    );
+
+    it("retries an unavailable wake under the same ID after a restart", async () => {
+      shortenWakeDebounce();
+      const wakes = wakeService({ outcome: "unavailable" });
+      const received = wakes.next();
       const job = (await start(wakes.service, "true", { mode: "service" })).unwrap();
       const original = await received;
+      await wakes.service.close();
 
       const restarted = wakeService({});
       const retried = restarted.next();

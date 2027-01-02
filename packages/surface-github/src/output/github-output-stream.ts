@@ -1,5 +1,6 @@
 import { Result } from "better-result";
 
+import { AnswerMessages } from "@stanley2058/lilac-surface-contracts/answer-messages";
 import type { GithubSessionRef, MsgRef } from "@stanley2058/lilac-surface-contracts/types";
 import {
   SurfaceUnavailable,
@@ -23,8 +24,17 @@ const COMMENT_LOOKUP_CLOCK_SKEW_MS = 5 * 60 * 1_000;
 const COMMENT_MARKER = markGithubAgentComment("");
 
 /** Tells a part of an answer from every other comment, also from one with the same text. */
-function newPartId(): string {
-  return `<!-- lilac:part ${crypto.randomUUID()} -->`;
+function partMarker(key: string): string {
+  return `<!-- lilac:part ${key} -->`;
+}
+const PART_KEY_MAX_CHARS = 36;
+/** Redis keeps the output of a request for a day, so no answer is posted again later than that. */
+const UNRECORDED_LOOKUP_MS = 25 * 60 * 60 * 1_000;
+
+function textOfComment(body: string | undefined): string | undefined {
+  if (!body?.startsWith(COMMENT_MARKER)) return undefined;
+  const text = body.slice(COMMENT_MARKER.length).trimStart();
+  return text.replace(/^<!-- lilac:part [^>]* -->/u, "").trim();
 }
 
 const FENCE_LINE_MAX_CHARS = 1_000;
@@ -78,6 +88,7 @@ export class GithubOutputStream implements SurfaceOutputStream {
   private text = "";
   private created: MsgRef[] = [];
   private retries = RetryBudget.none();
+  private readonly messages: AnswerMessages;
 
   constructor(
     private readonly sessionRef: GithubSessionRef,
@@ -95,8 +106,17 @@ export class GithubOutputStream implements SurfaceOutputStream {
       >;
       resolveWebBaseUrl(): Promise<string>;
     },
-    private readonly opts?: { replyTo?: MsgRef; retryClock?: RetryClock },
-  ) {}
+    private readonly opts?: {
+      replyTo?: MsgRef;
+      retryClock?: RetryClock;
+      messages?: AnswerMessages;
+      mayBePosted?: boolean;
+      mayStillWrite?: () => boolean;
+      isOfOtherRequest?: (msgRef: MsgRef) => boolean;
+    },
+  ) {
+    this.messages = opts?.messages ?? new AnswerMessages();
+  }
 
   async push(
     part: SurfaceOutputPart,
@@ -148,14 +168,30 @@ export class GithubOutputStream implements SurfaceOutputStream {
     });
   }
 
+  private refOf(id: number): MsgRef {
+    return {
+      platform: "github",
+      channelId: this.sessionRef.channelId,
+      messageId: String(id),
+    };
+  }
+
+  /** Whether a comment without a record is this part of the answer. */
+  private isUnrecordedPart(comment: { readonly id: number; readonly body?: string }, text: string) {
+    if (!this.opts?.mayBePosted || textOfComment(comment.body) !== text.trim()) return false;
+    const ref = this.refOf(comment.id);
+    const isUsed = this.messages.list().some((message) => message.ref?.messageId === ref.messageId);
+    return !isUsed && !this.opts.isOfOtherRequest?.(ref);
+  }
+
   private async findPostedComment(
-    partId: string,
+    isIt: (comment: { readonly id: number; readonly body?: string }) => boolean,
     sinceMs: number,
   ): Promise<SurfaceOperationResult<{ readonly id: number } | undefined>> {
     for (let page = 1; ; page += 1) {
       const listed = await this.api.listCommentsSince(sinceMs, page, this.retries.fork());
       if (listed.isErr()) return Result.err(listed.error);
-      const posted = listed.value.find((comment) => comment.body?.includes(partId));
+      const posted = listed.value.find(isIt);
       const isLastPage = listed.value.length < COMMENT_LOOKUP_PAGE_SIZE;
       if (posted || isLastPage || this.retries.cancelled) return Result.ok(posted);
     }
@@ -163,25 +199,34 @@ export class GithubOutputStream implements SurfaceOutputStream {
 
   /** The API retries a rate limit. After any other failure, the comment may exist already. */
   private async postComment(
+    part: string,
     text: string,
   ): Promise<SurfaceOperationResult<{ readonly id: number }>> {
-    const partId = newPartId();
-    const sinceMs = Date.now() - COMMENT_LOOKUP_CLOCK_SKEW_MS;
-    let mayExist = false;
+    // An earlier start of Core can have ended before it heard of the comment.
+    const mayBePosted = this.opts?.mayBePosted === true;
+    let mayExist = mayBePosted || this.messages.find(part) !== undefined;
+    const { key, createdAt } = this.messages.claim(part);
+    const partId = partMarker(key);
+    const lookupMs = mayBePosted ? UNRECORDED_LOOKUP_MS : COMMENT_LOOKUP_CLOCK_SKEW_MS;
+    const sinceMs = createdAt - lookupMs;
     return await retryTemporary(
       this.retries,
       async () => {
         const posted = mayExist
-          ? await this.findPostedComment(partId, sinceMs)
+          ? await this.findPostedComment(
+              (comment) =>
+                comment.body?.includes(partId) === true || this.isUnrecordedPart(comment, text),
+              sinceMs,
+            )
           : Result.ok(undefined);
         if (posted.isErr()) return Result.err(posted.error);
         if (posted.value) return Result.ok(posted.value);
-        if (this.retries.cancelled)
+        if (this.retries.cancelled || this.opts?.mayStillWrite?.() === false)
           return Result.err(
             new SurfaceUnavailable({
               platform: "github",
               operation: "finish-output",
-              message: "The answer was cancelled before all of it was posted",
+              message: "The answer stopped before all of it was posted",
             }),
           );
         mayExist = true;
@@ -190,7 +235,8 @@ export class GithubOutputStream implements SurfaceOutputStream {
           this.retries.fork(),
         );
       },
-      (error) => (error._tag === "SurfaceUnavailable" ? 0 : null),
+      (error) =>
+        error._tag === "SurfaceUnavailable" && this.opts?.mayStillWrite?.() !== false ? 0 : null,
     );
   }
 
@@ -199,16 +245,20 @@ export class GithubOutputStream implements SurfaceOutputStream {
     const replyPrefix = await this.replyPrefix();
 
     const text = `${replyPrefix}${this.text}`.trim();
-    const capacity = 65_536 - `${COMMENT_MARKER}\n${newPartId()}\n`.length;
-    for (const chunk of splitComment(text, capacity)) {
-      const res = await this.postComment(chunk);
+    const longestMarker = partMarker("x".repeat(PART_KEY_MAX_CHARS));
+    const capacity = 65_536 - `${COMMENT_MARKER}\n${longestMarker}\n`.length;
+    for (const [index, chunk] of splitComment(text, capacity).entries()) {
+      const part = `final:${index}`;
+      const posted = this.messages.find(part)?.ref;
+      if (posted) {
+        this.created.push(posted);
+        continue;
+      }
+      const res = await this.postComment(part, chunk);
       if (res.isErr()) return Result.err(res.error);
-      const id = res.value.id;
-      this.created.push({
-        platform: "github",
-        channelId: this.sessionRef.channelId,
-        messageId: String(id),
-      });
+      const ref = this.refOf(res.value.id);
+      this.messages.created(this.messages.claim(part).key, ref);
+      this.created.push(ref);
     }
     return Result.ok({ created: this.created, last: this.created[this.created.length - 1]! });
   }
@@ -216,6 +266,7 @@ export class GithubOutputStream implements SurfaceOutputStream {
   /** During `finish`, no other comment follows the one that is on its way. */
   async abort(_reason?: string): Promise<SurfaceOperationResult<void>> {
     this.retries.cancel();
+    for (const { key, ref } of this.messages.list()) if (!ref) this.messages.removed(key);
     return Result.ok(undefined);
   }
 }

@@ -16,7 +16,7 @@ import { DurableWorkflowStore } from "../src/durable-workflow-store";
 import { revision, run } from "./helpers/workflow-records";
 import { createWorkflowTestBlobStore } from "./workflow-test-blob-store";
 import { canonicalJsonSha256, sha256 } from "../src/workflow-definition";
-import { type WorkflowCompletionTarget } from "../src/workflow-domain";
+import { type WorkflowCompletionTarget, type WorkflowRun } from "../src/workflow-domain";
 import type { WorkflowEngine } from "../src/workflow-engine";
 import { compileWorkflowSourceResult } from "../src/workflow-source-compiler";
 
@@ -137,17 +137,17 @@ export class OutageRawBus extends LiveCapturingRawBus {
   readonly failedPublications: string[] = [];
   failedFetches = 0;
   outputSubscriptions = 0;
-  failedOutputSubscriptions = 0;
   private away: PromiseWithResolvers<never> | null = null;
-  private outage = Promise.withResolvers<never>();
+  private readonly outputInterruptions = new Set<(interrupted: boolean) => void>();
   goAway(): void {
-    this.away = this.outage;
-    this.outage.promise.catch(() => undefined);
-    this.outage.reject(new Error("Connection is closed."));
+    this.away = Promise.withResolvers<never>();
+    this.away.promise.catch(() => undefined);
+    this.away.reject(new Error("Connection is closed."));
+    for (const tell of this.outputInterruptions) tell(true);
   }
   comeBack(): void {
     this.away = null;
-    this.outage = Promise.withResolvers<never>();
+    for (const tell of this.outputInterruptions) tell(false);
   }
   override async publish<TData>(
     message: Omit<Message<TData>, "id" | "ts">,
@@ -164,20 +164,19 @@ export class OutageRawBus extends LiveCapturingRawBus {
     this.failedFetches += 1;
     return await this.away.promise;
   }
-  /** The engine reports a broken lifecycle as fatal, so only the output ends here. */
   override async openTestSubscription(
     topic: string,
     options: SubscriptionOptions,
     handler: TestRawMessageHandler,
   ) {
     if (this.away && topic.startsWith("out.req.")) {
-      this.failedOutputSubscriptions += 1;
       return await this.away.promise;
     }
     const subscription = await super.openTestSubscription(topic, options, handler);
     if (!topic.startsWith("out.req.")) return subscription;
     this.outputSubscriptions += 1;
-    return { ...subscription, done: this.outage.promise };
+    if (options.onInterruption) this.outputInterruptions.add(options.onInterruption);
+    return subscription;
   }
 }
 export class FailingWorkflowRunPublishRawBus extends LiveCapturingRawBus {
@@ -245,7 +244,9 @@ export function createApprovedRun(
   options: {
     args?: Record<string, boolean>;
     maxOutputBytes?: number;
+    maxTotalAgents?: number;
     completionTarget?: WorkflowCompletionTarget;
+    progressTarget?: WorkflowRun["progressTarget"];
     canonicalWorkspaceRoot?: string;
     operationIdleTimeoutMs?: number;
     originUserId?: string | null;
@@ -255,7 +256,9 @@ export function createApprovedRun(
   const {
     args = {},
     maxOutputBytes = 10000,
+    maxTotalAgents = 4,
     completionTarget = { kind: "detached" },
+    progressTarget = null,
     canonicalWorkspaceRoot = process.cwd(),
     operationIdleTimeoutMs = 2000,
     originUserId = "user-1",
@@ -267,7 +270,7 @@ export function createApprovedRun(
     properties: { timeout: { type: "boolean" } },
   };
   const resources = normalizeWorkflowResourcePolicy({
-    agents: { maxConcurrent: 2, maxTotal: 4 },
+    agents: { maxConcurrent: 2, maxTotal: maxTotalAgents },
     maxNestingDepth: 4,
     operationIdleTimeoutMs,
     waits: ["reply", "sleep"],
@@ -302,6 +305,7 @@ export function createApprovedRun(
         projectCwd: canonicalWorkspaceRoot,
       },
       completionTarget,
+      progressTarget,
       createdAt: 1,
       updatedAt: 1,
     },

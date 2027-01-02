@@ -13,6 +13,7 @@
     "./discord-request-router": "./src/discord-request-router.ts",
     "./discord-request-router/common": "./src/discord-request-router/common.ts",
     "./discord-request-router/context": "./src/discord-request-router/context.ts",
+    "./discord-request-router/dead-letters": "./src/discord-request-router/dead-letters.ts",
     "./discord-request-router/decisions": "./src/discord-request-router/decisions.ts",
     "./discord-request-router/gate": "./src/discord-request-router/gate.ts",
     "./discord-request-router/publish": "./src/discord-request-router/publish.ts",

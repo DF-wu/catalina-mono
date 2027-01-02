@@ -6,6 +6,10 @@
   "exports": {
     "./cron": "./src/cron.ts",
     "./durable-workflow-store": "./src/durable-workflow-store.ts",
+    "./schedules/schedule-domain": "./src/schedules/schedule-domain.ts",
+    "./schedules/schedule-prompt": "./src/schedules/schedule-prompt.ts",
+    "./schedules/schedule-service": "./src/schedules/schedule-service.ts",
+    "./schedules/schedule-store": "./src/schedules/schedule-store.ts",
     "./subagent-delegation": "./src/subagent-delegation.ts",
     "./subagent-display": "./src/subagent-display.ts",
     "./subagent-follow-up": "./src/subagent-follow-up.ts",
@@ -38,6 +42,7 @@
     "@types/bun": "^1.5.0"
   },
   "dependencies": {
+    "@stanley2058/lilac-agent": "workspace:*",
     "@stanley2058/lilac-blob-storage": "workspace:*",
     "@stanley2058/lilac-client-protocol": "workspace:*",
     "@stanley2058/lilac-coding-tools": "workspace:*",

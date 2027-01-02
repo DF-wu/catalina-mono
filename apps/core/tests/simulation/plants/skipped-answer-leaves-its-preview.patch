@@ -1,0 +1,35 @@
+scenario: tools
+cases: 300
+parameters: kit=files
+A model decides that nobody needs an answer, and Core leaves the preview in the chat, both when the decision comes and
+at the end of the run. `work-settles-in-one-life` must notice, with a reply that is left over.
+
+diff --git a/apps/core/src/surface/bridge/subscribe-from-bus.ts b/apps/core/src/surface/bridge/subscribe-from-bus.ts
+--- a/apps/core/src/surface/bridge/subscribe-from-bus.ts
++++ b/apps/core/src/surface/bridge/subscribe-from-bus.ts
+@@ -2356,7 +2356,7 @@
+                   !relayStream.visibleTextAcc.trim() &&
+                   isCaughtUp &&
+                   !(eventRun !== undefined && isLaterRunKnown(eventRun)) &&
+-                  platform === "discord"
++                  platform === "github"
+                 ) {
+                   const discarded = await captureBusToAdapterEffect(
+                     "abort-output",
+@@ -2418,8 +2418,6 @@
+                 if (postsOnlyFiles) await withdrawText();
+ 
+                 if (delivery === "skip" && !postsOnlyFiles) {
+-                  // The agent can have sent only files, and then these are its answer.
+-                  messages.discard(({ part }) => !readSoFar.mayLackFiles || !isOfFiles(part!));
+                   await superviseBusToAdapterCleanup([
+                     () =>
+                       runBusToAdapterBestEffort({
+@@ -2428,7 +2426,6 @@
+                           await abortOut("skip");
+                         },
+                       }),
+-                    () => cleanupSkippedOutput(createdOutputRefs),
+                     deleteUnlinkedCheckpointCandidate,
+                     endAnswer,
+                     clearIngressAcknowledgement,

@@ -1,3 +1,5 @@
+import { Result } from "better-result";
+
 import type { SurfaceAdapter } from "@stanley2058/lilac-surface-contracts/adapter";
 import type {
   SurfaceQuestionAnswerHandler,
@@ -9,9 +11,17 @@ import type {
   SurfaceQuestionSummary,
   SurfaceQuestionTerminalState,
 } from "@stanley2058/lilac-surface-contracts/question";
+import type {
+  ContentOpts,
+  MsgRef,
+  MsgRefFor,
+  SendOpts,
+  SessionRefFor,
+} from "@stanley2058/lilac-surface-contracts/types";
 import {
   buildDiscordQuestionCustomActionId,
   buildDiscordQuestionOptionActionId,
+  parseDiscordQuestionActionId,
 } from "./discord-question-interactions";
 
 export type DiscordQuestionAnswerSource = {
@@ -61,7 +71,7 @@ function answeredText(summary: SurfaceQuestionSummary): string {
 
 export function discordQuestionInteractionContent(
   update: SurfaceQuestionInteractionUpdate,
-): Parameters<SurfaceAdapter["editMsg"]>[1] {
+): ContentOpts {
   switch (update.state) {
     case "pending":
       return {
@@ -101,32 +111,63 @@ function terminalColor(state: SurfaceQuestionTerminalState): number {
   }
 }
 
+function terminalContent(state: SurfaceQuestionTerminalState): ContentOpts {
+  return {
+    text: terminalText(state),
+    format: "markdown",
+    accentColor: terminalColor(state),
+    actions: [],
+  };
+}
+
+function toDiscordRef({ channelId, messageId }: MsgRef): MsgRefFor<"discord"> {
+  return { platform: "discord", channelId, messageId };
+}
+
 export function createDiscordQuestionPort(input: {
   readonly adapter: SurfaceAdapter;
   readonly answers: DiscordQuestionAnswerSource;
 }): SurfaceQuestionPort<"discord"> {
+  const send = async (
+    sessionRef: SessionRefFor<"discord">,
+    questionCallId: string,
+    content: ContentOpts,
+    options: Omit<SendOpts, "cardKey">,
+  ) => {
+    const cardKey = JSON.stringify(["question-card", questionCallId]);
+    const sent = await input.adapter.sendMsg(sessionRef, content, { ...options, cardKey });
+    return sent.map(toDiscordRef);
+  };
   return {
-    present: async ({ sessionRef, replyTo, prompt }) =>
-      await input.adapter
-        .sendMsg(
-          sessionRef,
-          discordQuestionInteractionContent({ state: "pending", prompt }),
-          replyTo ? { replyTo, notifyReply: true } : undefined,
-        )
-        .then((sent) =>
-          sent.map((ref) => ({
-            platform: "discord" as const,
-            channelId: ref.channelId,
-            messageId: ref.messageId,
-          })),
-        ),
+    present: async ({ sessionRef, questionCallId, replyTo, prompt }) =>
+      await send(
+        sessionRef,
+        questionCallId,
+        discordQuestionInteractionContent({ state: "pending", prompt }),
+        replyTo ? { replyTo, notifyReply: true } : {},
+      ),
+    update: async ({ messageRef, update }) =>
+      await input.adapter.editMsg(messageRef, discordQuestionInteractionContent(update)),
     finish: async ({ messageRef, state }) =>
-      await input.adapter.editMsg(messageRef, {
-        text: terminalText(state),
-        format: "markdown",
-        accentColor: terminalColor(state),
-        actions: [],
+      await input.adapter.editMsg(messageRef, terminalContent(state)),
+    presentEnd: async ({ sessionRef, questionCallId, state, presentedAt }) =>
+      await send(sessionRef, questionCallId, terminalContent(state), {
+        silent: true,
+        cardKeySince: presentedAt,
       }),
+    findCard: async ({ sessionRef, postedAfter, hasToken }) => {
+      const found = await input.adapter.findCard?.(sessionRef, {
+        postedAfter,
+        isCard: ({ actionIds }) => {
+          const matches = actionIds.map((actionId) => {
+            const action = parseDiscordQuestionActionId(actionId);
+            return action !== null && hasToken(action.token);
+          });
+          return matches.some(Boolean);
+        },
+      });
+      return (found ?? Result.ok(null)).map((ref) => ref && toDiscordRef(ref));
+    },
     subscribeAnswers: async (handler, handleActivity) =>
       await input.answers.subscribeQuestionAnswers(handler, handleActivity),
   };

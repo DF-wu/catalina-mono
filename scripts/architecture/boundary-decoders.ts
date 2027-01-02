@@ -23,6 +23,7 @@ export const BOUNDARY_DECODERS: Readonly<
       "formatRequestSecretToolArgs",
       "createRequestSecretTool.execute",
     ],
+    "apps/core/src/tools/schedule.ts": ["formatScheduleToolArgs", "createScheduleTool.execute"],
     "apps/installer/src/config-document.ts": ["getConfigValue", "expandMergedParent"],
     "apps/installer/src/deployment.ts": ["validateDeploymentInputs", "startDeployment"],
     "apps/installer/src/optional.ts": [
@@ -49,6 +50,7 @@ export const BOUNDARY_DECODERS: Readonly<
     "packages/request-delivery/src/core-integration.ts": [
       "refine.<callback@1>@3",
       "corePreparedEnvelopeFromCommand",
+      "readDamagedCoreRequest.map.<callback@1>",
     ],
     "packages/request-delivery/src/durable-request-bus.ts": [
       "createDurableCoreRequestBus.bus.publish",
@@ -104,6 +106,7 @@ export const BOUNDARY_DECODERS: Readonly<
     ],
     "packages/utils/openai-decision-model.ts": ["decodeOpenAIDecisionRequestBody"],
     "packages/utils/openai-responses-websocket-fetch.ts": ["decodeResponsesRequestBody"],
+    "packages/utils/scripts/model-listings.ts": ["decodeListing"],
     "packages/utils/server-compaction-request.ts": [
       "isServerCompactionTrigger",
       "decodeServerCompactionPayload",
@@ -166,7 +169,7 @@ export const BOUNDARY_DECODERS: Readonly<
       "decodeWebBootstrap",
       "decodeWebAuthInfo",
       "decodeWebDevices",
-      "decodeWebUploadError",
+      "decodeWebError",
       "decodeWebVoiceTranscription",
     ],
     "apps/web/src/resource-preview.ts": ["decodeResourcePreview"],
@@ -250,7 +253,8 @@ export const BOUNDARY_DECODERS: Readonly<
       "exchangeCodeForTokensResult",
       "exchangeRefreshToken",
     ],
-    "packages/utils/model-catalog-cache.ts": ["ModelCatalogCache.refresh"],
+    "packages/utils/model-catalog-cache.ts": ["ModelCatalogCache.refreshRegistry"],
+    "packages/utils/model-catalog-curation.ts": ["decodeCuratedCatalog"],
     "packages/utils/model-catalog-schema.ts": [
       "decodeModelsDevRegistry",
       "decodeModelsDevProviderInfo",
@@ -368,6 +372,7 @@ export const BOUNDARY_DECODERS: Readonly<
     ],
     "packages/utils/agent-prompts.ts": ["parsePromptTemplateState"],
     "packages/utils/build-info.ts": ["decodeBuildInfo"],
+    "packages/workflow/src/schedules/schedule-store.ts": ["decodeScheduleRow"],
     "packages/workflow/src/workflow-action-resolver.ts": ["decodeWorkflowActionOutboxEvent"],
     "packages/workflow/src/workflow-artifact-persistence-codec.ts": ["decodeWorkflowValueArtifact"],
     "packages/workflow/src/workflow-persistence-codec.ts": [
@@ -431,7 +436,7 @@ export const BOUNDARY_DECODERS: Readonly<
     ],
     "apps/core/src/surface/bridge/bus-agent-runner.ts": [
       "formatBusAgentRunnerDrainFailureForLog",
-      "startBusAgentRunner.handleCmdRequestMessage.<callback>",
+      "startBusAgentRunner.handleCmdRequestMessage.taken.<callback>",
       "startBusAgentRunner.drainSessionQueue.reportAgentActivityError",
       "startBusAgentRunner.drainSessionQueue.decideIdleRecovery",
       "getSubagentOkFromResult",
@@ -463,6 +468,7 @@ export const BOUNDARY_DECODERS: Readonly<
       "normalizeStringArray",
       "normalizeBooleanTrue",
       "normalizeOptionalString",
+      "normalizeWholeStringArray",
       "normalizeSubagentProfile",
       "normalizeOptionalFiniteNumber",
       "normalizeModelReasoningEffort",
@@ -477,6 +483,7 @@ export const BOUNDARY_DECODERS: Readonly<
       "parseBufferedForActiveRequestIdFromRaw",
       "parseDiscordInputRefFromRaw",
       "getChainMessageIdsFromRaw",
+      "getPromptMessageIdsFromRaw",
       "getParticipantUserIdsFromRaw",
       "parseSubagentMetaFromRaw",
       "parseCustomCommandFromRaw",
@@ -548,6 +555,7 @@ export const BOUNDARY_DECODERS: Readonly<
       "consumeAtomicToolResultStream",
       "settleAtomicToolCallImpl",
       "cleanupFailedAtomicToolCall",
+      "executeAtomicToolCallResult",
       "finalizeSettledAtomicToolCall",
     ],
     "packages/agent/auto-compaction.ts": [
@@ -566,7 +574,12 @@ export const BOUNDARY_DECODERS: Readonly<
       "summarizePrompt.onError",
     ],
     "packages/agent/context-overflow.ts": ["visit", "isLikelyContextOverflowError"],
-    "packages/agent/provider-error-status.ts": ["errorChain", "readErrorStatus", "readNumber"],
+    "packages/agent/provider-error-status.ts": [
+      "errorChain",
+      "readErrorStatus",
+      "readNumber",
+      "readRetryAfterMs",
+    ],
     "packages/agent/session-continuation.ts": [
       "parseStrictJsonValue",
       "normalizeCanonicalValue",
@@ -596,6 +609,7 @@ export const BOUNDARY_DECODERS: Readonly<
     "packages/claude-code-bridge/claude-code-run.ts": ["boundedExternalFailure"],
     "packages/claude-code-bridge/claude-code-tools.ts": ["mapToolResultOutputToMcpResult"],
     "packages/coding-tools/src/instructions.ts": ["decodePreviouslyLoadedInstructionPaths"],
+    "packages/coding-tools/src/schemas.ts": ["inferReadStartType"],
     "packages/conversation-memory/src/thread-materializer-worker-isolate.ts": [
       "addEventListener.<callback@2>",
     ],
@@ -606,7 +620,7 @@ export const BOUNDARY_DECODERS: Readonly<
     "packages/conversation-memory/src/thread-materializer-worker.ts": [
       "startConversationThreadMaterializer.configureWorker.<callback>@1",
     ],
-    "packages/event-bus/event-bus-failure.ts": ["isEventBusUnavailable"],
+    "packages/event-bus/event-bus-failure.ts": ["isEventBusUnavailable", "isRedisUnavailable"],
     "packages/conversation-memory/src/thread-service.ts": [
       "signalConversationThreadDefect",
       "classifyConversationThreadGenerationFailure",
@@ -731,8 +745,10 @@ export const BOUNDARY_DECODERS: Readonly<
     ],
     "packages/surface-discord/src/discord-message-meta.ts": ["normalizeFlagsNumber"],
     "packages/surface-discord/src/discord-request-router.ts": [
-      "startDiscordRequestRouter.subscribeTopic.<callback@3>@3.captureRouterRouting.<callback@2>@2",
-      "startDiscordRequestRouter.publishDebouncedBatch",
+      "startDiscordRequestRouter.routeMessage",
+      "startDiscordRequestRouter.replaceWaitingMessage",
+      "startDiscordRequestRouter.describeMessage",
+      "startDiscordRequestRouter.decideOnBatch",
       "startDiscordRequestRouter.publishMissedInput",
     ],
     "packages/surface-discord/src/discord-request-router/common.ts": ["getDiscordFlags"],
@@ -827,6 +843,7 @@ export const BOUNDARY_DECODERS: Readonly<
       "captureResponsesFailure",
       "projectResponsesEvent",
     ],
+    "packages/utils/persistence.ts": ["readWrappedDriverError"],
     "packages/utils/runtime-error-format.ts": [
       "formatRuntimeErrorForLog",
       "projectRuntimeError",
@@ -851,7 +868,7 @@ export const BOUNDARY_DECODERS: Readonly<
       "DurableWorkflowStore.getLiveParentDeliverySnapshot",
       "DurableWorkflowStore.getLiveParentDeliveryState",
       "DurableWorkflowStore.matchesWorkflowRequestPolicyIdentity",
-      "DurableWorkflowStore.summarizeMeaningfulOperations.map.<callback@1>",
+      "DurableWorkflowStore.summarizeMeaningfulOperations.captureWorkflowRead.<callback@1>.map.<callback@1>",
       "DurableWorkflowStore.recordLiveParentCompletionMaterializationFailure.runWorkflowTransactionForStoreHost.<callback@2>",
     ],
     "packages/workflow/src/workflow-action-resolver.ts": ["decodeWorkflowSurfaceAction"],
@@ -868,7 +885,7 @@ export const BOUNDARY_DECODERS: Readonly<
       "validateWorkflowSourceUnchecked",
     ],
     "packages/workflow/src/workflow-domain.ts": ["normalizeWorkflowResourcePolicyResult"],
-    "packages/workflow/src/workflow-engine.ts": ["boundedError"],
+    "packages/workflow/src/workflow-engine.ts": ["agentPrompt", "boundedError"],
     "packages/workflow/src/workflow-operation-policy.ts": [
       "resolveWorkflowAgentOperationInputResult",
     ],

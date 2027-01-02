@@ -2053,7 +2053,7 @@ describe("RedisStreamsBus", () => {
     { ephemeral: true, failTick: false },
     { ephemeral: false, failTick: true },
   ]) {
-    it(`handles ${failTick ? "maintenance failure" : "owner expiry"} for ${ephemeral ? "ephemeral" : "durable"} subscriptions`, async () => {
+    it(`handles ${failTick ? "a failed maintenance before " : ""}owner expiry for ${ephemeral ? "ephemeral" : "durable"} subscriptions`, async () => {
       const redis = new Redis(TEST_REDIS_URL);
       const keyPrefix = `test:lilac-event-bus:${randomId("owner-expiry")}`;
       const stream = `${keyPrefix}:topic`;
@@ -2103,7 +2103,11 @@ describe("RedisStreamsBus", () => {
         if (failTick)
           spyOn(redis, "eval").mockRejectedValueOnce(new Error("Maintenance tick failed"));
         tick!();
-        if (ephemeral || failTick) {
+        if (failTick) {
+          expect(await redis.exists(owners[0]!)).toBe(0);
+          tick!();
+        }
+        if (ephemeral) {
           release.resolve();
           expect((await sub.done).status).toBe("error");
           expect((await sub.stop()).status).toBe("error");
@@ -2200,6 +2204,52 @@ describe("RedisStreamsBus", () => {
       await redis.quit();
     }
   });
+
+  it.each([
+    { idleMs: 0, kept: ["busy", "live", "registered"] },
+    { idleMs: 60_000, kept: ["busy", "late", "live", "registered"] },
+  ])(
+    "removes an unregistered consumer that has read nothing for $idleMs ms",
+    async ({ idleMs, kept }) => {
+      const redis = new Redis(TEST_REDIS_URL);
+      const keyPrefix = `test:lilac-event-bus:${randomId("late-read")}`;
+      const stream = `${keyPrefix}:topic`;
+      const registry = `${stream}:subscription-owners:v1`;
+      const group = managedRedisPhysicalGroup("work", "late-read");
+      const raw = createRedisStreamsBus({ redis, keyPrefix });
+      const evaluate = redis.eval.bind(redis) as (...args: unknown[]) => Promise<unknown>;
+      const evaluating = spyOn(redis, "eval").mockImplementation(((...args: unknown[]) =>
+        evaluate(
+          ...(String(args[0]).includes("'CONSUMERS'") ? [...args.slice(0, -1), idleMs] : args),
+        )) as typeof redis.eval);
+      try {
+        await redis.xadd(stream, "*", "seed", "1");
+        await redis.xgroup("CREATE", stream, group, "0");
+        await redis.xreadgroup("GROUP", group, "busy", "COUNT", 1, "STREAMS", stream, ">");
+        await redis.xgroup("CREATECONSUMER", stream, group, "late");
+        await redis.xgroup("CREATECONSUMER", stream, group, "registered");
+        await redis.set(`${stream}:owner`, "1", "PX", 60_000);
+        await redis.hset(registry, JSON.stringify([group, "registered", false]), `${stream}:owner`);
+        const subscription = (
+          await raw.subscribe(
+            "topic",
+            { mode: "work", subscriptionId: "late-read", consumerId: "live" },
+            async () => ({ disposition: "commit" }),
+          )
+        ).unwrap();
+        const consumers = (await redis.xinfo("CONSUMERS", stream, group)) as unknown[][];
+        expect(
+          [...new Set([...consumers.map(([, name]) => String(name)), "live"])].toSorted(),
+        ).toEqual([...kept]);
+        (await subscription.stop()).unwrap();
+      } finally {
+        evaluating.mockRestore();
+        await raw.close();
+        await removeBusKeys(redis, keyPrefix);
+        await redis.quit();
+      }
+    },
+  );
 
   it("gives concurrent ephemeral subscriptions distinct independently destroyed groups", async () => {
     const redis = new Redis(TEST_REDIS_URL);
@@ -2330,6 +2380,8 @@ describe("RedisStreamsBus", () => {
     if (firstAcquisition.status !== "acquired") throw new Error("First claim was not acquired");
     const first = (await bus.publishClaimedRequest(data, firstAcquisition.claim, options)).unwrap();
     expect(await redis.get(markerKey)).toBe(first.id);
+    const weekMs = 7 * 24 * 60 * 60 * 1_000;
+    expect(await redis.pttl(markerKey)).toBeWithin(weekMs - 60_000, weekMs + 1);
 
     await redis.pexpire(claimKey, 1);
     await eventually(
@@ -2388,6 +2440,35 @@ describe("RedisStreamsBus", () => {
       await raw.close();
       await removeBusKeys(redis, keyPrefix);
       redis.disconnect();
+    }
+  });
+
+  it("finds the entry that replaced a lost one", async () => {
+    const redis = new Redis(TEST_REDIS_URL);
+    const keyPrefix = `test:lilac-event-bus:${randomId("request-entry-replaced")}`;
+    const bus = createLilacBus(createRedisStreamsBus({ redis, keyPrefix }));
+    const requestDeliveryId = crypto.randomUUID();
+    const data = { requestDeliveryId, queue: "prompt" as const, messages: [] };
+    const options = { headers: { request_id: randomId("request") } };
+    const claimed = async () => {
+      const acquisition = (await bus.acquireRequestPublicationClaim(requestDeliveryId)).unwrap();
+      if (acquisition.status !== "acquired") throw new Error("Claim was not acquired");
+      return acquisition.claim;
+    };
+    try {
+      const claim = await claimed();
+      const replacement = (await bus.publishClaimedRequest(data, claim, options)).unwrap();
+      expect((await bus.confirmRequestPublication(claim, "1-1")).unwrap()).toBe("entry-missing");
+
+      const next = await claimed();
+      const found = (await bus.publishClaimedRequest(data, next, options)).unwrap();
+      expect(found).toMatchObject({ id: replacement.id, duplicate: true });
+      expect((await bus.confirmRequestPublication(next, found.id)).unwrap()).toBe("confirmed");
+      expect(await redis.xlen(`${keyPrefix}:v2:cmd.request`)).toBe(1);
+    } finally {
+      await removeBusKeys(redis, keyPrefix);
+      await bus.close();
+      await redis.quit();
     }
   });
 
@@ -2467,7 +2548,7 @@ describe("RedisStreamsBus", () => {
     const published = (
       await bus.publishClaimedRequest(data, publishedAcquisition.claim, options)
     ).unwrap();
-    expect(await bus.confirmRequestPublication(publishedAcquisition.claim, "0-0")).toEqual(
+    expect(await bus.confirmRequestPublication(publishedAcquisition.claim, entryId!)).toEqual(
       Result.ok("mismatch"),
     );
     expect(await bus.abandonRequestPublicationClaim(publishedAcquisition.claim)).toEqual(

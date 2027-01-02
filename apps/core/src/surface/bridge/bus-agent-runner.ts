@@ -1,6 +1,25 @@
 import {
+  expiredWakeOutcome,
+  hasWakeDeadline,
+  hasWakeOutput,
+  isScheduledControl,
+  skipScheduledWake,
+} from "./bus-agent-runner/scheduled-wake";
+import {
+  EXPIRED_INPUT_TEXT,
+  INTERRUPTED_TURN_TEXT,
+  interactiveExpired,
+  originalInputTime,
+  interruption,
+  recordFailedRecovery,
+  runDisruptions,
+  type DisruptionStore,
+} from "./bus-agent-runner/downtime";
+import {
   discordInputKeys,
+  withoutDiscordInput,
   discordInputMessageIds,
+  joinPromptMessageIds,
 } from "@stanley2058/lilac-surface-discord/discord-input";
 import { recoverAnthropicThinking } from "../../agent/anthropic-thinking-recovery";
 import { createModelMediaFilter } from "../../agent/model-media-filter";
@@ -8,14 +27,25 @@ import { findCatalogModel } from "@stanley2058/lilac-utils";
 import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
 import { planJobEventBoundary } from "@stanley2058/lilac-execution/jobs/job-events";
 import type { JobService } from "@stanley2058/lilac-execution/jobs/job-service";
+import type {
+  AnswerRun,
+  NewAnswerRun,
+  SqliteAnswerStore,
+} from "@stanley2058/lilac-request-delivery/answer-store";
 import type { QuestionService } from "@stanley2058/lilac-request-delivery/question-service";
 import { QuestionContinuation } from "@stanley2058/lilac-request-delivery/question-continuation";
+import type { QuestionCall } from "@stanley2058/lilac-surface-contracts/question-domain";
+import { answerValueOr } from "./relay-answer";
 import { createRunSpeedTracker } from "./bus-agent-runner/run-speed";
 import { createRunWaitTracker } from "./bus-agent-runner/run-wait";
-import { buildGeneratedMessage, generatedMessageMetadata } from "@stanley2058/lilac-agent";
+import {
+  buildGeneratedMessage,
+  generatedMessageMetadata,
+  RunSuspended,
+} from "@stanley2058/lilac-agent";
 import { customCommandUserContent } from "./bus-agent-runner/generated-command-content";
 import { expandConversationReferencesForModel } from "./conversation-references";
-import type { NativeOutputFrontier } from "@stanley2058/lilac-event-bus";
+import { OUTPUT_STREAM_TTL_SECONDS, type NativeOutputFrontier } from "@stanley2058/lilac-event-bus";
 import type { McpImageCheckpointReference } from "@stanley2058/lilac-utils/mcp-image-checkpoint";
 import {
   McpImageCheckpointRegistry,
@@ -32,6 +62,11 @@ import {
 import { createCoreClaudeComposition } from "../../agent/claude-composition";
 
 import { captureError } from "@stanley2058/lilac-utils/error-capture";
+import {
+  RetryBudget,
+  retryTemporary,
+  type RetryClock,
+} from "@stanley2058/lilac-utils/retry-temporary";
 import { consumerId } from "@stanley2058/lilac-event-bus/event-bus-consumer";
 
 import {
@@ -110,6 +145,7 @@ import {
   type RetryBackoffDelayFailed,
   type TransformMessagesContext,
   type PrepareFullModelView,
+  isCompactionSummaryMessage,
 } from "@stanley2058/lilac-agent";
 
 import fs from "node:fs/promises";
@@ -133,16 +169,13 @@ import type {
 import type {
   WorkflowLiveParentBridge,
   WorkflowLiveParentCompletion,
+  WorkflowLiveParentCompletionIdentity,
 } from "@stanley2058/lilac-workflow/workflow-live-parent-bridge";
+import type { WorkflowSubagentDispatcher } from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
 import {
-  type WorkflowSubagentDispatcher,
-  missedSteerInvocationKey,
-  WorkflowSubagentDispatchFailed,
-} from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
-import {
-  type DurableWorkflowStore,
   DurableWorkflowSqliteDriverFailure,
-  WorkflowSteerTargetCancelled,
+  type DurableWorkflowStore,
+  type WorkflowRequestTerminalReceipt,
 } from "@stanley2058/lilac-workflow/durable-workflow-store";
 import type { WorkflowUsage } from "@stanley2058/lilac-workflow/workflow-domain";
 import type { WorkflowRequestPolicy } from "@stanley2058/lilac-workflow/workflow-request-authority";
@@ -153,9 +186,11 @@ import {
   type RequestMessageCache,
   type RequestMessageCacheOwner,
 } from "../../tool-server/request-message-cache";
+import { formatDiscordMessageRequestId } from "@stanley2058/lilac-surface-contracts/request-ids";
 import {
   parseNativeRequestMetadata,
   AuthenticatedRequestProjectionInvalid,
+  isAuthenticatedRequestProjectionSemanticallyValid,
   isPersistedRecoveryAuthenticatedRequestProjectionSemanticallyValid,
   projectAuthenticatedRequest,
   type AuthenticatedRequestProjection,
@@ -172,9 +207,12 @@ import {
   heartbeatDeferredHandoffRequestId,
   extractHeartbeatSurfaceSendHandoffs,
   HEARTBEAT_HANDOFF_SESSION_ID,
+  type HeartbeatSendHandoff,
 } from "@stanley2058/lilac-transcript/heartbeat-handoff";
+import { isHeartbeatHistory } from "../../heartbeat/heartbeat-history";
 import {
   COMPACTION_CHECKPOINT_FORMAT_VERSION,
+  TranscriptStoreSqliteDriverFailure,
   type TranscriptSnapshot,
   type TranscriptStoreReadError,
   type TranscriptStore,
@@ -182,6 +220,7 @@ import {
 import { type ConversationThreadToolService } from "@stanley2058/lilac-conversation-memory/thread-service";
 import {
   createStoredMessageIdentityProjectionV1,
+  isTemporaryMaterializationFailure,
   materializeStoredMessagesV1,
   projectStoredMessagesV1,
   StoredMessageProjectionError,
@@ -193,6 +232,7 @@ import type {
   CoreAcceptedRequestWork,
   CorePreparedRequestEnvelope,
   CoreRequestOutputMetadata,
+  DamagedRequestDelivery,
   RequestDeliveryCoordinator,
   RequestDeliveryTerminalOutcome,
 } from "@stanley2058/lilac-request-delivery";
@@ -200,7 +240,6 @@ import type {
   AcceptedRequestDelivery,
   PreparedRequestDelivery,
 } from "@stanley2058/lilac-request-delivery/types";
-import { RequestDeliveryConflict } from "@stanley2058/lilac-request-delivery/types";
 import {
   type AgentRunJournal,
   type AgentRunRecoveryHead,
@@ -251,25 +290,34 @@ import {
 import { debugJsonStringify, sanitizeFilenameToken } from "./bus-agent-runner/formatting";
 
 import {
-  controlsDispatchOf,
   parseCustomCommandFromRaw,
   parseDiscordInputRefFromRaw,
+  getParticipantUserIdsFromRaw,
   isJobWakeRequestRaw,
+  scheduledWakeFrom,
   parseRequestControlFromRaw,
   parseRequestModelOverrideFromRaw,
   parseParentChannelIdFromRaw,
   parseGuildIdFromRaw,
+  getPromptMessageIdsFromRaw,
   parseRouterSessionModeFromRaw,
   parseSessionConfigIdFromRaw,
   parseSubagentMetaFromRaw,
   parseWorkflowRequestHintFromRaw,
   preserveAgentRunnerRaw,
-  requestRawReferencesMessage,
+  isRequestOfMessage,
   type AgentRunProfile,
   type AgentRunnerRaw,
   type ParsedSubagentMeta,
 } from "./bus-agent-runner/raw";
-import { createRunCheckpointWriter } from "./bus-agent-runner/run-checkpoint-writer";
+import { recordFailedChildInput, recordInterruptedWork } from "./bus-agent-runner/interrupted-work";
+import { messageOfDamagedRequest } from "./bus-agent-runner/damaged-requests";
+import { createRequestEnds, type RequestEnd } from "./bus-agent-runner/request-ends";
+import {
+  createRunCheckpointWriter,
+  restoredTurnMessageRef,
+} from "./bus-agent-runner/run-checkpoint-writer";
+import { RunNews } from "./bus-agent-runner/run-news";
 import {
   type AgentOutputPublishFailed,
   createAgentOutputPublisher,
@@ -306,11 +354,12 @@ import type {
   SurfacePrincipal,
 } from "@stanley2058/lilac-surface-contracts/types";
 import type { SurfaceProtocolResolver } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
-import { NativeStoreFailure } from "@stanley2058/lilac-native-store/errors";
+import { nativeFailure, NativeStoreFailure } from "@stanley2058/lilac-native-store/errors";
 import type { NativeOutputPublisher } from "@stanley2058/lilac-surface-native/output";
-import type {
-  NativeRunnerLifecycle,
-  NativeRunnerRequest,
+import {
+  isNativeRefusal,
+  type NativeRunnerLifecycle,
+  type NativeRunnerRequest,
 } from "@stanley2058/lilac-surface-native/runner-port";
 import { selectNativeRunMessages } from "@stanley2058/lilac-surface-native/turn-transcript";
 import type { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
@@ -321,6 +370,7 @@ import {
   consumeReasoningChunkEvent,
   createReasoningChunkState,
   createAssistantTextPartBoundaryState,
+  interruptedReplyText,
   markAssistantTextPartEnded,
   markAssistantTextPartStarted,
   removeSilentAssistantTurnMessages,
@@ -361,6 +411,7 @@ import {
   corePrimaryLineageHasCompactionCheckpoint,
   corePrimaryLineageInputEnd,
   degradeCorePrimaryLineageForMutation,
+  joinCorePrimaryLineages,
   mapCorePrimaryCompactionCurrentCanonicalStart,
   persistedCompleteLineage,
   recoverCorePrimaryLineage,
@@ -369,31 +420,40 @@ import {
   resolveTerminalCorePrimaryLineage,
   validateCorePrimaryLineageAtRunnerIntake,
 } from "./bus-agent-runner/lineage";
+import { repairLoadedHistory } from "./bus-agent-runner/history-repair";
 import {
   type AgentRunnerRetainedRequestDelivery,
   type Enqueued,
   type MissedDiscordInput,
   type QueueLifecycleAttempt,
   type SessionQueue,
-  automaticSteerDelivery,
   collectBufferedPromptEntriesForActiveRequest,
+  enqueueResumed,
   groupQueueCancellationEntries,
+  holdsAllInput,
+  pendingStartupInputs,
   isCancelControlEntry,
   mergeQueuedControlsForRecovery,
   mergeQueuedForSameRequest,
   missedDiscordInput,
+  nextQueuedEntry,
+  postponeEntry,
+  readDiscordMessageIds,
   removeQueuedEntriesByReference,
   settlesBefore,
   shouldCancelRunPolicyRequest,
+  isEndedBy,
   takeRecoveredCancel,
   unconsumedControlDisposition,
 } from "./bus-agent-runner/session-queue";
 import {
   applyToRunningAgent,
+  cancelRunningAgent,
+  hasFiles,
   type RunningAgentControlTarget,
   userInputText,
 } from "./bus-agent-runner/controls";
-import { subagentFollowUpRegistration } from "@stanley2058/lilac-workflow/subagent-follow-up";
+import { continueMissedSteer, type MissedSteerOutcome } from "./bus-agent-runner/missed-steer";
 import { projectAssistantTextHistory } from "@stanley2058/lilac-transcript/assistant-text-history";
 
 export class CoreStableNamedContinuationInvalid extends TaggedError(
@@ -495,20 +555,6 @@ export async function projectTranscriptMessagesForPersistence(input: {
   });
   const projection = unwrapOrSignalHostFailure(projected);
   return projection.messages;
-}
-
-function buildResumePrompt(partialText = ""): ModelMessage {
-  const base =
-    "System notice: the server restarted during your previous turn. Continue from the last stable boundary. If a tool was interrupted, treat it as failed with error: server restarted, and proceed safely.";
-  const content =
-    partialText.trim().length > 0
-      ? `${base}\n\nThe user already sees what you wrote before the restart. Continue from there without duplicating already visible text.`
-      : `${base}\n\nNo visible partial response was persisted.`;
-
-  return {
-    role: "user",
-    content,
-  };
 }
 
 function getSubagentOkFromResult(event: { readonly result: unknown }): boolean | null {
@@ -653,21 +699,29 @@ function hasToolResult(messages: readonly ModelMessage[], toolCallId: string): b
   );
 }
 
-function hasDeferredSubagentWorkflowResult(
+function hasSubagentResult(
   messages: readonly ModelMessage[],
-  workflowRunId: string,
+  { runId, parentToolCallId, isAwaited }: WorkflowLiveParentCompletionIdentity,
 ): boolean {
   for (const message of messages) {
     const generated = generatedMessageMetadata(message);
-    if (generated?.kind === "subagent_completion" && generated.id === workflowRunId) return true;
+    if (generated?.kind === "subagent_completion" && generated.id === runId) return true;
     if (message.role !== "tool") continue;
     for (const part of message.content) {
+      if (part.type !== "tool-result") continue;
+      // An interrupted call has an error for its result, which says nothing of the subagent.
       if (
-        part.type === "tool-result" &&
+        isAwaited &&
+        part.toolCallId === parentToolCallId &&
+        !part.output.type.startsWith("error-")
+      ) {
+        return true;
+      }
+      if (
         part.toolName === "subagent_result" &&
         part.output.type === "json" &&
         isRecord(part.output.value) &&
-        part.output.value["workflowRunId"] === workflowRunId
+        part.output.value["workflowRunId"] === runId
       ) {
         return true;
       }
@@ -716,14 +770,12 @@ export function planDeferredSubagentBoundary(input: {
   forceNextTurn: boolean;
 } {
   const consumedRunIds = input.completions
-    .filter((completion) =>
-      hasDeferredSubagentWorkflowResult(input.modelInputMessages, completion.runId),
-    )
+    .filter((completion) => hasSubagentResult(input.modelInputMessages, completion))
     .map((completion) => completion.runId);
   const consumed = new Set(consumedRunIds);
   const unconsumed = input.completions.filter((completion) => !consumed.has(completion.runId));
   const append = unconsumed.flatMap((completion) => {
-    if (hasDeferredSubagentWorkflowResult(input.canonicalMessages, completion.runId)) return [];
+    if (hasSubagentResult(input.canonicalMessages, completion)) return [];
     return [
       ...closeLegacyDeferredSubagentCalls(input.canonicalMessages, completion.runId),
       ...buildDeferredSubagentResultMessages(completion),
@@ -737,8 +789,26 @@ export function planDeferredSubagentBoundary(input: {
   };
 }
 
-function buildHeartbeatHandoffRequestId(requestId: string, index: number): string {
-  return `${requestId}:heartbeat-handoff:${index + 1}`;
+function buildHeartbeatHandoffRequestId(requestId: string, messageId: string): string {
+  return `${requestId}:heartbeat-handoff:${messageId}`;
+}
+
+/**
+ * Undefined when nothing tells which send posted the message. One tool call can send several
+ * messages, and its result tells them apart only when none of them failed.
+ */
+function handoffOfSentMessage(
+  sends: readonly HeartbeatSendHandoff[],
+  sentMessages: readonly MsgRef[],
+  index: number,
+): HeartbeatSendHandoff | undefined {
+  const resultNames = (send: HeartbeatSendHandoff, { messageId }: MsgRef) =>
+    send.toolResult.includes(messageId);
+  const message = sentMessages[index]!;
+  const named = sends.filter((send) => resultNames(send, message));
+  if (named.length === 0) return sends.length === sentMessages.length ? sends[index] : undefined;
+  const posted = sentMessages.filter((other) => resultNames(named[0]!, other));
+  return named.length === posted.length ? named[posted.indexOf(message)] : undefined;
 }
 
 export function persistHeartbeatSurfaceHandoffs(params: {
@@ -793,10 +863,9 @@ export function persistHeartbeatSurfaceHandoffs(params: {
     });
   }
 
-  for (let i = 0; i < refs.length; i += 1) {
-    const ref = refs[i]!;
-    const handoff = extracted[i] ?? fallback;
-    const handoffRequestId = buildHeartbeatHandoffRequestId(params.requestId, i);
+  for (const [index, ref] of refs.entries()) {
+    const handoff = handoffOfSentMessage(extracted, refs, index) ?? fallback;
+    const handoffRequestId = buildHeartbeatHandoffRequestId(params.requestId, ref.messageId);
 
     const storedHandoff = projectStoredMessagesV1(handoff.messages);
     if (storedHandoff.isErr()) {
@@ -831,12 +900,14 @@ export function persistHeartbeatSurfaceHandoffs(params: {
       requestId: handoffRequestId,
       created: [ref],
       last: ref,
+      fromRequestId: params.requestId,
     });
   }
 }
 
 /** `joining-input` shares the ID of a request that runs or waits; `unmatched-control` has no target. */
 type FailedIntakeKind = "request" | "joining-input" | "unmatched-control";
+type AgentOutputHeaders = Parameters<typeof createAgentOutputPublisher>[0]["headers"];
 
 const INTAKE_FAILED_TEXT = "I could not process your message. Please send it again.";
 
@@ -846,7 +917,13 @@ export type BusAgentRunnerRequestDelivery = Pick<
     CoreAcceptedRequestWork,
     CoreRequestOutputMetadata
   >,
-  "handleDelivery" | "loadAccepted" | "replaceAcceptedWork" | "terminalize"
+  | "handleDelivery"
+  | "hasEnded"
+  | "loadAccepted"
+  | "replaceAcceptedWork"
+  | "terminalize"
+  | "unfinishedPeers"
+  | "hasRequestOutcome"
 >;
 
 const AGENT_TIMEOUT_ABORT_GRACE_MS = 5_000;
@@ -854,14 +931,11 @@ const TERMINAL_CLEANUP_SHUTDOWN_WAIT_MS = 4_000;
 const SHUTDOWN_ABORT_GRACE_MS = 500;
 const COMPACTED_TOOL_CALL_SESSION_LIMIT = 1_000;
 const LIVE_PARENT_RECONCILE_MS = 1_000;
-const NATIVE_STORE_RETRY_MS = 250;
-const NOTICE_RETRY_MS = 1_000;
+const STORAGE_RETRY_LIMIT_MS = 15_000;
+const NATIVE_REJECTION = { kind: "cancelled", code: "native-admission-rejected" } as const;
 const SUBAGENT_RESULT_MATERIALIZATION_ATTEMPTS = 3;
+const HEARTBEAT_COMPACTION_TOKENS = 200_000;
 const WORKFLOW_REQUEST_CLAIM_HEARTBEAT_MS = 10_000;
-
-export function buildPersistedHeartbeatMessages(finalText: string): StoredMessageV1[] {
-  return [{ role: "assistant", content: finalText }];
-}
 
 function toolCallIdsFromMessages(messages: readonly ModelMessage[]): Set<string> {
   const ids = new Set<string>();
@@ -1273,6 +1347,13 @@ function finalAnswerOf(message: ModelMessage | undefined): string | undefined {
   return parts.length > 0 ? parts.map(({ text }) => text).join("") : undefined;
 }
 
+function noteQuestionProgress(run: { lastProgressAt?: number }, calls: readonly QuestionCall[]) {
+  for (const call of calls) {
+    if (call.state !== "answered" && call.state !== "cancelled") continue;
+    run.lastProgressAt = Math.max(run.lastProgressAt ?? call.updatedAt, call.updatedAt);
+  }
+}
+
 export async function startBusAgentRunner(params: {
   questions?: QuestionService;
   jobs?: JobService;
@@ -1280,9 +1361,15 @@ export async function startBusAgentRunner(params: {
   blobStore: BlobStore;
   resourceAccess?: Pick<ResourceAccess, "describe" | "open">;
   requestDelivery?: BusAgentRunnerRequestDelivery;
+  /** Numbers the runs whose answers a relay posts. Without it, the relay tells them apart by time. */
+  answers?: DisruptionStore &
+    Pick<SqliteAnswerStore, "get" | "beginRun" | "numberUnstoredRun" | "beginUnstoredRun">;
   onRequestSettled?: (requestDeliveryId: string) => void;
   /** Without it, an input that missed its request stays accepted until a start that has it. */
   resubmitMissedInput?: DiscordRequestRouter["resubmitMissedInput"];
+  resubmitMissedScheduledRun?: DiscordRequestRouter["resubmitMissedScheduledRun"];
+  /** The time between two attempts of a write or read that a store refused. */
+  retryClock?: RetryClock;
   createNativeOutput?: (input: {
     readonly getSafetyMode: () => SessionSafetyMode | undefined;
     readonly requestId: string;
@@ -1380,6 +1467,7 @@ export async function startBusAgentRunner(params: {
   reportFatalPanic: (panic: Panic) => void;
 }) {
   const { bus, subscriptionId } = params;
+  const runnerStartedAt = Date.now();
 
   const logger = createLogger({
     module: "bus-agent-runner",
@@ -1430,6 +1518,10 @@ export async function startBusAgentRunner(params: {
     [...sessionDrainOperations.values()].flatMap((operations) => [...operations]);
   const cancelledByRequestId = new Set<string>();
   const reservedQueueEntries = new Set<Enqueued>();
+  /** Deliveries that a handler of the bus works on now. */
+  const intakes = new Set<string>();
+  type IntakeEnd = Promise<ResultType<void, BusAgentRunnerDeliveryError>>;
+  const endingIntakes = new Map<string, IntakeEnd>();
   const queueLifecycleAttempts = new Map<string, QueueLifecycleAttempt>();
   const shutdownAbortRequestIds = new Set<string>();
   const requestMessageCache = params.requestMessageCache ?? createRequestMessageCache();
@@ -1484,6 +1576,55 @@ export async function startBusAgentRunner(params: {
     markRunTerminal,
   } = runCheckpointWriter;
 
+  /** A run repeats what a store does not take or give for this long, and then leaves its request accepted. */
+  const storageRetries = new RetryBudget(params.retryClock, STORAGE_RETRY_LIMIT_MS);
+  const unstoredAnswers = new Map<string, NewAnswerRun & { readonly isNumbered: boolean }>();
+  /** The next start reads what waits for the end of a request, because a stop closes the stores of the listeners. */
+  function onRequestSettled(requestDeliveryId: string): void {
+    if (!stopped) params.onRequestSettled?.(requestDeliveryId);
+  }
+
+  const requestEnds = createRequestEnds({
+    requestDelivery: params.requestDelivery,
+    journal: runCheckpointWriter.journal,
+    storeAnswerRun,
+    releaseRunCheckpointBlobs,
+    onRequestSettled,
+    supervise: (repetition) => void ignoreDetachedFailure(superviseDetachedOperation(repetition)),
+    logger,
+    clock: params.retryClock,
+  });
+
+  function rejectedNativeInput(requestDeliveryId: string): NonNullable<RequestEnd["settleNative"]> {
+    return async () =>
+      (await params.nativeExecution?.rejected?.(requestDeliveryId)) ?? Result.ok(undefined);
+  }
+
+  function nativeEndOf(
+    entry: Enqueued,
+    outcome: RequestDeliveryTerminalOutcome,
+  ): RequestEnd["settleNative"] {
+    const { nativeExecution } = params;
+    const { requestDeliveryId, requestId, sessionId, raw } = entry;
+    if (entry.requestClient !== "native" || !requestDeliveryId || !nativeExecution)
+      return undefined;
+    if (outcome.kind !== "failed") return rejectedNativeInput(requestDeliveryId);
+    return () =>
+      nativeExecution.settled({ requestId, requestDeliveryId, sessionId, raw }, "failed");
+  }
+
+  /** The end of an entry that no run took, with everything that the entry had taken. */
+  function endOfQueuedEntry(entry: Enqueued, outcome: RequestDeliveryTerminalOutcome): RequestEnd {
+    return {
+      requestId: entry.requestId,
+      sessionId: entry.sessionId,
+      requestDeliveryId: entry.requestDeliveryId,
+      outcome,
+      retained: entry.retainedRequestDeliveries,
+      settleNative: nativeEndOf(entry, outcome),
+    };
+  }
+
   async function resumeQueueLifecycleAttempt(
     attempt: QueueLifecycleAttempt,
     state: SessionQueue,
@@ -1495,6 +1636,10 @@ export async function startBusAgentRunner(params: {
     }
     while (attempt.pendingGroups.length > 0) {
       const group = attempt.pendingGroups[0]!;
+      for (const queued of group.entries) {
+        if (queued.queue !== "prompt") continue;
+        await recordUnclaimedWorkflowEnd(queued, "cancelled", attempt.detail);
+      }
       if (group.isOwnRequest || !group.isMissedInput) {
         await publishLifecycle({
           bus,
@@ -1507,30 +1652,15 @@ export async function startBusAgentRunner(params: {
           detail: attempt.detail,
         });
       }
-      if (params.requestDelivery) {
-        for (const queued of group.entries) {
-          if (!queued.requestDeliveryId) continue;
-          const terminalized = await params.requestDelivery.terminalize({
-            requestDeliveryId: queued.requestDeliveryId,
-            outcome: {
-              kind: "cancelled",
-              code:
-                attempt.kind === "buffered-absorption"
-                  ? "absorbed-into-active-control"
-                  : "cancelled-while-queued",
-            },
-            transportCommitRequired: true,
-          });
-          // The request that takes over a missed input can end it first.
-          const failure = terminalized.match({
-            ok: () => null,
-            err: (error) =>
-              attempt.kind !== "buffered-absorption" && RequestDeliveryConflict.is(error)
-                ? null
-                : error,
-          });
-          if (failure) return signalBusAgentRunnerHostFailure(failure);
-        }
+      const code =
+        attempt.kind === "buffered-absorption"
+          ? "absorbed-into-active-control"
+          : "cancelled-while-queued";
+      for (const queued of group.entries) {
+        const stored = await requestEnds.store(
+          endOfQueuedEntry(queued, { kind: "cancelled", code }),
+        );
+        if (stored.isErr()) return signalBusAgentRunnerHostFailure(stored.error);
       }
       removeQueuedEntriesByReference(state.queue, group.entries);
       for (const queued of group.entries) {
@@ -1627,10 +1757,10 @@ export async function startBusAgentRunner(params: {
       );
     };
     if (nativeBlockedSessions.has(sessionId)) return;
-    const dequeues = nextDequeueableEntry(state) !== undefined;
+    const next = nextDequeueableEntry(state);
     const operation = superviseDrain();
     void ignoreDetachedFailure(operation);
-    if (!dequeues) {
+    if (!next) {
       evictIdleSession(sessionId);
       return;
     }
@@ -1650,8 +1780,23 @@ export async function startBusAgentRunner(params: {
         try: () => drainSessionQueue(sessionId, state),
         catch: captureError,
       });
-      if (drained.isErr()) superviseDetachedDrain(drained.error.cause);
+      if (drained.isErr()) goOnAfterFailure(drained.error.cause);
     }
+
+    /** The request stays accepted, and the maintenance takes it up again. The later ones need not wait for it. */
+    function goOnAfterFailure<ErrorCause>(error: ErrorCause): void {
+      superviseDetachedDrain(error);
+      if (state.dequeued === next) releaseSession(state);
+      if (!state.running) startSessionQueueDrain(sessionId, state);
+    }
+  }
+
+  function releaseSession(state: SessionQueue): void {
+    state.agent = null;
+    state.activeRequestId = null;
+    state.activeRun = null;
+    state.dequeued = undefined;
+    state.running = false;
   }
 
   type CmdRequestMessage = Extract<
@@ -1678,6 +1823,11 @@ export async function startBusAgentRunner(params: {
         }),
       );
     }
+    const ending = endingIntakes.get(msg.data.requestDeliveryId);
+    if (ending) return ending;
+    using intake = new DisposableStack();
+    intakes.add(msg.data.requestDeliveryId);
+    intake.defer(() => intakes.delete(msg.data.requestDeliveryId));
     const pendingAttempt = queueLifecycleAttempts.get(msg.id);
     if (
       pendingAttempt &&
@@ -1703,6 +1853,19 @@ export async function startBusAgentRunner(params: {
     }
 
     if (requestClient === "native") {
+      // Validation can move a missed steer to another turn. Redis can redeliver it after it ended.
+      const ended =
+        params.requestDelivery?.hasEnded(msg.data.requestDeliveryId) ?? Result.ok(false);
+      if (ended.isErr()) {
+        if (ended.error._tag === "RequestDeliveryNotFound") return Result.ok(undefined);
+        return Result.err(
+          new BusAgentRunnerIntakeFailed({
+            cause: ended.error,
+            message: "Could not check whether the native request already ended",
+          }),
+        );
+      }
+      if (ended.value) return Result.ok(undefined);
       const validated = validateNativeRequest({
         requestId,
         requestDeliveryId: msg.data.requestDeliveryId,
@@ -1710,7 +1873,7 @@ export async function startBusAgentRunner(params: {
         raw: preserveAgentRunnerRaw(msg),
       });
       if (validated.isErr()) {
-        if (!isNativeStoreReadFailure(validated.error))
+        if (isNativeRefusal(validated.error))
           return rejectNativeDelivery(msg.data.requestDeliveryId, validated.error);
         return Result.err(
           new BusAgentRunnerIntakeFailed({
@@ -1751,6 +1914,7 @@ export async function startBusAgentRunner(params: {
       );
     }
     const acceptedRecord = pendingRecord ?? acceptedDecision?.record ?? null;
+    const clockOffset = Date.now() - performance.now();
     const reconcileAcceptedProjectionFailure = async (
       error: BusAgentRunnerDeliveryError,
     ): Promise<ResultType<void, BusAgentRunnerDeliveryError>> => {
@@ -1833,7 +1997,8 @@ export async function startBusAgentRunner(params: {
       | undefined;
     let intakeError: BusAgentRunnerOperationFailed | undefined;
     let parkPending = false;
-    const intakeResult: ResultType<void, BusAgentRunnerDeliveryError> = await (async (): Promise<
+    const loadsFiles = Promise.withResolvers<"loads-files">();
+    const taken: Promise<ResultType<void, BusAgentRunnerDeliveryError>> = (async (): Promise<
       ResultType<void, BusAgentRunnerDeliveryError>
     > => {
       const attempted = await Result.tryPromise({
@@ -1922,10 +2087,18 @@ export async function startBusAgentRunner(params: {
 
             const intakeRunProfile = parseSubagentMetaFromRaw(raw).profile;
             if (intakeRunProfile === "primary" && !isJobWakeRequestRaw(raw)) {
-              params.jobs?.noteUserInput(sessionId);
+              if (!parseRequestControlFromRaw(raw).cancel) params.jobs?.noteUserInput(sessionId);
+              else if (requestClient !== "unknown") params.jobs?.holdWakes(sessionId);
             }
             const entry: Enqueued = {
-              ...(acceptedRecord ? { requestDeliveryId: acceptedRecord.requestDeliveryId } : {}),
+              ...(acceptedRecord
+                ? {
+                    requestDeliveryId: acceptedRecord.requestDeliveryId,
+                    acceptedWork: acceptedRecord.work,
+                    promptComposedTs: acceptedRecord.createdAt,
+                    clockOffset,
+                  }
+                : {}),
               requestId,
               sessionId,
               requestClient,
@@ -1943,6 +2116,7 @@ export async function startBusAgentRunner(params: {
               }),
               modelOverride: deliveryData.modelOverride,
               raw,
+              promptMessageIds: getPromptMessageIdsFromRaw(raw),
               authenticatedOrigin: authenticatedRequest?.authenticatedOrigin,
               currentTurnUserId: trustedProjection.authenticatedOrigin?.userId,
               currentTurnMessageRef: trustedProjection.authenticatedOrigin?.messageRef,
@@ -2018,15 +2192,15 @@ export async function startBusAgentRunner(params: {
               code: string,
             ): Promise<boolean> => {
               const followUp =
-                kind === "abandoned" && requestControl.autoFollowUp
+                kind === "abandoned" && code !== "target-expired" && requestControl.autoFollowUp
                   ? await followUpMissedSteer(entry)
                   : "skipped";
-              if (!entry.requestDeliveryId || !params.requestDelivery) return true;
-              if (followUp === "retry") {
-                params.onRequestSettled?.(entry.requestDeliveryId);
+              if (followUp === "unstored") {
+                keepMissedSteer(state, entry);
                 return true;
               }
               const outcome = followUpOutcome(followUp, { kind, code });
+              if (!entry.requestDeliveryId || !params.requestDelivery) return true;
               const terminalized = await params.requestDelivery.terminalize({
                 requestDeliveryId: entry.requestDeliveryId,
                 outcome,
@@ -2048,6 +2222,7 @@ export async function startBusAgentRunner(params: {
               code: string,
               checkpoint:
                 | { readonly kind: "canonical" }
+                | { readonly kind: "prompted" }
                 | {
                     readonly kind: "queued";
                     readonly inputId: AgentInputQueueId;
@@ -2058,6 +2233,9 @@ export async function startBusAgentRunner(params: {
               if (checkpoint.kind === "queued") {
                 state.activeRun?.queuedControlEntries.set(checkpoint.inputId, appliedEntry);
               }
+              if (checkpoint.kind === "prompted" && state.activeRun) {
+                state.activeRun.unreadControls = [...state.activeRun.unreadControls, appliedEntry];
+              }
               if (!entry.requestDeliveryId || !params.requestDelivery || !state.activeRun) return;
               if (!state.activeRun.retainedRequestDeliveries.has(entry.requestDeliveryId)) {
                 state.activeRun.retainedRequestDeliveries.set(entry.requestDeliveryId, {
@@ -2067,6 +2245,15 @@ export async function startBusAgentRunner(params: {
               }
               if (checkpoint.kind === "canonical") {
                 state.activeRun.checkpointedRetainedRequestDeliveryIds.add(entry.requestDeliveryId);
+                return;
+              }
+              if (checkpoint.kind === "prompted") {
+                const inputId = `prompt-${entry.requestDeliveryId}`;
+                state.activeRun.retainedRequestDeliveryByInputId.set(
+                  inputId,
+                  entry.requestDeliveryId,
+                );
+                state.activeRun.checkpointWriter.deferredInputIds.add(inputId);
                 return;
               }
               if (checkpoint.kind === "queued") {
@@ -2140,6 +2327,12 @@ export async function startBusAgentRunner(params: {
             }
 
             const dropCancelNoTarget = async (reason: string) => {
+              const target = pendingCancellationPeer(entry, state);
+              if (target.isErr()) {
+                intakeError = target.error;
+                return;
+              }
+              if (target.value) return;
               logger.debug(
                 "dropping cancel request with no target",
                 formatBridgeLogContext({
@@ -2255,12 +2448,17 @@ export async function startBusAgentRunner(params: {
               });
             };
             const routeAfterTargetEnded = async (): Promise<void> => {
+              // The next start recovers it.
+              if (draining) return;
               // The ended run may have evicted this session's state while the control loaded.
               state = bySession.get(sessionId) ?? createSessionQueue(sessionId);
               bySession.set(sessionId, state);
               if (state.running) return routeBehindOtherRequest();
               return routeToIdleSession();
             };
+            /** The input came before the cancel of its request. */
+            const endCancelledInput = () =>
+              terminalizeProjectedDelivery("cancelled", "cancelled-while-queued");
             const dropControlForEndedRun = async (): Promise<void> => {
               logQueueTransition({
                 action: "drop",
@@ -2278,38 +2476,82 @@ export async function startBusAgentRunner(params: {
               return {
                 isCurrent: () => state.activeRun === targetRun && state.agent === runningAgent,
                 acceptsInput: () => targetRun?.acceptsInput === true,
+                canApply: isScheduledControl(entry)
+                  ? () =>
+                      !skipScheduledWake(
+                        entry,
+                        runnerStartedAt,
+                        Date.now(),
+                        params.answers,
+                      ).unwrapOr(true)
+                  : undefined,
                 dropEnded: dropControlForEndedRun,
               };
             };
 
+            if (isTargetedInput(entry)) {
+              const skipped = skipScheduledWake(entry, runnerStartedAt, Date.now(), params.answers);
+              if (skipped.isErr()) {
+                intakeError = skipped.error;
+                return;
+              }
+              if (skipped.value) {
+                const { kind, code } = expiredWakeOutcome(entry);
+                await terminalizeProjectedDelivery(kind, code);
+                return;
+              }
+            }
+            const expired = controlTargetExpired(state, entry);
+            if (expired.isErr()) {
+              intakeError = expired.error;
+              return;
+            }
+            if (expired.value) {
+              const recorded = rememberExpiredChildInput(entry);
+              if (recorded.isErr()) {
+                intakeError = recorded.error;
+                return;
+              }
+              await terminalizeProjectedDelivery("abandoned", "target-expired");
+              return;
+            }
+            const stopsDequeued =
+              requestControl.cancel &&
+              state.dequeued &&
+              isEndedBy({ requestId, control: requestControl }, state.dequeued, state.queue);
+            if (stopsDequeued && !state.activeRun) {
+              // The request owns this session while its files load, before an agent exists.
+              state.queue.push(entry);
+              return;
+            }
+            if (requestControl.cancel && !requestControl.cancelQueued && !stopsDequeued) {
+              const recovering = state.queue.find(
+                (queued) =>
+                  queued.resumed &&
+                  queued.queue === "prompt" &&
+                  !reservedQueueEntries.has(queued) &&
+                  isEndedBy({ requestId, control: requestControl }, queued, state.queue),
+              );
+              if (recovering) {
+                state.queue.push(entry);
+                recovering.postponed = undefined;
+                if (!state.running) startSessionQueueDrain(sessionId, state, requestId);
+                return;
+              }
+            }
             if (requestControl.cancel && requestControl.cancelQueued) {
               const matchedEntries: Enqueued[] = [];
 
               for (const queued of state.queue) {
                 if (
-                  queued.requestId === requestId &&
-                  controlsDispatchOf(requestControl, queued.raw) &&
-                  !reservedQueueEntries.has(queued)
+                  !reservedQueueEntries.has(queued) &&
+                  isEndedBy({ requestId, control: requestControl }, queued, state.queue)
                 ) {
                   matchedEntries.push(queued);
                 }
               }
 
-              const targetMessageId = requestControl.targetMessageId;
-              if (targetMessageId) {
-                for (const queued of state.queue) {
-                  if (
-                    !matchedEntries.includes(queued) &&
-                    !reservedQueueEntries.has(queued) &&
-                    (requestRawReferencesMessage(queued.raw, targetMessageId) ||
-                      parseDiscordInputRefFromRaw(queued.raw)?.messageId === targetMessageId)
-                  ) {
-                    matchedEntries.push(queued);
-                  }
-                }
-              }
-
-              if (matchedEntries.length > 0) {
+              if (matchedEntries.length > 0 && !stopsDequeued) {
                 const isMissedInput = (queued: Enqueued) =>
                   missedDiscordInput(queued, state.queue) !== null;
                 for (const queued of matchedEntries) reservedQueueEntries.add(queued);
@@ -2345,71 +2587,33 @@ export async function startBusAgentRunner(params: {
                 return;
               }
 
-              const targetMessageIdForActive = requestControl.targetMessageId;
-              const targetMatchesActive =
-                typeof targetMessageIdForActive === "string" &&
-                requestRawReferencesMessage(state.activeRun?.raw, targetMessageIdForActive);
-
-              if (
-                !state.running ||
-                !state.activeRequestId ||
-                (!state.agent && !state.activeRun?.cancel)
-              ) {
+              const activeRun = state.activeRun;
+              if (!stopsDequeued || !activeRun) {
                 await dropCancelNoTarget("request not queued or active");
                 return;
               }
 
-              const requestMatchesActive =
-                state.activeRequestId === requestId &&
-                controlsDispatchOf(requestControl, state.activeRun?.raw);
-              if (requestMatchesActive || targetMatchesActive) {
-                const activeCancelEntry: Enqueued = {
-                  ...entry,
-                  requestId: state.activeRequestId,
-                  requestClient: state.activeRun?.requestClient ?? entry.requestClient,
-                };
-                if (state.activeRun?.started === false) {
-                  state.activeRun.cancel();
-                } else if (state.agent) {
-                  await applyToRunningAgent(
-                    state.agent,
-                    activeCancelEntry,
-                    cancelledByRequestId,
-                    state.activeRun,
-                    (checkpoint) =>
-                      retainProjectedDeliveryUntilRunTerminal(
-                        "completed",
-                        "active-cancel-applied",
-                        checkpoint,
-                      ),
-                    (operation) => enqueueSessionControl(sessionId, operation),
-                    controlTargetFor(state.agent),
-                  );
-                }
-                await cancelMissedInputs(
-                  {
-                    eventId: msg.id,
-                    controlRequestId: state.activeRequestId ?? requestId,
-                    controlRequestClient: requestClient,
-                  },
-                  sessionId,
-                  state,
-                );
-                logQueueTransition({
-                  action: "apply_to_active",
-                  queueDepthBefore: state.queue.length,
-                  queueDepthAfter: state.queue.length,
-                  reason: targetMatchesActive
+              retainProjectedDeliveryUntilRunTerminal("completed", "active-cancel-applied");
+              stopActiveRun(activeRun, state.agent);
+              await cancelMissedInputs(
+                {
+                  eventId: msg.id,
+                  controlRequestId: activeRun.requestId,
+                  controlRequestClient: requestClient,
+                },
+                sessionId,
+                state,
+              );
+              const target = requestControl.targetMessageId;
+              logQueueTransition({
+                action: "apply_to_active",
+                queueDepthBefore: state.queue.length,
+                queueDepthAfter: state.queue.length,
+                reason:
+                  target && isRequestOfMessage(activeRun.raw, target)
                     ? "cancel_active_by_message_id"
                     : "cancel_active_by_request_id",
-                });
-                if (state.activeRun?.started === false) {
-                  retainProjectedDeliveryUntilRunTerminal("completed", "active-cancel-applied");
-                }
-                return;
-              }
-
-              await dropCancelNoTarget("request not queued or active");
+              });
               return;
             }
 
@@ -2524,6 +2728,7 @@ export async function startBusAgentRunner(params: {
                       work: projectedWork,
                     });
                     if (replaced.isErr()) return replaced.error;
+                    queuedEntry.acceptedWork = projectedWork;
                     return undefined;
                   };
                   const replaceError = persistAliasProjection();
@@ -2560,12 +2765,35 @@ export async function startBusAgentRunner(params: {
                 }
               }
 
+              // A later live steer must join an older reminder still waiting for setup.
+              if (
+                state.activeRequestId === requestId &&
+                state.activeRun?.started === false &&
+                state.dequeued &&
+                !requestControl.cancel &&
+                entry.queue !== "prompt" &&
+                !parseCustomCommandFromRaw(state.dequeued.raw) &&
+                ((isScheduledControl(entry) && state.activeRun.queuedControlEntries.size === 0) ||
+                  pendingStartupInputs(state.dequeued, state.queue, reservedQueueEntries).length >
+                    0)
+              ) {
+                const owner = requestMessageCache.acquireOwner(requestId);
+                if (owner.isErr()) {
+                  identityError = owner.error;
+                  return;
+                }
+                entry.identityOwner = owner.value;
+                state.queue.push(entry);
+                return;
+              }
+
               if (state.activeRequestId && state.activeRequestId === requestId && state.agent) {
                 const runningAgent = state.agent;
                 const queueDepthBefore = state.queue.length;
                 const shouldAbsorbBufferedPrompts =
                   (entry.queue === "steer" || entry.queue === "interrupt") &&
-                  !isCancelControlEntry(entry);
+                  !isCancelControlEntry(entry) &&
+                  !isJobWakeRequestRaw(entry.raw);
 
                 const bufferedPrompts = shouldAbsorbBufferedPrompts
                   ? collectBufferedPromptEntriesForActiveRequest({
@@ -2595,6 +2823,11 @@ export async function startBusAgentRunner(params: {
                         ),
                       } satisfies Enqueued)
                     : entry;
+                const waitsForFiles =
+                  !requestControl.cancel &&
+                  (state.activeRun?.loadingInput !== undefined ||
+                    hasFiles(mergedEntry.storedMessages));
+                if (acceptedRecord && waitsForFiles) loadsFiles.resolve("loads-files");
 
                 if (bufferedPrompts.length > 0) {
                   const absorbMode: "steer" | "interrupt" =
@@ -2650,6 +2883,11 @@ export async function startBusAgentRunner(params: {
                     await routeAfterTargetEnded();
                     return;
                   }
+                  if (applied.value === "cancelled") {
+                    releaseBufferedPrompts();
+                    await endCancelledInput();
+                    return;
+                  }
                   attempt.controlApplied = true;
                   await resumeQueueLifecycleAttempt(attempt, state);
                 } else {
@@ -2669,6 +2907,10 @@ export async function startBusAgentRunner(params: {
                   );
                   if (applied === "target-ended") {
                     await routeAfterTargetEnded();
+                    return;
+                  }
+                  if (applied === "cancelled") {
+                    await endCancelledInput();
                     return;
                   }
                   if (requestControl.cancel) {
@@ -2738,8 +2980,40 @@ export async function startBusAgentRunner(params: {
         });
       }
     });
-    if (intakeResult.isErr()) return reconcileAcceptedProjectionFailure(intakeResult.error);
+    const finishIntake = async (): Promise<ResultType<void, BusAgentRunnerDeliveryError>> => {
+      const settled = await taken;
+      if (settled.isErr()) return reconcileAcceptedProjectionFailure(settled.error);
+      return Result.ok(undefined);
+    };
+    const finished = finishIntake();
+    if ((await Promise.race([finished, loadsFiles.promise])) !== "loads-files") return finished;
+    // Otherwise the maintenance takes the delivery up again.
+    const hold = intake.move();
+    void superviseDetachedOperation(
+      finishLateIntake(
+        msg,
+        finished.finally(() => hold.dispose()),
+      ),
+    );
     return Result.ok(undefined);
+  }
+
+  /** The handler serves all sessions, so it does not wait for the files of an accepted input. */
+  async function finishLateIntake(
+    msg: CmdRequestMessage,
+    first: Promise<ResultType<void, BusAgentRunnerDeliveryError>>,
+  ): Promise<void> {
+    let attempt = () => first;
+    const settled = await retryTemporary(
+      new RetryBudget(),
+      () => attempt(),
+      (error) => {
+        attempt = () => handleCmdRequestMessage(msg);
+        return BusAgentRunnerIntakeFailed.is(error) ? 0 : null;
+      },
+    );
+    const failure = settled.match({ ok: () => null, err: (error) => error });
+    if (BusAgentRunnerIntakeFailed.is(failure)) await endFailedIntake(msg, failure);
   }
 
   let stopStartedSubscription: (() => Promise<void>) | null = null;
@@ -2772,6 +3046,7 @@ export async function startBusAgentRunner(params: {
           mode: "work",
           subscriptionId,
           consumerId: consumerId(subscriptionId),
+          startFrom: "beginning",
           batch: { maxWaitMs: 1000 },
         },
         async (msg, ctx) => {
@@ -2809,7 +3084,16 @@ export async function startBusAgentRunner(params: {
           try: () => subscriptionDone,
           catch: captureError,
         });
-        if (completed.isErr()) superviseAgentRunnerBackgroundFailure(completed.error.cause);
+        if (completed.isErr()) {
+          superviseAgentRunnerBackgroundFailure(completed.error.cause);
+          // No request would reach this process any more.
+          reportFatalPanic(
+            new Panic({
+              message: "The request subscription of the agent runner has ended",
+              cause: completed.error.cause,
+            }),
+          );
+        }
       }
       stopStartedSubscription = async () => {
         const stopped = await sub.stop();
@@ -2834,8 +3118,14 @@ export async function startBusAgentRunner(params: {
     return subscriptionStop;
   };
 
-  async function beginDrain(opts?: { deadlineMs?: number }) {
+  function stopStorageRetries(): void {
     draining = true;
+    requestEnds.stopRepeating();
+    storageRetries.cancel();
+  }
+
+  async function beginDrain(opts?: { deadlineMs?: number }) {
+    stopStorageRetries();
     const deadlineMs = Math.max(1, opts?.deadlineMs ?? 3_000);
     const deadlineAtMs = Date.now() + deadlineMs;
     const abortGraceMs = Math.min(SHUTDOWN_ABORT_GRACE_MS, Math.floor(deadlineMs / 4));
@@ -2846,21 +3136,31 @@ export async function startBusAgentRunner(params: {
     if (await settlesBefore(pending(), deadlineAtMs - abortGraceMs))
       return await subscriptionStopped;
 
+    breakOffRuns();
+    if (await settlesBefore(pending(), deadlineAtMs)) await subscriptionStopped;
+  }
+
+  function breakOffRuns(): void {
     for (const state of bySession.values()) {
       if (!state.running || !state.activeRun) continue;
       shutdownAbortRequestIds.add(state.activeRun.requestId);
-      state.agent?.abort();
+      state.agent?.abort(new RunSuspended());
       state.activeRun.notifyWaiters();
     }
-
-    if (await settlesBefore(pending(), deadlineAtMs)) await subscriptionStopped;
   }
 
   function nextDequeueableEntry(state: SessionQueue): Enqueued | undefined {
     if (state.running || draining) return undefined;
-    const next = state.queue[0];
+    const next = nextQueuedEntry(state.queue);
     if (!next || reservedQueueEntries.has(next)) return undefined;
     return next;
+  }
+
+  /** Tries the entry again later. Nothing else might wake its session by then. */
+  function postpone(state: SessionQueue, entry: Enqueued): void {
+    postponeEntry(entry, () => {
+      if (!draining && !stopped && !state.running) startSessionQueueDrain(entry.sessionId, state);
+    });
   }
 
   /**
@@ -2870,15 +3170,8 @@ export async function startBusAgentRunner(params: {
   function takeUnconsumedControls(state: SessionQueue): Enqueued[] {
     const run = state.activeRun;
     if (!run) return [];
-    const unconsumedInputIds = new Set<AgentInputQueueId>([
-      ...(state.agent?.getQueuedSteeringIds() ?? []),
-      ...(state.agent?.getQueuedFollowUpIds() ?? []),
-    ]);
     // The map keeps arrival order across steers and follow-ups.
-    const queued = [...run.queuedControlEntries].flatMap(([inputId, entry]) =>
-      unconsumedInputIds.has(inputId) ? [entry] : [],
-    );
-    return [...run.unreadRecoveredControls, ...queued].map((entry) => {
+    return [...run.unreadControls, ...run.queuedControlEntries.values()].map((entry) => {
       const owner = requestMessageCache.acquireOwner(entry.requestId).match({
         ok: (identityOwner) => identityOwner,
         err: () => null,
@@ -2959,11 +3252,15 @@ export async function startBusAgentRunner(params: {
       blobStore: params.blobStore,
       identityProjection: storedMessageIdentity,
     });
-    if (materialized.isErr()) {
+    const unusable = materialized.match({
+      ok: () => null,
+      err: (error) => (isTemporaryMaterializationFailure(error) ? null : error),
+    });
+    if (unusable) {
       return endFailedIntake(
         acceptedRequestMessage(record),
         new BusAgentRunnerIntakeFailed({
-          cause: materialized.error,
+          cause: unusable,
           message: "Accepted control messages could not be loaded",
         }),
       );
@@ -2971,109 +3268,29 @@ export async function startBusAgentRunner(params: {
     return resumeAcceptedDelivery(record);
   }
 
-  type MissedSteerResult = "started" | "skipped" | "failed" | "retry" | "cancelled";
-
-  async function followUpMissedSteer(entry: Enqueued): Promise<MissedSteerResult> {
-    const delivery = automaticSteerDelivery(entry);
-    const store = params.durableWorkflowStore;
-    if (store && delivery) {
-      const decision = store.missedSteerDisposition(
-        entry.requestId,
-        missedSteerInvocationKey(delivery.requestDeliveryId),
-      );
-      if (decision.isErr()) return "retry";
-      if (decision.value === "started" || decision.value === "cancelled") return decision.value;
-    }
-    // A live control can miss a finalizing child before it records a terminal receipt.
-    return dispatchMissedSteer(entry, delivery);
+  function followUpMissedSteer(entry: Enqueued): Promise<MissedSteerOutcome> {
+    return continueMissedSteer(
+      {
+        store: params.durableWorkflowStore,
+        dispatcher: params.workflowSubagentDispatcher,
+        config: cfg,
+        logger,
+      },
+      entry,
+    );
   }
 
-  async function dispatchMissedSteer(
-    entry: Enqueued,
-    delivery: ReturnType<typeof automaticSteerDelivery>,
-  ): Promise<MissedSteerResult> {
-    const store = params.durableWorkflowStore;
-    const dispatcher = params.workflowSubagentDispatcher;
-    const sender = parseRequestControlFromRaw(entry.raw).autoFollowUp;
-    if (!store || !dispatcher || !sender) return "skipped";
-    const task = entry.storedMessages
-      .flatMap((message) => {
-        if (typeof message.content === "string") return [message.content];
-        return message.content.flatMap((part) => (part.type === "text" ? [part.text] : []));
-      })
-      .join("\n\n");
-    const read = Result.gen(function* () {
-      const operation = yield* store.getOperationByRequestId(entry.requestId);
-      const run = operation ? yield* store.getRun(operation.runId) : null;
-      const revision = run ? yield* store.getRevision(run.revisionId) : null;
-      if (!run || !revision || !task.trim()) return Result.ok(null);
-      const policy = yield* store.getWorkflowRequestDispatchPolicy(entry.requestId);
-      return Result.ok(
-        subagentFollowUpRegistration({
-          run,
-          revision,
-          policy,
-          task,
-          idleTimeoutMs: deriveSubagentIdleTimeoutMs(cfg.agent.idleTimeoutMs),
-          config: cfg,
-          sender,
-        }),
-      );
-    }).mapError((error) => {
-      logger.error(
-        "could not read a subagent to continue a missed automatic steer",
-        formatBridgeTaggedErrorForLog(error, {
-          requestId: entry.requestId,
-          sessionId: entry.sessionId,
-        }),
-      );
-      return delivery && DurableWorkflowSqliteDriverFailure.is(error)
-        ? ("retry" as const)
-        : ("failed" as const);
-    });
-    if (read.isErr()) return read.error;
-    const registration = read.value;
-    if (!registration) return "failed";
-    const started = await Result.tryPromise({
-      try: () => dispatcher.delegate(registration, delivery),
-      catch: captureError,
-    });
-    return started.match({
-      ok: (handle) => {
-        logger.info("sent a missed automatic subagent steer as a follow-up", {
-          requestId: entry.requestId,
-          sessionId: entry.sessionId,
-          followUpRunId: handle.runId,
-        });
-        return "started" as const;
-      },
-      err: ({ cause }) => {
-        if (WorkflowSteerTargetCancelled.is(cause)) return "cancelled" as const;
-        logger.error("automatic subagent follow-up dispatch reported an error", {
-          requestId: entry.requestId,
-          sessionId: entry.sessionId,
-          error: cause.message,
-        });
-        if (!delivery || !WorkflowSubagentDispatchFailed.is(cause) || !cause.retryable)
-          return "failed" as const;
-        // Notification can fail after createInvocation commits. The receipt owns the handoff.
-        return store
-          .hasInvocationReceipt(missedSteerInvocationKey(delivery.requestDeliveryId))
-          .match({
-            ok: (committed) => (committed ? ("started" as const) : ("retry" as const)),
-            err: () => "retry" as const,
-          });
-      },
-    });
+  /** Its delivery stays accepted, so a restart tries it again too. */
+  function keepMissedSteer(state: SessionQueue, entry: Enqueued): void {
+    state.queue.push(entry);
+    postpone(state, entry);
   }
 
-  function followUpOutcome(
-    followUp: Exclude<MissedSteerResult, "retry">,
-    fallback: RequestDeliveryTerminalOutcome,
-  ): RequestDeliveryTerminalOutcome {
+  function followUpOutcome<Kind extends string>(
+    followUp: Exclude<MissedSteerOutcome, "unstored">,
+    fallback: { readonly kind: Kind; readonly code: string },
+  ): { readonly kind: Kind | "completed" | "abandoned"; readonly code: string } {
     switch (followUp) {
-      case "cancelled":
-        return { kind: "cancelled" };
       case "started":
         return { kind: "completed", code: "continued-as-follow-up" };
       case "failed":
@@ -3088,28 +3305,76 @@ export async function startBusAgentRunner(params: {
     controls: readonly Enqueued[],
   ): Promise<void> {
     const run = state.activeRun;
-    if (!run) return;
     for (const entry of controls) {
-      if (!entry.requestDeliveryId) continue;
-      if (!run.retainedRequestDeliveries.has(entry.requestDeliveryId)) continue;
+      const { requestDeliveryId } = entry;
+      if (!requestDeliveryId || !run?.retainedRequestDeliveries.has(requestDeliveryId)) {
+        releaseControlOwners([entry]);
+        continue;
+      }
       const followUp = await followUpMissedSteer(entry);
-      if (followUp === "retry") {
-        run.retainedRequestDeliveries.delete(entry.requestDeliveryId);
-        run.checkpointedRetainedRequestDeliveryIds.delete(entry.requestDeliveryId);
-        params.onRequestSettled?.(entry.requestDeliveryId);
+      if (followUp === "unstored") {
+        run.retainedRequestDeliveries.delete(requestDeliveryId);
+        run.checkpointedRetainedRequestDeliveryIds.delete(requestDeliveryId);
+        keepMissedSteer(state, entry);
         continue;
       }
       run.retainedRequestDeliveries.set(
-        entry.requestDeliveryId,
+        requestDeliveryId,
         followUpOutcome(followUp, { kind: "abandoned", code: "control-unconsumed" }),
       );
+      releaseControlOwners([entry]);
     }
+  }
+
+  function endUnconsumedControls(
+    state: SessionQueue,
+    controls: readonly Enqueued[],
+    outcome: RequestDeliveryTerminalOutcome,
+  ): void {
+    for (const entry of controls) {
+      const { requestDeliveryId } = entry;
+      if (!requestDeliveryId) continue;
+      if (outcome.code === "target-expired") {
+        const recorded = rememberExpiredChildInput(entry);
+        if (recorded.isErr()) {
+          state.activeRun?.retainedRequestDeliveries.delete(requestDeliveryId);
+          state.activeRun?.checkpointedRetainedRequestDeliveryIds.delete(requestDeliveryId);
+          continue;
+        }
+      }
+      state.activeRun?.retainedRequestDeliveries.set(requestDeliveryId, outcome);
+    }
+    releaseControlOwners(controls);
+  }
+
+  function failUnreadJoinedDeliveries(
+    state: SessionQueue,
+    kind: RequestDeliveryTerminalOutcome["kind"],
+  ): void {
+    const run = state.activeRun;
+    if (!run || kind === "completed") return;
+    for (const requestDeliveryId of run.unreadJoinedDeliveryIds)
+      run.retainedRequestDeliveries.set(requestDeliveryId, {
+        kind,
+        code: "coalesced-into-active-run",
+      });
   }
 
   function releaseControlOwners(controls: Iterable<Enqueued>): void {
     for (const control of controls) {
       if (control.identityOwner) requestMessageCache.releaseOwner(control.identityOwner);
     }
+  }
+
+  function stopActiveRun(
+    run: NonNullable<SessionQueue["activeRun"]>,
+    agent: SessionQueue["agent"],
+  ): void {
+    if (!run.started || !agent) return run.cancel();
+    run.flushOutput();
+    cancelRunningAgent(agent, run.requestId, cancelledByRequestId, run, (operation) =>
+      enqueueSessionControl(run.sessionId, operation),
+    );
   }
 
   /** Resolves to false when no input of the request waits for another one. */
@@ -3122,7 +3387,8 @@ export async function startBusAgentRunner(params: {
       (entry) =>
         entry.requestId === control.controlRequestId &&
         !reservedQueueEntries.has(entry) &&
-        missedDiscordInput(entry, state.queue) !== null,
+        (missedDiscordInput(entry, state.queue) !== null ||
+          (state.activeRequestId === control.controlRequestId && isTargetedInput(entry))),
     );
     if (missed.length === 0) return false;
     for (const entry of missed) reservedQueueEntries.add(entry);
@@ -3139,7 +3405,7 @@ export async function startBusAgentRunner(params: {
     return true;
   }
 
-  /** The input stays queued meanwhile, so that a cancel can still end it. */
+  /** The input stays queued until it is handed over, so that a cancel can still end it. */
   async function handOverMissedInput(
     state: SessionQueue,
     entry: Enqueued,
@@ -3148,13 +3414,16 @@ export async function startBusAgentRunner(params: {
     state.running = true;
     const outcome = await settleMissedInput(state, entry, missed);
     const waits = state.queue.includes(entry) && !reservedQueueEntries.has(entry);
-    if (waits) {
-      if (outcome === "settled") {
-        await endMissedInput(entry, { kind: "abandoned", code: "target-ended" });
-      }
+    if (waits && outcome !== "deferred") {
+      const end =
+        outcome === "expired"
+          ? expiredWakeOutcome(entry)
+          : { kind: "abandoned" as const, code: "target-ended" };
+      await requestEnds.end(endOfQueuedEntry(entry, end));
       removeQueuedEntriesByReference(state.queue, [entry]);
       releaseControlOwners([entry]);
     }
+    if (waits && outcome === "deferred" && !draining) postpone(state, entry);
     state.running = false;
     startSessionQueueDrain(entry.sessionId, state);
   }
@@ -3168,9 +3437,13 @@ export async function startBusAgentRunner(params: {
     if (!recovered) return false;
     const { cancel, cancelledInput } = recovered;
     for (const input of new Set([entry, ...cancelledInput])) {
-      await endMissedInput(input, { kind: "cancelled", code: "cancelled-while-queued" });
+      await requestEnds.end(
+        endOfQueuedEntry(input, { kind: "cancelled", code: "cancelled-while-queued" }),
+      );
     }
-    await endMissedInput(cancel, { kind: "completed", code: "queued-cancel-applied" });
+    await requestEnds.end(
+      endOfQueuedEntry(cancel, { kind: "completed", code: "queued-cancel-applied" }),
+    );
     removeQueuedEntriesByReference(state.queue, [entry]);
     releaseControlOwners(new Set([entry, cancel, ...cancelledInput]));
     return true;
@@ -3180,9 +3453,42 @@ export async function startBusAgentRunner(params: {
     state: SessionQueue,
     entry: Enqueued,
     { endedRequestId, messageRef }: MissedDiscordInput,
-  ): Promise<DiscordMissedInputOutcome> {
+  ): Promise<DiscordMissedInputOutcome | "expired"> {
     if (await cancelRecoveredMissedInput(state, entry)) return "settled";
     const { requestDeliveryId } = entry;
+    const isWaiting = () => state.queue.includes(entry) && !reservedQueueEntries.has(entry);
+    if (requestDeliveryId && isJobWakeRequestRaw(entry.raw)) {
+      const skipped = skipScheduledWake(entry, runnerStartedAt, Date.now(), params.answers);
+      if (skipped.isErr()) return "deferred";
+      if (skipped.value) return "expired";
+      const [userId = null] = getParticipantUserIdsFromRaw(entry.raw);
+      const resubmitted = await captureBusAgentRunnerOperation(
+        "missed scheduled run resubmission",
+        () =>
+          params.resubmitMissedScheduledRun?.({
+            requestDeliveryId,
+            endedRequestId,
+            sessionId: entry.sessionId,
+            origins: [{ messageId: messageRef?.messageId ?? null, userId }],
+            scheduledWake: scheduledWakeFrom(entry.raw),
+            promptText: entry.storedMessages
+              .flatMap(({ content }) => (typeof content === "string" ? [content] : []))
+              .join("\n\n"),
+            isWaiting,
+          }),
+      );
+      resubmitted.tapError((error) =>
+        logger.error(
+          "missed scheduled run could not be sent again",
+          formatBridgeTaggedErrorForLog(error, {
+            requestId: entry.requestId,
+            sessionId: entry.sessionId,
+            requestDeliveryId,
+          }),
+        ),
+      );
+      return resubmitted.unwrapOr(undefined) ?? "deferred";
+    }
     if (!requestDeliveryId || !messageRef) {
       logger.error("dropping an input that no message or delivery identifies", {
         requestId: entry.requestId,
@@ -3215,7 +3521,7 @@ export async function startBusAgentRunner(params: {
           entry.modelOverride ?? parseRequestModelOverrideFromRaw(entry.raw) ?? undefined,
         openRequestId: (containing ?? waitingRequests[0])?.requestId,
         absorbedMessageRefs: entry.absorbedMessageRefs,
-        isWaiting: () => state.queue.includes(entry) && !reservedQueueEntries.has(entry),
+        isWaiting,
       }),
     );
     if (resubmitted.isErr()) {
@@ -3231,28 +3537,121 @@ export async function startBusAgentRunner(params: {
     return resubmitted.unwrapOr(undefined) ?? "deferred";
   }
 
-  async function endMissedInput(
+  function isTargetedInput(entry: Enqueued): boolean {
+    return entry.queue !== "prompt" && !entry.journalHandle && !isCancelControlEntry(entry);
+  }
+
+  function controlTargetExpired(
+    state: SessionQueue,
     entry: Enqueued,
-    outcome: RequestDeliveryTerminalOutcome,
-  ): Promise<void> {
-    if (!entry.requestDeliveryId) return;
-    const ended = await params.requestDelivery?.terminalize({
-      requestDeliveryId: entry.requestDeliveryId,
-      outcome,
-      transportCommitRequired: true,
-    });
-    if (ended?.isErr()) {
-      logger.error(
-        "request delivery terminalization failed",
-        formatBridgeTaggedErrorForLog(ended.error, {
-          requestId: entry.requestId,
-          sessionId: entry.sessionId,
-          requestDeliveryId: entry.requestDeliveryId,
+  ): ResultType<boolean, BusAgentRunnerOperationFailed> {
+    if (!isTargetedInput(entry) || handsOffSchedule(entry)) return Result.ok(false);
+    if (state.dequeued?.requestId === entry.requestId)
+      return Result.ok(state.dequeued.expired === true);
+    if (
+      state.queue.some(
+        (queued) => queued.requestId === entry.requestId && queued.queue === "prompt",
+      )
+    )
+      return Result.ok(false);
+    // The target's terminal record may already have aged out.
+    if (
+      entry.promptComposedTs !== undefined &&
+      interactiveExpired(entry.promptComposedTs, Date.now()) &&
+      !isJobWakeRequestRaw(entry.raw) &&
+      !parseWorkflowRequestHintFromRaw(entry.raw)
+    )
+      return Result.ok(true);
+    const expired = params.requestDelivery?.hasRequestOutcome?.(
+      entry.requestId,
+      "interactive-expired",
+    );
+    if (!expired) return Result.ok(false);
+    return expired.mapError(
+      (cause) =>
+        new BusAgentRunnerOperationFailed({
+          cause,
+          failureKind: "other",
+          displayMessage: cause.message,
+          message: "Could not check the target of a control",
+        }),
+    );
+  }
+
+  /** A Discord reminder has its own delivery window and can still be sent to the channel. */
+  function handsOffSchedule(entry: Enqueued): boolean {
+    return entry.requestClient === "discord" && isScheduledControl(entry);
+  }
+
+  async function expireQueuedControls(state: SessionQueue, target: Enqueued): Promise<void> {
+    const expired = state.queue.filter(
+      (entry) =>
+        !reservedQueueEntries.has(entry) &&
+        entry.requestId === target.requestId &&
+        !handsOffSchedule(entry) &&
+        isTargetedInput(entry),
+    );
+    removeQueuedEntriesByReference(state.queue, expired);
+    releaseControlOwners(expired);
+    for (const entry of expired) {
+      const skipped = skipScheduledWake(entry, runnerStartedAt, Date.now(), params.answers);
+      if (skipped.isErr()) continue;
+      if (skipped.value) {
+        await requestEnds.end(endOfQueuedEntry(entry, expiredWakeOutcome(entry)));
+        continue;
+      }
+      const recorded = rememberExpiredChildInput(entry);
+      if (recorded.isErr()) continue;
+      await requestEnds.end(endOfQueuedEntry(entry, { kind: "abandoned", code: "target-expired" }));
+    }
+  }
+
+  /** A lost read reply can leave the older prompt in Redis while the runner takes its cancel. */
+  function pendingCancellationPeer(
+    entry: Enqueued,
+    state: SessionQueue,
+  ): ResultType<
+    | PreparedRequestDelivery<CorePreparedRequestEnvelope>
+    | AcceptedRequestDelivery<CoreAcceptedRequestWork>
+    | null,
+    BusAgentRunnerOperationFailed
+  > {
+    if (!entry.requestDeliveryId || !params.requestDelivery?.unfinishedPeers)
+      return Result.ok(null);
+    const incoming = parseRequestControlFromRaw(entry.raw);
+    const peers = params.requestDelivery.unfinishedPeers(
+      entry.requestDeliveryId,
+      incoming.cancel ? "before" : "after",
+    );
+    if (peers.isErr()) {
+      return Result.err(
+        new BusAgentRunnerOperationFailed({
+          cause: peers.error,
+          failureKind: "other",
+          displayMessage: peers.error.message,
+          message: "Could not check pending request cancellation",
         }),
       );
-      return;
     }
-    params.onRequestSettled?.(entry.requestDeliveryId);
+    const candidates = peers.value.flatMap((peer) => {
+      if (peer.state === "terminal") return [];
+      const message = peer.state === "accepted" ? peer.work : peer.envelope;
+      if (message.headers.session_id !== entry.sessionId) return [];
+      return [{ peer, queue: message.data.queue, raw: preserveAgentRunnerRaw(message) }];
+    });
+    const inputs = [...state.queue, ...candidates];
+    for (const { peer, raw } of candidates) {
+      if (holdsRequestDelivery(peer.requestDeliveryId)) continue;
+      const other = parseRequestControlFromRaw(raw);
+      if (incoming.cancel === other.cancel) continue;
+      const control = incoming.cancel ? incoming : other;
+      if (!control.cancelQueued && (incoming.cancel ? peer.state === "prepared" : !entry.resumed))
+        continue;
+      const target = incoming.cancel ? { requestId: peer.requestId, raw } : entry;
+      if (isEndedBy({ requestId: entry.requestId, control }, target, inputs))
+        return Result.ok(peer);
+    }
+    return Result.ok(null);
   }
 
   async function drainSessionQueue(sessionId: string, state: SessionQueue) {
@@ -3260,69 +3659,169 @@ export async function startBusAgentRunner(params: {
     const queueDepthBefore = state.queue.length;
     const next = nextDequeueableEntry(state);
     if (!next) return;
+    const targetExpired = controlTargetExpired(state, next);
+    if (targetExpired.isErr()) return postpone(state, next);
+    if (targetExpired.value) {
+      state.running = true;
+      await expireQueuedControls(state, next);
+      state.running = false;
+      return startSessionQueueDrain(sessionId, state);
+    }
     const missed = missedDiscordInput(next, state.queue);
     if (missed) return handOverMissedInput(state, next, missed);
-    state.queue.shift();
+    removeQueuedEntriesByReference(state.queue, [next]);
     // Claim the session before the first await so a concurrent admission cannot start a second run.
     state.running = true;
+    state.dequeued = next;
     state.activeRequestId = next.requestId;
     const releaseDequeuedSession = (): void => {
       state.running = false;
+      state.dequeued = undefined;
       state.activeRequestId = null;
-    };
-    const failDequeuedEntry = async (cause: Error): Promise<void> => {
-      releaseDequeuedSession();
-      await failUnmaterializableEntry(next, cause);
-      startSessionQueueDrain(sessionId, state);
     };
     const keepForNextStart = (): void => {
       state.queue.unshift(next);
       releaseDequeuedSession();
     };
-    const endInvalidNativeEntry = async (cause: Error): Promise<void> => {
-      if (isNativeStoreReadFailure(cause))
-        return draining ? keepForNextStart() : failDequeuedEntry(cause);
-      const rejected = await rejectNativeDelivery(next.requestDeliveryId ?? "", cause);
+    const tryAgainLater = (cause: Error): void => {
+      logger.warn(
+        "accepted request waits for another attempt",
+        formatBridgeTaggedErrorForLog(cause, {
+          requestId: next.requestId,
+          sessionId,
+          requestDeliveryId: next.requestDeliveryId,
+        }),
+      );
+      keepForNextStart();
+      if (!draining) postpone(state, next);
+    };
+    const failDequeuedEntry = async (cause: Error): Promise<void> => {
+      // What a stop closes can be the reason.
+      if (draining || isTemporaryMaterializationFailure(cause)) return tryAgainLater(cause);
+      if (!(await failUnmaterializableEntry(next, cause))) return tryAgainLater(cause);
       releaseDequeuedSession();
-      if (rejected.isErr()) return signalBusAgentRunnerHostFailure(rejected.error);
-      if (next.identityOwner) requestMessageCache.releaseOwner(next.identityOwner);
       startSessionQueueDrain(sessionId, state);
     };
+    const endInvalidNativeEntry = async (cause: Error): Promise<void> => {
+      if (!isNativeRefusal(cause)) return tryAgainLater(cause);
+      await requestEnds.end(endOfQueuedEntry(next, NATIVE_REJECTION));
+      releaseDequeuedSession();
+      releaseControlOwners([next]);
+      startSessionQueueDrain(sessionId, state);
+    };
+    const pending = pendingCancellationPeer(next, state);
+    if (pending.isErr()) return tryAgainLater(pending.error);
     if (isCancelControlEntry(next)) {
-      // Only a restart queues a cancel, and the run that it stops would have taken it.
-      await dropRecoveredCancel(next);
+      // Leave the cancel accepted for the target to take when its original delivery is reclaimed.
+      if (pending.value) releaseControlOwners([next]);
+      else await dropRecoveredCancel(next);
       releaseDequeuedSession();
       startSessionQueueDrain(sessionId, state);
       return;
     }
+    if (pending.value) {
+      if (pending.value.state === "prepared" || intakes.has(pending.value.requestDeliveryId)) {
+        keepForNextStart();
+        postpone(state, next);
+        return;
+      }
+      const resumed = await resumeAcceptedDelivery(pending.value);
+      if (resumed.isErr()) return tryAgainLater(resumed.error);
+    }
+    if (next.queue !== "prompt" && parseRequestControlFromRaw(next.raw).autoFollowUp) {
+      // A restart queues a steer, and the run that it is for would have taken it.
+      const followUp = await followUpMissedSteer(next);
+      if (followUp === "unstored")
+        return tryAgainLater(new Error("The follow-up of a missed message could not be stored"));
+      await requestEnds.end(
+        endOfQueuedEntry(
+          next,
+          followUpOutcome(followUp, { kind: "abandoned", code: "control-target-absent" }),
+        ),
+      );
+      releaseControlOwners([next]);
+      releaseDequeuedSession();
+      startSessionQueueDrain(sessionId, state);
+      return;
+    }
+    let nativeInputAt: number | undefined;
     if (next.requestClient === "native") {
-      const validated = await validateDequeuedNativeRequest(next);
+      const validated = validateQueuedNativeRequest(next);
       if (validated.isErr()) return endInvalidNativeEntry(validated.error);
-      next.restoredSafetyMode = validated.value.safetyMode;
+      nativeInputAt = validated.value.createdAt;
+      next.restoredSafetyMode =
+        next.restoredSafetyMode === "restricted" ? "restricted" : validated.value.safetyMode;
       next.nativeHistoryProviderState = validated.value.historyProviderState;
       next.nativeResolvedModelRequest = validated.value.resolvedModelRequest;
     }
+    const workflowHint = parseWorkflowRequestHintFromRaw(next.raw);
+    const interactivePrompt = Boolean(
+      next.requestDeliveryId &&
+      next.queue === "prompt" &&
+      !workflowHint &&
+      !isHeartbeatSessionId(sessionId) &&
+      !isJobWakeRequestRaw(next.raw) &&
+      parseSubagentMetaFromRaw(next.raw).profile === "primary",
+    );
+    const canRestoreQuestions = interactivePrompt && next.requestClient === "discord";
+    const ownsQuestion = (call: QuestionCall) =>
+      !next.requestDeliveryId || call.requestDeliveryId === next.requestDeliveryId;
+    const savedQuestions =
+      canRestoreQuestions && next.resumed && params.questions
+        ? params.questions.listDeferred(next.requestId)
+        : Result.ok([]);
+    if (savedQuestions.isErr()) return tryAgainLater(savedQuestions.error);
+    const restoredQuestions = savedQuestions.value.filter(
+      (call) => ownsQuestion(call) && !next.questionResultIds?.includes(call.questionCallId),
+    );
+    noteQuestionProgress(next, restoredQuestions);
+    // A text reply can be checkpointed while the run still has a deferred question open.
+    const interactive =
+      interactivePrompt && (!next.recovery?.finishedReply || restoredQuestions.length > 0);
+    let restoringQuestionWait = restoredQuestions.some((call) => call.state === "pending");
+    const inputAt = interactive
+      ? (nativeInputAt ?? originalInputTime(next))
+      : next.promptComposedTs;
+    const staleInput = (): boolean => {
+      const at = next.lastProgressAt ?? inputAt;
+      return (
+        interactive &&
+        !restoringQuestionWait &&
+        at !== undefined &&
+        interactiveExpired(at, Date.now())
+      );
+    };
+    // A stop or expiry can arrive during a blob read. Keep the cancel queued until output opens.
+    const hasPendingCancel = () =>
+      takeRecoveredCancel(next, [...state.queue], reservedQueueEntries) !== null;
+    function recoverEndedRead<E>(error: E) {
+      return staleInput() || hasPendingCancel() ? Result.ok([]) : Result.err(error);
+    }
     const mcpImages = new McpImageCheckpointRegistry();
     let recoveredQueuedControlStoredMessages: StoredMessageV1[] = [];
-    let unreadRecoveredControls: readonly Enqueued[] = [];
+    let unreadControls: readonly Enqueued[] = [];
     const admittedDiscordMessageIds = new Set<string>();
 
     if (next.recovery && next.storedRecoveryCheckpoint) {
       const retainedByCheckpoint = next.retainedRequestDeliveries ?? [];
-      const materialized = await materializeMcpImageCheckpoint({
+      const checkpointRead = await materializeMcpImageCheckpoint({
         imageRegistry: mcpImages,
         mcpImages: next.recoveryMcpImages,
         messages: next.storedRecoveryCheckpoint,
         blobStore: params.blobStore,
         identityProjection: storedMessageIdentity,
       });
+      const materialized = checkpointRead.tryRecover(recoverEndedRead);
       if (materialized.isErr()) {
-        if (next.recovery.anthropicThinkingRepaired) return failDequeuedEntry(materialized.error);
+        const { error } = materialized;
+        if (isTemporaryMaterializationFailure(error)) return tryAgainLater(error);
+        if (next.recovery.anthropicThinkingRepaired) return failDequeuedEntry(error);
         const previous = await materializePreviousRunCheckpoint({
           imageRegistry: mcpImages,
           entry: next,
           identityProjection: storedMessageIdentity,
         });
+        if (previous.kind === "unread") return tryAgainLater(previous.error);
         if (previous.kind === "restored") {
           installPreviousRunCheckpoint({
             entry: next,
@@ -3332,7 +3831,7 @@ export async function startBusAgentRunner(params: {
             handle: previous.handle,
           });
         } else {
-          fallBackRunCheckpointToAcceptedWork({ entry: next, error: materialized.error });
+          fallBackRunCheckpointToAcceptedWork({ entry: next, error });
         }
         await requeueControlsOfLostCheckpoint(next, state, retainedByCheckpoint);
       } else {
@@ -3343,17 +3842,33 @@ export async function startBusAgentRunner(params: {
       next.storedMessages = projectAssistantTextHistory(next.storedMessages);
       next.messages = projectAssistantTextHistory(next.messages);
     }
-    if (next.messages.length === 0 && next.storedMessages.length > 0) {
-      const materialized = await materializeStoredMessagesV1({
+    const repairedHistory = next.recovery
+      ? null
+      : repairLoadedHistory({
+          messages: next.storedMessages,
+          corePrimaryLineage: next.corePrimaryLineage,
+          transcriptStore: params.transcriptStore,
+          logger,
+          requestId: next.requestId,
+          sessionId,
+        });
+    if (repairedHistory) {
+      next.storedMessages = repairedHistory.messages;
+      next.messages = [];
+      next.corePrimaryLineage = repairedHistory.corePrimaryLineage;
+    }
+    if (next.messages.length === 0 && next.storedMessages.length > 0 && !staleInput()) {
+      const inputRead = await materializeStoredMessagesV1({
         messages: next.storedMessages,
         blobStore: params.blobStore,
         identityProjection: storedMessageIdentity,
       });
+      const materialized = inputRead.tryRecover(recoverEndedRead);
       if (materialized.isErr()) return failDequeuedEntry(materialized.error);
       next.messages = materialized.value;
     }
     if (next.requestClient === "native") {
-      const validated = await validateDequeuedNativeRequest(next);
+      const validated = validateQueuedNativeRequest(next);
       if (validated.isErr()) return endInvalidNativeEntry(validated.error);
     }
     if (draining) {
@@ -3361,9 +3876,52 @@ export async function startBusAgentRunner(params: {
       // queued and accepted so the next start recovers it instead of starting the model now.
       return keepForNextStart();
     }
+    let runSafetyMode: SessionSafetyMode | undefined;
+    const recoveredReply = next.recovery?.finishedReply;
+    if ((isHeartbeatSessionId(sessionId) || isJobWakeRequestRaw(next.raw)) && !hasPendingCancel()) {
+      const skipped = skipScheduledWake(next, runnerStartedAt, Date.now(), params.answers);
+      if (skipped.isErr()) return tryAgainLater(skipped.error);
+      if (skipped.value) {
+        await requestEnds.end(
+          endOfQueuedEntry(next, { kind: "cancelled", code: "schedule-expired" }),
+        );
+        releaseDequeuedSession();
+        releaseControlOwners([next]);
+        startSessionQueueDrain(sessionId, state);
+        return;
+      }
+    }
+    // Another attempt does not find what this one takes from the queue, so nothing below may postpone the request.
+    const openedNativeOutput = Result.try({
+      try: () =>
+        params.createNativeOutput?.({
+          getSafetyMode: () => runSafetyMode,
+          requestId: next.requestId,
+          sessionId: next.sessionId,
+          requestClient: next.requestClient,
+          raw: next.raw,
+          recovering: next.recovery !== undefined,
+          recoveryOutputFrontier: next.recovery?.nativeOutputFrontier,
+          recoveredTexts: next.recovery && recoveredTexts(next.recovery),
+          workflowRunId: workflowHint?.runId,
+          prompt: userInputText(next.messages),
+        }),
+      catch: captureError,
+    });
+    if (openedNativeOutput.isErr()) {
+      const { cause } = openedNativeOutput.error;
+      rethrowBusAgentRunnerPanic(cause);
+      return tryAgainLater(
+        new BusAgentRunnerIntakeFailed({ cause, message: "Native output could not be started" }),
+      );
+    }
+    const nativeOutput = openedNativeOutput.value;
     const recoveredCancel = takeRecoveredCancel(next, state.queue, reservedQueueEntries);
     if (recoveredCancel) retainRecoveredCancel(next, recoveredCancel);
-    if (next.recovery && !recoveredCancel) {
+    else retainCancelledInputs(next, state);
+    const queuedAt = next.lastProgressAt ?? inputAt;
+    if (!recoveredCancel && staleInput()) next.expired = true;
+    if (next.recovery && !recoveredCancel && !next.expired) {
       const mergedControls = mergeQueuedControlsForRecovery(
         next,
         state.queue,
@@ -3397,7 +3955,7 @@ export async function startBusAgentRunner(params: {
         outcome,
       }));
       releaseControlOwners(mergedControls.discarded);
-      unreadRecoveredControls = mergedControls.reapplied.map(
+      unreadControls = mergedControls.reapplied.map(
         ({ identityOwner: _released, ...entry }) => entry,
       );
     }
@@ -3420,6 +3978,9 @@ export async function startBusAgentRunner(params: {
 
     const subagentMeta = parseSubagentMetaFromRaw(next.raw);
     const runProfile = subagentMeta.profile;
+    const isHeartbeatRun = runProfile === "primary" && isHeartbeatSessionId(next.sessionId);
+    /** The latest stored row of such a session has all of its history, and no surface can rebuild it. */
+    const ownsSessionHistory = runProfile !== "primary" || isHeartbeatRun;
     if (next.recovery && runProfile === "primary" && next.requestClient === "discord") {
       // A heartbeat run replaces its context message on restart, which is part of its input.
       next.corePrimaryLineage = isHeartbeatSessionId(sessionId)
@@ -3432,7 +3993,6 @@ export async function startBusAgentRunner(params: {
     const recoveredInputEnd = next.recovery
       ? corePrimaryLineageInputEnd(next.corePrimaryLineage)
       : undefined;
-    const workflowHint = parseWorkflowRequestHintFromRaw(next.raw);
     let workflowDispatchEpoch = workflowHint?.dispatchEpoch;
     let workflowPolicy: WorkflowRequestPolicy | null = null;
     let workflowRequestClaimed = false;
@@ -3448,7 +4008,6 @@ export async function startBusAgentRunner(params: {
 
     let activeAgent: AiSdkPiAgent<ToolSet> | null = null;
     const getActiveAgent = (): AiSdkPiAgent<ToolSet> | null => activeAgent;
-    const requiresAgentRecovery = (): boolean => activeAgent?.state.recoveryRequired !== undefined;
     let claudeCodeRun: MaterializedClaudeCodeRun | null = null;
     let coreNamedClaudeRuntime: CoreNamedClaudeRuntime | null = null;
     let corePrimaryClaudeRuntime: CorePrimaryClaudeRuntime | null = null;
@@ -3532,20 +4091,6 @@ export async function startBusAgentRunner(params: {
         }),
       );
     };
-    let runSafetyMode: SessionSafetyMode | undefined;
-    const recoveredReply = next.recovery?.finishedReply;
-    const nativeOutput = params.createNativeOutput?.({
-      getSafetyMode: () => runSafetyMode,
-      requestId: next.requestId,
-      sessionId: next.sessionId,
-      requestClient: next.requestClient,
-      raw: next.raw,
-      recovering: next.recovery !== undefined,
-      recoveryOutputFrontier: next.recovery?.nativeOutputFrontier,
-      recoveredTexts: next.recovery && recoveredTexts(next.recovery),
-      workflowRunId: workflowHint?.runId,
-      prompt: userInputText(next.messages),
-    });
     let nativeStep = 0;
     let nativeHasText = Boolean(recoveredReply || next.recovery?.partialText);
     const nativeStepId = (): string => `${next.requestId}:step:${nativeStep}`;
@@ -3555,7 +4100,7 @@ export async function startBusAgentRunner(params: {
       onError: reportOutputPublisherError,
       reportFatalPanic,
     });
-    const nativeToolSteps = new Map<string, string>();
+    const nativeToolSteps = new Map<string, { stepId: string; ended: boolean }>();
     const publishNativeToolActivity = (
       toolCallId: string,
       status: "start" | "update" | "end",
@@ -3563,8 +4108,11 @@ export async function startBusAgentRunner(params: {
       ok?: boolean,
       outcome?: NativeToolActivityResult & { durationMs?: number },
     ): void => {
-      const stepId = nativeToolSteps.get(toolCallId) ?? nativeStepId();
-      nativeToolSteps.set(toolCallId, stepId);
+      const prior = nativeToolSteps.get(toolCallId);
+      // The workflow bridge can replay child progress after the parent tool has ended.
+      if (status === "update" && prior?.ended) return;
+      const stepId = prior?.stepId ?? nativeStepId();
+      nativeToolSteps.set(toolCallId, { stepId, ended: status === "end" });
       const terminalState = ok === false ? "failed" : "complete";
       nativeOutput?.activity({
         activityId: toolCallId,
@@ -3608,9 +4156,25 @@ export async function startBusAgentRunner(params: {
         },
       });
     };
+    /** A missing store read or write can leave the result uncertain. Keep the request accepted in that case. */
+    let resultUnstored = false;
+    /** Only a summary hides which messages it has. */
+    const coveredMessages = ([first]: readonly StoredMessageV1[]) => {
+      if (first === undefined || !isCompactionSummaryMessage(first)) return {};
+      const read = state.activeRun ? readDiscordMessageIds(state.activeRun) : [];
+      return { promptMessageIds: joinPromptMessageIds(next.promptMessageIds, read) };
+    };
+    const saveTranscript = (
+      store: NonNullable<typeof params.transcriptStore>,
+      transcript: Parameters<typeof store.saveRequestTranscript>[0],
+    ) =>
+      retryTemporary(
+        storageRetries.fork(),
+        async () =>
+          store.saveRequestTranscript({ ...transcript, ...coveredMessages(transcript.messages) }),
+        (error) => (TranscriptStoreSqliteDriverFailure.is(error) ? 0 : null),
+      );
     let auxiliaryOutputTail = Promise.resolve();
-    /** Set when the bus did not take the terminal lifecycle. The final text does not wait for it. */
-    let republishTerminalLifecycle: (() => Promise<void>) | null = null;
     const publishCurrentLifecycle = async (input: {
       state: RequestLifecycleState;
       detail?: string;
@@ -3622,12 +4186,17 @@ export async function startBusAgentRunner(params: {
         await outputPublisher.drain();
       }
       if (
+        !workflowRequestClaimed &&
+        (input.state === "resolved" || input.state === "failed" || input.state === "cancelled")
+      )
+        await recordUnclaimedWorkflowEnd(next, input.state, input.detail);
+      if (
         workflowPolicy &&
         workflowRequestClaimed &&
         workflowDispatchEpoch &&
         (input.state === "resolved" || input.state === "failed" || input.state === "cancelled")
       ) {
-        const recorded = params.durableWorkflowStore?.recordWorkflowRequestTerminal({
+        const receipt = {
           requestId: next.requestId,
           runId: workflowPolicy.runId,
           operationId: workflowPolicy.operationId,
@@ -3637,9 +4206,25 @@ export async function startBusAgentRunner(params: {
           detail: input.detail,
           output: input.output,
           usage: input.usage,
-          now: Date.now(),
-        });
-        if (recorded !== true) {
+        };
+        const recorded = await retryTemporary(
+          storageRetries.fork(),
+          () =>
+            captureBusAgentRunnerOperation("workflow terminal receipt persistence", () =>
+              params.durableWorkflowStore?.recordWorkflowRequestTerminal({
+                ...receipt,
+                now: Date.now(),
+              }),
+            ),
+          () => 0,
+        );
+        const receiptError = recorded.match({ ok: () => null, err: (error) => error });
+        if (receiptError && input.state !== "cancelled") {
+          resultUnstored = true;
+          return signalBusAgentRunnerHostFailure(receiptError);
+        }
+        // The engine leaves a cancelled request without a receipt to a person.
+        if (!receiptError && recorded.unwrapOr(false) !== true) {
           return signalBusAgentRunnerHostFailure(
             new Error("Workflow terminal receipt persistence lost its fenced dispatch claim"),
           );
@@ -3654,9 +4239,9 @@ export async function startBusAgentRunner(params: {
       );
       const publishError = published.match({ ok: () => null, err: (error) => error });
       if (!publishError) return;
-      republishTerminalLifecycle = publish;
+      // The final text does not depend on it.
       logger.error(
-        "failed to publish the end of a request before its final text",
+        "failed to publish the end of a request",
         formatBridgeTaggedErrorForLog(publishError, {
           requestId: headers.request_id,
           sessionId: headers.session_id,
@@ -3677,12 +4262,77 @@ export async function startBusAgentRunner(params: {
       },
       onError: reportAgentActivityError,
     });
+    const disruptions = runDisruptions(next, params.answers);
+    const deferredQuestions = () => {
+      const calls = params.questions
+        ? adaptToolResultToHost(params.questions.listDeferred(next.requestId)).filter(ownsQuestion)
+        : [];
+      if (state.activeRun) noteQuestionProgress(state.activeRun, calls);
+      return calls;
+    };
+    const pastProgressDeadline = (): boolean => {
+      const at = state.activeRun?.lastProgressAt ?? queuedAt;
+      return interactive && at !== undefined && interactiveExpired(at, Date.now());
+    };
+    const interactiveHasExpired = (): boolean => {
+      if (
+        !interactive ||
+        restoringQuestionWait ||
+        cancelledByRequestId.has(next.requestId) ||
+        recoveredCancel
+      )
+        return false;
+      // A user may have answered while a different operation held the runner.
+      if (!next.expired && pastProgressDeadline()) {
+        deferredQuestions();
+        if (pastProgressDeadline()) next.expired = true;
+      }
+      return next.expired === true;
+    };
+    let awaitingFirstResponse = !hasWakeOutput(next);
+    let wakeExpired = false;
+    let mergedWakeExpired = false;
+    const scheduled = isHeartbeatSessionId(sessionId) || isJobWakeRequestRaw(next.raw);
+    const skipsWake = (entry: Enqueued): boolean => {
+      const skipped = skipScheduledWake(entry, runnerStartedAt, Date.now(), params.answers);
+      if (skipped.isErr()) {
+        resultUnstored = true;
+        return signalBusAgentRunnerHostFailure(skipped.error);
+      }
+      return skipped.value;
+    };
+    const requireCurrentInput = (): void => {
+      if (interactiveHasExpired())
+        signalBusAgentRunnerHostFailure(new Error(INTERRUPTED_TURN_TEXT));
+      if (
+        scheduled &&
+        awaitingFirstResponse &&
+        !recoveredCancel &&
+        !cancelledByRequestId.has(next.requestId) &&
+        skipsWake(next)
+      ) {
+        wakeExpired = true;
+        signalBusAgentRunnerHostFailure(new Error("The scheduled wake expired before delivery"));
+      }
+      if (
+        state.activeRun?.unreadControls.some(
+          (entry) => isScheduledControl(entry) && skipsWake(entry),
+        )
+      ) {
+        // Preparation may have combined this text with other input. Recover the accepted
+        // deliveries separately instead of sending the expired batch or dropping its siblings.
+        mergedWakeExpired = true;
+        signalBusAgentRunnerHostFailure(new Error("A merged reminder expired before delivery"));
+      }
+      if (state.activeRun) disruptions.observeClock(state.activeRun.lastProgressAt);
+    };
     const idleRetryBudget = createRetryBackoffBudget(cfg.agent.retry);
     let idleRecoveryPromise: ReturnType<AiSdkPiAgent<ToolSet>["requestIdleRecovery"]> | null = null;
     const decideIdleRecovery = async (
       _idleError: unknown,
       { abortSignal }: { readonly abortSignal: AbortSignal },
     ) => {
+      if (wakeExpired || mergedWakeExpired || interactiveHasExpired()) return "fail" as const;
       await liveParentSession?.cancelAll("parent idle timeout recovery");
 
       await retireProviderForRetry();
@@ -3762,8 +4412,15 @@ export async function startBusAgentRunner(params: {
         return Result.ok(waited.value);
       }
     };
-    const waitForRunAtHost = async <T>(promise: Promise<T>): Promise<T> => {
+    const waitForRunAtHost = async <T>(
+      promise: Promise<T>,
+      phase: "run" | "idle" = "run",
+    ): Promise<T> => {
       const waited = await waitForRun(promise);
+      // An idle wake may cross the deadline after a job was confirmed. The idle loop
+      // can return to the question without sending the job to the model.
+      if (phase !== "idle" || !deferredQuestions().some((call) => call.state === "pending"))
+        requireCurrentInput();
       return unwrapOrSignalHostFailure(waited);
     };
     const getActiveRunOperation = (): Promise<unknown> | null => activeRunOperation;
@@ -3802,8 +4459,11 @@ export async function startBusAgentRunner(params: {
       if (requestId === next.requestId) notifyContinuationWaiters();
     });
     const stopJobNotifications = params.jobs?.subscribe(notifyContinuationWaiters);
-    const deferredQuestions = () =>
-      params.questions ? adaptToolResultToHost(params.questions.listDeferred(next.requestId)) : [];
+    const news = new RunNews({ liveParent: () => liveParentSession, jobs: params.jobs, logger });
+    const jobEventReader = { requestId: next.requestId, read: news.readJobs };
+    let awaitJobRetries: RetryBudget | undefined;
+    const hasPendingJobEvents = () =>
+      params.jobs?.hasPendingEvents(next.sessionId, jobEventReader) ?? false;
     const waitForContinuationSignalSince = async (version: number, abortSignal?: AbortSignal) => {
       if (continuationSignalVersion !== version || abortSignal?.aborted) return;
       await new Promise<void>((resolve) => {
@@ -3832,6 +4492,50 @@ export async function startBusAgentRunner(params: {
       ]).finally(() => controller.abort());
     };
 
+    // hasPendingEvents also reports true when storage cannot answer.
+    const jobCanResumeQuestion = async (version: number, deferLookup: (error: Error) => never) => {
+      const retries = storageRetries.fork();
+      while (version === continuationSignalVersion) {
+        const events = await params.jobs?.pendingEvents(next.sessionId, jobEventReader);
+        if (version !== continuationSignalVersion || pastProgressDeadline()) return false;
+        if (events) return events.length > 0;
+        const controller = new AbortController();
+        const again = await Promise.race([
+          retries.wait(0),
+          waitForContinuationSignalSince(version, controller.signal),
+        ]).finally(() => controller.abort());
+        if (version !== continuationSignalVersion || pastProgressDeadline()) return false;
+        if (!again) return deferLookup(new Error("Could not read pending background job results"));
+      }
+      return false;
+    };
+
+    const waitForQuestion = async (
+      pending: ReadonlySet<string>,
+      version: number,
+      parentSignal: number | undefined,
+      deferJobLookup: (error: Error) => never,
+    ) => {
+      while (true) {
+        if (parentSignal === undefined) await waitForContinuationSignalSince(version);
+        else await waitForDeferredWake(parentSignal, version);
+        if (shutdownAbortRequestIds.has(next.requestId) || cancelledByRequestId.has(next.requestId))
+          return;
+
+        // A notification can concern another wait or arrive long after the answer was stored.
+        const current = deferredQuestions().filter((call) => pending.has(call.questionCallId));
+        if (current.length !== pending.size || current.some((call) => call.state !== "pending"))
+          return;
+        const parent = liveParentSession?.snapshot();
+        if (getActiveAgent()?.state.isStreaming) return;
+        if (parent?.hasPendingCompletions && !pastProgressDeadline()) return;
+        version = continuationSignalVersion;
+        parentSignal =
+          parent?.hasOutstandingRuns && !pastProgressDeadline() ? parent.signalVersion : undefined;
+        if (hasPendingJobEvents() && (await jobCanResumeQuestion(version, deferJobLookup))) return;
+      }
+    };
+
     const toolAuthority = new LineageToolAuthority();
     state.activeRun = {
       ...(next.requestDeliveryId ? { requestDeliveryId: next.requestDeliveryId } : {}),
@@ -3846,13 +4550,15 @@ export async function startBusAgentRunner(params: {
       currentTurnUserId: next.currentTurnUserId,
       anthropicThinkingRepaired: next.recovery?.anthropicThinkingRepaired,
       finishedReply: undefined,
+      lastProgressAt: queuedAt ?? runStartedAt,
       raw: next.raw,
       resolvedModelSpec: null,
       resolvedReasoning: undefined,
       resolvedProviderFamily: null,
       partialText: next.recovery?.partialText ?? "",
       liveParent: liveParentSession,
-      hasPendingJobEvents: () => params.jobs?.hasPendingEvents(next.sessionId) ?? false,
+      hasPendingJobEvents,
+      news,
       stopAwaitJobs: async () => {
         await params.jobs?.stopAwaitJobs(next.requestId, "user_stop");
       },
@@ -3866,6 +4572,8 @@ export async function startBusAgentRunner(params: {
       flushOutput: outputPublisher.flush,
       setCurrentTurnContext: () => undefined,
       cancel: () => {
+        if (state.activeRun) state.activeRun.acceptsInput = false;
+        state.activeRun?.cancelled.resolve("cancelled");
         cancelledByRequestId.add(headers.request_id);
         void params.jobs?.stopAwaitJobs(next.requestId, "user_stop");
         notifyContinuationWaiters();
@@ -3875,6 +4583,7 @@ export async function startBusAgentRunner(params: {
       },
       started: false,
       acceptsInput: true,
+      cancelled: Promise.withResolvers(),
       startedAt: runStartedAt,
       activeTools: new Map(),
       retainedRequestDeliveries: new Map(
@@ -3891,7 +4600,8 @@ export async function startBusAgentRunner(params: {
         ...next.storedMessages,
       ]),
       queuedControlEntries: new Map(),
-      unreadRecoveredControls,
+      unreadControls,
+      unreadJoinedDeliveryIds: new Set(),
       journalHandle: null,
       nativeOutput,
       mcpImages,
@@ -3903,6 +4613,7 @@ export async function startBusAgentRunner(params: {
         abandoned: false,
         retryInputIds: new Set(),
         inFlightInputIds: null,
+        deferredInputIds: new Set(),
         lastCommittedAnthropicThinkingRepaired: next.recovery?.anthropicThinkingRepaired === true,
         lastCommittedProviderMessages: next.recovery?.checkpointMessages ?? [],
         lastCommittedStoredMessages: next.storedRecoveryCheckpoint ?? [],
@@ -3912,13 +4623,16 @@ export async function startBusAgentRunner(params: {
     if (recoveredCancel) state.activeRun.cancel();
 
     let initialMessages: ModelMessage[] = [];
-    const parsedCustomCommand = next.recovery ? null : parseCustomCommandFromRaw(next.raw);
+    const parsedCustomCommand =
+      next.recovery || restoredQuestions.length ? null : parseCustomCommandFromRaw(next.raw);
     let customCommandInput: Omit<
       Parameters<typeof buildCustomCommandMessages>[0],
       "provider"
     > | null = null;
     let initialMessagesEndWithGeneratedContext = false;
-    let responseStartIndex = recoveredInputEnd ?? 0;
+    const recoveredResponse = next.recovery?.response;
+    const recoveredResponseStart = recoveredResponse?.start ?? recoveredInputEnd;
+    let responseStartIndex = recoveredResponseStart ?? 0;
     let repairedCheckpointPending = false;
     let recoveredAnthropicThinking = next.recovery?.anthropicThinkingRepaired === true;
     let transcriptHasCompactionCheckpoint = corePrimaryLineageHasCompactionCheckpoint(
@@ -3935,13 +4649,8 @@ export async function startBusAgentRunner(params: {
       : undefined;
     let nativeFirstTextAt: number | undefined;
     let nativeRunEndedAt: number | undefined;
-    let completedCompactionCount = 0;
+    let completedCompactionCount = recoveredResponse?.compactionCount ?? 0;
     const streamWarnings: CallWarning[] = [];
-    const modelCapabilityConfig = cfg.models.capability;
-    const modelCapability = new ModelCapability({
-      forceUnknownProviders: modelCapabilityConfig?.forceUnknownProviders ?? ["openai-compatible"],
-      overrides: modelCapabilityConfig?.overrides ?? {},
-    });
     let modelCapabilityInfo: ModelCapabilityInfo | null = null;
     let costEstimateStatus: "estimated" | "unavailable" = "unavailable";
     let costEstimateReason: string | undefined;
@@ -4019,11 +4728,12 @@ export async function startBusAgentRunner(params: {
     };
     let requestTerminalKind: "completed" | "failed" | "cancelled" = "failed";
     let shouldTerminalizeRequest = true;
+    let failureDetail: string | null = null;
     let terminalMarkerAttempted = false;
     let terminalMarkerOperation: Promise<void> | null = null;
     let terminalSurfaceWriteAttempted = false;
     let terminalSurfaceWriteInitiated = false;
-    let finishedAnswerUnsent = false;
+    let hasFinishedAnswer = next.recovery?.finishedReply !== undefined;
     let nativeTerminalPublished = nativeOutput === undefined;
     const publishNativeTerminal = async (kind: typeof requestTerminalKind): Promise<boolean> => {
       if (!nativeOutput || nativeTerminalPublished) return true;
@@ -4053,6 +4763,11 @@ export async function startBusAgentRunner(params: {
       nativeTerminalPublished = true;
       return true;
     };
+    let replayDeadline: number | undefined;
+    /** The journal and the store need the same one, also when the run ends without a final text. */
+    const finalReplayDeadline = (): number =>
+      (replayDeadline ??=
+        outputPublisher.getFinalReplayDeadline() ?? Date.now() + OUTPUT_STREAM_TTL_SECONDS * 1_000);
     const markActiveRunTerminal = (): void => {
       if (
         terminalMarkerAttempted ||
@@ -4064,18 +4779,155 @@ export async function startBusAgentRunner(params: {
       const run = state.activeRun;
       if (!run || run.checkpointWriter.abandoned) return;
       terminalMarkerAttempted = true;
-      const outcome = { kind: requestTerminalKind } as const;
-      const finalReplayDeadline = outputPublisher.getFinalReplayDeadline();
+      const outcome = {
+        kind: requestTerminalKind,
+        ...(next.expired ? { code: "interactive-expired" } : {}),
+        ...(wakeExpired ? { code: "schedule-expired" } : {}),
+      } as const;
       terminalMarkerOperation = (async () => {
         await flushRunCheckpointWriter(run);
         if (terminalPanic || run.checkpointWriter.abandoned) return;
-        markRunTerminal(run, outcome, finalReplayDeadline);
+        markRunTerminal(run, outcome, finalReplayDeadline());
       })();
+    };
+    /** A run that ends before it has an agent leaves what its checkpoint has from before the restart. */
+    const readUnfinishedRun = () => {
+      const { recovery } = next;
+      const held = runStats.finalMessages ?? activeAgent?.getRecoverableMessages();
+      const messages = buildSafeRecoveryCheckpoint(held ?? recovery?.checkpointMessages ?? []);
+      const start = held ? responseStartIndex : (recoveredResponseStart ?? recoveredReply?.start);
+      return { messages, response: start === undefined ? [] : messages.slice(start) };
+    };
+    /** Without any message, a prompt shows the text of the chat, which also has the error. */
+    const withInterruptedText = (
+      messages: readonly ModelMessage[],
+      response: readonly ModelMessage[],
+    ): ModelMessage[] => {
+      const text = interruptedReplyText(state.activeRun?.partialText ?? "", response);
+      if (!text || messages.length === 0) return [...messages];
+      return [...messages, { role: "assistant", content: text }];
+    };
+    const selectUnfinishedRunMessages = () => {
+      const { messages, response } = readUnfinishedRun();
+      const isNative = next.requestClient === "native";
+      const known: readonly ModelMessage[] =
+        isNative && messages.length === 0 ? next.messages : messages;
+      // The steps that a compaction summarized stand only in its summary.
+      const needsAll =
+        ownsSessionHistory ||
+        completedCompactionCount > 0 ||
+        (isNative && recoveredAnthropicThinking);
+      if (needsAll) return withInterruptedText(known, response);
+      const own = isNative
+        ? selectNativeRunMessages(known, headers.request_id, next.messages)
+        : response;
+      return withInterruptedText(own, response);
+    };
+    /** The next save of a heartbeat deletes this run with the links of its messages, so the links move first. */
+    const saveHeartbeatHandoffs = async (
+      responseMessages: readonly ModelMessage[],
+    ): Promise<void> => {
+      const { transcriptStore } = params;
+      if (!transcriptStore || !isHeartbeatRun) return;
+      const persisted = await captureBusAgentRunnerOperation(
+        "heartbeat handoff transcript persistence",
+        () =>
+          persistHeartbeatSurfaceHandoffs({
+            logger,
+            transcriptStore,
+            requestId: headers.request_id,
+            requestClient: headers.request_client,
+            sessionId: headers.session_id,
+            modelLabel: resolvedModelLabel,
+            responseMessages,
+          }),
+      );
+      persisted.tapError((error) =>
+        logger.error(
+          "failed to persist heartbeat handoff transcripts",
+          formatBridgeTaggedErrorForLog(error, {
+            requestId: headers.request_id,
+            sessionId: headers.session_id,
+          }),
+        ),
+      );
+    };
+    const saveUnfinishedRun = async (finalText: string): Promise<void> => {
+      const { transcriptStore } = params;
+      if (!transcriptStore) return;
+      await saveHeartbeatHandoffs(readUnfinishedRun().response);
+      const persisted = await captureBusAgentRunnerOperation(
+        "unfinished run transcript persistence",
+        async () => {
+          // A process that ended before it closed the request may have stored its answer.
+          const stored = transcriptStore.getRequestTranscript?.({ requestId: headers.request_id });
+          if (readUnfinishedRun().response.length === 0 && stored?.unwrapOr(null)?.messages.length)
+            return Result.ok(undefined);
+          const unfinished = selectUnfinishedRunMessages();
+          // A wake that ended before it read its history must not replace it.
+          if (isHeartbeatRun && unfinished.length === 0) return Result.ok(undefined);
+          const persistedMessages = await projectTranscriptMessagesForPersistence({
+            identityProjection: storedMessageIdentity,
+            providerMessages: unfinished,
+            blobStore: params.blobStore,
+            transcriptStore,
+          });
+          const lineage = resolveTerminalCorePrimaryLineage({
+            lineage: state.activeRun?.corePrimaryLineage ?? next.corePrimaryLineage,
+            requestId: headers.request_id,
+            sessionId: headers.session_id,
+            transcriptStore,
+          });
+          return saveTranscript(transcriptStore, {
+            requestId: headers.request_id,
+            sessionId: headers.session_id,
+            requestClient: headers.request_client,
+            messages: persistedMessages,
+            finalText,
+            modelLabel: resolvedModelLabel,
+            loadedCatalogIds: toolAuthority.snapshot(),
+            promptComposedTs: next.promptComposedTs,
+            replacesSessionHistory: isHeartbeatRun,
+            ...(runProfile === "primary"
+              ? {
+                  providerState: resolveCorePrimaryTranscriptProviderState({
+                    targetFamily: resolvedProviderFamily,
+                    lineage,
+                    transcriptStore,
+                  }),
+                  ...persistedCompleteLineage(lineage),
+                }
+              : {}),
+          });
+        },
+      );
+      persisted
+        .andThen((saved) => saved)
+        .match({
+          ok: () => undefined,
+          err: (error) =>
+            logger.error(
+              "failed to persist transcript of an unfinished run",
+              formatBridgeTaggedErrorForLog(error, {
+                requestId: headers.request_id,
+                sessionId: headers.session_id,
+              }),
+            ),
+        });
+    };
+    let replyAnnounced = false;
+    const announceReply = async (): Promise<void> => {
+      if (replyAnnounced) return;
+      await announceAnswerRun(next, outputPublisher, headers);
+      replyAnnounced = true;
     };
     const publishTerminalResponseText = async (
       input: Parameters<typeof outputPublisher.publishResponseText>[0],
       terminalKind: typeof requestTerminalKind = requestTerminalKind,
     ): Promise<void> => {
+      // A run can end before it has begun its answer.
+      await announceReply();
+      await numberLastText(next.requestId, outputPublisher);
       terminalSurfaceWriteAttempted = true;
       if (
         nativeOutput &&
@@ -4097,38 +4949,48 @@ export async function startBusAgentRunner(params: {
       requestTerminalKind = terminalKind;
       markActiveRunTerminal();
       await terminalMarkerOperation;
-      await publishRefusedTerminalLifecycle();
     };
-    const publishRefusedTerminalLifecycle = async (): Promise<void> => {
-      const publishEnd = republishTerminalLifecycle;
-      if (!publishEnd) return;
-      const republished = await captureBusAgentRunnerOperation(
-        "terminal lifecycle republication",
-        publishEnd,
+    const leaveAccepted = (failure: Error) => {
+      shouldTerminalizeRequest = false;
+      preserveWorkflowClaim = true;
+      logger.error(
+        "request stays accepted because its result could not be confirmed",
+        formatBridgeTaggedErrorForLog(failure, {
+          requestId: headers.request_id,
+          sessionId: headers.session_id,
+        }),
       );
-      republished.match({
-        ok: () => undefined,
-        err: (error) => {
-          logger.error(
-            "failed to publish the end of a request",
-            formatBridgeTaggedErrorForLog(error, {
-              requestId: headers.request_id,
-              sessionId: headers.session_id,
-            }),
-          );
-          void ignoreDetachedFailure(repeatUnsentEnd(publishEnd));
-        },
+      return { status: "return", value: undefined } as const;
+    };
+    /** An earlier process ended this request, and stopped before it closed the delivery. */
+    const endByReceipt = async (receipt: WorkflowRequestTerminalReceipt): Promise<void> => {
+      headers.workflow_dispatch_epoch = receipt.dispatchEpoch;
+      requestTerminalKind = receipt.state === "resolved" ? "completed" : receipt.state;
+      if (receipt.state !== "resolved") failureDetail = receipt.detail ?? receipt.state;
+      await publishCurrentLifecycle({
+        state: receipt.state,
+        detail: receipt.detail ?? undefined,
       });
     };
-    const outcome = await (async () => {
+    const handled = (async () => {
       const runResult = await captureBusAgentRunnerOperation(
         "agent queue run",
         async () => {
           liveParentSession = params.workflowLiveParentBridge?.registerParent({
             parentRequestId: next.requestId,
+            interruptedCall: (toolCallId) =>
+              getActiveAgent()?.state.messages.some(
+                (message) =>
+                  message.role === "tool" &&
+                  message.content.some(
+                    (part) =>
+                      part.type === "tool-result" &&
+                      part.toolCallId === toolCallId &&
+                      part.output.type.startsWith("error-"),
+                  ),
+              ) ?? false,
             onActivity: () => markRunActivity("subagent"),
             publishToolStatus: publishNonAgentToolStatus,
-            recoverSynchronousDeliveries: next.recovery !== undefined,
           });
           await liveParentSession?.ready;
           if (state.activeRun) state.activeRun.liveParent = liveParentSession;
@@ -4150,6 +5012,7 @@ export async function startBusAgentRunner(params: {
                 : []),
           );
           if (state.activeRun) state.activeRun.journalHandle = runJournalHandle;
+          requireCurrentInput();
           const looksLikeWorkflowRequest =
             next.requestId.startsWith("wfr:") || next.sessionId.startsWith("workflow:");
           if (workflowHint || looksLikeWorkflowRequest) {
@@ -4158,35 +5021,24 @@ export async function startBusAgentRunner(params: {
                 new Error("Workflow request is missing server-issued dispatch authority"),
               );
             }
-            const authorized = params.durableWorkflowStore.authorizeWorkflowRequest({
+            const authorized = await params.durableWorkflowStore.takeWorkflowRequest({
+              ...workflowHint,
               requestId: next.requestId,
               sessionId: next.sessionId,
               platform: next.requestClient,
+              ownerId: workflowRunnerOwnerId,
             });
-            if (
-              !authorized ||
-              authorized.policy.runId !== workflowHint.runId ||
-              authorized.policy.operationId !== workflowHint.operationId ||
-              authorized.policy.dispatchEpoch !== workflowHint.dispatchEpoch
-            ) {
+            if (!authorized) {
+              const receipt = unwrapOrSignalHostFailure(
+                params.durableWorkflowStore.getWorkflowRequestTerminalReceipt(next.requestId),
+              );
+              if (receipt) return endByReceipt(receipt);
               return signalBusAgentRunnerHostFailure(
-                new Error("Workflow request dispatch authority is invalid or inactive"),
+                new Error("Workflow request is inactive, or another live runner has it"),
               );
             }
             workflowDispatchEpoch = authorized.policy.dispatchEpoch;
             headers.workflow_dispatch_epoch = workflowDispatchEpoch;
-            if (
-              !params.durableWorkflowStore.claimWorkflowRequest({
-                requestId: next.requestId,
-                dispatchEpoch: authorized.policy.dispatchEpoch,
-                ownerId: workflowRunnerOwnerId,
-                now: Date.now(),
-              })
-            ) {
-              return signalBusAgentRunnerHostFailure(
-                new Error("Workflow request dispatch is owned by another live runner"),
-              );
-            }
             workflowRequestClaimed = true;
             workflowPolicy = authorized.policy;
             const fallbackClient = authorized.policy.originSession.client;
@@ -4218,14 +5070,16 @@ export async function startBusAgentRunner(params: {
                   }),
               });
             workflowClaimTimer = setInterval(() => {
+              // The store is closed next.
+              if (stopped) return;
               const refreshed = params.durableWorkflowStore?.refreshWorkflowRequestClaim(
                 next.requestId,
                 workflowRunnerOwnerId,
                 Date.now(),
               );
               if (refreshed === false) {
+                state.activeRun?.cancel();
                 activeAgent?.abort();
-                rejectPreAgentCancellation?.(new PreAgentRunCancelledError());
               }
             }, WORKFLOW_REQUEST_CLAIM_HEARTBEAT_MS);
             workflowClaimTimer.unref?.();
@@ -4252,6 +5106,7 @@ export async function startBusAgentRunner(params: {
             });
             await publishTerminalResponseText({
               finalText: `Error: ${detail}`,
+              adds: true,
             });
             return;
           }
@@ -4280,23 +5135,8 @@ export async function startBusAgentRunner(params: {
             state: "running",
             detail: lifecycleDetail,
           });
-          const replyPublished = await bus.publish(
-            lilacEventTypes.EvtRequestReply,
-            {},
-            { headers },
-          );
-          unwrapOrSignalHostFailure(replyPublished);
-          const recoveredPhase = next.recovery?.partialText
-            ? next.recovery.checkpointMessages.flatMap(assistantTextParts).at(-1)?.phase
-            : undefined;
-          // The output still has what the ended process published after its last checkpoint, and this run
-          // writes that part again. A checkpoint of an older version does not tell how much it covers.
-          if (next.resumed && (!next.recovery || next.recovery.partialText !== undefined)) {
-            await outputPublisher.publishTextReset({
-              text: next.recovery?.partialText ?? "",
-              ...(recoveredPhase === undefined ? {} : { phase: recoveredPhase }),
-            });
-          }
+          await announceReply();
+          requireCurrentInput();
 
           if (parsedCustomCommand) {
             if (runProfile === "primary" && next.requestClient === "discord") {
@@ -4331,9 +5171,15 @@ export async function startBusAgentRunner(params: {
             }
 
             if (!customError && command && params.customCommands) {
-              if (cancelledByRequestId.has(headers.request_id)) {
-                return signalBusAgentRunnerHostFailure(new PreAgentRunCancelledError());
-              }
+              const beforeExecute = () => {
+                if (
+                  cancelledByRequestId.has(headers.request_id) ||
+                  customCommandAbortController?.signal.aborted
+                )
+                  return signalBusAgentRunnerHostFailure(new PreAgentRunCancelledError());
+                requireCurrentInput();
+              };
+              beforeExecute();
               customCommandAbortController = new AbortController();
               runIdleWatchdog?.start();
               await (async () => {
@@ -4341,6 +5187,7 @@ export async function startBusAgentRunner(params: {
                   waitForRunAtHost(
                     params.customCommands!.execute({
                       command,
+                      beforeExecute,
                       args: parsedCustomCommand.args,
                       context: {
                         cwd,
@@ -4387,7 +5234,7 @@ export async function startBusAgentRunner(params: {
                 detail: "cancelled by interrupt",
                 output: finalText,
               });
-              await publishTerminalResponseText({ finalText });
+              await publishTerminalResponseText({ finalText, adds: true });
               return;
             }
 
@@ -4470,7 +5317,7 @@ export async function startBusAgentRunner(params: {
                 detail: customError,
                 output: finalText,
               });
-              await publishTerminalResponseText({ finalText });
+              await publishTerminalResponseText({ finalText, adds: true });
 
               logger.warn(
                 "custom command failed",
@@ -4499,6 +5346,14 @@ export async function startBusAgentRunner(params: {
               new Error("Workflow request model does not match the approved operation policy"),
             );
           }
+          // Another delivery can reload cfg while this run awaits preparation.
+          const modelCapabilityConfig = cfg.models.capability;
+          const modelCapability = new ModelCapability({
+            forceUnknownProviders: modelCapabilityConfig?.forceUnknownProviders ?? [
+              "openai-compatible",
+            ],
+            overrides: modelCapabilityConfig?.overrides ?? {},
+          });
           const resolvedModelPlan = resolveAgentRunModelResult({
             cfg,
             runProfile,
@@ -4621,6 +5476,27 @@ export async function startBusAgentRunner(params: {
               };
             }
           }
+          const { requestDelivery } = params;
+          if (next.acceptedWork && requestDelivery) {
+            const work = { ...next.acceptedWork, safetyMode };
+            const savedMode = await retryTemporary(
+              storageRetries.fork(),
+              async () =>
+                requestDelivery.replaceAcceptedWork({
+                  requestDeliveryId: work.requestDeliveryId,
+                  requestId: work.requestId,
+                  work,
+                }),
+              (error) => (error._tag === "RequestDeliverySqliteFailure" ? 0 : null),
+            );
+            if (savedMode.isErr()) {
+              // A restart can reuse the provisional answer number while this write is outstanding.
+              resultUnstored = savedMode.error._tag === "RequestDeliverySqliteFailure";
+              return signalBusAgentRunnerHostFailure(savedMode.error);
+            }
+            next.acceptedWork = work;
+            requireCurrentInput();
+          }
           runSafetyMode = safetyMode;
 
           const additionalSessionPrompts = await waitForPreAgent(
@@ -4645,6 +5521,7 @@ export async function startBusAgentRunner(params: {
             requestId: next.requestId,
             sessionId: next.sessionId,
             runProfile,
+            safetyMode,
             nowMs: Date.now(),
           });
 
@@ -4670,13 +5547,18 @@ export async function startBusAgentRunner(params: {
           let seededSessionMessages: ModelMessage[] = [];
           let seededStoredMessages: StoredMessageV1[] = [];
           let seededSessionTranscript: TranscriptSnapshot | null = null;
-          const seededToolState: { loadedCatalogIds: string[] } = { loadedCatalogIds: [] };
+          const seededState: {
+            loadedCatalogIds: string[];
+            providerState?: HistoryProviderState;
+          } = { loadedCatalogIds: [] };
           const applyDecodedTranscript = (
             decoded: ResultType<TranscriptSnapshot | null, TranscriptStoreReadError>,
           ): void => {
             if (decoded.isErr()) {
+              if (isHeartbeatRun && TranscriptStoreSqliteDriverFailure.is(decoded.error))
+                return signalBusAgentRunnerHostFailure(decoded.error);
               logger.warn(
-                "failed to decode subagent continuation transcript",
+                "failed to decode session continuation transcript",
                 formatBridgeTaggedErrorForLog(decoded.error, {
                   requestId: next.requestId,
                   sessionId: next.sessionId,
@@ -4686,11 +5568,19 @@ export async function startBusAgentRunner(params: {
             }
             const latest = decoded.value;
             if (!latest || latest.messages.length === 0) return;
-            seededStoredMessages = [...latest.messages];
-            seededSessionTranscript = latest;
-            seededToolState.loadedCatalogIds = [...(latest.loadedCatalogIds ?? [])];
+            if (isHeartbeatRun && !isHeartbeatHistory(latest)) return;
+            const repaired = repairLoadedHistory({
+              messages: latest.messages,
+              logger,
+              requestId: next.requestId,
+              sessionId: next.sessionId,
+            });
+            seededStoredMessages = repaired?.messages ?? [...latest.messages];
+            seededSessionTranscript = { ...latest, messages: seededStoredMessages };
+            seededState.loadedCatalogIds = [...(latest.loadedCatalogIds ?? [])];
+            seededState.providerState = latest.providerState ?? undefined;
             logger.info(
-              "subagent continuation seeded from transcript",
+              "session continuation seeded from transcript",
               formatBridgeLogContext({
                 requestId: next.requestId,
                 sessionId: next.sessionId,
@@ -4699,22 +5589,26 @@ export async function startBusAgentRunner(params: {
               }),
             );
           };
-          if (!next.recovery && runProfile !== "primary" && params.transcriptStore) {
+          if (!next.recovery && ownsSessionHistory && params.transcriptStore) {
             const loadedTranscript = await captureBusAgentRunnerOperation(
-              "subagent continuation transcript load",
+              "session continuation transcript load",
               () =>
                 stableNamedContinuation
                   ? params.transcriptStore?.getLatestCompleteNamedTranscript?.({
                       requestClient: stableNamedContinuation.requestClient,
                       sessionId: next.sessionId,
+                      excludeRequestId: next.requestId,
                     })
                   : params.transcriptStore?.getLatestTranscriptBySession?.({
                       sessionId: next.sessionId,
+                      // A follow-up that its wake did not read runs under the ID of that wake,
+                      // whose row is then the only one.
+                      ...(isHeartbeatRun ? {} : { excludeRequestId: next.requestId }),
                     }),
             );
             if (loadedTranscript.isErr()) {
               logger.warn(
-                "failed to load subagent continuation transcript",
+                "failed to load session continuation transcript",
                 formatBridgeTaggedErrorForLog(loadedTranscript.error, {
                   requestId: next.requestId,
                   sessionId: next.sessionId,
@@ -4735,20 +5629,22 @@ export async function startBusAgentRunner(params: {
                 },
                 err: (error) => {
                   logger.warn(
-                    "failed to materialize subagent continuation transcript",
+                    "failed to materialize session continuation transcript",
                     formatBridgeTaggedErrorForLog(error, {
                       requestId: next.requestId,
                       sessionId: next.sessionId,
                     }),
                   );
                   seededSessionTranscript = null;
+                  if (isHeartbeatRun && !isTemporaryMaterializationFailure(error))
+                    seededStoredMessages = [];
                 },
               });
             }
           }
 
-          if (runProfile !== "primary" && !next.recovery) {
-            toolAuthority.select(seededToolState.loadedCatalogIds);
+          if (ownsSessionHistory && !next.recovery) {
+            toolAuthority.select(seededState.loadedCatalogIds);
           }
 
           const fallbackSurfaceForDelegation = trustedFallbackSurface;
@@ -4784,6 +5680,7 @@ export async function startBusAgentRunner(params: {
             });
             const {
               anthropicPromptCachingEnabled,
+              anthropicPromptCacheTtl,
               providerOptionsForAgent,
               agentSystem,
               experimentalDownload,
@@ -4795,6 +5692,7 @@ export async function startBusAgentRunner(params: {
                 cfg.agent.reasoningDisplay,
               systemPrompt: buildSystemPrompt(resolved),
               sessionId,
+              anthropicPromptCacheTtl: isHeartbeatRun ? "1h" : "5m",
               blobStore: params.blobStore,
             });
             const resourceProviderTarget = resolveStoredResourceProviderTarget({
@@ -4892,6 +5790,7 @@ export async function startBusAgentRunner(params: {
                 costEstimateReason: bindingCostEstimateReason,
                 editingToolMode,
                 anthropicPromptCachingEnabled,
+                anthropicPromptCacheTtl,
                 providerOptionsForAgent,
                 agentSystem: toolset.mcpDiagnostics
                   ? `${agentSystem}\n\n${toolset.mcpDiagnostics}`
@@ -4920,29 +5819,35 @@ export async function startBusAgentRunner(params: {
             binding: BuiltModelBinding,
             imageReferences?: readonly McpImageCheckpointReference[],
             resourceTarget?: Parameters<typeof materializeStoredMessagesV1>[0]["resourceTarget"],
-          ): Promise<ModelMessage[]> =>
-            await materializeMcpImageCheckpoint({
-              imageRegistry: mcpImages,
-              mcpImages: imageReferences,
-              messages: storedMessages,
-              blobStore: params.blobStore,
-              identityProjection: storedMessageIdentity,
-              resourceAccess:
-                next.requestClient === "native"
-                  ? params.nativeResourceAccess?.({
-                      requestId: next.requestId,
-                      requestDeliveryId: next.requestDeliveryId ?? "",
-                      sessionId: next.sessionId,
-                      raw: next.raw,
-                    })
-                  : params.resourceAccess,
-              resourceTarget:
-                resourceTarget ??
-                resolveStoredResourceProviderTarget({
-                  provider: binding.resolved.provider,
-                  capability: binding.capabilityInfo,
-                }),
-            }).then(unwrapOrSignalHostFailure);
+          ): Promise<ModelMessage[]> => {
+            const materialize = () =>
+              materializeMcpImageCheckpoint({
+                imageRegistry: mcpImages,
+                mcpImages: imageReferences,
+                messages: storedMessages,
+                blobStore: params.blobStore,
+                identityProjection: storedMessageIdentity,
+                resourceAccess:
+                  next.requestClient === "native"
+                    ? params.nativeResourceAccess?.({
+                        requestId: next.requestId,
+                        requestDeliveryId: next.requestDeliveryId ?? "",
+                        sessionId: next.sessionId,
+                        raw: next.raw,
+                      })
+                    : params.resourceAccess,
+                resourceTarget:
+                  resourceTarget ??
+                  resolveStoredResourceProviderTarget({
+                    provider: binding.resolved.provider,
+                    capability: binding.capabilityInfo,
+                  }),
+              });
+            const materialized = await retryTemporary(storageRetries.fork(), materialize, (error) =>
+              isTemporaryMaterializationFailure(error) ? 0 : null,
+            );
+            return unwrapOrSignalHostFailure(materialized);
+          };
           next.messages = await materializeForBinding(next.storedMessages, activeBinding);
           if (next.recovery && next.storedRecoveryCheckpoint) {
             next.recovery.checkpointMessages = await materializeForBinding(
@@ -5177,6 +6082,7 @@ export async function startBusAgentRunner(params: {
               NonNullable<Parameters<typeof attachAutoCompaction>[1]["baseTurnErrorHandler"]>
             >[1],
           ) => {
+            if (wakeExpired || mergedWakeExpired || interactiveHasExpired()) return "fail" as const;
             const projectedError = projectBusAgentRunnerError(error, "Model turn failed");
             if (retryWithRepairedThinking(projectedError, errorContext)) return "retry" as const;
             const transientDecision = await transientRetryController.handler(error, errorContext);
@@ -5223,6 +6129,7 @@ export async function startBusAgentRunner(params: {
           corePrimaryClaudeRuntime = claudeComposition.primaryRuntime;
 
           const agentComposition = createCoreAgentComposition({
+            requireCurrentInput,
             diagnosticContext: { requestId: headers.request_id, sessionId: headers.session_id },
             getBinding: () => activeBinding,
             claude: claudeComposition,
@@ -5239,7 +6146,9 @@ export async function startBusAgentRunner(params: {
             transcriptStore: params.transcriptStore,
             sourceMessages: seededSessionMessages,
             sourceTranscript: seededSessionTranscript,
-            sourceProviderState: next.nativeHistoryProviderState,
+            sourceProviderState: isHeartbeatRun
+              ? seededState.providerState
+              : next.nativeHistoryProviderState,
             getCurrentTurnMessages: () => initialMessages,
             onReplayFallback: (error) =>
               logger.warn(
@@ -5267,6 +6176,10 @@ export async function startBusAgentRunner(params: {
             {
               system: activeBinding.agentSystem,
               model: activeBinding.resolved.model,
+              beforeProviderDispatch: (messages) => {
+                requireCurrentInput();
+                return disruptions.initialNotices(messages);
+              },
               modelSpecifier: activeBinding.resolved.spec,
               messages: next.recovery
                 ? buildSafeRecoveryCheckpoint(next.recovery.checkpointMessages)
@@ -5278,9 +6191,16 @@ export async function startBusAgentRunner(params: {
               reasoning: activeBinding.resolved.reasoning,
               turnErrorHandler,
               recoveryCheckpointHandler: async (messages, canonicalInputIds) => {
+                if (scheduled && awaitingFirstResponse) return;
                 const activeRun = state.activeRun;
                 if (!activeRun || activeRun.requestId !== next.requestId) return;
-                enqueueRunCheckpoint(activeRun, messages, canonicalInputIds, storedMessageIdentity);
+                enqueueRunCheckpoint(
+                  activeRun,
+                  messages,
+                  canonicalInputIds,
+                  storedMessageIdentity,
+                  { start: responseStartIndex, compactionCount: completedCompactionCount },
+                );
                 if (!repairedCheckpointPending) return;
                 await flushRunCheckpointWriter(activeRun, false);
                 if (
@@ -5434,6 +6354,15 @@ export async function startBusAgentRunner(params: {
             attachAutoCompaction(agent, {
               model: activeBinding.resolved.spec,
               ...agentComposition.compaction,
+              decorateRequestPayload: (messages, context) => {
+                requireCurrentInput();
+                const decorated = disruptions.decorate(messages);
+                return (
+                  agentComposition.compaction.decorateRequestPayload?.(decorated, context) ??
+                  decorated
+                );
+              },
+              ...(isHeartbeatRun ? { thresholdTokens: HEARTBEAT_COMPACTION_TOKENS } : {}),
               compactOnStart:
                 next.requestClient === "native" &&
                 parseNativeRequestMetadata(next.raw)?.compact === true,
@@ -5618,14 +6547,12 @@ export async function startBusAgentRunner(params: {
               return Result.ok({ append: [], forceNextTurn: false });
             }
 
-            const pendingIdentities = parentSession.listPendingIdentities();
-            const consumedBeforeMaterialization = pendingIdentities
-              .filter((identity) =>
-                hasDeferredSubagentWorkflowResult(input.modelInputMessages, identity.runId),
-              )
+            const consumedBeforeMaterialization = parentSession
+              .listUnreadIdentities()
+              .filter((identity) => hasSubagentResult(input.modelInputMessages, identity))
               .map((identity) => identity.runId);
             if (consumedBeforeMaterialization.length > 0) {
-              await parentSession.acknowledge(consumedBeforeMaterialization);
+              await parentSession.read(consumedBeforeMaterialization);
             }
             if (input.abortSignal?.aborted) {
               return Result.ok({ append: [], forceNextTurn: false });
@@ -5713,10 +6640,8 @@ export async function startBusAgentRunner(params: {
 
               completions.push({
                 ...identity,
-                status: "failed",
-                ok: false,
                 finalText: "",
-                detail: `subagent result delivery failed after ${attempts} attempts: ${errorMessage}`,
+                detail: `Subagent result unavailable after ${attempts} attempts. Check the child's history before repeating work. ${errorMessage}`,
               });
             }
 
@@ -5736,7 +6661,7 @@ export async function startBusAgentRunner(params: {
               const published = await captureBusAgentRunnerOperation(
                 "workflow subagent completion publish",
                 () =>
-                  outputPublisher.publishToolCall({
+                  publishNonAgentToolStatus({
                     toolCallId: completion.parentToolCallId,
                     status: "end",
                     display: buildDeferredSubagentDisplay(completion),
@@ -5762,7 +6687,7 @@ export async function startBusAgentRunner(params: {
             }
 
             if (provisionalPlan.consumedRunIds.length > 0 && !input.abortSignal?.aborted) {
-              await parentSession.acknowledge(provisionalPlan.consumedRunIds);
+              await parentSession.read(provisionalPlan.consumedRunIds);
             }
 
             const finalPlan = planDeferredSubagentBoundary({
@@ -5778,19 +6703,46 @@ export async function startBusAgentRunner(params: {
               forceNextTurn: finalPlan.forceNextTurn,
             });
           };
+          /** Ending the request would stop its await jobs even though their state is unknown. */
+          const deferJobLookup = (error: Error): never => {
+            if (cancelledByRequestId.has(next.requestId))
+              return signalBusAgentRunnerHostFailure(new PreAgentRunCancelledError());
+            // The turn checkpoint can still end at the tool call when the boundary already has its result.
+            const run = state.activeRun;
+            if (run?.started && agent.state.messages.at(-1)?.role === "tool")
+              enqueueRunCheckpoint(run, agent.getRecoverableMessages(), [], storedMessageIdentity, {
+                start: responseStartIndex,
+                compactionCount: completedCompactionCount,
+              });
+            resultUnstored = true;
+            return signalBusAgentRunnerHostFailure(error);
+          };
+          /** `unsentMessages` reach the model with its next input. */
           const drainJobEvents = async (
             modelInputMessages: readonly ModelMessage[],
+            unsentMessages: readonly ModelMessage[] = [],
           ): Promise<{ append: ModelMessage[]; forceNextTurn: boolean }> => {
             const jobs = params.jobs;
-            if (!jobs?.hasPendingEvents(next.sessionId)) {
+            if (!jobs || !hasPendingJobEvents()) {
               return { append: [], forceNextTurn: false };
             }
+            const pending = await retryTemporary(
+              storageRetries.fork(),
+              async () => {
+                const events = await jobs.pendingEvents(next.sessionId, jobEventReader);
+                return events
+                  ? Result.ok(events)
+                  : Result.err(new Error("Could not read pending background job results"));
+              },
+              () => 0,
+            );
+            if (pending.isErr()) return deferJobLookup(pending.error);
             const plan = planJobEventBoundary({
-              canonicalMessages: agent.state.messages,
+              canonicalMessages: unsentMessages,
               modelInputMessages,
-              events: await jobs.pendingEvents(next.sessionId),
+              events: pending.value,
             });
-            jobs.acknowledgeEvents(plan.consumedJobIds);
+            news.readJobEvents(plan.consumedJobIds);
             return { append: plan.append, forceNextTurn: plan.forceNextTurn };
           };
           let pendingSilentTurnStartIndex: number | null = null;
@@ -5839,6 +6791,7 @@ export async function startBusAgentRunner(params: {
               abortSignal: context.abortSignal,
             });
             const decision = drained.unwrapOr({ append: [], forceNextTurn: false });
+            // A summary of the history can have replaced an event, which the model then has not read.
             const jobEvents = await drainJobEvents(context.modelInputMessages);
             const answers = questionContinuation.drain(
               deferredQuestions(),
@@ -5882,10 +6835,18 @@ export async function startBusAgentRunner(params: {
             ? finalAnswerOf(next.recovery?.checkpointMessages.at(-1))
             : undefined;
           let currentTextPhase: ReturnType<typeof openAIMessagePhase>;
-          let retainedTextPhase: ReturnType<typeof openAIMessagePhase> = recoveredPhase;
-          const publishSkipPreviewReset = () => {
+          let retainedTextPhase: ReturnType<typeof openAIMessagePhase> = recoveredTextPhase(next);
+          const publishTextReset = (text: string): void => {
+            void publishAuxiliaryOutput("failed to take back text of an answer", () =>
+              outputPublisher.publishTextReset({
+                text,
+                ...(retainedTextPhase === undefined ? {} : { phase: retainedTextPhase }),
+              }),
+            );
+          };
+          const publishSkipPreviewReset = async (): Promise<void> => {
             if (next.requestClient !== "discord") return;
-            return outputPublisher.publishTextReset({
+            await outputPublisher.publishTextReset({
               text: stablePartialText,
               phase: retainedTextPhase,
               discardPreview: true,
@@ -5914,7 +6875,10 @@ export async function startBusAgentRunner(params: {
             turnPartialTextStartIndex = stablePartialText.length;
             pendingNoReplyTurnText = "";
             pendingNoReplyTurnOutputs = [];
-            void publishSkipPreviewReset();
+            void publishAuxiliaryOutput(
+              "failed to take back the preview of a skipped reply",
+              publishSkipPreviewReset,
+            );
           };
           const finishSkipReplyCall = (
             event: Extract<AiSdkPiAgentEvent<ToolSet>, { type: "tool_execution_end" }>,
@@ -6078,7 +7042,24 @@ export async function startBusAgentRunner(params: {
             return modelCapability.estimateCostUsd(modelCapabilityInfo, usage);
           };
 
+          let awaitingResponse = false;
           unsubscribe = agent.subscribe((event: AiSdkPiAgentEvent<ToolSet>) => {
+            if (event.type === "model_request_sent") requireCurrentInput();
+            if (interactiveHasExpired()) {
+              if (event.type !== "agent_end" && event.type !== "turn_abort") agent.abort();
+              return;
+            }
+            if (event.type === "turn_end") {
+              if (state.activeRun) disruptions.observeClock(state.activeRun.lastProgressAt);
+              disruptions.consumed();
+            }
+            if (
+              state.activeRun &&
+              (event.type === "turn_end" ||
+                (event.type === "tool_execution_end" && event.outcome === "success"))
+            ) {
+              state.activeRun.lastProgressAt = Date.now();
+            }
             markRunActivity(
               event.type === "tool_execution_start" ||
                 event.type === "tool_execution_update" ||
@@ -6104,9 +7085,13 @@ export async function startBusAgentRunner(params: {
             }
 
             if (event.type === "inputs_applied" && state.activeRun?.requestId === next.requestId) {
+              const run = state.activeRun;
               for (const inputId of event.inputIds) {
-                const entry = state.activeRun.queuedControlEntries.get(inputId);
-                if (entry) nativeOutput?.input(userInputText(entry.messages));
+                const entry = run.queuedControlEntries.get(inputId);
+                if (!entry) continue;
+                nativeOutput?.input(userInputText(entry.messages));
+                run.queuedControlEntries.delete(inputId);
+                if (!event.read) run.unreadControls = [...run.unreadControls, entry];
               }
             }
 
@@ -6127,16 +7112,30 @@ export async function startBusAgentRunner(params: {
             }
 
             if (event.type === "model_request_sent") {
+              awaitingResponse = true;
+              disruptions.requestSent();
               runSpeed.requestSent();
-              if (state.activeRun?.requestId === next.requestId)
-                state.activeRun.unreadRecoveredControls = [];
+              const run = state.activeRun;
+              if (run?.requestId === next.requestId) {
+                if (!awaitingFirstResponse || !hasWakeDeadline(next))
+                  run.unreadControls = run.unreadControls.filter(isScheduledControl);
+                run.unreadJoinedDeliveryIds = new Set();
+              }
             }
-            if (
+            if (event.type === "turn_abort") awaitingResponse = false;
+            const modelOutput =
               event.type === "message_update" ||
               ((event.type === "message_start" || event.type === "message_end") &&
-                event.message.role === "assistant")
-            )
-              runSpeed.modelOutput();
+                event.message.role === "assistant");
+            // Submission can be rejected unread, including a 429 or a WebSocket size limit.
+            // Keep deadlines and input ownership across retries until the model responds.
+            if (awaitingResponse && (modelOutput || event.type === "turn_end")) {
+              awaitingResponse = false;
+              awaitingFirstResponse = false;
+              if (state.activeRun?.requestId === next.requestId)
+                state.activeRun.unreadControls = [];
+            }
+            if (modelOutput) runSpeed.modelOutput();
             if (event.type === "tool_execution_start") runSpeed.toolStarted(event.toolCallId);
             if (event.type === "tool_execution_end") runSpeed.toolEnded(event.toolCallId);
 
@@ -6167,13 +7166,11 @@ export async function startBusAgentRunner(params: {
                     turnPartialTextStartIndex,
                   );
                 }
-                void outputPublisher.publishTextReset({
-                  text:
-                    state.activeRun?.requestId === next.requestId
-                      ? state.activeRun.partialText
-                      : finalText,
-                  ...(retainedTextPhase === undefined ? {} : { phase: retainedTextPhase }),
-                });
+                publishTextReset(
+                  state.activeRun?.requestId === next.requestId
+                    ? state.activeRun.partialText
+                    : finalText,
+                );
                 pendingSilentTurnStartIndex =
                   agent.state.messages.length - event.newMessages.length;
               } else if (bufferNoReplyTurnText && pendingNoReplyTurnText.length > 0) {
@@ -6266,16 +7263,18 @@ export async function startBusAgentRunner(params: {
               (event.type === "messages_reset" && event.reason === "recovery")
             ) {
               nativeUsage?.markPartial();
-              nativeOutput?.reset(crypto.randomUUID(), nativeStepId());
-              if (event.type === "messages_reset") {
-                const retainedToolCallIds = toolCallIdsFromMessages(event.messages);
-                const retainsCurrentTurn = [...currentTurnToolCallIds].some((toolCallId) =>
-                  retainedToolCallIds.has(toolCallId),
-                );
-                if (!retainsCurrentTurn) {
-                  stableFinalText = attemptStartFinalText;
-                  stablePartialText = attemptStartPartialText;
-                }
+              const retainedToolCallIds =
+                event.type === "messages_reset"
+                  ? toolCallIdsFromMessages(event.messages)
+                  : undefined;
+              const retainsCurrentTurn = [...currentTurnToolCallIds].some((toolCallId) =>
+                retainedToolCallIds?.has(toolCallId),
+              );
+              const textOnly = retainsCurrentTurn || undefined;
+              nativeOutput?.reset(crypto.randomUUID(), nativeStepId(), textOnly);
+              if (event.type === "messages_reset" && !retainsCurrentTurn) {
+                stableFinalText = attemptStartFinalText;
+                stablePartialText = attemptStartPartialText;
               }
               outputPublisher.flush();
               assistantTextPartBoundaryState.lastTextPartId = null;
@@ -6296,12 +7295,7 @@ export async function startBusAgentRunner(params: {
               turnTextStartIndex = stableFinalText.length;
               turnPartialTextStartIndex = stablePartialText.length;
 
-              if (event.type === "messages_reset") {
-                void outputPublisher.publishTextReset({
-                  text: stablePartialText,
-                  ...(retainedTextPhase === undefined ? {} : { phase: retainedTextPhase }),
-                });
-              }
+              publishTextReset(stablePartialText);
 
               if (retryAttemptHadReasoning) {
                 resetReasoningChunks(reasoningChunkState);
@@ -6558,7 +7552,7 @@ export async function startBusAgentRunner(params: {
                   ok = toolFailure.ok;
                   break;
               }
-              if (nativeOutput)
+              if (nativeOutput && !deferredAccepted)
                 publishNativeToolActivity(
                   event.toolCallId,
                   "end",
@@ -6660,12 +7654,21 @@ export async function startBusAgentRunner(params: {
             settledReplyStart = skippedReply
               ? skippedCheckpointResponseStart(checkpoint, next.requestClient)
               : recoveredReply?.start;
+            const interruptedText = interruptedReplyText(
+              next.recovery.partialText ?? "",
+              agent.state.messages.slice(recoveredResponseStart ?? 0),
+            );
             initialMessages =
               settledReplyStart === undefined
-                ? [buildResumePrompt(next.recovery.partialText), ...recoveredQueuedControls]
+                ? [
+                    ...(interruptedText
+                      ? [{ role: "assistant" as const, content: interruptedText }]
+                      : []),
+                    ...recoveredQueuedControls,
+                  ]
                 : recoveredQueuedControls;
             responseStartIndex =
-              recoveredInputEnd ??
+              recoveredResponseStart ??
               settledReplyStart ??
               agent.state.messages.length + initialMessages.length;
           } else if (parsedCustomCommand) {
@@ -6698,6 +7701,10 @@ export async function startBusAgentRunner(params: {
               next.currentTurnUserId,
               next.currentTurnMessageRef,
             );
+            if (state.activeRun)
+              state.activeRun.unreadJoinedDeliveryIds = new Set(
+                coalesced.discarded.flatMap(({ requestDeliveryId }) => requestDeliveryId ?? []),
+              );
             for (const discarded of coalesced.discarded) {
               if (discarded.requestDeliveryId && state.activeRun) {
                 state.activeRun.retainedRequestDeliveries.set(discarded.requestDeliveryId, {
@@ -6829,17 +7836,21 @@ export async function startBusAgentRunner(params: {
           if (cancelledByRequestId.has(headers.request_id)) {
             requestTerminalKind = "cancelled";
             const finalText = "Cancelled.";
+            if (next.recovery) await saveUnfinishedRun(finalText);
             await publishCurrentLifecycle({
               state: "cancelled",
               detail: "cancelled by interrupt",
               output: finalText,
             });
-            await publishTerminalResponseText({ finalText });
+            await publishTerminalResponseText({ finalText, adds: true });
             return;
           }
 
           const heartbeatAgent = agent;
-          const recordHeartbeatLineage = (message: ModelMessage) => {
+          const recordContextLineage = (
+            messages: ModelMessage[],
+            source: "heartbeat-context" | "restart-context",
+          ) => {
             if (runProfile !== "primary" || next.requestClient !== "discord") return;
             next.corePrimaryLineage = appendGeneratedContextLineage({
               lineage: next.corePrimaryLineage,
@@ -6847,8 +7858,8 @@ export async function startBusAgentRunner(params: {
                 ...heartbeatAgent.state.messages,
                 ...initialMessages,
               ]),
-              injectedMessages: [message],
-              source: "heartbeat-context",
+              injectedMessages: messages,
+              source,
             });
             if (state.activeRun) state.activeRun.corePrimaryLineage = next.corePrimaryLineage;
           };
@@ -6872,26 +7883,145 @@ export async function startBusAgentRunner(params: {
             );
             if (alreadyPresent) return refreshHeartbeatContext();
             if (!asksModel) return;
-            if (recoveredInputEnd === undefined) recordHeartbeatLineage(heartbeatContext);
+            if (recoveredInputEnd === undefined)
+              recordContextLineage([heartbeatContext], "heartbeat-context");
             initialMessages = [...initialMessages, heartbeatContext];
             initialMessagesEndWithGeneratedContext = true;
-            if (recoveredInputEnd === undefined && settledReplyStart === undefined)
+            if (recoveredResponseStart === undefined && settledReplyStart === undefined)
               responseStartIndex += 1;
           };
 
+          // An answer in the history does not show that a model has read what comes before it, because Core itself
+          // answers for a cancelled run. Only a finished reply of this request does.
+          lastBoundaryModelInputMessages =
+            settledReplyStart === undefined ? [] : [...agent.state.messages];
           // Events waiting since the last run reach the model with this run's first turn.
-          const startingJobEvents = (await drainJobEvents([])).append;
-          appendHeartbeatContextForRun(
+          const startingChildren =
+            (next.resumed || next.recovery) && liveParentSession
+              ? (
+                  await drainDeferredCompletions({
+                    modelInputMessages: lastBoundaryModelInputMessages,
+                  })
+                ).unwrapOr({ append: [], forceNextTurn: false }).append
+              : [];
+          const startingJobEvents = (
+            await drainJobEvents(lastBoundaryModelInputMessages, [
+              ...agent.state.messages,
+              ...initialMessages,
+            ])
+          ).append;
+          const held = new Set(state.activeRun?.heldDiscordInput);
+          const prepareStartupInput = async (entry: Enqueued) => {
+            const missing = withoutDiscordInput(entry.storedMessages, held);
+            for (const key of discordInputKeys(missing)) held.add(key);
+            return {
+              entry,
+              missing,
+              messages: await materializeForBinding(missing, activeBinding),
+            };
+          };
+          const startupInputs: Awaited<ReturnType<typeof prepareStartupInput>>[] = [];
+          const prepared = new Set<Enqueued>();
+          while (!parsedCustomCommand) {
+            const pending = pendingStartupInputs(next, state.queue, reservedQueueEntries).filter(
+              (entry) => !prepared.has(entry),
+            );
+            if (!pending.length) break;
+            for (const entry of pending) prepared.add(entry);
+            startupInputs.push(...(await Promise.all(pending.map(prepareStartupInput))));
+          }
+          if (scheduled || startupInputs.length) requireCurrentInput();
+          for (const { entry, missing, messages } of startupInputs) {
+            const run = state.activeRun;
+            const id = entry.requestDeliveryId;
+            if (!run || !state.queue.includes(entry) || reservedQueueEntries.has(entry)) continue;
+            const expired = skipsWake(entry);
+            removeQueuedEntriesByReference(state.queue, [entry]);
+            releaseControlOwners([entry]);
+            if (id) run.checkpointedRetainedRequestDeliveryIds.add(id);
+            if (expired) {
+              if (id) run.retainedRequestDeliveries.set(id, expiredWakeOutcome(entry));
+              continue;
+            }
+            if (id)
+              run.retainedRequestDeliveries.set(id, {
+                kind: "completed",
+                code: next.recovery
+                  ? "active-control-projection-recovered"
+                  : "coalesced-into-active-run",
+              });
+            for (const nested of entry.retainedRequestDeliveries ?? []) {
+              run.retainedRequestDeliveries.set(nested.requestDeliveryId, nested.outcome);
+              run.checkpointedRetainedRequestDeliveryIds.add(nested.requestDeliveryId);
+            }
+            if (holdsAllInput(entry.storedMessages, missing)) continue;
+            for (const key of discordInputKeys(missing)) run.heldDiscordInput.add(key);
+            run.unreadControls = [...run.unreadControls, { ...entry, identityOwner: undefined }];
+            run.setCurrentTurnContext(entry.currentTurnUserId, entry.currentTurnMessageRef);
+            next.promptMessageIds = joinPromptMessageIds(
+              next.promptMessageIds,
+              entry.promptMessageIds,
+            );
+            if (!next.recovery && next.requestClient === "discord") {
+              next.corePrimaryLineage = joinCorePrimaryLineages(next.corePrimaryLineage, [
+                entry.corePrimaryLineage,
+              ]);
+              run.corePrimaryLineage = next.corePrimaryLineage;
+            }
+            initialMessages.push(...messages);
+            if (recoveredResponseStart === undefined && settledReplyStart === undefined)
+              responseStartIndex += messages.length;
+          }
+          const startingQuestions = restoredQuestions.length ? deferredQuestions() : [];
+          const startingAnswers = startingQuestions.length
+            ? questionContinuation.drain(startingQuestions, [
+                ...agent.state.messages,
+                ...initialMessages,
+              ])
+            : [];
+          const parkForQuestion =
+            restoringQuestionWait &&
+            startingQuestions.some((call) => call.state === "pending") &&
+            !startingAnswers.length &&
+            (pastProgressDeadline() ||
+              (!startingChildren.length &&
+                !startingJobEvents.length &&
+                !state.activeRun?.unreadControls.length &&
+                !state.activeRun?.unreadJoinedDeliveryIds.size &&
+                !state.activeRun?.queuedControlEntries.size));
+          restoringQuestionWait = parkForQuestion;
+          const asksModel =
             settledReplyStart === undefined ||
-              initialMessages.length > 0 ||
-              startingJobEvents.length > 0,
-          );
-          if (startingJobEvents.length > 0) {
+            initialMessages.length > 0 ||
+            startingChildren.length > 0 ||
+            startingAnswers.length > 0 ||
+            startingJobEvents.length > 0;
+          appendHeartbeatContextForRun(asksModel);
+          const notices = asksModel
+            ? disruptions.initialNotices([...agent.state.messages, ...initialMessages])
+            : [];
+          if (
+            notices.length &&
+            !parsedCustomCommand &&
+            !next.recovery &&
+            next.corePrimaryLineage?.state === "complete"
+          ) {
+            recordContextLineage(notices, "restart-context");
+          }
+          if (recoveredResponseStart === undefined && settledReplyStart === undefined)
+            responseStartIndex += notices.length;
+          const startingEvents = [
+            ...notices,
+            ...(parkForQuestion ? [] : startingChildren),
+            ...(parkForQuestion ? [] : startingJobEvents),
+            ...startingAnswers,
+          ];
+          if (startingEvents.length > 0) {
             if (parsedCustomCommand) {
-              agent.appendMessages(startingJobEvents);
+              agent.appendMessages(startingEvents);
               responseStartIndex = agent.state.messages.length;
             } else {
-              initialMessages = [...initialMessages, ...startingJobEvents];
+              initialMessages = [...initialMessages, ...startingEvents];
               initialMessagesEndWithGeneratedContext = true;
             }
           }
@@ -6903,7 +8033,9 @@ export async function startBusAgentRunner(params: {
           if (state.activeRun) state.activeRun.started = true;
           runIdleWatchdog?.start();
 
-          if (parsedCustomCommand) {
+          if (parkForQuestion) {
+            agent.appendMessages(initialMessages);
+          } else if (parsedCustomCommand) {
             await waitForRunAtHost(agent.continue());
           } else if (initialMessagesEndWithGeneratedContext) {
             agent.appendMessages(initialMessages);
@@ -6913,7 +8045,8 @@ export async function startBusAgentRunner(params: {
           }
 
           while (true) {
-            await waitForRunAtHost(agent.waitForIdle());
+            if (restoringQuestionWait) restoringQuestionWait = false;
+            else await waitForRunAtHost(agent.waitForIdle(), "idle");
 
             if (shutdownAbortRequestIds.delete(headers.request_id)) {
               return signalBusAgentRunnerHostFailure(new ShutdownDrainingAbort());
@@ -6923,54 +8056,62 @@ export async function startBusAgentRunner(params: {
             const continuationWaitVersion = continuationSignalVersion;
             const deferredWaitState = liveParentSession?.snapshot();
 
-            if (liveParentSession && deferredWaitState?.hasPendingCompletions) {
-              const drained = await drainDeferredCompletions({
-                modelInputMessages: lastBoundaryModelInputMessages,
-              });
-              const decision = drained.unwrapOr({ append: [], forceNextTurn: false });
-              if (decision.append.length > 0) agent.appendMessages(decision.append);
-              if (cancelledByRequestId.has(headers.request_id)) break;
-              if (decision.append.length > 0 || decision.forceNextTurn) {
-                await waitForRunAtHost(agent.continue());
-              } else if (liveParentSession.snapshot().hasPendingCompletions) {
+            // The agent has gone idle, so it has seen every event already in its history.
+            const events = deferredWaitState?.hasPendingCompletions
+              ? (
+                  await drainDeferredCompletions({
+                    modelInputMessages: lastBoundaryModelInputMessages,
+                  })
+                ).unwrapOr({ append: [], forceNextTurn: false })
+              : await drainJobEvents(agent.state.messages);
+            if (cancelledByRequestId.has(headers.request_id)) break;
+            // An input that joined during the read has already started the next turn.
+            if (agent.state.isStreaming) continue;
+            const questions = deferredQuestions();
+            const answers = questionContinuation.drain(questions, agent.state.messages);
+            const pendingQuestions = questions.filter((question) => question.state === "pending");
+            const keepWaiting =
+              pendingQuestions.length > 0 && !answers.length && pastProgressDeadline();
+            if (!keepWaiting && (answers.length || events.append.length || events.forceNextTurn)) {
+              requireCurrentInput();
+              agent.appendMessages([...events.append, ...answers]);
+              await waitForRunAtHost(agent.continue());
+              continue;
+            }
+            if (!keepWaiting && deferredWaitState?.hasPendingCompletions) {
+              if (liveParentSession?.snapshot().hasPendingCompletions) {
                 runSpeed.enterIdleWait();
                 await waitForRunAtHost(
                   waitForDeferredWake(deferredWaitState.signalVersion, continuationWaitVersion),
+                  "idle",
                 );
               }
               continue;
             }
-
-            // The agent has gone idle, so it has seen every event already in its history.
-            const jobEvents = await drainJobEvents(agent.state.messages);
-            if (cancelledByRequestId.has(headers.request_id)) break;
-            if (jobEvents.append.length > 0) {
-              agent.appendMessages(jobEvents.append);
-              await waitForRunAtHost(agent.continue());
-              continue;
-            }
-
-            const questions = deferredQuestions();
-            const answers = questionContinuation.drain(questions, agent.state.messages);
-            if (answers.length > 0) {
-              agent.appendMessages(answers);
-              await waitForRunAtHost(agent.continue());
-              continue;
-            }
-            if (questions.some((question) => question.state === "pending")) {
+            if (pendingQuestions.length > 0) {
               runWait.enterIdleWait();
               runSpeed.enterIdleWait();
               runIdleWatchdog?.pause();
-              if (liveParentSession && deferredWaitState?.hasOutstandingRuns) {
-                await waitForDeferredWake(deferredWaitState.signalVersion, continuationWaitVersion);
-              } else {
-                await waitForContinuationSignalSince(continuationWaitVersion);
-              }
+              await waitForQuestion(
+                new Set(pendingQuestions.map((question) => question.questionCallId)),
+                continuationWaitVersion,
+                deferredWaitState?.hasOutstandingRuns ? deferredWaitState.signalVersion : undefined,
+                deferJobLookup,
+              );
               runIdleWatchdog?.start();
               if (cancelledByRequestId.has(headers.request_id)) break;
               continue;
             }
-            if (params.jobs?.hasActiveAwait(next.requestId)) {
+            const awaitingJob = params.jobs?.hasActiveAwait(next.requestId);
+            if (awaitingJob === null) {
+              awaitJobRetries ??= storageRetries.fork();
+              if (!(await awaitJobRetries.wait(0)))
+                return deferJobLookup(new Error("Could not confirm whether an awaited job ended"));
+              // The command can finish during the wait. Drain its event before checking again.
+              continue;
+            }
+            awaitJobRetries = undefined;
+            if (awaitingJob) {
               runWait.enterIdleWait();
               runSpeed.enterIdleWait();
               runIdleWatchdog?.pause();
@@ -6983,10 +8124,7 @@ export async function startBusAgentRunner(params: {
               continue;
             }
             // A job that ended after the drain above left an event this request has not seen.
-            if (
-              continuationSignalVersion !== continuationWaitVersion &&
-              params.jobs?.hasPendingEvents(next.sessionId)
-            ) {
+            if (continuationSignalVersion !== continuationWaitVersion && hasPendingJobEvents()) {
               continue;
             }
             if (!deferredWaitState?.hasOutstandingRuns || !liveParentSession) {
@@ -6999,6 +8137,7 @@ export async function startBusAgentRunner(params: {
             runSpeed.enterIdleWait();
             await waitForRunAtHost(
               waitForDeferredWake(deferredWaitState.signalVersion, continuationWaitVersion),
+              "idle",
             );
             if (agent.state.isStreaming) {
               continue;
@@ -7058,6 +8197,11 @@ export async function startBusAgentRunner(params: {
             finalText = "";
           }
 
+          const responseMessages = runStats.finalMessages
+            ? runStats.finalMessages.slice(responseStartIndex)
+            : [];
+          await saveHeartbeatHandoffs(responseMessages);
+
           const transcriptStore = params.transcriptStore;
           const skippedDiscordWake = Boolean(
             skippedReply && next.requestClient === "discord" && isJobWakeRequestRaw(next.raw),
@@ -7075,30 +8219,35 @@ export async function startBusAgentRunner(params: {
             (skippedDiscordWake ||
               shouldSaveDiscordSkipTranscript ||
               !shouldSkipSurfaceReply ||
-              runProfile !== "primary" ||
+              ownsSessionHistory ||
               next.requestClient === "native")
           ) {
             const persistedTranscript = await captureBusAgentRunnerOperation(
               "successful transcript persistence",
               async () => {
                 const finalMessagesForPersistence = runStats.finalMessages ?? agent.state.messages;
+                // Retention deletes old checkpoints, which a surface can replace.
                 const checkpointMeta = resolveCompactionCheckpointMeta({
-                  isPrimary: runProfile === "primary",
+                  isPrimary: !ownsSessionHistory,
                   isCancelled,
                   shouldSkipSurfaceReply,
                   completedCompactionCount,
                 });
                 const isCompactionCheckpoint = checkpointMeta !== undefined;
                 const persistenceCandidates = (() => {
-                  if (isHeartbeatSessionId(headers.session_id)) {
-                    return buildPersistedHeartbeatMessages(finalText);
+                  // The next wake finds the history before this one in the earlier rows. A summary is in none of
+                  // them, so without it each wake would compact the same history again.
+                  if (skippedDiscordWake && completedCompactionCount > 0)
+                    return [...finalMessagesForPersistence];
+                  if (skippedDiscordWake) {
+                    const lineage = state.activeRun?.corePrimaryLineage ?? next.corePrimaryLineage;
+                    return finalMessagesForPersistence.slice(lineage?.currentCanonicalStart ?? 0);
                   }
-
-                  if (skippedDiscordWake) return [...finalMessagesForPersistence];
+                  if (isCancelled) return selectUnfinishedRunMessages();
                   return selectPersistedTranscriptMessages({
                     finalMessages: finalMessagesForPersistence,
                     responseStartIndex,
-                    isPrimary: runProfile === "primary",
+                    isPrimary: !ownsSessionHistory,
                     didCompact: isCompactionCheckpoint,
                     didRepairHistory: recoveredAnthropicThinking,
                     ...(next.requestClient === "native"
@@ -7149,7 +8298,7 @@ export async function startBusAgentRunner(params: {
                   terminalPrimaryLineage?.state === "complete" &&
                   !isCompactionCheckpoint;
 
-                const savedTranscript = transcriptStore.saveRequestTranscript({
+                const savedTranscript = await saveTranscript(transcriptStore, {
                   requestId: headers.request_id,
                   sessionId: headers.session_id,
                   requestClient: headers.request_client,
@@ -7158,6 +8307,8 @@ export async function startBusAgentRunner(params: {
                   modelLabel: resolvedModelLabel,
                   contextMeta: checkpointMeta,
                   loadedCatalogIds: toolAuthority.snapshot(),
+                  promptComposedTs: next.promptComposedTs,
+                  replacesSessionHistory: isHeartbeatRun,
                   ...(providerState && !coreNamedClaudeRuntime && !canPublishCorePrimaryClaude
                     ? { providerState }
                     : {}),
@@ -7173,6 +8324,8 @@ export async function startBusAgentRunner(params: {
                 if (savedTranscript.isErr()) {
                   coreNamedClaudeRuntime?.markTerminalFailure(false);
                   corePrimaryClaudeRuntime?.markTerminalFailure(false);
+                  if (!isCancelled && TranscriptStoreSqliteDriverFailure.is(savedTranscript.error))
+                    resultUnstored = true;
                   logger.error(
                     "failed to persist transcript",
                     formatBridgeLogContext({
@@ -7321,35 +8474,6 @@ export async function startBusAgentRunner(params: {
           const ttftMs = speed.ttftMs;
           const tps = runStats.lastTurnFinishReason === "stop" ? speed.tokensPerSecond : null;
 
-          const responseMessages = runStats.finalMessages
-            ? runStats.finalMessages.slice(responseStartIndex)
-            : [];
-
-          if (transcriptStore && isHeartbeatSessionId(headers.session_id)) {
-            const persistedHandoffs = await captureBusAgentRunnerOperation(
-              "heartbeat handoff transcript persistence",
-              () =>
-                persistHeartbeatSurfaceHandoffs({
-                  logger,
-                  transcriptStore,
-                  requestId: headers.request_id,
-                  requestClient: headers.request_client,
-                  sessionId: headers.session_id,
-                  modelLabel: resolvedModelLabel,
-                  responseMessages,
-                }),
-            );
-            if (persistedHandoffs.isErr()) {
-              logger.error(
-                "failed to persist heartbeat handoff transcripts",
-                formatBridgeTaggedErrorForLog(persistedHandoffs.error, {
-                  requestId: headers.request_id,
-                  sessionId: headers.session_id,
-                }),
-              );
-            }
-          }
-
           const icLine = buildInputCompositionLine({
             system: systemPromptToText(agent.state.system),
             initialMessages,
@@ -7392,33 +8516,22 @@ export async function startBusAgentRunner(params: {
               : undefined,
           });
 
-          const publishAnswer = () =>
-            publishTerminalResponseText(
-              {
-                finalText,
-                delivery,
-                statsForNerdsLine,
-                usage: runStats.totalUsage
-                  ? {
-                      inputTokens: runStats.totalUsage.inputTokens ?? 0,
-                      outputTokens: runStats.totalUsage.outputTokens ?? 0,
-                      totalTokens: runStats.totalUsage.totalTokens ?? 0,
-                    }
-                  : undefined,
-              },
-              isCancelled ? "cancelled" : "completed",
-            );
-          const answered = await captureBusAgentRunnerOperation(
-            "final answer publication",
-            publishAnswer,
+          hasFinishedAnswer = true;
+          await publishTerminalResponseText(
+            {
+              finalText,
+              delivery,
+              statsForNerdsLine,
+              usage: runStats.totalUsage
+                ? {
+                    inputTokens: runStats.totalUsage.inputTokens ?? 0,
+                    outputTokens: runStats.totalUsage.outputTokens ?? 0,
+                    totalTokens: runStats.totalUsage.totalTokens ?? 0,
+                  }
+                : undefined,
+            },
+            isCancelled ? "cancelled" : "completed",
           );
-          if (answered.isErr()) {
-            if (!answered.error.outputTransportFailed)
-              return signalBusAgentRunnerHostFailure(answered.error);
-            finishedAnswerUnsent = true;
-            await publishAnswer();
-            finishedAnswerUnsent = false;
-          }
           emitTelemetryAgentRun({
             status: isCancelled ? "cancelled" : "resolved",
             durationMs: Date.now() - runStartedAt,
@@ -7465,16 +8578,23 @@ export async function startBusAgentRunner(params: {
       // A run that failed or returned early must also send later input to the next run.
       if (state.activeRun) state.activeRun.acceptsInput = false;
       if (runResult.isErr()) {
-        if (requiresAgentRecovery()) {
-          shouldTerminalizeRequest = false;
-          preserveWorkflowClaim = true;
-        }
         const failure = runResult.error;
+        // The bus repeats what Redis does not take until Core stops.
+        const isUntoldByStop =
+          failure.failureKind === "event-bus-unavailable" && !hasFinishedAnswer;
+        // A stop also ends the wait for a storage that does not answer.
+        const isUnreadByStop = draining && failure.failureKind === "storage-unavailable";
+        const isBrokenOffByStop =
+          failure.failureKind === "shutdown-draining" ||
+          isUntoldByStop ||
+          isUnreadByStop ||
+          (shutdownAbortRequestIds.has(headers.request_id) &&
+            failure.failureKind !== "pre-agent-cancelled");
         const failedCoreNamedRuntime = getCoreNamedClaudeRuntime();
         const failedCorePrimaryRuntime = getCorePrimaryClaudeRuntime();
         runIdleWatchdog?.stop();
 
-        if (failure.failureKind === "shutdown-draining") {
+        if (isBrokenOffByStop) {
           shouldTerminalizeRequest = false;
           failedCoreNamedRuntime?.markUncertain();
           failedCorePrimaryRuntime?.markUncertain();
@@ -7536,7 +8656,7 @@ export async function startBusAgentRunner(params: {
           }
         }
 
-        if (failure.failureKind === "shutdown-draining") {
+        if (isBrokenOffByStop) {
           preserveWorkflowClaim = true;
           if (workflowHint) {
             params.durableWorkflowStore?.releaseWorkflowRequestClaim(
@@ -7553,18 +8673,26 @@ export async function startBusAgentRunner(params: {
           return { status: "return", value: undefined } as const;
         }
 
-        const storedAnswerUnsent =
-          recoveredReply !== undefined && failure.failureKind === "event-bus-unavailable";
-        if (finishedAnswerUnsent || storedAnswerUnsent) {
-          if (!terminalSurfaceWriteAttempted) shouldTerminalizeRequest = false;
+        if (resultUnstored || mergedWakeExpired) return leaveAccepted(failure);
+
+        if (wakeExpired) {
+          requestTerminalKind = "cancelled";
+          await publishCurrentLifecycle({ state: "cancelled", detail: "scheduled wake expired" });
+          await publishTerminalResponseText({ finalText: "", delivery: "skip" });
+          return { status: "return", value: undefined } as const;
+        }
+
+        const isAnswerUnsent =
+          failure.failureKind === "event-bus-unavailable" || failure.outputTransportFailed;
+        if (hasFinishedAnswer && isAnswerUnsent) {
+          shouldTerminalizeRequest = false;
           logger.error(
-            "finished answer waits for the next start",
+            "finished answer waits until its request is taken up again",
             formatBridgeTaggedErrorForLog(failure, {
               requestId: headers.request_id,
               sessionId: headers.session_id,
             }),
           );
-          await publishRefusedTerminalLifecycle();
           return { status: "return", value: undefined } as const;
         }
 
@@ -7576,158 +8704,73 @@ export async function startBusAgentRunner(params: {
             );
           }
           const finalText = "Cancelled.";
+          if (next.recovery) await saveUnfinishedRun(finalText);
           await publishCurrentLifecycle({
             state: "cancelled",
             detail: "cancelled by interrupt",
             output: finalText,
           });
-          await publishTerminalResponseText({ finalText });
+          await publishTerminalResponseText({ finalText, adds: true });
           return { status: "return", value: undefined } as const;
         }
 
-        const rawMsg = failure.displayMessage;
+        if (interactiveHasExpired()) {
+          await expireQueuedControls(state, next);
+          const interrupted = recordInterruptedWork({
+            requestId: next.requestId,
+            sessionId,
+            answers: params.answers,
+            store: params.durableWorkflowStore,
+            jobs: params.jobs,
+            read: liveParentSession?.listRead() ?? [],
+          });
+          if (interrupted.isErr()) return leaveAccepted(interrupted.error);
+          await liveParentSession?.cancelAll("parent request expired");
+          const recorded = params.answers?.recordDisruption?.(
+            sessionId,
+            `expired:${next.requestDeliveryId}`,
+            interruption(next, state.activeRun?.lastProgressAt ?? queuedAt),
+          );
+          if (recorded?.isErr()) return leaveAccepted(recorded.error);
+        } else if (disruptions.hasUnreadRestart()) {
+          const recorded = recordFailedRecovery(next, params.answers);
+          if (recorded?.isErr()) return leaveAccepted(recorded.error);
+        }
+        const expiryText =
+          next.journalHandle || state.activeRun?.started
+            ? INTERRUPTED_TURN_TEXT
+            : EXPIRED_INPUT_TEXT;
+        const rawMsg = next.expired ? expiryText : failure.displayMessage;
         const msg = maybeAppendWarningSummaryToUnclearError(
           rawMsg,
           summarizeCallWarnings(streamWarnings),
         );
 
-        const failureTranscriptStore = params.transcriptStore;
-        if (failureTranscriptStore) {
-          const persistedFailure = await captureBusAgentRunnerOperation(
-            "failed run transcript persistence",
-            async () => {
-              const finalMessagesForPersistence =
-                runStats.finalMessages ?? activeAgent?.getRecoverableMessages() ?? [];
-              const safeFinalMessages = buildSafeRecoveryCheckpoint(finalMessagesForPersistence);
-              const responseMessages = safeFinalMessages.slice(responseStartIndex);
-              const persistenceCandidates = (() => {
-                if (isHeartbeatSessionId(headers.session_id)) {
-                  return buildPersistedHeartbeatMessages(`Error: ${msg}`);
+        await saveUnfinishedRun(`Error: ${msg}`);
+
+        failureDetail = msg;
+
+        const announced = await captureBusAgentRunnerOperation("failed run lifecycle", () =>
+          publishCurrentLifecycle({
+            state: "failed",
+            detail: msg,
+            output: `Error: ${msg}`,
+            usage: runStats.totalUsage
+              ? {
+                  inputTokens: runStats.totalUsage.inputTokens ?? 0,
+                  outputTokens: runStats.totalUsage.outputTokens ?? 0,
+                  totalTokens: runStats.totalUsage.totalTokens ?? 0,
                 }
-
-                if (recoveredAnthropicThinking && next.requestClient === "native")
-                  return safeFinalMessages.length > 0
-                    ? safeFinalMessages
-                    : buildSafeRecoveryCheckpoint(
-                        next.recovery?.checkpointMessages ?? next.messages,
-                      );
-                if (next.requestClient === "native") {
-                  const messages = safeFinalMessages.length > 0 ? safeFinalMessages : next.messages;
-                  return runProfile === "primary" && completedCompactionCount === 0
-                    ? selectNativeRunMessages(messages, headers.request_id, next.messages)
-                    : messages;
-                }
-                return runProfile === "primary" ? responseMessages : safeFinalMessages;
-              })();
-              const persistedMessages = await projectTranscriptMessagesForPersistence({
-                identityProjection: storedMessageIdentity,
-                providerMessages: persistenceCandidates,
-                blobStore: params.blobStore,
-                transcriptStore: failureTranscriptStore,
-              });
-              const failurePrimaryLineage = resolveTerminalCorePrimaryLineage({
-                lineage: state.activeRun?.corePrimaryLineage ?? next.corePrimaryLineage,
-                requestId: headers.request_id,
-                sessionId: headers.session_id,
-                transcriptStore: failureTranscriptStore,
-              });
-
-              return failureTranscriptStore.saveRequestTranscript({
-                requestId: headers.request_id,
-                sessionId: headers.session_id,
-                requestClient: headers.request_client,
-                messages: persistedMessages,
-                finalText: `Error: ${msg}`,
-                modelLabel: resolvedModelLabel,
-                loadedCatalogIds: toolAuthority.snapshot(),
-                ...(runProfile === "primary"
-                  ? {
-                      providerState: resolveCorePrimaryTranscriptProviderState({
-                        targetFamily: resolvedProviderFamily,
-                        lineage: failurePrimaryLineage,
-                        transcriptStore: failureTranscriptStore,
-                      }),
-                    }
-                  : {}),
-                ...(runProfile === "primary"
-                  ? persistedCompleteLineage(failurePrimaryLineage)
-                  : {}),
-              });
-            },
-          );
-          const persistence = persistedFailure.andThen((saved) => saved);
-          if (persistence.isErr()) {
-            logger.error(
-              "failed to persist transcript after error",
-              formatBridgeTaggedErrorForLog(persistence.error, {
-                requestId: headers.request_id,
-                sessionId: headers.session_id,
-              }),
-            );
-          }
+              : undefined,
+          }),
+        );
+        if (announced.isErr()) {
+          if (resultUnstored) return leaveAccepted(announced.error);
+          return signalBusAgentRunnerHostFailure(announced.error);
         }
-
-        if (liveParentSession) {
-          const cancelledSubagents = await captureBusAgentRunnerOperation(
-            "deferred subagent cancellation after parent failure",
-            () => liveParentSession?.cancelAll(`parent run failed: ${msg}`),
-          );
-          if (cancelledSubagents.isErr()) {
-            logger.warn(
-              "failed to cancel deferred subagents after parent failure",
-              formatBridgeTaggedErrorForLog(cancelledSubagents.error, {
-                requestId: headers.request_id,
-                sessionId: headers.session_id,
-              }),
-            );
-          }
-        }
-
-        if (failureTranscriptStore && isHeartbeatSessionId(headers.session_id)) {
-          const persistedFailureHandoffs = await captureBusAgentRunnerOperation(
-            "failed run heartbeat handoff persistence",
-            () => {
-              const finalMessagesForPersistence =
-                runStats.finalMessages ?? activeAgent?.getRecoverableMessages() ?? [];
-              const responseMessages = buildSafeRecoveryCheckpoint(
-                finalMessagesForPersistence,
-              ).slice(responseStartIndex);
-
-              persistHeartbeatSurfaceHandoffs({
-                logger,
-                transcriptStore: failureTranscriptStore,
-                requestId: headers.request_id,
-                requestClient: headers.request_client,
-                sessionId: headers.session_id,
-                modelLabel: resolvedModelLabel,
-                responseMessages,
-              });
-            },
-          );
-          if (persistedFailureHandoffs.isErr()) {
-            logger.error(
-              "failed to persist heartbeat handoff transcripts after error",
-              formatBridgeTaggedErrorForLog(persistedFailureHandoffs.error, {
-                requestId: headers.request_id,
-                sessionId: headers.session_id,
-              }),
-            );
-          }
-        }
-        await publishCurrentLifecycle({
-          state: "failed",
-          detail: msg,
-          output: `Error: ${msg}`,
-          usage: runStats.totalUsage
-            ? {
-                inputTokens: runStats.totalUsage.inputTokens ?? 0,
-                outputTokens: runStats.totalUsage.outputTokens ?? 0,
-                totalTokens: runStats.totalUsage.totalTokens ?? 0,
-              }
-            : undefined,
-        });
         await publishTerminalResponseText({
           finalText: `Error: ${msg}`,
+          adds: true,
         });
 
         const projectedError: BusAgentRunnerErrorProjection = {
@@ -7805,15 +8848,26 @@ export async function startBusAgentRunner(params: {
       }
 
       return { status: "continue" } as const;
-    })().finally(async () => {
+    })();
+    // A panic can also come while the failure of the run is handled. The request must then stay accepted.
+    const watched = captureBusAgentRunnerOperation(
+      "agent run handling",
+      () => handled,
+      (panic) => {
+        terminalPanic ??= panic;
+      },
+    );
+    /** The next start goes on with a run that a stop has left behind, so nothing of its request ends here. */
+    const isLeftBehind = (): boolean => state.activeRun?.checkpointWriter.abandoned === true;
+    const endsRequest = (): boolean =>
+      !terminalPanic && shouldTerminalizeRequest && !isLeftBehind();
+    const ended = await watched.finally(async () => {
       level1ToolsetsClosed = true;
+      if (isLeftBehind()) preserveWorkflowClaim = true;
       const cleanupCoreNamedRuntime = getCoreNamedClaudeRuntime();
       const cleanupCorePrimaryRuntime = getCorePrimaryClaudeRuntime();
       const cleanupClaudeCodeRun = getClaudeCodeRun();
-      const unconsumedControls =
-        terminalPanic || cancelledByRequestId.has(headers.request_id)
-          ? []
-          : takeUnconsumedControls(state);
+      const unconsumedControls = terminalPanic ? [] : takeUnconsumedControls(state);
       if (next.identityOwner) requestMessageCache.releaseOwner(next.identityOwner);
       if (terminalPanic) {
         rejectPreAgentCancellation = null;
@@ -7896,7 +8950,7 @@ export async function startBusAgentRunner(params: {
         }
         stopQuestionNotifications?.();
         stopJobNotifications?.();
-        if (params.questions)
+        if (params.questions && !canRestoreQuestions)
           terminalCleanups.push({
             label: "questions-cancel",
             run: () => params.questions!.cancelRequest(next.requestId),
@@ -7980,17 +9034,17 @@ export async function startBusAgentRunner(params: {
         params.toolResultArtifacts?.endSteps(next.requestId);
         stopQuestionNotifications?.();
         stopJobNotifications?.();
-        await params.questions?.cancelRequest(next.requestId);
+        if (endsRequest() || !canRestoreQuestions)
+          await params.questions?.cancelRequest(next.requestId);
         await Promise.all([...level1ToolsetReleases].map(releaseLevel1Toolset));
       }
-      const finalReplayDeadline = outputPublisher.getFinalReplayDeadline();
-      if (!terminalPanic && shouldTerminalizeRequest)
-        await publishNativeTerminal(requestTerminalKind);
+      if (endsRequest()) await publishNativeTerminal(requestTerminalKind);
       switch (
         unconsumedControlDisposition({
           terminalPanic: terminalPanic !== null,
-          terminalized: shouldTerminalizeRequest,
+          terminalized: endsRequest(),
           cancelled: cancelledByRequestId.has(headers.request_id),
+          expired: next.expired,
           workflowRequest: workflowHint !== null,
         })
       ) {
@@ -7999,12 +9053,29 @@ export async function startBusAgentRunner(params: {
           break;
         case "abandon":
           await abandonUnconsumedControls(state, unconsumedControls);
-          releaseControlOwners(unconsumedControls);
+          break;
+        case "cancel":
+          endUnconsumedControls(state, unconsumedControls, {
+            kind: "cancelled",
+            code: "cancelled-while-queued",
+          });
+          break;
+        case "expire":
+          requeueUnconsumedControls(state, unconsumedControls.filter(handsOffSchedule));
+          endUnconsumedControls(
+            state,
+            unconsumedControls.filter((entry) => !handsOffSchedule(entry)),
+            {
+              kind: "abandoned",
+              code: "target-expired",
+            },
+          );
           break;
         case "release":
           releaseControlOwners(unconsumedControls);
           break;
       }
+      if (endsRequest()) failUnreadJoinedDeliveries(state, requestTerminalKind);
       const terminalSurfaceWriteSatisfied =
         !terminalSurfaceWriteAttempted || terminalSurfaceWriteInitiated;
       if (terminalSurfaceWriteSatisfied) markActiveRunTerminal();
@@ -8013,136 +9084,78 @@ export async function startBusAgentRunner(params: {
       } else if (state.activeRun) {
         await flushRunCheckpointWriter(state.activeRun);
       }
-      const checkpointWriterAbandoned = state.activeRun?.checkpointWriter.abandoned === true;
-      let owningDeliveryTerminalized = false;
-      if (
-        !terminalPanic &&
-        !checkpointWriterAbandoned &&
-        shouldTerminalizeRequest &&
-        terminalSurfaceWriteSatisfied &&
-        next.requestDeliveryId &&
-        params.requestDelivery
-      ) {
-        const terminalized = await params.requestDelivery.terminalize({
-          requestDeliveryId: next.requestDeliveryId,
-          outcome: { kind: requestTerminalKind },
-          ...(finalReplayDeadline === undefined
-            ? {}
-            : {
-                finalReplayDeadline,
-              }),
-          transportCommitRequired: true,
-        });
-        if (terminalized.isErr()) {
-          logger.error(
-            "request delivery terminalization failed",
-            formatBridgeTaggedErrorForLog(terminalized.error, {
-              requestId: headers.request_id,
-              sessionId: headers.session_id,
-              requestDeliveryId: next.requestDeliveryId,
-            }),
-          );
-        } else {
-          owningDeliveryTerminalized = true;
-        }
-      }
-      let retainedDeliveriesTerminalized = true;
-      if (
-        !terminalPanic &&
-        !checkpointWriterAbandoned &&
-        shouldTerminalizeRequest &&
-        terminalSurfaceWriteSatisfied &&
-        params.requestDelivery
-      ) {
-        for (const [requestDeliveryId, retainedOutcome] of state.activeRun
-          ?.retainedRequestDeliveries ?? []) {
-          const terminalized = await params.requestDelivery.terminalize({
-            requestDeliveryId,
-            outcome: retainedOutcome,
-            ...(finalReplayDeadline === undefined ? {} : { finalReplayDeadline }),
-            transportCommitRequired: true,
-          });
-          terminalized.match({
-            ok: () => undefined,
-            err: (error) => {
-              retainedDeliveriesTerminalized = false;
-              logger.error(
-                "retained request delivery terminalization failed",
-                formatBridgeTaggedErrorForLog(error, {
-                  requestId: headers.request_id,
-                  sessionId: headers.session_id,
-                  requestDeliveryId,
-                }),
-              );
-            },
-          });
-        }
-      }
-      if (
-        !checkpointWriterAbandoned &&
-        owningDeliveryTerminalized &&
-        retainedDeliveriesTerminalized &&
-        next.requestDeliveryId
-      ) {
-        const removed = runCheckpointWriter.journal()?.removeReconciled(next.requestDeliveryId);
-        const removeError = removed?.match({ ok: () => null, err: (error) => error });
-        if (removed && !removeError) {
-          releaseRunCheckpointBlobs({
-            requestDeliveryId: next.requestDeliveryId,
-            requestId: next.requestId,
-            sessionId: next.sessionId,
-          });
-        }
-      }
-      if (
-        next.requestClient === "native" &&
-        next.requestDeliveryId &&
-        owningDeliveryTerminalized &&
-        !checkpointWriterAbandoned
-      ) {
-        const settled = await params.nativeExecution?.settled(
-          {
-            requestId: next.requestId,
-            requestDeliveryId: next.requestDeliveryId,
-            sessionId,
-            raw: next.raw,
+      const taken = state.activeRun?.retainedRequestDeliveries;
+      const retained = {
+        *[Symbol.iterator]() {
+          for (const [requestDeliveryId, outcome] of taken ?? [])
+            yield { requestDeliveryId, outcome };
+        },
+      };
+      const { nativeExecution } = params;
+      const { requestDeliveryId } = next;
+      const rememberNews = news.capture();
+      const isEnd = endsRequest();
+      const leftBehind = isLeftBehind();
+      let isEndStored = isEnd && !(requestDeliveryId && params.requestDelivery);
+      if (isEnd && terminalSurfaceWriteSatisfied) {
+        isEndStored = await requestEnds.end({
+          requestId: next.requestId,
+          sessionId,
+          requestDeliveryId,
+          outcome: {
+            kind: requestTerminalKind,
+            ...(next.expired ? { code: "interactive-expired" } : {}),
+            ...(wakeExpired ? { code: "schedule-expired" } : {}),
           },
-          requestTerminalKind,
-        );
-        const settlementError = settled?.match({ ok: () => null, err: (error) => error });
-        // Throwing here would leave the session running for good.
-        if (settlementError) {
-          logger.error(
-            "native request settlement failed",
-            formatBridgeTaggedErrorForLog(settlementError, {
-              requestId: next.requestId,
-              sessionId: next.sessionId,
-              requestDeliveryId: next.requestDeliveryId,
-            }),
-          );
-        }
+          retained,
+          finalReplayDeadline: finalReplayDeadline(),
+          onStored: rememberNews,
+          ...(next.requestClient === "native" && requestDeliveryId && nativeExecution
+            ? {
+                settleNative: () =>
+                  nativeExecution.settled(
+                    { requestId: next.requestId, requestDeliveryId, sessionId, raw: next.raw },
+                    requestTerminalKind,
+                  ),
+              }
+            : {}),
+        });
+      } else {
+        if (!terminalPanic && isEndStored) rememberNews();
+        if (requestDeliveryId) onRequestSettled(requestDeliveryId);
+        for (const input of retained) onRequestSettled(input.requestDeliveryId);
       }
-      if (next.requestDeliveryId) params.onRequestSettled?.(next.requestDeliveryId);
-      for (const requestDeliveryId of state.activeRun?.retainedRequestDeliveries.keys() ?? []) {
-        params.onRequestSettled?.(requestDeliveryId);
-      }
-      state.agent = null;
-      state.activeRequestId = null;
-      state.activeRun = null;
-      state.running = false;
+      releaseSession(state);
       cancelledByRequestId.delete(headers.request_id);
       shutdownAbortRequestIds.delete(headers.request_id);
-      if (!terminalPanic && shouldTerminalizeRequest) {
+      if (!terminalPanic && isEndStored && failureDetail !== null) {
+        const detail = failureDetail;
+        const cancelled = await captureBusAgentRunnerOperation(
+          "subagent cancellation after parent failure",
+          () => liveParentSession?.cancelAll(`parent run failed: ${detail}`),
+        );
+        if (cancelled.isErr()) {
+          logger.warn(
+            "failed to cancel deferred subagents after parent failure",
+            formatBridgeTaggedErrorForLog(cancelled.error, {
+              requestId: headers.request_id,
+              sessionId: headers.session_id,
+            }),
+          );
+        }
+      }
+      if (!terminalPanic && isEnd) {
         await params.jobs?.onRunSettled({
           requestId: next.requestId,
           sessionId: next.sessionId,
           isPrimary: runProfile === "primary",
         });
       }
-      if (!terminalPanic && !checkpointWriterAbandoned) {
+      if (!terminalPanic && !leftBehind) {
         startSessionQueueDrain(sessionId, state);
       }
     });
+    const outcome = unwrapOrSignalHostFailure(ended);
     if (outcome.status === "return") return outcome.value;
   }
 
@@ -8175,39 +9188,23 @@ export async function startBusAgentRunner(params: {
     return active;
   }
 
-  function validateNativeRequest(request: NativeRunnerRequest): ResultType<
-    {
-      readonly safetyMode: SessionSafetyMode;
-      readonly resolvedModelRequest?: DurableResolvedModelRequest;
-      readonly historyProviderState?: HistoryProviderState;
-    },
-    Error
-  > {
+  function validateNativeRequest(
+    request: NativeRunnerRequest,
+  ): ReturnType<NativeRunnerLifecycle["validate"]> {
     if (!params.nativeExecution)
-      return Result.err(new Error("Native request admission is unavailable"));
+      return Result.err(nativeFailure("forbidden", "Native request admission is unavailable"));
     if (nativeBlockedSessions.has(request.sessionId))
-      return Result.err(new Error("Native session mutation is in progress"));
+      return Result.err(nativeFailure("conflict", "Native session mutation is in progress"));
     return params.nativeExecution.validate(request);
   }
 
-  async function validateDequeuedNativeRequest(
-    entry: Enqueued,
-  ): Promise<ReturnType<typeof validateNativeRequest>> {
-    for (let attempt = 1; ; attempt += 1) {
-      const validated = validateNativeRequest({
-        requestId: entry.requestId,
-        requestDeliveryId: entry.requestDeliveryId ?? "",
-        sessionId: entry.sessionId,
-        raw: entry.raw,
-      });
-      if (validated.isErr()) {
-        const retry = isNativeStoreReadFailure(validated.error) && !draining;
-        if (!retry || attempt === EVENT_DEAD_LETTER_MAX_ATTEMPTS) return validated;
-        await Bun.sleep(NATIVE_STORE_RETRY_MS);
-        continue;
-      }
-      return validated;
-    }
+  function validateQueuedNativeRequest(entry: Enqueued): ReturnType<typeof validateNativeRequest> {
+    return validateNativeRequest({
+      requestId: entry.requestId,
+      requestDeliveryId: entry.requestDeliveryId ?? "",
+      sessionId: entry.sessionId,
+      raw: entry.raw,
+    });
   }
 
   async function rejectNativeDelivery(
@@ -8217,7 +9214,7 @@ export async function startBusAgentRunner(params: {
     if (!params.requestDelivery) return Result.ok(undefined);
     const terminalized = await params.requestDelivery.terminalize({
       requestDeliveryId,
-      outcome: { kind: "cancelled", code: "native-admission-rejected" },
+      outcome: NATIVE_REJECTION,
       transportCommitRequired: true,
     });
     const rejection = await Result.gen(async function* () {
@@ -8232,6 +9229,7 @@ export async function startBusAgentRunner(params: {
   }
 
   function holdsRequestDelivery(requestDeliveryId: string): boolean {
+    if (requestEnds.holds(requestDeliveryId)) return true;
     for (const state of bySession.values()) {
       if (
         state.activeRun?.requestDeliveryId === requestDeliveryId ||
@@ -8250,65 +9248,136 @@ export async function startBusAgentRunner(params: {
     return false;
   }
 
-  /** The runner reads no other request meanwhile, so an error that would come back each time ends this. */
-  async function repeatUnsentNotice(
-    announce: () => Promise<ResultType<void, BusAgentRunnerOperationFailed>>,
-  ): Promise<ResultType<void, BusAgentRunnerOperationFailed>> {
-    for (;;) {
-      const announced = await announce();
-      const unsent = announced.match({
-        ok: () => false,
-        err: ({ failureKind }) => failureKind === "event-bus-unavailable",
-      });
-      if (!unsent || draining) return announced;
-      await Bun.sleep(NOTICE_RETRY_MS);
-      if (draining) return announced;
-    }
+  /** While a run starts or ends, what it took from the queue may be known to nobody else. */
+  function isSessionInTransition(sessionId: string): boolean {
+    if (nativeBlockedSessions.has(sessionId) || sessionControlOperations.has(sessionId))
+      return true;
+    const state = bySession.get(sessionId);
+    return state?.running === true && state.activeRun?.acceptsInput !== true;
   }
 
-  /** The router holds back replies to a request until it reads of the end. */
-  async function repeatUnsentEnd(publish: () => Promise<void>): Promise<void> {
-    while (!draining && !stopped) {
-      await Bun.sleep(NOTICE_RETRY_MS);
-      if (draining || stopped) return;
-      const published = await captureBusAgentRunnerOperation(
-        "terminal lifecycle repetition",
-        publish,
-        reportFatalPanic,
+  /** Those of the accepted deliveries that no queue, run, handler or repeated end holds. */
+  function unheldDeliveries(
+    accepted: readonly { readonly requestDeliveryId: string; readonly sessionId: string }[],
+  ): readonly string[] {
+    if (!runnerActivated || draining || stopped || terminalPanic) return [];
+    const attempted = new Set(
+      [...queueLifecycleAttempts.values()].map(
+        ({ acceptedRecord }) => acceptedRecord?.requestDeliveryId,
+      ),
+    );
+    return accepted.flatMap(({ requestDeliveryId, sessionId }) =>
+      intakes.has(requestDeliveryId) ||
+      endingIntakes.has(requestDeliveryId) ||
+      attempted.has(requestDeliveryId) ||
+      holdsRequestDelivery(requestDeliveryId) ||
+      isSessionInTransition(sessionId)
+        ? []
+        : [requestDeliveryId],
+    );
+  }
+
+  /** Why the native store does not wait for this request any more, for example because its user has stopped it. */
+  function staleNativeRequest(request: NativeRunnerRequest): NativeStoreFailure | null {
+    return validateNativeRequest(request).match({
+      ok: () => null,
+      err: (error) => (NativeStoreFailure.is(error) && error.code === "stale" ? error : null),
+    });
+  }
+
+  /** A lease can be redelivered while maintenance is reporting the same damaged request. */
+  function shareIntakeEnd(requestDeliveryId: string, finish: () => IntakeEnd): IntakeEnd {
+    const current = endingIntakes.get(requestDeliveryId);
+    if (current) return current;
+    const ending = checkAndEndIntake(requestDeliveryId, finish).finally(() =>
+      endingIntakes.delete(requestDeliveryId),
+    );
+    endingIntakes.set(requestDeliveryId, ending);
+    return ending;
+  }
+
+  async function checkAndEndIntake(requestDeliveryId: string, finish: () => IntakeEnd): IntakeEnd {
+    const { requestDelivery } = params;
+    const ended = await retryTemporary(
+      storageRetries.fork(),
+      async () => {
+        if (!requestDelivery) return Result.ok(false);
+        // Only terminal rows have an outcome to decode. A missing row cannot be ended either.
+        return requestDelivery
+          .hasEnded(requestDeliveryId)
+          .tryRecover((error) =>
+            error._tag === "RequestDeliveryNotFound" || error._tag === "RequestDeliveryCodecFailure"
+              ? Result.ok(true)
+              : Result.err(error),
+          );
+      },
+      () => 0,
+    );
+    if (ended.isErr())
+      return Result.err(
+        new BusAgentRunnerIntakeFailed({
+          cause: ended.error,
+          message: "Could not check whether the request already ended",
+        }),
       );
-      if (published.match({ ok: () => true, err: () => false })) return;
-    }
+    if (ended.value) return Result.ok(undefined);
+    // A stop can hold a native request before it has ever been accepted.
+    if (requestEnds.holds(requestDeliveryId))
+      return Result.err(
+        new BusAgentRunnerIntakeFailed({
+          cause: undefined,
+          message: "The request end has not been stored yet",
+        }),
+      );
+    if (holdsRequestDelivery(requestDeliveryId)) return Result.ok(undefined);
+    if (draining)
+      return Result.err(
+        new BusAgentRunnerRecoveryStopped({
+          message: "The agent runner stopped before it could end a failed intake",
+        }),
+      );
+    return finish();
   }
 
   /** Ends a request that intake could not take in and that the bus will not deliver again. */
-  async function endFailedIntake(
+  function endFailedIntake(
     msg: CmdRequestMessage,
     error: BusAgentRunnerIntakeFailed,
-    options?: { readonly lastDelivery: boolean },
-  ): Promise<ResultType<void, BusAgentRunnerDeliveryError>> {
+    source?: "dead-letter" | "record-damaged",
+  ): IntakeEnd {
+    abandonQueueLifecycleAttempt(msg.id);
+    const requestId = msg.headers?.request_id;
+    if (requestId)
+      requestMessageCache.finishDelivery({ requestId, eventId: msg.id, disposition: "release" });
+    return shareIntakeEnd(msg.data.requestDeliveryId, () => finishFailedIntake(msg, error, source));
+  }
+
+  async function finishFailedIntake(
+    msg: CmdRequestMessage,
+    error: BusAgentRunnerIntakeFailed,
+    source?: "dead-letter" | "record-damaged",
+  ): IntakeEnd {
     const requestId = msg.headers?.request_id;
     const sessionId = msg.headers?.session_id;
     if (!requestId || !sessionId) return Result.err(error);
     const requestDeliveryId = msg.data.requestDeliveryId;
-    abandonQueueLifecycleAttempt(msg.id);
-    requestMessageCache.finishDelivery({ requestId, eventId: msg.id, disposition: "release" });
-    if (holdsRequestDelivery(requestDeliveryId)) return Result.ok(undefined);
-
     const context = { requestId, sessionId, requestDeliveryId };
+    const kind = failedIntakeKind(msg, requestId, sessionId);
+    const native = msg.headers?.request_client === "native";
+    const nativeRequest = {
+      requestId,
+      requestDeliveryId,
+      sessionId,
+      raw: preserveAgentRunnerRaw(msg),
+    };
+    const stopped = native && kind === "request" ? staleNativeRequest(nativeRequest) : null;
+    if (stopped) return rejectNativeDelivery(requestDeliveryId, stopped);
     logger.error("request intake failed", formatBridgeTaggedErrorForLog(error, context));
     const headers = {
       ...msg.headers,
       request_id: requestId,
       session_id: sessionId,
       request_client: msg.headers?.request_client ?? "unknown",
-    };
-    const kind = failedIntakeKind(msg, requestId, sessionId);
-    const native = headers.request_client === "native";
-    const nativeRequest = {
-      requestId,
-      requestDeliveryId,
-      sessionId,
-      raw: preserveAgentRunnerRaw(msg),
     };
     const nativeError =
       native && kind === "request" ? await publishNativeIntakeFailure(nativeRequest) : null;
@@ -8320,53 +9389,83 @@ export async function startBusAgentRunner(params: {
         }),
       );
     }
-    const announce = () =>
-      captureBusAgentRunnerOperation("request intake failure notice", () =>
-        announceFailedIntake(msg, headers, kind),
+    const notice = await retryTemporary(
+      storageRetries.fork(),
+      async () => prepareIntakeNotice(msg, headers, kind),
+      () => 0,
+    );
+    if (notice.isErr())
+      return Result.err(
+        new BusAgentRunnerIntakeFailed({
+          cause: notice.error,
+          message: "Could not store the request intake failure notice",
+        }),
       );
-    const announced = await (options?.lastDelivery ? repeatUnsentNotice(announce) : announce());
+    const announced = await captureBusAgentRunnerOperation("request intake failure notice", () =>
+      announceFailedIntake(msg, headers, kind, notice.value),
+    );
     const announceError = announced.match({ ok: () => null, err: (failure) => failure });
     if (announceError) {
       logger.error(
         "request intake failure notice failed",
         formatBridgeTaggedErrorForLog(announceError, context),
       );
-      if (!options?.lastDelivery || draining) return Result.err(error);
-    }
-
-    const terminalized = await params.requestDelivery?.terminalize({
-      requestDeliveryId,
-      outcome: { kind: kind === "request" ? "failed" : "abandoned", code: "intake-failed" },
-      transportCommitRequired: true,
-    });
-    const terminalError = terminalized?.match({ ok: () => null, err: (failure) => failure });
-    if (terminalError) {
-      logger.error(
-        "request delivery terminalization failed",
-        formatBridgeTaggedErrorForLog(terminalError, context),
-      );
-    }
-    // An abandoned native steer continues as a follow-up when its run ends.
-    if (native && (kind === "request" || terminalError)) {
-      const settled = await params.nativeExecution?.settled(nativeRequest, "failed");
-      const settlementError = settled?.match({ ok: () => null, err: (failure) => failure });
-      if (settlementError) {
-        logger.error(
-          "native request settlement failed",
-          formatBridgeTaggedErrorForLog(settlementError, context),
+      if (announceError.failureKind === "event-bus-unavailable") {
+        return Result.err(
+          new BusAgentRunnerRecoveryStopped({
+            message: "Core stopped before it could tell of a failed request",
+          }),
         );
       }
+      if (source !== "dead-letter" || draining) return Result.err(error);
     }
-    if (terminalError) return Result.err(error);
-    params.onRequestSettled?.(requestDeliveryId);
-    return Result.ok(undefined);
+
+    if (!parseWorkflowRequestHintFromRaw(nativeRequest.raw)) {
+      const saved = await rememberFailedChildInput(requestId, requestDeliveryId);
+      if (saved.isErr()) return saved;
+    }
+
+    // An abandoned native steer continues as a follow-up when its run ends.
+    const settleNative =
+      native && kind === "request"
+        ? async () =>
+            (await params.nativeExecution?.settled(nativeRequest, "failed")) ?? Result.ok(undefined)
+        : undefined;
+    return storeIntakeEnd({
+      ...context,
+      outcome: {
+        kind: kind === "request" ? "failed" : "abandoned",
+        code: source === "record-damaged" ? "record-damaged" : "intake-failed",
+      },
+      settleNative,
+    });
+  }
+
+  /** Before admission there is no accepted work to resume after a crash. The bus still owns this request. */
+  async function storeIntakeEnd(
+    end: RequestEnd & { readonly requestDeliveryId: string },
+  ): IntakeEnd {
+    const stored = await retryTemporary(
+      storageRetries.fork(),
+      () => requestEnds.store(end),
+      () => 0,
+    );
+    return stored
+      .map(() => onRequestSettled(end.requestDeliveryId))
+      .mapError(
+        (cause) =>
+          new BusAgentRunnerIntakeFailed({
+            cause,
+            message: "Could not store the end of a failed intake",
+          }),
+      );
   }
 
   /** Ends a request that the bus gave up on while Core could not end it, for example after repeated crashes. */
   async function endDeadLetteredRequest(
     record: PreparedRequestDelivery<CorePreparedRequestEnvelope>,
     streamId: string,
-  ): Promise<ResultType<void, BusAgentRunnerRecoveryStopped>> {
+  ): IntakeEnd {
     // Resumed runs come first. Without them, input for one of them would look like a request of its own.
     if ((await runnerActivation) === "stopped") {
       return Result.err(
@@ -8384,25 +9483,100 @@ export async function startBusAgentRunner(params: {
       headers: record.envelope.headers,
       data: record.envelope.data,
     };
-    const ended = await endFailedIntake(
+    return endFailedIntake(
       message,
       new BusAgentRunnerIntakeFailed({
         cause: undefined,
         message: "Request delivery stopped after its last attempt",
       }),
-      { lastDelivery: true },
+      "dead-letter",
     );
-    return ended.match<ResultType<void, BusAgentRunnerRecoveryStopped>>({
-      ok: () => Result.ok(undefined),
-      err: (failure) => {
-        if (BusAgentRunnerRecoveryStopped.is(failure)) return Result.err(failure);
-        if (!draining) return Result.ok(undefined);
-        return Result.err(
-          new BusAgentRunnerRecoveryStopped({
-            message: "The agent runner stopped before it could end a dead-lettered request",
-          }),
-        );
-      },
+  }
+
+  /** Ends a request that no attempt can read again, and tells whoever the record, the ID or the workflow names. */
+  async function endDamagedRequest(
+    request: DamagedRequestDelivery,
+  ): Promise<ResultType<void, Error>> {
+    const { requestDeliveryId } = request;
+    const dispatch =
+      params.durableWorkflowStore?.getWorkflowRequestDispatchOfPrompt(request) ?? Result.ok(null);
+    // Once the request has ended, nothing would tell the workflow any more.
+    const workflow = dispatch.tryRecover((error) =>
+      DurableWorkflowSqliteDriverFailure.is(error) ? Result.err(error) : Result.ok(null),
+    );
+    if (workflow.isErr()) return Result.err(workflow.error);
+    const message = messageOfDamagedRequest(request, workflow.value);
+    if (message) {
+      return endFailedIntake(
+        message,
+        new BusAgentRunnerIntakeFailed({
+          cause: request.error,
+          message: "The stored request cannot be decoded",
+        }),
+        "record-damaged",
+      );
+    }
+    return shareIntakeEnd(requestDeliveryId, () => endUnroutableRequest(request));
+  }
+
+  function rememberExpiredChildInput(
+    entry: Pick<Enqueued, "requestId" | "requestDeliveryId" | "raw">,
+  ): ResultType<void, BusAgentRunnerOperationFailed> {
+    const { durableWorkflowStore, answers } = params;
+    if (!entry.requestDeliveryId || !durableWorkflowStore || !answers?.recordDisruption)
+      return Result.ok(undefined);
+    if (!parseRequestControlFromRaw(entry.raw).autoFollowUp) return Result.ok(undefined);
+    return recordFailedChildInput(
+      durableWorkflowStore,
+      answers,
+      entry.requestId,
+      entry.requestDeliveryId,
+      "expired",
+    ).mapError(
+      (cause) =>
+        new BusAgentRunnerOperationFailed({
+          cause,
+          failureKind: "storage-unavailable",
+          displayMessage: cause.message,
+          message: "Could not store the expired child input notice",
+        }),
+    );
+  }
+
+  async function rememberFailedChildInput(requestId: string, deliveryId: string): IntakeEnd {
+    const { durableWorkflowStore, answers } = params;
+    if (!requestId.startsWith("wfr:") || !durableWorkflowStore || !answers?.recordDisruption)
+      return Result.ok(undefined);
+    const recorded = await retryTemporary(
+      storageRetries.fork(),
+      async () =>
+        recordFailedChildInput(durableWorkflowStore, answers, requestId, deliveryId, "intake"),
+      () => 0,
+    );
+    return recorded.mapError(
+      (cause) =>
+        new BusAgentRunnerIntakeFailed({
+          cause,
+          message: "Could not store the failed child input notice",
+        }),
+    );
+  }
+
+  async function endUnroutableRequest(request: DamagedRequestDelivery): IntakeEnd {
+    const { requestDeliveryId, requestId } = request;
+    logger.error(
+      "damaged request ended without a notice, because nothing names its user",
+      formatBridgeTaggedErrorForLog(request.error, { requestId, requestDeliveryId }),
+    );
+    const saved = await rememberFailedChildInput(requestId, requestDeliveryId);
+    if (saved.isErr()) return saved;
+    const settleNative = params.nativeExecution?.rejected;
+    return storeIntakeEnd({
+      requestId,
+      sessionId: "",
+      requestDeliveryId,
+      outcome: { kind: "failed", code: "record-damaged" },
+      ...(settleNative ? { settleNative: () => settleNative(requestDeliveryId) } : {}),
     });
   }
 
@@ -8420,17 +9594,62 @@ export async function startBusAgentRunner(params: {
     return control.requiresActive || control.cancel ? "unmatched-control" : "request";
   }
 
+  type IntakeNotice = { readonly headers: AgentOutputHeaders; readonly run?: AnswerRun };
+
+  /** A repeated attempt reports the same failure, even after losing the process that began it. */
+  function prepareIntakeNotice(
+    msg: CmdRequestMessage,
+    headers: AgentOutputHeaders,
+    kind: FailedIntakeKind,
+  ): ResultType<IntakeNotice | null, Error> {
+    const discord = headers.request_client === "discord";
+    if (kind === "unmatched-control" || (kind === "joining-input" && !discord))
+      return Result.ok({ headers });
+    const { answers } = params;
+    const own = kind === "joining-input" ? ownNoticeHeaders(msg, headers) : headers;
+    if (!answers || (!discord && headers.request_client !== "github"))
+      return Result.ok({ headers: own });
+    const { requestDeliveryId } = msg.data;
+    return Result.gen(function* () {
+      const current = yield* answers.get(own.request_id);
+      // A steer shares its request's ID. Its notice must leave the original answer intact.
+      const separate = discord && current && current.requestDeliveryId !== requestDeliveryId;
+      const target = separate ? ownNoticeHeaders(msg, own) : own;
+      const prior = separate ? yield* answers.get(target.request_id) : current;
+      if (prior?.requestDeliveryId === requestDeliveryId) {
+        if (prior.settledRun >= prior.run) return Result.ok(null);
+        return Result.ok({ headers: target, run: { run: prior.run, firstRun: prior.firstRun } });
+      }
+      const run = yield* answers.beginRun({
+        requestId: target.request_id,
+        platform: target.request_client,
+        sessionId: target.session_id,
+        requestDeliveryId,
+        recovers: false,
+        resumes: false,
+        now: Date.now(),
+      });
+      return Result.ok({ headers: target, run });
+    });
+  }
+
   async function announceFailedIntake(
     msg: CmdRequestMessage,
-    headers: Parameters<typeof createAgentOutputPublisher>[0]["headers"],
+    headers: AgentOutputHeaders,
     kind: FailedIntakeKind,
+    prepared: IntakeNotice | null,
   ): Promise<void> {
-    const output = createAgentOutputPublisher({ bus, headers, reportFatalPanic });
+    if (!prepared) return;
     switch (kind) {
       case "unmatched-control":
         return;
-      case "joining-input":
+      case "joining-input": {
         // A failed state or a final text would end the request that this input joins.
+        if (headers.request_client === "discord") {
+          const notice = await beginFailedIntakeNotice(prepared);
+          return notice.publishResponseText({ finalText: `Error: ${INTAKE_FAILED_TEXT}` });
+        }
+        const output = createAgentOutputPublisher({ bus, headers, reportFatalPanic });
         return output.publishToolCall({
           toolCallId: `intake:${msg.id}`,
           status: "end",
@@ -8438,39 +9657,161 @@ export async function startBusAgentRunner(params: {
           ok: false,
           error: INTAKE_FAILED_TEXT,
         });
+      }
       case "request": {
-        const replied = await bus.publish(lilacEventTypes.EvtRequestReply, {}, { headers });
-        unwrapOrSignalHostFailure(replied);
-        recordFailedWorkflowIntake(msg, headers.request_id);
+        const notice = await beginFailedIntakeNotice(prepared);
+        await recordUnclaimedWorkflowEnd(
+          {
+            requestId: headers.request_id,
+            sessionId: headers.session_id,
+            requestClient: headers.request_client,
+            raw: preserveAgentRunnerRaw(msg),
+          },
+          "failed",
+          INTAKE_FAILED_TEXT,
+        );
         await publishLifecycle({ bus, headers, state: "failed", detail: INTAKE_FAILED_TEXT });
-        return output.publishResponseText({ finalText: `Error: ${INTAKE_FAILED_TEXT}` });
+        return notice.publishResponseText({ finalText: `Error: ${INTAKE_FAILED_TEXT}` });
       }
     }
   }
 
-  /** The engine pauses a run for manual reconciliation when an end has no receipt. */
-  function recordFailedWorkflowIntake(msg: CmdRequestMessage, requestId: string): void {
+  async function beginFailedIntakeNotice({ headers, run }: IntakeNotice) {
+    const output = createAgentOutputPublisher({ bus, headers, reportFatalPanic });
+    await announceNumberedRun(run, output, headers);
+    return output;
+  }
+
+  function ownNoticeHeaders(msg: CmdRequestMessage, headers: AgentOutputHeaders) {
+    const messageRef = parseDiscordInputRefFromRaw(preserveAgentRunnerRaw(msg));
+    const ownId = messageRef && formatDiscordMessageRequestId(messageRef);
+    // A damaged record can leave out the message. The notice then replies to none.
+    const isNamed = ownId !== null && ownId !== headers.request_id;
+    return { ...headers, request_id: isNamed ? ownId : `req:${msg.data.requestDeliveryId}` };
+  }
+
+  /** After a restart, the engine knows of an end only by its receipt, also of one that came before the claim. */
+  async function recordUnclaimedWorkflowEnd(
+    request: Pick<Enqueued, "requestId" | "sessionId" | "requestClient" | "raw">,
+    state: "resolved" | "failed" | "cancelled",
+    detail?: string,
+  ): Promise<void> {
     const store = params.durableWorkflowStore;
-    const hint = parseWorkflowRequestHintFromRaw(preserveAgentRunnerRaw(msg));
+    const hint = parseWorkflowRequestHintFromRaw(request.raw);
     if (!store || !hint) return;
-    const owner = {
-      requestId,
-      dispatchEpoch: hint.dispatchEpoch,
-      ownerId: workflowRunnerOwnerId,
+    const { requestId, sessionId, requestClient: platform } = request;
+    const owned = { ...hint, requestId, ownerId: workflowRunnerOwnerId };
+    if (!(await store.takeWorkflowRequest({ ...owned, sessionId, platform }))) return;
+    await store.recordWorkflowRequestEnd({ ...owned, state, detail, now: Date.now() });
+  }
+
+  type AnsweredEntry = Pick<
+    Enqueued,
+    "requestId" | "sessionId" | "requestClient" | "requestDeliveryId" | "recovery" | "resumed"
+  >;
+
+  function beginAnswerRun(entry: AnsweredEntry): AnswerRun | undefined {
+    if (entry.requestClient !== "discord" && entry.requestClient !== "github") return undefined;
+    // Nothing takes back the output after a checkpoint of an older version, so only its order tells what counts.
+    if (entry.recovery && entry.recovery.partialText === undefined) return undefined;
+    const input = {
+      requestId: entry.requestId,
+      platform: entry.requestClient,
+      sessionId: entry.sessionId,
+      requestDeliveryId: entry.requestDeliveryId,
+      recovers: entry.recovery !== undefined,
+      resumes: entry.resumed === true,
       now: Date.now(),
     };
-    if (!store.claimWorkflowRequest(owner)) return;
-    store.recordWorkflowRequestTerminal({
-      ...owner,
-      runId: hint.runId,
-      operationId: hint.operationId,
-      state: "failed",
-      detail: INTAKE_FAILED_TEXT,
+    return params.answers?.beginRun(input).match({
+      ok: (run) => run,
+      err: (error) => {
+        logger.error(
+          "answer run could not be stored",
+          formatBridgeTaggedErrorForLog(error, {
+            requestId: entry.requestId,
+            sessionId: entry.sessionId,
+          }),
+        );
+        const numbered = answerValueOr(params.answers?.numberUnstoredRun(input), undefined, logger);
+        unstoredAnswers.set(entry.requestId, { ...input, isNumbered: numbered !== undefined });
+        return numbered;
+      },
+    });
+  }
+
+  /**
+   * Repeats what the store has refused when the run began. The relay takes a last text without a number for one that a
+   * later run repeats, once the answer has had two runs.
+   */
+  async function numberLastText(
+    requestId: string,
+    output: ReturnType<typeof createAgentOutputPublisher>,
+  ): Promise<void> {
+    const { answers } = params;
+    const unstored = unstoredAnswers.get(requestId);
+    const goesOn = unstored?.recovers || unstored?.resumes;
+    if (!answers || !unstored || !goesOn || cancelledByRequestId.has(requestId)) return;
+    const begun = await retryTemporary(
+      unstored.isNumbered ? RetryBudget.none() : storageRetries.fork(),
+      async () => answers.beginRun(unstored),
+      () => 0,
+    );
+    const answerRun = answerValueOr(begun, undefined, logger, requestId);
+    if (!answerRun) return;
+    output.beginRun(answerRun.run);
+    unstoredAnswers.delete(requestId);
+  }
+
+  /** Once the request has ended, no start of Core would come back to an answer that is not stored. */
+  function storeAnswerRun(requestId: string): ResultType<void, Error> {
+    const unstored = unstoredAnswers.get(requestId);
+    if (!unstored || !params.answers) return Result.ok(undefined);
+    return params.answers.beginUnstoredRun(unstored).map(() => {
+      unstoredAnswers.delete(requestId);
+    });
+  }
+
+  function recoveredTextPhase({ recovery }: Enqueued): ReturnType<typeof openAIMessagePhase> {
+    if (!recovery?.partialText) return undefined;
+    return recovery.checkpointMessages.flatMap(assistantTextParts).at(-1)?.phase;
+  }
+
+  /** The relay shows nothing of an output before this. */
+  async function announceNumberedRun(
+    answerRun: AnswerRun | undefined,
+    output: ReturnType<typeof createAgentOutputPublisher>,
+    headers: Parameters<typeof createAgentOutputPublisher>[0]["headers"],
+  ): Promise<void> {
+    if (answerRun) output.beginRun(answerRun.run);
+    const replied = await bus.publish(
+      lilacEventTypes.EvtRequestReply,
+      { ...answerRun },
+      { headers },
+    );
+    unwrapOrSignalHostFailure(replied);
+  }
+
+  async function announceAnswerRun(
+    entry: Enqueued,
+    output: ReturnType<typeof createAgentOutputPublisher>,
+    headers: Parameters<typeof createAgentOutputPublisher>[0]["headers"],
+  ): Promise<void> {
+    await announceNumberedRun(beginAnswerRun(entry), output, headers);
+    const { recovery } = entry;
+    // The output still has what the ended process published after its last checkpoint, and this run
+    // writes that part again. A checkpoint of an older version does not tell how much it covers.
+    if (entry.expired || !entry.resumed || (recovery && recovery.partialText === undefined)) return;
+    const phase = recoveredTextPhase(entry);
+    await output.publishTextReset({
+      text: recovery?.partialText ?? "",
+      ...(phase === undefined ? {} : { phase }),
     });
   }
 
   async function publishNativeIntakeFailure(
     request: NativeRunnerRequest,
+    recovery?: Enqueued["recovery"],
   ): Promise<BusAgentRunnerOperationFailed | null> {
     const published = await captureBusAgentRunnerOperation(
       "native request intake failure notice",
@@ -8481,7 +9822,8 @@ export async function startBusAgentRunner(params: {
           sessionId: request.sessionId,
           requestClient: "native",
           raw: preserveAgentRunnerRaw({ data: request }),
-          recovering: false,
+          recovering: recovery !== undefined,
+          recoveryOutputFrontier: recovery?.nativeOutputFrontier,
           prompt: "",
         });
         if (!output) return;
@@ -8507,16 +9849,44 @@ export async function startBusAgentRunner(params: {
     return failure;
   }
 
-  /** Lets the session queue continue. */
+  /** A message-specific cancel can withdraw a follow-up without stopping the run that would read it. */
+  function retainCancelledInputs(entry: Enqueued, state: SessionQueue): void {
+    for (const cancel of state.queue.filter(isCancelControlEntry)) {
+      const control = parseRequestControlFromRaw(cancel.raw);
+      if (!control.cancelQueued || !control.targetMessageId || reservedQueueEntries.has(cancel))
+        continue;
+      const target = control.targetMessageId;
+      const cancelledInput = state.queue.filter(
+        (input) =>
+          input.requestId === entry.requestId &&
+          isTargetedInput(input) &&
+          !reservedQueueEntries.has(input) &&
+          isRequestOfMessage(input.raw, target),
+      );
+      if (cancelledInput.length === 0) continue;
+      removeQueuedEntriesByReference(state.queue, [cancel, ...cancelledInput]);
+      retainRecoveredCancel(
+        entry,
+        { cancel, cancelledInput },
+        state.activeRun ?? undefined,
+        "queued-cancel-applied",
+      );
+    }
+  }
+
   function retainRecoveredCancel(
     entry: Enqueued,
     { cancel, cancelledInput }: NonNullable<ReturnType<typeof takeRecoveredCancel>>,
+    activeRun?: NonNullable<SessionQueue["activeRun"]>,
+    code = "active-cancel-applied",
   ): void {
-    const retained = new Map(
-      entry.retainedRequestDeliveries?.map(
-        ({ requestDeliveryId, outcome }) => [requestDeliveryId, outcome] as const,
-      ),
-    );
+    const retained =
+      activeRun?.retainedRequestDeliveries ??
+      new Map(
+        entry.retainedRequestDeliveries?.map(
+          ({ requestDeliveryId, outcome }) => [requestDeliveryId, outcome] as const,
+        ),
+      );
     const retain = (
       requestDeliveryId: string | undefined,
       outcome: RequestDeliveryTerminalOutcome,
@@ -8524,111 +9894,110 @@ export async function startBusAgentRunner(params: {
       if (requestDeliveryId && !retained.has(requestDeliveryId))
         retained.set(requestDeliveryId, outcome);
     };
-    retain(cancel.requestDeliveryId, { kind: "completed", code: "active-cancel-applied" });
+    retain(cancel.requestDeliveryId, { kind: "completed", code });
     for (const input of cancelledInput)
       retain(input.requestDeliveryId, { kind: "cancelled", code: "cancelled-while-queued" });
+    releaseControlOwners([cancel, ...cancelledInput]);
+    if (activeRun) return;
     entry.retainedRequestDeliveries = [...retained].map(([requestDeliveryId, outcome]) => ({
       requestDeliveryId,
       outcome,
     }));
-    releaseControlOwners([cancel, ...cancelledInput]);
   }
 
   async function dropRecoveredCancel(entry: Enqueued): Promise<void> {
     releaseControlOwners([entry]);
-    if (!entry.requestDeliveryId || !params.requestDelivery) return;
-    const terminalized = await params.requestDelivery.terminalize({
-      requestDeliveryId: entry.requestDeliveryId,
-      outcome: { kind: "abandoned", code: "control-target-absent" },
-      transportCommitRequired: true,
-    });
-    const error = terminalized.match({ ok: () => null, err: (value) => value });
-    if (!error) return;
-    logger.error(
-      "recovered cancel could not be terminalized",
-      formatBridgeTaggedErrorForLog(error, {
-        requestId: entry.requestId,
-        sessionId: entry.sessionId,
-        requestDeliveryId: entry.requestDeliveryId,
-      }),
+    await requestEnds.end(
+      endOfQueuedEntry(entry, { kind: "abandoned", code: "control-target-absent" }),
     );
   }
 
-  async function failUnmaterializableEntry(entry: Enqueued, cause: Error): Promise<void> {
-    const context = {
-      requestId: entry.requestId,
-      sessionId: entry.sessionId,
-      requestDeliveryId: entry.requestDeliveryId,
-    };
+  /** Resolves to false when the user could not be told, so that another attempt or the next start does it. */
+  async function failUnmaterializableEntry(entry: Enqueued, cause: Error): Promise<boolean> {
+    const { requestId, requestDeliveryId, sessionId, raw } = entry;
+    // Startup may restore a question before the runner can read the attachment that owns it.
+    if (
+      entry.resumed &&
+      entry.requestClient === "discord" &&
+      requestDeliveryId &&
+      params.questions
+    ) {
+      const closed = await params.questions.cancelDeferredDelivery(requestId, requestDeliveryId);
+      if (closed.isErr()) return false;
+    }
+    const recorded = recordFailedRecovery(entry, params.answers);
+    if (recorded?.isErr()) return false;
+    const context = { requestId, sessionId, requestDeliveryId };
     logger.error(
       "accepted request messages could not be materialized",
       formatBridgeTaggedErrorForLog(cause, context),
     );
-    if (entry.identityOwner) requestMessageCache.releaseOwner(entry.identityOwner);
-    await publishLifecycle({
-      bus,
-      headers: {
-        request_id: entry.requestId,
-        session_id: entry.sessionId,
-        request_client: entry.requestClient,
+    const nativeError =
+      entry.requestClient === "native" && requestDeliveryId
+        ? await publishNativeIntakeFailure(
+            { requestId, requestDeliveryId, sessionId, raw },
+            entry.recovery,
+          )
+        : null;
+    if (nativeError) return false;
+    const detail = "stored request messages could not be loaded";
+    const announced = await captureBusAgentRunnerOperation(
+      "accepted request failure notice",
+      async () => {
+        const headers = {
+          request_id: requestId,
+          session_id: sessionId,
+          request_client: entry.requestClient,
+        };
+        const output = createAgentOutputPublisher({ bus, headers, reportFatalPanic });
+        await announceAnswerRun(entry, output, headers);
+        await recordUnclaimedWorkflowEnd(entry, "failed", detail);
+        await publishLifecycle({ bus, headers, state: "failed", detail });
+        await numberLastText(requestId, output);
+        await output.publishResponseText({ finalText: `Error: ${INTAKE_FAILED_TEXT}`, adds: true });
       },
-      state: "failed",
-      detail: "stored request messages could not be loaded",
-    });
-    const requestDeliveryId = entry.requestDeliveryId;
-    if (!requestDeliveryId || !params.requestDelivery) return;
-    const outcomes: Array<readonly [string, RequestDeliveryTerminalOutcome]> = [
-      [requestDeliveryId, { kind: "failed", code: "stored-message-materialization-failed" }],
-      ...(entry.retainedRequestDeliveries ?? []).map(
-        (retained) => [retained.requestDeliveryId, retained.outcome] as const,
-      ),
-    ];
-    let terminalized = true;
-    for (const [deliveryId, outcome] of outcomes) {
-      const result = await params.requestDelivery.terminalize({
-        requestDeliveryId: deliveryId,
-        outcome,
-        transportCommitRequired: true,
-      });
-      if (result.isErr()) {
-        terminalized = false;
-        logger.error(
-          "request delivery terminalization failed",
-          formatBridgeTaggedErrorForLog(result.error, {
-            ...context,
-            requestDeliveryId: deliveryId,
-          }),
-        );
-      }
-    }
-    if (!terminalized) return;
-    const removed = runCheckpointWriter.journal()?.removeReconciled(requestDeliveryId);
-    if (removed?.isOk()) releaseRunCheckpointBlobs({ ...context, requestDeliveryId });
-    if (entry.requestClient === "native") {
-      const settled = await params.nativeExecution?.settled(
-        {
-          requestId: entry.requestId,
-          requestDeliveryId,
-          sessionId: entry.sessionId,
-          raw: entry.raw,
-        },
-        "failed",
+    );
+    if (announced.isErr()) {
+      logger.error(
+        "accepted request failure notice failed",
+        formatBridgeTaggedErrorForLog(announced.error, context),
       );
-      const settlementError = settled?.match({ ok: () => null, err: (error) => error });
-      if (settlementError) {
-        logger.error(
-          "native request settlement failed",
-          formatBridgeTaggedErrorForLog(settlementError, context),
-        );
-      }
+      if (draining || announced.error.failureKind === "event-bus-unavailable") return false;
     }
-    for (const [deliveryId] of outcomes) params.onRequestSettled?.(deliveryId);
+    releaseControlOwners([entry]);
+    await requestEnds.end(
+      endOfQueuedEntry(entry, { kind: "failed", code: "stored-message-materialization-failed" }),
+    );
+    return true;
   }
 
-  async function cancelNativeSession(sessionId: string): Promise<ResultType<void, Error>> {
+  /** Intake can still fail to read these, and would then end them as failed. */
+  async function endUnreadNativeRequests(
+    sessionId: string,
+    stopped: readonly Pick<NativeRunnerRequest, "requestId" | "requestDeliveryId">[],
+  ): Promise<void> {
+    for (const { requestId, requestDeliveryId } of stopped) {
+      const isDequeued =
+        bySession.get(sessionId)?.dequeued?.requestDeliveryId === requestDeliveryId;
+      if (isDequeued || holdsRequestDelivery(requestDeliveryId)) continue;
+      await requestEnds.end({
+        requestId,
+        sessionId,
+        requestDeliveryId,
+        outcome: NATIVE_REJECTION,
+        settleNative: rejectedNativeInput(requestDeliveryId),
+      });
+    }
+  }
+
+  async function cancelNativeSession(
+    sessionId: string,
+    stopped: readonly Pick<NativeRunnerRequest, "requestId" | "requestDeliveryId">[] = [],
+  ): Promise<ResultType<void, Error>> {
     if (!sessionId.startsWith("native:"))
       return Result.err(new Error("Native cancellation requires a native session"));
     nativeBlockedSessions.add(sessionId);
+    await endUnreadNativeRequests(sessionId, stopped);
     const state = bySession.get(sessionId);
     if (!state) {
       nativeBlockedSessions.delete(sessionId);
@@ -8636,24 +10005,21 @@ export async function startBusAgentRunner(params: {
     }
     const queued = state.queue.splice(0);
     for (const entry of queued) {
-      const rejected = await rejectNativeDelivery(
-        entry.requestDeliveryId ?? "",
-        new Error("Native session canceled"),
-      );
-      if (rejected.isErr()) {
-        nativeBlockedSessions.delete(sessionId);
-        return Result.err(rejected.error);
-      }
-      if (entry.identityOwner) requestMessageCache.releaseOwner(entry.identityOwner);
+      await requestEnds.end(endOfQueuedEntry(entry, NATIVE_REJECTION));
+      releaseControlOwners([entry]);
       reservedQueueEntries.delete(entry);
     }
+    const parent = state.activeRun?.liveParent;
     if (state.activeRun) {
       state.activeRun.cancel();
       state.agent?.cancel();
     }
+    const stoppedChildren = await captureBusAgentRunnerOperation("cancel native subagents", () =>
+      parent?.cancelAll("parent request aborted"),
+    );
     await Promise.allSettled(sessionDrainOperations.get(sessionId) ?? []);
     nativeBlockedSessions.delete(sessionId);
-    return Result.ok(undefined);
+    return stoppedChildren;
   }
 
   function discardPausedRecoveredDelivery(requestDeliveryId: string): ResultType<void, Error> {
@@ -8713,9 +10079,12 @@ export async function startBusAgentRunner(params: {
     | {
         readonly identityOwner: RequestMessageCacheOwner;
         readonly projection: AuthenticatedRequestProjection;
+        readonly turnOrigin: Enqueued["authenticatedOrigin"];
       }
     | undefined {
     const work = record.work;
+    if (parseRequestControlFromRaw(preserveAgentRunnerRaw({ data: work.data })).cancel)
+      return undefined;
     const message = acceptedRequestMessage(record);
     const eventId = message.id;
     const projected = (params.projectAuthenticatedRequest ?? projectAuthenticatedRequest)(message);
@@ -8743,7 +10112,12 @@ export async function startBusAgentRunner(params: {
       raw: preserveAgentRunnerRaw({ data: work.data }),
       store: params.durableWorkflowStore,
     });
-    if (!isPersistedRecoveryAuthenticatedRequestProjectionSemanticallyValid(projection)) {
+    // A message that joins a request comes under the ID of that request, which names another message.
+    const isProven =
+      work.data.queue === "prompt"
+        ? isPersistedRecoveryAuthenticatedRequestProjectionSemanticallyValid
+        : isAuthenticatedRequestProjectionSemanticallyValid;
+    if (!isProven(projection)) {
       logger.warn(
         "accepted request recovery identity restricted",
         formatBridgeLogContext({
@@ -8808,36 +10182,33 @@ export async function startBusAgentRunner(params: {
       );
       return undefined;
     }
-    return { identityOwner: owner.value, projection: cachedProjection };
+    // The request keeps its original principal, while the latest admitted steer owns the turn.
+    return {
+      identityOwner: owner.value,
+      projection: cachedProjection,
+      turnOrigin:
+        work.data.queue === "prompt"
+          ? cachedProjection.authenticatedOrigin
+          : projection.authenticatedOrigin,
+    };
   }
 
-  async function recoverMissedSteer(entry: Enqueued): Promise<ResultType<void, Error> | undefined> {
-    const store = params.durableWorkflowStore;
-    const delivery = params.requestDelivery;
-    const requestDeliveryId = entry.requestDeliveryId;
-    if (!store || !delivery || !requestDeliveryId) return;
-    const settle = async (outcome: RequestDeliveryTerminalOutcome) =>
-      (await delivery.terminalize({ requestDeliveryId, outcome })).map(() => undefined);
-
-    const decision = store.missedSteerDisposition(
-      entry.requestId,
-      missedSteerInvocationKey(requestDeliveryId),
-    );
-    if (decision.isErr()) return Result.err(decision.error);
-    if (decision.value === "active") return;
-    const followUp =
-      decision.value === "ended"
-        ? await dispatchMissedSteer(entry, { requestId: entry.requestId, requestDeliveryId })
-        : decision.value;
-    if (followUp === "retry")
-      return Result.err(new Error("Automatic subagent follow-up deferred until the next start"));
-    return settle(followUpOutcome(followUp, { kind: "abandoned", code: "control-target-absent" }));
+  /** Core stopped after it had started the follow-up and before it could store that. */
+  async function endContinuedSteer(requestDeliveryId: string): Promise<ResultType<void, Error>> {
+    const terminalized = await params.requestDelivery?.terminalize({
+      requestDeliveryId,
+      outcome: followUpOutcome("started", { kind: "completed", code: "continued-as-follow-up" }),
+      transportCommitRequired: true,
+    });
+    return terminalized?.map(() => undefined) ?? Result.ok(undefined);
   }
 
   async function resumeAcceptedDelivery(
     record: AcceptedRequestDelivery<CoreAcceptedRequestWork>,
     recoveryHead?: AgentRunRecoveryHead,
   ): Promise<ResultType<void, Error>> {
+    const ending = endingIntakes.get(record.requestDeliveryId);
+    if (ending) return ending;
     const work = record.work;
     if (
       work.requestDeliveryId !== record.requestDeliveryId ||
@@ -8854,20 +10225,46 @@ export async function startBusAgentRunner(params: {
         sessionId: work.sessionId,
         raw: preserveAgentRunnerRaw({ data: work.data }),
       });
-      if (validated.isErr()) {
-        if (isNativeStoreReadFailure(validated.error)) return Result.err(validated.error);
-        return rejectNativeDelivery(work.requestDeliveryId, validated.error);
+      const refusal = validated.match({
+        ok: () => null,
+        err: (error) => (isNativeRefusal(error) ? error : null),
+      });
+      if (refusal) {
+        logger.warn(
+          "accepted native request is refused",
+          formatBridgeTaggedErrorForLog(refusal, {
+            requestId: work.requestId,
+            sessionId: work.sessionId,
+            requestDeliveryId: work.requestDeliveryId,
+          }),
+        );
+        await requestEnds.end({
+          requestId: work.requestId,
+          sessionId: work.sessionId,
+          requestDeliveryId: work.requestDeliveryId,
+          outcome: NATIVE_REJECTION,
+          retained: recoveryHead?.checkpoint?.retainedRequestDeliveries,
+          settleNative: rejectedNativeInput(work.requestDeliveryId),
+        });
+        return Result.ok(undefined);
       }
     }
     if (recoveryHead?.state === "terminal") return Result.ok(undefined);
     if (holdsRequestDelivery(record.requestDeliveryId)) return Result.ok(undefined);
+    const continued =
+      (work.data.queue === "prompt"
+        ? undefined
+        : params.workflowSubagentDispatcher?.hasContinued(record.requestDeliveryId)) ??
+      Result.ok(false);
+    if (continued.isErr()) return Result.err(continued.error);
+    if (continued.value) return endContinuedSteer(record.requestDeliveryId);
     const restoredIdentity = restoreAcceptedRequestIdentity(record);
     const restoredCurrentTurnUserId =
-      recoveryHead?.checkpoint?.currentTurnUserId ??
-      restoredIdentity?.projection.authenticatedOrigin?.userId;
-    const restoredCurrentTurnMessageRef = recoveryHead?.checkpoint?.currentTurnUserId
-      ? undefined
-      : restoredIdentity?.projection.authenticatedOrigin?.messageRef;
+      recoveryHead?.checkpoint?.currentTurnUserId ?? restoredIdentity?.turnOrigin?.userId;
+    const restoredCurrentTurnMessageRef = restoredTurnMessageRef(
+      restoredIdentity?.turnOrigin,
+      recoveryHead?.checkpoint,
+    );
     const raw = preserveAgentRunnerRaw({ data: work.data });
     const acceptedCorePrimaryLineage = validateCorePrimaryLineageAtRunnerIntake({
       requestClient: work.requestClient,
@@ -8879,6 +10276,13 @@ export async function startBusAgentRunner(params: {
     });
     const entry: Enqueued = {
       requestDeliveryId: record.requestDeliveryId,
+      acceptedWork: work,
+      restoredSafetyMode: restoredIdentity
+        ? (work.safetyMode ?? (work.requestClient === "native" ? undefined : "restricted"))
+        : "restricted",
+      promptComposedTs: record.createdAt,
+      clockOffset: Date.now() - performance.now(),
+      promptMessageIds: getPromptMessageIdsFromRaw(raw),
       requestId: work.requestId,
       sessionId: work.sessionId,
       requestClient: work.requestClient,
@@ -8909,15 +10313,17 @@ export async function startBusAgentRunner(params: {
               : {}),
             verifiedIngress: restoredIdentity.projection.verifiedIngress,
           }
-        : { restoredSafetyMode: "restricted" as const }),
+        : {}),
       ...(recoveryHead?.checkpoint
         ? {
+            lastProgressAt: recoveryHead.checkpoint.lastProgressAt ?? recoveryHead.updatedAt,
             recovery: {
               checkpointMessages: [],
               partialText: recoveryHead.checkpoint.publishedText,
               nativeOutputFrontier: recoveryHead.checkpoint.nativeOutput,
               anthropicThinkingRepaired: recoveryHead.checkpoint.anthropicThinkingRepaired,
               finishedReply: recoveryHead.checkpoint.finishedReply,
+              response: recoveryHead.checkpoint.response,
             },
             storedRecoveryCheckpoint: [...recoveryHead.checkpoint.messages],
             recoveryMcpImages: recoveryHead.checkpoint.mcpImages,
@@ -8928,20 +10334,16 @@ export async function startBusAgentRunner(params: {
                 }
               : {}),
             ...(recoveryHead.previousCheckpoint
-              ? { previousRecoveryCheckpoint: recoveryHead.previousCheckpoint }
+              ? {
+                  previousRecoveryCheckpoint: recoveryHead.previousCheckpoint,
+                  previousRecoveryCheckpointAt: recoveryHead.previousCheckpointAt,
+                }
               : {}),
             retainedRequestDeliveries: recoveryHead.checkpoint.retainedRequestDeliveries,
           }
         : {}),
       ...(recoveryHead ? { journalHandle: recoveryHead.handle } : {}),
     };
-    if (automaticSteerDelivery(entry)) {
-      const reconciled = await recoverMissedSteer(entry);
-      if (reconciled) {
-        releaseControlOwners([entry]);
-        return reconciled;
-      }
-    }
     // The workflow engine starts before this runner is activated. It repeats a request without an owner.
     const workflowHint = parseWorkflowRequestHintFromRaw(raw);
     if (workflowHint) {
@@ -8953,8 +10355,19 @@ export async function startBusAgentRunner(params: {
       });
     }
     const state = bySession.get(work.sessionId) ?? createSessionQueue(work.sessionId);
-    state.queue.push(entry);
+    enqueueResumed(state.queue, entry);
     bySession.set(work.sessionId, state);
+    if (state.activeRun && state.dequeued && isCancelControlEntry(entry)) {
+      const recovered = takeRecoveredCancel(state.dequeued, state.queue, reservedQueueEntries);
+      if (!recovered) {
+        retainCancelledInputs(state.dequeued, state);
+        return Result.ok(undefined);
+      }
+      const run = state.activeRun;
+      retainRecoveredCancel(state.dequeued, recovered, run);
+      stopActiveRun(run, state.agent);
+      return Result.ok(undefined);
+    }
     if (runnerActivated && !state.running) {
       startSessionQueueDrain(work.sessionId, state, work.requestId);
     }
@@ -8976,8 +10389,10 @@ export async function startBusAgentRunner(params: {
     beginDrain,
     getActiveLevel1Work,
     resumeAcceptedDelivery,
+    unheldDeliveries,
     discardPausedRecoveredDelivery,
     endDeadLetteredRequest,
+    endDamagedRequest,
     cancelNativeSession,
     isSessionBusy(sessionId: string): boolean {
       const state = bySession.get(sessionId);
@@ -9022,6 +10437,9 @@ export async function startBusAgentRunner(params: {
     getTerminalCleanupOperations: () => terminalCleanupOperations,
     stop: async (opts?: { readonly deadlineAtMs?: number }) => {
       stopped = true;
+      // The drain can have been left out, or have run out of time before it broke off its runs.
+      stopStorageRetries();
+      breakOffRuns();
       const deadlineAtMs = opts?.deadlineAtMs ?? Date.now() + TERMINAL_CLEANUP_SHUTDOWN_WAIT_MS;
       stopRunnerAdmission();
       // Subscription shutdown waits for in-flight bus handlers, so it must not outlive the caller's deadline.
@@ -9046,13 +10464,8 @@ export async function startBusAgentRunner(params: {
       bySession.clear();
       queueLifecycleAttempts.clear();
       reservedQueueEntries.clear();
-      shutdownAbortRequestIds.clear();
     },
   };
-}
-
-function isNativeStoreReadFailure(error: Error): boolean {
-  return NativeStoreFailure.is(error) && error.code === "sqlite";
 }
 
 async function publishLifecycle(params: {

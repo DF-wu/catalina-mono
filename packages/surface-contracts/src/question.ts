@@ -97,7 +97,27 @@ export type SurfaceQuestionPort<P extends RegisteredSurfacePlatform> = {
     readonly replyTo?: MsgRefFor<P>;
     readonly prompt: SurfaceQuestionPrompt;
   }): Promise<ResultType<MsgRefFor<P>, SurfaceOperationError>>;
+  update(input: {
+    readonly messageRef: MsgRefFor<P>;
+    readonly update: SurfaceQuestionInteractionUpdate;
+  }): Promise<ResultType<void, SurfaceOperationError>>;
   finish(input: SurfaceQuestionFinishInput<P>): Promise<ResultType<void, SurfaceOperationError>>;
+  /**
+   * Finds the card of a `present` that nobody has heard back from: posts the end of the question under the name of its
+   * card, and so gets the card, as it is, when there is one.
+   */
+  presentEnd(input: {
+    readonly sessionRef: SessionRefFor<P>;
+    readonly questionCallId: string;
+    readonly state: SurfaceQuestionTerminalState;
+    readonly presentedAt: number;
+  }): Promise<ResultType<MsgRefFor<P>, SurfaceOperationError>>;
+  /** The same after the surface has forgotten the name: finds the card by the token of one of its buttons. */
+  findCard?(input: {
+    readonly sessionRef: SessionRefFor<P>;
+    readonly postedAfter: number;
+    readonly hasToken: (token: string) => boolean;
+  }): Promise<ResultType<MsgRefFor<P> | null, SurfaceOperationError>>;
   subscribeAnswers(
     handler: SurfaceQuestionAnswerHandler<P>,
     handleActivity: SurfaceQuestionActivityHandler<P>,

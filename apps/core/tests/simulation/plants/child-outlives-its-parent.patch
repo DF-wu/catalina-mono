@@ -1,0 +1,16 @@
+scenario: workers
+cases: 400
+Nothing cancels the children of a request that is cancelled, neither with it nor later, as those of an orphan.
+`subagent-ends-with-its-parent` must notice them.
+
+diff --git a/packages/workflow/src/workflow-live-parent-bridge.ts b/packages/workflow/src/workflow-live-parent-bridge.ts
+--- a/packages/workflow/src/workflow-live-parent-bridge.ts
++++ b/packages/workflow/src/workflow-live-parent-bridge.ts
+@@ -621,2 +621,3 @@
+       cancelAll: async (detail: string) => {
++        if (detail.startsWith("parent request")) return;
+         const transitions = this.input.store.cancelLiveParentRunsAndSuppress({
+@@ -1163,2 +1164,3 @@
+   private async reconcileOrphans(): Promise<void> {
++    if (this.orphanHandlingEnabled) return;
+     const unfinished = this.input.unfinishedRequestIds();

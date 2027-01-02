@@ -131,6 +131,15 @@ function captureFailure(error: unknown): ClientFailure {
   return { kind: "network", message: error instanceof Error ? error.message : "Connection failed" };
 }
 
+/** Whether Core itself says that this user has no such conversation. Another server can only fail. */
+function isGone(error: unknown): boolean {
+  return (
+    error instanceof ORPCError &&
+    error.defined &&
+    (error.code === "NOT_FOUND" || error.code === "FORBIDDEN")
+  );
+}
+
 export function displayStreamKey(target: DisplayStreamTarget): string {
   return target.kind === "thread"
     ? target.threadId
@@ -592,6 +601,47 @@ export class NativeClient {
       this.watchThread(this.selectedThreadId);
     for (const observed of this.observedStreams.values())
       void this.startObservedStream(observed.target);
+    void this.dropGone(new Set([threadId, ...reply.threads.items.map((thread) => thread.id)]));
+  }
+  /** Core announces the end of a conversation only to those who are connected. */
+  private async dropGone(known: ReadonlySet<string | undefined>): Promise<void> {
+    const sequence = this.bootstrapSequence;
+    const { connection } = this;
+    if (!connection) return;
+    const cached = await Result.tryPromise({
+      try: () => this.cache.threads(this.options.scope),
+      catch: captureFailure,
+    });
+    // Core does not know drafts and subagents as conversations.
+    const unlisted = [...new Set([...this.stores.keys(), ...cached.unwrapOr([])])].filter(
+      (threadId) => !known.has(threadId) && !/^(?:draft|subagent):/u.test(threadId),
+    );
+    const isCurrent = () => this.connection === connection && this.bootstrapSequence === sequence;
+    await this.dropEnded(connection, unlisted, isCurrent);
+  }
+  private async dropEnded(
+    connection: NativeRPC,
+    threadIds: readonly string[],
+    isCurrent: () => boolean,
+    failures = 0,
+  ): Promise<void> {
+    const unanswered: string[] = [];
+    for (const threadId of threadIds) {
+      const found = await Result.tryPromise({
+        try: () => connection.threads.get({ threadId }),
+        catch: isGone,
+      });
+      if (!isCurrent()) return;
+      const answer = found.match({
+        ok: () => "kept" as const,
+        err: (gone) => (gone ? ("gone" as const) : ("none" as const)),
+      });
+      if (answer === "gone") await this.revoke(threadId);
+      if (answer === "none") unanswered.push(threadId);
+    }
+    if (unanswered.length === 0) return;
+    await pause(reconnectDelay(failures), this.connectionLifetime.signal);
+    if (isCurrent()) await this.dropEnded(connection, unanswered, isCurrent, failures + 1);
   }
   // The host can reset the backoff with `reconnect()`, so a separate count bounds retries while the
   // device has no network.
@@ -1146,13 +1196,14 @@ export class NativeClient {
     this.abortHistory(threadId);
     this.stores.get(threadId)?.clear();
     this.stores.delete(threadId);
+    // The page lets go of its draft first, so that it stores none after the removal.
+    this.emit({ kind: "removed", threadId });
     await this.cacheWrites.get(threadId);
     const captured = await Result.tryPromise({
       try: () => this.cache.remove(this.options.scope, threadId),
       catch: captureFailure,
     });
     captured.match({ ok: () => {}, err: (error) => this.emit({ kind: "error", error }) });
-    this.emit({ kind: "removed", threadId });
   }
   async logout(): Promise<void> {
     void this.dispose();
@@ -1164,13 +1215,14 @@ export class NativeClient {
     this.pending.clear();
     this.receipts.clear();
     this.catalogs.purge(this.options.scope);
+    // The purge can take long, and the user may have a new session by then.
+    this.emit({ kind: "connection", state: "logged-out" });
     await Promise.all(this.cacheWrites.values());
     const captured = await Result.tryPromise({
       try: () => this.cache.purge(this.options.scope),
       catch: captureFailure,
     });
     captured.match({ ok: () => {}, err: (error) => this.emit({ kind: "error", error }) });
-    this.emit({ kind: "connection", state: "logged-out" });
   }
   async dispose(): Promise<void> {
     this.stopped = true;

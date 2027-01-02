@@ -7,6 +7,7 @@ import type { BlobStore } from "@stanley2058/lilac-blob-storage";
 import {
   createLilacBus,
   createRedisStreamsBus,
+  EventDeadLetterNotReady,
   RedisEventDeadLetter,
   type CreateLilacBusOptions,
   type EventDeadLetterRecord,
@@ -15,6 +16,7 @@ import {
   type EventDeliveryLogger,
   type LilacBus,
   type PreparedRedisEventDeadLetter,
+  type RawMessageDecodeOutcome,
   type RedisEventDeadLetterOptions,
 } from "@stanley2058/lilac-event-bus";
 import { loadOrCreateCoreDeadLetterKey, type CoreDeadLetterKeyError } from "./core-dead-letter-key";
@@ -100,6 +102,7 @@ export function createCoreEventBusFatalReporter(
 /** Settles what a dead letter ends. An error keeps the entry in the stream. */
 export type CoreDeadLetterSettlement = (
   record: EventDeadLetterRecord,
+  entry?: RawMessageDecodeOutcome,
 ) => Promise<ResultType<void, Error>>;
 
 class CoreEventDeadLetter extends RedisEventDeadLetter {
@@ -111,8 +114,11 @@ class CoreEventDeadLetter extends RedisEventDeadLetter {
   }
 
   /** The bus prepares a dead letter again when Core ends before it is stored. */
-  override async prepare(record: EventDeadLetterRecord): Promise<PreparedRedisEventDeadLetter> {
-    adaptCoreDeadLetterSettlementToHost(await this.#settle(record));
+  override async prepare(
+    record: EventDeadLetterRecord,
+    entry?: RawMessageDecodeOutcome,
+  ): Promise<PreparedRedisEventDeadLetter> {
+    adaptCoreDeadLetterSettlementToHost(await this.#settle(record, entry));
     return super.prepare(record);
   }
 }
@@ -121,7 +127,10 @@ function adaptCoreDeadLetterSettlementToHost(settled: ResultType<void, Error>): 
   settled.match({
     ok: () => () => undefined,
     err: (error) => () => {
-      throw error;
+      throw new EventDeadLetterNotReady({
+        cause: error,
+        message: `What the dead letter ends could not be settled: ${error.message}`,
+      });
     },
   })();
 }
@@ -243,14 +252,19 @@ async function captureCoreWorkspacePreparation(
 
 async function captureCoreRedisConnection(
   redis: Redis,
+  stopSignal: AbortSignal | undefined,
 ): Promise<ResultType<void, CoreEventBusSetupFailed>> {
+  const giveUp = () => redis.disconnect();
+  stopSignal?.addEventListener("abort", giveUp);
   const captured = await Result.tryPromise({
     try: async () => {
+      if (stopSignal?.aborted) giveUp();
       await redis.ping();
       return Result.ok(undefined);
     },
     catch: captureError,
   });
+  stopSignal?.removeEventListener("abort", giveUp);
 
   if (captured.isErr()) {
     const cause = captured.error.cause;
@@ -416,6 +430,8 @@ export async function setupCoreEventBusResources(params: {
   readonly reportFatalError: (error: Error) => void;
   readonly postCommitObserver?: CreateLilacBusOptions["postCommitObserver"];
   readonly settleDeadLetter?: CoreDeadLetterSettlement;
+  /** Ends the wait for a Redis that does not answer. */
+  readonly stopSignal?: AbortSignal;
   readonly dependencies?: {
     readonly captureRedisConstruction?: typeof captureCoreRedisConstruction;
     readonly loadDeadLetterKey?: (options: {
@@ -473,7 +489,7 @@ export async function setupCoreEventBusResources(params: {
         }
         const deadLetterKey = deadLetterKeyResultWithCleanup.value;
 
-        const redisConnected = await captureCoreRedisConnection(ownedRedis);
+        const redisConnected = await captureCoreRedisConnection(ownedRedis, params.stopSignal);
         const connectionResult = await setupWithCleanup(redisConnected, ownedRedis);
         if (connectionResult.isErr()) return Result.err(connectionResult.error);
 

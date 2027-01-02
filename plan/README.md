@@ -19,7 +19,8 @@ authoritative only when the user explicitly approves it for that task.
 ## Confirmed Residuals
 
 These are confirmed non-active residuals only. They are not approved implementation plans or
-promises to implement:
+promises to implement. Accepted faults that the simulator has found are in
+[KNOWN-LIMITS.md](../apps/core/tests/simulation/KNOWN-LIMITS.md):
 
 - [Sync #176](../MIGRATIONS.md#upstream-sync-176) follows upstream Redis shutdown. Concurrent stop
   and close can repeat a cleanup scan. A lost [runner session](../MIGRATIONS.md#commands-and-files-through-one-runner-session)
@@ -43,9 +44,8 @@ promises to implement:
 
 From the November 2026 audit:
 
-- `drainSessionQueue` in the bus agent runner and `start()` in `create-core-runtime.ts` still need
-  splitting into phases. So do `Chat`, `Workspace`, the Discord adapter and router, and the transcript
-  store.
+- `drainSessionQueue` in the bus agent runner still needs splitting into phases. So do `Chat`,
+  `Workspace`, the Discord adapter and router, and the transcript store.
 - Workflow artifacts are never deleted after they are published. Deleting them needs a stored
   deletion-intent marker, so that a crash cannot release ownership before the bytes are gone.
 - Native replay reads, subagent transcripts, and the initial discovery snapshot load full records

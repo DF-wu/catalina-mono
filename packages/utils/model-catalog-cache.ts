@@ -3,6 +3,15 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { findWorkspaceRoot } from "./find-root";
 import { createLogger } from "./logging";
+import { CURATED_CATALOG_URL, curatedCatalog } from "./model-catalog-curated";
+import {
+  catalogUpstream,
+  curateModelCatalog,
+  decodeCuratedCatalog,
+  specModel,
+  specProvider,
+  type CuratedCatalog,
+} from "./model-catalog-curation";
 import {
   decodeModelsDevModel,
   decodeModelsDevProviderInfo,
@@ -18,8 +27,8 @@ const REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 const RETRY_INTERVAL_MS = 15 * 60 * 1000;
 const BUSY_TIMEOUT_MS = 10_000;
 // The store is a rebuildable cache: a different version discards it and reseeds from the snapshot.
-// Bump this when a change to the catalog schemas could make stored rows fail to decode.
-const STORE_VERSION = 1;
+// Bump this when a change to the catalog schemas makes stored rows undecodable or incomplete.
+const STORE_VERSION = 3;
 
 const logger = createLogger({ module: "utils:model-catalog-cache" });
 
@@ -80,6 +89,10 @@ function recordFetch(db: Database, fetchedAt: number): void {
   db.query("INSERT OR REPLACE INTO catalog_meta (id, fetched_at) VALUES (1, ?)").run(fetchedAt);
 }
 
+function storedCurated(db: Database): string | undefined {
+  return db.query<DataRow, []>("SELECT data FROM curated").get()?.data;
+}
+
 function storeVersion(db: Database): number {
   return db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
 }
@@ -90,6 +103,7 @@ function rebuildStore(db: Database, seed: () => ModelsDevRegistry): void {
     DROP TABLE IF EXISTS models;
     DROP TABLE IF EXISTS providers;
     DROP TABLE IF EXISTS catalog_meta;
+    DROP TABLE IF EXISTS curated;
     CREATE TABLE providers (id TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
     CREATE TABLE models (
       provider TEXT NOT NULL,
@@ -100,6 +114,10 @@ function rebuildStore(db: Database, seed: () => ModelsDevRegistry): void {
     CREATE TABLE catalog_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       fetched_at INTEGER NOT NULL
+    );
+    CREATE TABLE curated (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      data TEXT NOT NULL
     );
   `);
   // Seeded data was never fetched, so the first supervised read refreshes it.
@@ -130,14 +148,24 @@ function bundledSnapshot(): ModelsDevRegistry {
   );
 }
 
-// An existing cache can predate Astra until the next successful models.dev refresh.
-let bundledAstra: ModelsDevModel | undefined;
-export function bundledCodexAstra(): ModelsDevModel | undefined {
-  return (bundledAstra ??= bundledSnapshot().openai?.models["gpt-6.3-astra"]);
+// A store filled before this release can lack its curated models until the next models.dev refresh.
+let bundledCurated: Map<string, ModelsDevModel> | undefined;
+function bundledCuratedModel(provider: string, id: string): ModelsDevModel | undefined {
+  if (!bundledCurated) {
+    const snapshot = bundledSnapshot();
+    bundledCurated = new Map(
+      Object.keys(curatedCatalog.models).flatMap((spec) => {
+        const model = snapshot[catalogUpstream(specProvider(spec))]?.models[specModel(spec)];
+        return model ? [[`${catalogUpstream(specProvider(spec))}/${model.id}`, model]] : [];
+      }),
+    );
+  }
+  return bundledCurated.get(`${provider}/${id}`);
 }
 
 export class ModelCatalogCache {
-  private store: { db: Database; catalog: ModelCatalog } | undefined;
+  private store: { db: Database; source: ModelCatalog } | undefined;
+  private curated: { stored: string | undefined; catalog: ModelCatalog } | undefined;
   private pending: Promise<void> | undefined;
   private nextRefreshAt: number | undefined;
   // Kept in memory so it always describes the response this isolate last stored.
@@ -156,11 +184,23 @@ export class ModelCatalogCache {
       cachePath?: string;
       fetch?: (input: string, init?: RequestInit) => Promise<Response>;
       now?: () => number;
+      /** Layered over every catalog this cache returns. A published copy replaces an older one. */
+      curated?: CuratedCatalog;
     } = {},
   ) {}
 
   current(): ModelCatalog {
-    return this.connect().catalog;
+    const { db, source } = this.connect();
+    const bundled = this.options.curated;
+    if (!bundled) return source;
+    // Another isolate fetches the published copy, so each read checks the store for it.
+    const stored = storedCurated(db);
+    if (this.curated && this.curated.stored === stored) return this.curated.catalog;
+    const published = stored === undefined ? undefined : decodeCuratedCatalog(JSON.parse(stored));
+    const newest = published && published.revision >= bundled.revision ? published : bundled;
+    const catalog = curateModelCatalog(source, newest, bundledCuratedModel);
+    this.curated = { stored, catalog };
+    return catalog;
   }
 
   subscribe(listener: () => void): () => void {
@@ -173,7 +213,8 @@ export class ModelCatalogCache {
   }
 
   async read(): Promise<ModelCatalog> {
-    const { db, catalog } = this.connect();
+    const { db } = this.connect();
+    const catalog = this.current();
     if (!this.reportFatalError || this.pending) return catalog;
     const now = (this.options.now ?? Date.now)();
     this.nextRefreshAt ??=
@@ -196,7 +237,7 @@ export class ModelCatalogCache {
     );
   }
 
-  private connect(): { db: Database; catalog: ModelCatalog } {
+  private connect(): { db: Database; source: ModelCatalog } {
     if (this.store) return this.store;
     const seed = () => this.options.snapshot ?? bundledSnapshot();
     const filename = this.cachePath;
@@ -215,7 +256,7 @@ export class ModelCatalogCache {
       });
       db = openStore(":memory:", seed);
     }
-    this.store = { db, catalog: new SqliteModelCatalog(db) };
+    this.store = { db, source: new SqliteModelCatalog(db) };
     return this.store;
   }
 
@@ -231,6 +272,40 @@ export class ModelCatalogCache {
   }
 
   private async refresh(fetchedAt: number): Promise<void> {
+    await Promise.all([this.refreshRegistry(fetchedAt), this.refreshCurated()]);
+  }
+
+  private notify(): void {
+    for (const listener of this.listeners) listener();
+  }
+
+  private async refreshCurated(): Promise<void> {
+    if (!this.options.curated) return;
+    const fetched = await settlePromiseResult(async () => {
+      const response = await (this.options.fetch ?? fetch)(CURATED_CATALOG_URL, {
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!response.ok) return undefined;
+      const text = await response.text();
+      const revision = decodeCuratedCatalog(JSON.parse(text))?.revision;
+      return revision === undefined ? undefined : { text, revision };
+    });
+    if (fetched.kind === "panic") signalCatalogDefect(fetched.panic);
+    if (fetched.kind !== "value" || !fetched.value) return;
+    const published = fetched.value;
+    const { db } = this.connect();
+    const stored = storedCurated(db);
+    if (stored === published.text) return;
+    const previous = stored === undefined ? undefined : decodeCuratedCatalog(JSON.parse(stored));
+    if (previous && published.revision < previous.revision) return;
+    const written = settleSyncResult(() =>
+      db.query("INSERT OR REPLACE INTO curated (id, data) VALUES (1, ?)").run(published.text),
+    );
+    if (written.kind === "panic") signalCatalogDefect(written.panic);
+    if (written.kind === "value") this.notify();
+  }
+
+  private async refreshRegistry(fetchedAt: number): Promise<void> {
     const etag = this.etag;
     const fetched = await settlePromiseResult(async () => {
       const response = await (this.options.fetch ?? fetch)("https://models.dev/api.json", {
@@ -264,11 +339,11 @@ export class ModelCatalogCache {
     this.nextRefreshAt = fetchedAt + REFRESH_INTERVAL_MS;
     if (reply.kind === "unchanged") return;
     this.etag = reply.etag;
-    for (const listener of this.listeners) listener();
+    this.notify();
   }
 }
 
-export const modelCatalogCache = new ModelCatalogCache();
+export const modelCatalogCache = new ModelCatalogCache({ curated: curatedCatalog });
 
 function signalCatalogDefect(error: Error): never {
   throw error;

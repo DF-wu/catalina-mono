@@ -840,3 +840,55 @@ test("coalescing starts a new text part instead of mutating a trailing non-text 
     { kind: "text", partIndex: 1, createdOrdinal: 2 },
   ]);
 });
+
+test("rollback keeps only the file snapshots in the retained paragraphs", () => {
+  const first = projectNativeOutput(
+    slot(),
+    event({ ...text(1, "[A](/api/resources/a)"), linkedUploadIds: ["a"] }),
+  );
+  const next = projectNativeOutput(
+    first.slot,
+    event({ ...text(1, "[B](/api/resources/b)"), linkedUploadIds: ["a", "b"] }, "attempt", 2),
+    first.projection,
+  );
+  expect(next.projection.messages[0]?.linkedUploads).toEqual([
+    { id: "a", ordinal: 1 },
+    { id: "b", ordinal: 2 },
+  ]);
+  const reset = projectNativeOutput(
+    next.slot,
+    event({ type: "reset", previousAttemptId: "attempt", retainThroughOrdinal: 1 }, "retry", 3),
+    next.projection,
+  );
+  expect(reset.projection.messages[0]?.linkedUploads).toEqual([{ id: "a", ordinal: 1 }]);
+  expect(outputText(reset.slot)).not.toContain("/api/resources/b");
+});
+
+test("a scheduled run loses its opening card when a retry or recovery removes its entire reply", () => {
+  const first = projectNativeOutput({ ...slot(), messages: [] }, event(text(0, "Tentative")));
+  const shown: ReadyTurnSlot = {
+    ...first.slot,
+    messages: [
+      {
+        id: "card",
+        role: "system",
+        parts: [{ type: "data-schedule", id: "card", data: { title: "Daily", note: "" } }],
+      },
+      ...first.slot.messages,
+    ],
+  };
+  for (const reset of [{ stepId: "step" }, { retainThroughOrdinal: 0 }]) {
+    const after = projectNativeOutput(
+      shown,
+      event({ type: "reset", previousAttemptId: "attempt", ...reset }, "next", 2),
+      first.projection,
+    );
+    expect(after.slot.messages).toEqual([]);
+    expect(after.changes).toContainEqual({
+      kind: "remove-message",
+      turnId: "turn",
+      position: 0,
+      messageId: "card",
+    });
+  }
+});

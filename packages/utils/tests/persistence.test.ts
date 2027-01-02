@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
 
-import { classifyBunSqliteError, runBunSqliteTransaction } from "../index";
+import { classifyBunSqliteError, readBunSqlite, runBunSqliteTransaction } from "../index";
 
 class TestOperationRejected extends TaggedError("TestOperationRejected")<{
   readonly message: string;
@@ -177,6 +177,72 @@ describe("runBunSqliteTransaction", () => {
     }
   });
 
+  it("maps a write that SQLite refuses in a Result callback", () => {
+    const database = createTestDatabase();
+    database.run("INSERT INTO entries (value) VALUES (?)", ["duplicate"]);
+    const refuse = () => {
+      database.run("INSERT INTO entries (value) VALUES (?)", ["duplicate"]);
+      return Result.ok(undefined);
+    };
+    const callbacks: readonly (() => ResultType<void, TestOperationRejected>)[] = [
+      () =>
+        Result.gen(function* () {
+          database.run("INSERT INTO entries (value) VALUES (?)", ["before-refusal"]);
+          yield* refuse();
+          return Result.ok(undefined);
+        }),
+      () => Result.ok(undefined).andThen(() => Result.ok(undefined).map(() => void refuse())),
+      () =>
+        Result.gen(function* () {
+          return Result.ok(yield* Result.ok(undefined).andThen(refuse));
+        }),
+    ];
+
+    try {
+      for (const callback of callbacks) {
+        const result = runBunSqliteTransaction(database, callback, classifyTestSqliteDriverFailure);
+        expect(result.match({ ok: () => null, err: (error) => error })).toMatchObject({
+          _tag: "TestSqliteDriverFailure",
+          code: "SQLITE_CONSTRAINT_UNIQUE",
+        });
+        expect(values(database)).toEqual(["duplicate"]);
+      }
+    } finally {
+      database.close();
+    }
+  });
+
+  it("keeps the Panic of a defect or an unknown commit in a Result callback", () => {
+    const database = createTestDatabase();
+    database.run("INSERT INTO entries (value) VALUES (?)", ["duplicate"]);
+    const refusal = caughtFrom(() =>
+      database.run("INSERT INTO entries (value) VALUES (?)", ["duplicate"]),
+    );
+    const causes = [
+      new Error("defect"),
+      new Panic({ message: "atomicity is unknown", cause: refusal }),
+    ];
+
+    try {
+      for (const cause of causes) {
+        const caught = caughtFrom(() =>
+          runBunSqliteTransaction(
+            database,
+            () =>
+              Result.ok(undefined).map(() => {
+                throw cause;
+              }),
+            classifyTestSqliteDriverFailure,
+          ),
+        );
+        expect(Panic.is(caught)).toBe(true);
+        expect((caught as Panic).cause).toBe(cause);
+      }
+    } finally {
+      database.close();
+    }
+  });
+
   it("uses immediate mode and maps lock contention before invoking the operation", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "lilac-utils-sqlite-transaction-"));
     const filename = path.join(directory, "contention.sqlite");
@@ -277,6 +343,92 @@ describe("runBunSqliteTransaction", () => {
     }
   });
 
+  it("returns the failure of a COMMIT that another connection holds up", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "lilac-refused-commit-"));
+    const file = path.join(directory, "test.db");
+    const database = new Database(file, { strict: true });
+    const reader = new Database(file, { strict: true });
+    try {
+      // Without a WAL, a writer needs every reader to be gone, and learns of one only at its COMMIT.
+      database.run("PRAGMA journal_mode = DELETE");
+      database.run("CREATE TABLE entries (value TEXT NOT NULL UNIQUE)");
+      const insert = (value: string) =>
+        runBunSqliteTransaction(
+          database,
+          () => {
+            database.run("INSERT INTO entries (value) VALUES (?)", [value]);
+            return Result.ok(value);
+          },
+          classifyTestSqliteDriverFailure,
+        );
+      reader.run("BEGIN");
+      reader.query("SELECT * FROM entries").all();
+      const refused = insert("refused");
+      expect(refused.match({ ok: () => null, err: (error) => error })).toMatchObject({
+        _tag: "TestSqliteDriverFailure",
+        code: "SQLITE_BUSY",
+      });
+      expect(database.inTransaction).toBe(false);
+      reader.run("COMMIT");
+      expect(values(database)).toEqual([]);
+      expect(insert("stored")).toEqual(Result.ok("stored"));
+      expect(values(database)).toEqual(["stored"]);
+    } finally {
+      reader.close();
+      database.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("returns the failure of a COMMIT that does not fit on the disk", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "lilac-full-disk-"));
+    try {
+      // The limit on the size of a file stands in for a full disk. It applies to a whole process.
+      const program = Bun.spawn(
+        [
+          "bash",
+          "-c",
+          `trap '' XFSZ; ulimit -f 256; exec "$0" "$1" "$2"`,
+          process.execPath,
+          path.join(import.meta.dir, "fixtures/refused-commit.ts"),
+          path.join(directory, "test.db"),
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [output, errors] = await Promise.all([
+        new Response(program.stdout).text(),
+        new Response(program.stderr).text(),
+      ]);
+      expect(errors).toBe("");
+      expect(JSON.parse(output)).toEqual({ code: "SQLITE_IOERR_WRITE", isComplete: true });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the Panic of a COMMIT that leaves the transaction open", () => {
+    const database = createTestDatabase();
+    database.run("PRAGMA max_page_count = 3");
+    const failure = caughtFrom(() =>
+      database.run("INSERT INTO entries (value) VALUES (?)", ["x".repeat(100_000)]),
+    ) as Error;
+    database.close();
+    const stuck = {
+      inTransaction: true,
+      transaction: (run: () => void) => ({
+        immediate() {
+          run();
+          throw failure;
+        },
+      }),
+    } as unknown as Database;
+    const caught = caughtFrom(() =>
+      runBunSqliteTransaction(stuck, () => Result.ok(undefined), classifyTestSqliteDriverFailure),
+    );
+    expect(Panic.is(caught)).toBe(true);
+    expect(classifyBunSqliteError(failure)).toEqual({ code: "SQLITE_FULL" });
+  });
+
   it("turns a detectable rollback failure into Panic", () => {
     const database = createTestDatabase();
     const operationError = new TestOperationRejected({ message: "rollback requested" });
@@ -298,5 +450,31 @@ describe("runBunSqliteTransaction", () => {
       expect(caught.message).toContain("atomicity is unknown");
       expect(caught.cause).not.toBe(operationError);
     }
+  });
+});
+
+describe("readBunSqlite", () => {
+  it("returns only the failure of the driver, also from inside a callback of a Result", () => {
+    const database = createTestDatabase();
+    const count = () => database.query("SELECT value FROM entries").all().length;
+    expect(readBunSqlite(count).unwrap()).toBe(0);
+
+    database.run("DROP TABLE entries");
+    const failure = { status: "error", error: { code: "SQLITE_ERROR" } };
+    expect(readBunSqlite(count)).toMatchObject(failure);
+    expect(readBunSqlite(() => Result.ok(1).map(count))).toMatchObject(failure);
+    const generator = function* () {
+      yield* Result.ok();
+      return Result.ok(count());
+    };
+    expect(readBunSqlite(() => Result.gen(generator))).toMatchObject(failure);
+    database.close();
+
+    const damaged = new TestOperationRejected({ message: "damaged row" });
+    const read = () => {
+      throw damaged;
+    };
+    expect(caughtFrom(() => readBunSqlite(read))).toBe(damaged);
+    expect(Panic.is(caughtFrom(() => readBunSqlite(() => Result.ok(1).map(read))))).toBe(true);
   });
 });

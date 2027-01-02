@@ -1,5 +1,5 @@
 import type { DisplayMessage } from "@stanley2058/lilac-client-protocol";
-import type { NativeOutputProjectionState, NativePartProvenance } from "./output-projection-codec";
+import type { NativePartProvenance } from "./output-projection-codec";
 
 function moveReactionProvenance(
   previous: DisplayMessage,
@@ -42,7 +42,7 @@ function replaceTextProvenance(
   return parts;
 }
 
-function revisePartProvenance(
+export function revisePartProvenance(
   previous: DisplayMessage,
   next: DisplayMessage,
   provenance: NativePartProvenance[],
@@ -59,21 +59,4 @@ function revisePartProvenance(
     const { segments: _segments, ...withoutSegments } = part;
     return withoutSegments;
   });
-}
-
-export function reviseSurfaceMessageProjection(
-  projection: NativeOutputProjectionState | undefined,
-  previous: DisplayMessage | undefined,
-  next: DisplayMessage | null,
-  partUpdate?: "reactions" | "replace-text",
-): NativeOutputProjectionState | undefined {
-  if (!projection || !previous || !next) return projection;
-  return {
-    ...projection,
-    messages: projection.messages.map((entry) =>
-      entry.messageId === previous.id
-        ? { ...entry, parts: revisePartProvenance(previous, next, entry.parts, partUpdate) }
-        : entry,
-    ),
-  };
 }

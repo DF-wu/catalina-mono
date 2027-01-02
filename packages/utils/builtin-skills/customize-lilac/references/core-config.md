@@ -93,3 +93,11 @@ whose profile lacks them.
 4. Trace the field's consumer to decide whether it needs a restart, then finish with steps 4 and 5
    above. If live validation fails, restore the preserved file before anything else. A failed reload
    leaves Core on its last good config, but the invalid file still blocks the next clean startup.
+
+## Model capability overrides
+
+Use `models.capability.overrides` with exact resolved provider/model keys, including the
+harness or named server. Local fields override the live curated catalog. `inherit` selects
+another model's resolved metadata as the base. A standalone entry requires `limit.context`.
+Check `limit.default` separately for compaction. Resolve each model after configuration
+validation. See `docs/core-config.md` for complete examples.

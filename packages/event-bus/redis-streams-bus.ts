@@ -30,6 +30,7 @@ import {
   createManagedEventDeadLetterRecord,
   createTailEventDeadLetterRecord,
   EventDeadLetterAcceptFailed,
+  EventDeadLetterNotReady,
   type EventDeadLetterAcceptance,
   type EventDeadLetterReason,
   type EventTransportEvidence,
@@ -42,6 +43,7 @@ import {
 } from "./redis-connection-pool";
 import {
   MANAGED_REDIS_HEARTBEAT_MS,
+  MANAGED_REDIS_LEASE_MS,
   managedRedisPhysicalGroup,
   panic as signalEventBusPanic,
   RedisManagedDelivery,
@@ -51,6 +53,8 @@ import {
   type ManagedTerminalMaterial,
 } from "./redis-managed-delivery";
 import { REMOVE_IDLE_CONSUMER_SCRIPT } from "./redis-managed-delivery/lua";
+import { isEventBusUnavailable, isRedisUnavailable } from "./event-bus-failure";
+import { repeatWhileUnavailable, waitToRepeat } from "./repeat-while-unavailable";
 import type {
   Cursor,
   FetchOptions,
@@ -75,8 +79,10 @@ const DEFAULT_MAX_MESSAGES = 50;
 const DEFAULT_BLOCK_MS = 1000;
 /** Longer than ioredis waits for a connection to close, and within Core's shutdown deadline. */
 const DELIVERY_STOP_TIMEOUT_MS = 2_500;
-const OUTPUT_STREAM_TTL_SECONDS = 24 * 60 * 60;
+export const OUTPUT_STREAM_TTL_SECONDS = 24 * 60 * 60;
 export const REQUEST_PUBLICATION_CLAIM_TTL_MS = 30_000;
+/** As long as Core keeps its own record of a publication. */
+const REQUEST_PUBLICATION_MARKER_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 const TRIM_DEBOUNCE_MS = 100;
 const TAIL_REPLAY_TOPICS = new Set<Topic>(["evt.request", "evt.adapter"]);
 const MAX_EVIDENCE_VALUES = 32;
@@ -109,6 +115,7 @@ const DEAD_LETTER_REASON_SCHEMA = z.discriminatedUnion("kind", [
   }),
 ]);
 
+type DeliveryStop = () => Promise<ResultType<void, EventDeliveryStopFailed>>;
 type RedisStreamsFailure = Exclude<CapturedSettlement<unknown>, { readonly kind: "value" }>;
 
 function redisStreamsFailureCause(failure: RedisStreamsFailure): unknown {
@@ -129,6 +136,13 @@ function ownedRedisStreamsFailure(error: Error): RedisStreamsFailure {
 
 function disconnectRedisClient(redis: Redis | null): void {
   redis?.disconnect();
+}
+
+/** Redis has lost the group, as after a restart without its data. */
+function isMissingGroupFailure(failure: RedisStreamsFailure): boolean {
+  return (
+    failure.kind === "failure" && /\bNOGROUP\b/u.test(redisStreamsFailureError(failure).message)
+  );
 }
 
 function isClosedRedisConnectionFailure(failure: RedisStreamsFailure): boolean {
@@ -164,8 +178,8 @@ local claim = redis.call("GET", KEYS[2])
 if not claim or claim ~= ARGV[1] then return {"fenced"} end
 local existing = redis.call("GET", KEYS[3])
 if existing then return {"observed", existing} end
-local id = redis.call("XADD", KEYS[1], unpack(ARGV, 2))
-redis.call("SET", KEYS[3], id)
+local id = redis.call("XADD", KEYS[1], unpack(ARGV, 3))
+redis.call("SET", KEYS[3], id, "PX", ARGV[2])
 return {"published", id}
 `;
 
@@ -173,9 +187,15 @@ const CONFIRM_REQUEST_PUBLICATION_SCRIPT = `
 local claim = redis.call("GET", KEYS[2])
 if not claim or claim ~= ARGV[1] then return "fenced" end
 local marker = redis.call("GET", KEYS[1])
-if marker and marker ~= ARGV[2] then return "mismatch" end
+local is_missing = #redis.call("XRANGE", KEYS[3], ARGV[2], ARGV[2]) == 0
+if marker and marker ~= ARGV[2] then
+  if not is_missing then return "mismatch" end
+  -- Redis lost the entry, and the marker names the one that replaced it. The next claim finds that.
+  redis.call("DEL", KEYS[2])
+  return "entry-missing"
+end
 redis.call("DEL", KEYS[1])
-if #redis.call("XRANGE", KEYS[3], ARGV[2], ARGV[2]) == 0 then return "entry-missing" end
+if is_missing then return "entry-missing" end
 redis.call("DEL", KEYS[2])
 if marker then return "confirmed" end
 return "absent"
@@ -963,6 +983,8 @@ redis.call('SET', KEYS[1], '1', 'PX', 60000)
 redis.call('HSET', KEYS[2], ARGV[1], KEYS[1])
 return 1
 `;
+/** A read that Redis gets after the stop of its consumer creates the consumer again, without an owner. */
+const UNREGISTERED_CONSUMER_IDLE_MS = 60_000;
 const SUBSCRIPTION_MAINTAIN_SCRIPT = `
 if not redis.call('SET', KEYS[1], '1', 'PX', 60000, 'XX') then return {'expired'} end
 local page = redis.call('HSCAN', KEYS[2], ARGV[1], 'COUNT', 64)
@@ -994,6 +1016,23 @@ for i = 1, #page[2], 2 do
     if removable then redis.call('HDEL', KEYS[2], field) end
   end
 end
+local registered = {}
+for _, field in ipairs(redis.call('HKEYS', KEYS[2])) do
+  local identity = cjson.decode(field)
+  if identity[1] == ARGV[2] then registered[identity[2]] = true end
+end
+local groups = {}
+if redis.call('EXISTS', KEYS[3]) == 1 then groups = redis.call('XINFO', 'GROUPS', KEYS[3]) end
+for _, group in ipairs(groups) do
+  local consumers = {}
+  if group[2] == ARGV[2] then consumers = redis.call('XINFO', 'CONSUMERS', KEYS[3], ARGV[2]) end
+  for _, consumer in ipairs(consumers) do
+    local idle = consumer[4] == 0 and consumer[6] >= tonumber(ARGV[3])
+    if idle and not registered[consumer[2]] then
+      redis.call('XGROUP', 'DELCONSUMER', KEYS[3], ARGV[2], consumer[2])
+    end
+  end
+end
 return {page[1], destroyed}
 `;
 const subscriptionMaintenanceResponse = z.union([
@@ -1014,9 +1053,7 @@ export class RedisStreamsBus implements RawBus {
   private readonly ownerId = randomConsumerId();
   private readonly trimTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly activeTrims = new Set<Promise<void>>();
-  private readonly activeSubscriptionStops = new Set<
-    () => Promise<ResultType<void, EventDeliveryStopFailed>>
-  >();
+  private readonly activeSubscriptionStops = new Set<DeliveryStop>();
   private acknowledgedTrimPanic: Panic | null = null;
   private closing = false;
   private lastPublishedTs = 0;
@@ -1303,6 +1340,7 @@ export class RedisStreamsBus implements RawBus {
       this.requestPublicationClaimKey(claim.requestDeliveryId),
       this.requestPublicationKey(claim.requestDeliveryId),
       claim.token,
+      REQUEST_PUBLICATION_MARKER_TTL_MS,
       "*",
       ...fields,
     );
@@ -1473,6 +1511,19 @@ export class RedisStreamsBus implements RawBus {
       });
       return completed.promise;
     };
+    const startCommand = async <T>(
+      command: () => Promise<T>,
+    ): Promise<ResultType<T, EventDeliveryStartFailed>> => {
+      const outcome = await captureCommand(command);
+      if (outcome.kind === "value") return Result.ok(outcome.value);
+      if (outcome.kind === "panic") return signalEventBusPanic(outcome.panic);
+      return Result.err(
+        new EventDeliveryStartFailed({
+          cause: outcome.restoreCause(),
+          message: "Failed to initialize Redis delivery",
+        }),
+      );
+    };
     const acquired = await this.subPool.acquire();
     const lease = acquired.match<RedisLease | EventDeliveryStartFailed>({
       ok: (value) => value,
@@ -1485,6 +1536,15 @@ export class RedisStreamsBus implements RawBus {
     if (EventDeliveryStartFailed.is(lease)) {
       return Result.err(lease);
     }
+
+    const startEnded = Promise.withResolvers<DeliveryStop | null>();
+    const stopStarting: DeliveryStop = async () => {
+      const abandonTimer = setTimeout(() => connectionsAbandoned.abort(), DELIVERY_STOP_TIMEOUT_MS);
+      const stopStarted = await startEnded.promise;
+      clearTimeout(abandonTimer);
+      return stopStarted ? await stopStarted() : Result.ok(undefined);
+    };
+    this.activeSubscriptionStops.add(stopStarting);
 
     const subRedis = lease.redis;
     let disconnectOnStop = false;
@@ -1511,6 +1571,8 @@ export class RedisStreamsBus implements RawBus {
           subscriptionRegistryKey,
           streamKey,
           maintenanceCursor,
+          group ?? "",
+          UNREGISTERED_CONSUMER_IDLE_MS,
         ),
       );
       if (!response.success)
@@ -1552,14 +1614,18 @@ export class RedisStreamsBus implements RawBus {
       maintenancePending = settlePromiseResult(maintainSubscription).then(async (maintained) => {
         maintenancePending = undefined;
         if (maintained.kind === "value") return;
+        this.logger.error(
+          "event_bus.subscription_maintenance_failed",
+          { topic },
+          redisStreamsFailureError(maintained),
+        );
+        // The next tick repeats it. An owner that Redis forgets meanwhile registers again.
+        if (maintained.kind === "failure") return;
         abortController.abort();
         releaseUnhealthy = true;
         subRedis.disconnect();
         maintenanceFailure = maintained;
-        this.logger.error("event_bus.subscription_maintenance_failed", { topic });
-        if (maintained.kind === "panic") {
-          await reportFatal(maintained.panic, "0-0", "delivery-action");
-        }
+        await reportFatal(maintained.panic, "0-0", "delivery-action");
       });
     };
     const ephemeral = opts.mode !== "tail" && Boolean(opts.ephemeral);
@@ -1573,10 +1639,11 @@ export class RedisStreamsBus implements RawBus {
       if (opts.mode === "tail") {
         const offset = opts.offset ?? { type: "now" };
         // With "$", each read would start over at the end and skip what came since the last one.
-        tailStart =
-          offset.type === "now"
-            ? ((await this.watermark(topic)) ?? "0-0")
-            : redisIdForOffset(offset);
+        const start = await startCommand(async () =>
+          offset.type === "now" ? await this.watermark(topic) : redisIdForOffset(offset),
+        );
+        if (start.isErr()) return Result.err(start.error);
+        tailStart = start.value ?? "0-0";
       }
       if (opts.mode === "work" || opts.mode === "fanout") {
         consumerId = opts.consumerId ?? randomConsumerId();
@@ -1586,13 +1653,18 @@ export class RedisStreamsBus implements RawBus {
           ephemeral,
           ephemeralIncarnation,
         );
-        const ensuredGroup = await ensureGroup({
-          redis: subRedis,
-          streamKey,
-          group,
-          startId: opts.startFrom === "beginning" ? "0" : "$",
-          logger: this.logger,
-        });
+        const physicalGroup = group;
+        const ensuring = await startCommand(() =>
+          ensureGroup({
+            redis: subRedis,
+            streamKey,
+            group: physicalGroup,
+            startId: opts.startFrom === "beginning" ? "0" : "$",
+            logger: this.logger,
+          }),
+        );
+        if (ensuring.isErr()) return Result.err(ensuring.error);
+        const ensuredGroup = ensuring.value;
         const initializedGroup = ensuredGroup.match<boolean | EventDeliveryStartFailed>({
           ok: (value) => value,
           err: (error) =>
@@ -1605,14 +1677,18 @@ export class RedisStreamsBus implements RawBus {
           return Result.err(initializedGroup);
         }
         createdGroup = initializedGroup;
-        await this.redis.eval(
-          SUBSCRIPTION_REGISTER_SCRIPT,
-          2,
-          subscriptionOwnerKey,
-          subscriptionRegistryKey,
-          JSON.stringify([group, consumerId, ephemeral]),
-        );
-        await maintainSubscription();
+        const registration = JSON.stringify([group, consumerId, ephemeral]);
+        const registered = await startCommand(async () => {
+          await this.redis.eval(
+            SUBSCRIPTION_REGISTER_SCRIPT,
+            2,
+            subscriptionOwnerKey,
+            subscriptionRegistryKey,
+            registration,
+          );
+          await maintainSubscription();
+        });
+        if (registered.isErr()) return Result.err(registered.error);
         maintenanceTimer = setInterval(tickMaintenance, 10_000);
         maintenanceTimer.unref();
         if (opts.ephemeral && !createdGroup) {
@@ -1635,7 +1711,8 @@ export class RedisStreamsBus implements RawBus {
           subscriptionOwner,
           ordered,
         );
-        if (ordered) await managedDelivery.endLeases("other");
+        const delivery = managedDelivery;
+        if (ordered) return await startCommand(() => delivery.endLeases("other"));
       }
       return Result.ok(undefined);
     };
@@ -1643,7 +1720,7 @@ export class RedisStreamsBus implements RawBus {
       const rollbackCreatedGroup = async (
         physicalGroup: string,
       ): Promise<RedisStreamsFailure | undefined> => {
-        const destroyed = await settlePromiseResult(
+        const destroyed = await captureCommand(
           async (): Promise<boolean> =>
             (await subRedis.xgroup("DESTROY", streamKey, physicalGroup)) === 1,
         );
@@ -1662,6 +1739,8 @@ export class RedisStreamsBus implements RawBus {
         ephemeral && createdGroup && group !== null ? await rollbackCreatedGroup(group) : undefined;
       const disconnected = settleSyncResult(() => disconnectRedisClient(managedRedisClient));
       const released = await settlePromiseResult(() => lease.release({ unhealthy: true }));
+      this.activeSubscriptionStops.delete(stopStarting);
+      startEnded.resolve(null);
       const attempts = [rolledBack, disconnected, released];
       return (
         attempts.find((attempt) => attempt?.kind === "panic") ??
@@ -1777,18 +1856,20 @@ export class RedisStreamsBus implements RawBus {
             );
           } else {
             const deadLetter = dependencies.deadLetter;
+            const record = createTailEventDeadLetterRecord({
+              topic,
+              cursor: id,
+              reason: action.reason,
+              evidence: entry.evidence,
+            });
             const acceptDeadLetter = async () =>
-              checkedDeadLetterAcceptance(
-                await deadLetter.accept(
-                  createTailEventDeadLetterRecord({
-                    topic,
-                    cursor: id,
-                    reason: action.reason,
-                    evidence: entry.evidence,
-                  }),
-                ),
-              );
-            const deadLettered = await settlePromiseResult(acceptDeadLetter);
+              checkedDeadLetterAcceptance(await deadLetter.accept(record));
+            const deadLettered = await settlePromiseResult(() =>
+              repeatWhileUnavailable(acceptDeadLetter, {
+                signal: abortController.signal,
+                ended: () => this.redis.status === "end",
+              }),
+            );
             if (deadLettered.kind !== "value") {
               await reportFatal(redisStreamsFailureCause(deadLettered), id, "dead-letter");
               throw redisStreamsFailureCause(deadLettered);
@@ -1798,7 +1879,10 @@ export class RedisStreamsBus implements RawBus {
 
           return accepted.match<EntryHandlingResult>({
             ok: () => ({ status: "advance" }),
-            err: () => {
+            err: (error) => {
+              if (abortController.signal.aborted && isEventBusUnavailable(error)) {
+                return { status: "advance" };
+              }
               dependencies.logger?.error("event_bus.dead_letter_failed", {
                 topic,
                 cursor: id,
@@ -1824,6 +1908,70 @@ export class RedisStreamsBus implements RawBus {
         message: "Redis delivery read failed",
       });
 
+    let interrupted = false;
+    const setInterrupted = (next: boolean, failure?: RedisStreamsFailure): void => {
+      if (interrupted === next) return;
+      interrupted = next;
+      if (failure) {
+        const error = redisStreamsFailureError(failure);
+        this.logger.warn("event_bus.subscription_interrupted", { topic }, error);
+      } else {
+        this.logger.info("event_bus.subscription_resumed", { topic });
+      }
+      opts.onInterruption?.(next);
+    };
+    /** Whether Redis can take the same command later. A client that was disconnected never sends again. */
+    const isTemporary = (failure: RedisStreamsFailure): boolean =>
+      failure.kind === "failure" &&
+      isRedisUnavailable(failure.restoreCause()) &&
+      ![this.redis, subRedis, managedRedisClient].some((client) => client?.status === "end");
+    const needsGroupRestored = (failure: RedisStreamsFailure): boolean =>
+      !ephemeral && isMissingGroupFailure(failure);
+    const restoreGroup = async (): Promise<void> => {
+      if (group === null) return;
+      const lostGroup = group;
+      // What Redis holds now came after the loss, so nothing in it has been handled.
+      await captureCommand(() =>
+        ensureGroup({
+          redis: this.redis,
+          streamKey,
+          group: lostGroup,
+          startId: "0",
+          logger: this.logger,
+        }),
+      );
+    };
+    /**
+     * Repeats a command until Redis takes it, so that an outage costs neither the place in the stream nor a
+     * result. A failure that `signal` cut short is returned as it is.
+     */
+    const captureLastingCommand = async <T>(
+      command: () => Promise<T>,
+      signal: AbortSignal = abortController.signal,
+    ): Promise<CapturedSettlement<T>> => {
+      for (let failures = 1; ; failures += 1) {
+        const outcome = await captureCommand(command);
+        if (outcome.kind === "value") {
+          setInterrupted(false);
+          return outcome;
+        }
+        if (signal.aborted) return outcome;
+        const hasLostGroup = needsGroupRestored(outcome);
+        if (!isTemporary(outcome) && !hasLostGroup) return outcome;
+        if (hasLostGroup) await restoreGroup();
+        setInterrupted(true, outcome);
+        await waitToRepeat(failures, signal);
+        if (signal.aborted) return outcome;
+      }
+    };
+    /** A stop can interrupt a group restoration as well as close the connection. */
+    const isEndOfDelivery = (failure: RedisStreamsFailure): boolean =>
+      abortController.signal.aborted &&
+      failure.kind === "failure" &&
+      (isClosedRedisConnectionFailure(failure) ||
+        isRedisUnavailable(failure.restoreCause()) ||
+        needsGroupRestored(failure));
+
     type ActiveAttempt = { shutdown(): void };
     let activeAttempt: ActiveAttempt | null = null;
     let heldEntry: { readonly id: Cursor; readonly lease: ManagedLease; finished: boolean } | null =
@@ -1837,7 +1985,7 @@ export class RedisStreamsBus implements RawBus {
       }
       let cursor = tailStart;
       while (!abortController.signal.aborted) {
-        const read = await captureCommand(() =>
+        const read = await captureLastingCommand(() =>
           subRedis.xread(
             "COUNT",
             String(tailMaxMessages),
@@ -1850,13 +1998,7 @@ export class RedisStreamsBus implements RawBus {
         );
         if (read.kind !== "value") {
           if (read.kind === "panic") throw read.panic;
-          if (
-            disconnectOnStop &&
-            abortController.signal.aborted &&
-            isClosedRedisConnectionFailure(read)
-          ) {
-            return Result.ok(undefined);
-          }
+          if (isEndOfDelivery(read)) return Result.ok(undefined);
           releaseUnhealthy = true;
           return Result.err(readFailure(read.restoreCause()));
         }
@@ -1911,7 +2053,7 @@ export class RedisStreamsBus implements RawBus {
         operationName: "read" | "ack",
         message: string,
       ): Promise<CapturedTransport<T>> => {
-        const outcome = await captureCommand(operation);
+        const outcome = await captureLastingCommand(operation);
         if (outcome.kind === "value") return { status: "ok", value: outcome.value };
         if (outcome.kind === "panic") throw outcome.panic;
         const error = new EventDeliveryTransportFailed({
@@ -1919,10 +2061,7 @@ export class RedisStreamsBus implements RawBus {
           operation: operationName,
           message,
         });
-        // Stop disconnects the managed client to unblock commands. Only that closure is normal shutdown.
-        if (abortController.signal.aborted && isClosedRedisConnectionFailure(outcome)) {
-          shutdownTransportFailure = error;
-        }
+        if (isEndOfDelivery(outcome)) shutdownTransportFailure = error;
         return { status: "error", error };
       };
 
@@ -1935,6 +2074,7 @@ export class RedisStreamsBus implements RawBus {
           };
       const startLeaseHeartbeat = (id: Cursor, initialLease: ManagedLease) => {
         const attemptController = new AbortController();
+        const heartbeats = new AbortController();
         const lossResolvers = Promise.withResolvers<LeaseLoss>();
         let loss: LeaseLoss | null = null;
         let lease = initialLease;
@@ -1948,6 +2088,7 @@ export class RedisStreamsBus implements RawBus {
           stopped = true;
           if (timer !== null) clearTimeout(timer);
           timer = null;
+          heartbeats.abort();
           attemptController.abort();
           lossResolvers.resolve(nextLoss);
         };
@@ -1956,8 +2097,12 @@ export class RedisStreamsBus implements RawBus {
           timer = setTimeout(() => {
             timer = null;
             heartbeatTask = (async () => {
-              const heartbeated = await captureCommand(() => managed.heartbeat(id, lease));
+              const heartbeated = await captureLastingCommand(
+                () => managed.heartbeat(id, lease),
+                heartbeats.signal,
+              );
               if (heartbeated.kind !== "value") {
+                if (heartbeats.signal.aborted && isTemporary(heartbeated)) return;
                 lose({ kind: "error", failure: heartbeated });
                 return;
               }
@@ -1987,6 +2132,7 @@ export class RedisStreamsBus implements RawBus {
             stopped = true;
             if (timer !== null) clearTimeout(timer);
             timer = null;
+            heartbeats.abort();
             await heartbeatTask;
             if (activeAttempt === control) activeAttempt = null;
           },
@@ -2055,10 +2201,10 @@ export class RedisStreamsBus implements RawBus {
             reason,
             evidence: entry.evidence,
           });
-          return await deadLetter!.prepare(record);
+          return await deadLetter!.prepare(record, entry.message);
         };
         const preparation: Promise<CapturedSettlement<ManagedTerminalMaterial>> = deadLetter
-          ? settlePromiseResult(prepareDeadLetter)
+          ? captureLastingCommand(prepareDeadLetter, scope.signal)
           : Promise.resolve(
               ownedRedisStreamsFailure(new Error("No event dead-letter adapter is configured")),
             );
@@ -2075,6 +2221,17 @@ export class RedisStreamsBus implements RawBus {
           throw completed.panic;
         }
         if (completed.kind === "failure") {
+          const cause = completed.restoreCause();
+          if (EventDeadLetterNotReady.is(cause)) {
+            this.logger.warn("event_bus.dead_letter_delayed", {
+              topic,
+              cursor: entry.id,
+              ...formatTaggedErrorForLog(cause),
+            });
+            // The entry comes back when its lease ends. An ordered reader would get its own lease back at once.
+            if (ordered) await waitForOldestEntry(MANAGED_REDIS_LEASE_MS);
+            return { status: "advance" };
+          }
           dependencies.logger?.error("event_bus.dead_letter_failed", {
             topic,
             cursor: entry.id,
@@ -2083,7 +2240,7 @@ export class RedisStreamsBus implements RawBus {
           return {
             status: "transport-error",
             error: new EventDeliveryTransportFailed({
-              cause: completed.restoreCause(),
+              cause,
               operation: "ack",
               message: "Redis managed dead-letter preparation failed",
             }),
@@ -2099,12 +2256,13 @@ export class RedisStreamsBus implements RawBus {
           this.scheduleAcknowledgedTrim(topic, streamKey);
           return { status: "advance" };
         };
-        const finalized = await captureCommand(finalizeDeadLetter);
+        const finalized = await captureLastingCommand(finalizeDeadLetter);
         if (finalized.kind !== "value") {
           if (finalized.kind === "panic") {
             await reportFatal(finalized.panic, entry.id, "dead-letter");
             throw finalized.panic;
           }
+          if (isEndOfDelivery(finalized)) return { status: "advance" };
           return {
             status: "transport-error",
             error: new EventDeliveryTransportFailed({
@@ -2379,7 +2537,7 @@ export class RedisStreamsBus implements RawBus {
         if (recoveryHandled && (ordered || ++recoveryBatchSize < 64)) continue;
         recoveryBatchSize = 0;
 
-        const read = await captureCommand(() =>
+        const read = await captureLastingCommand(() =>
           subRedis.xreadgroup(
             "GROUP",
             physicalGroup,
@@ -2399,13 +2557,7 @@ export class RedisStreamsBus implements RawBus {
             return Result.err(readFailure(maintenanceFailure.restoreCause()));
           }
           if (read.kind === "panic") throw read.panic;
-          if (
-            disconnectOnStop &&
-            abortController.signal.aborted &&
-            isClosedRedisConnectionFailure(read)
-          ) {
-            return Result.ok(undefined);
-          }
+          if (isEndOfDelivery(read)) return Result.ok(undefined);
           releaseUnhealthy = true;
           return Result.err(readFailure(read.restoreCause()));
         }
@@ -2449,6 +2601,7 @@ export class RedisStreamsBus implements RawBus {
     let leaseCleanup: Promise<CapturedSettlement<void>> | null = null;
     const cleanupLease = (): Promise<CapturedSettlement<void>> => {
       const releaseLease = async (): Promise<void> => {
+        clearInterval(maintenanceTimer);
         managedRedisClient?.disconnect();
         await lease.release({
           unhealthy: disconnectOnStop || releaseUnhealthy,
@@ -2639,6 +2792,8 @@ export class RedisStreamsBus implements RawBus {
       return stopped.value.result;
     };
     this.activeSubscriptionStops.add(stop);
+    this.activeSubscriptionStops.delete(stopStarting);
+    startEnded.resolve(stop);
     return Result.ok({
       done: running,
       stop,

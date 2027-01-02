@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { describe, expect, it, jest, spyOn } from "bun:test";
 import type { Logger } from "@stanley2058/simple-module-logger";
 import {
@@ -5,12 +6,19 @@ import {
   ApplicationCommandOptionType,
   Client,
   Collection,
+  ComponentType,
+  DefaultRestOptions,
   DMChannel,
+  GatewayIntentBits,
   HTTPError,
+  type Guild,
   type GuildMember,
   MessageType,
   type Message,
+  type OmitPartialGroupDMChannel,
   Options,
+  SnowflakeUtil,
+  type TextChannel,
   type ThreadMember,
 } from "discord.js";
 import { parseCoreConfigV1ToUniversal, type CoreConfig } from "@stanley2058/lilac-utils";
@@ -35,6 +43,7 @@ import {
   resolveDiscordSurfaceEditTargetResult,
   resolveEffectiveSessionModelOverride,
 } from "../src/discord-session-model";
+import { AnswerMessages } from "@stanley2058/lilac-surface-contracts/answer-messages";
 import {
   SurfaceMessageNotFound,
   SurfacePermissionDenied,
@@ -43,9 +52,10 @@ import {
   SurfaceSessionMismatch,
   SurfaceUnavailable,
   SurfaceInvalidInput,
+  type SurfaceOperationError,
 } from "@stanley2058/lilac-surface-contracts/adapter";
 import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
-import type { ContentOpts } from "@stanley2058/lilac-surface-contracts/types";
+import type { ContentOpts, SendOpts } from "@stanley2058/lilac-surface-contracts/types";
 import { toBusDiscordCommandInvokedData } from "../src/discord-command-projection";
 import { DiscordSurfaceStore } from "@stanley2058/lilac-discord-store/discord-surface-store";
 import {
@@ -56,6 +66,7 @@ import { startDiscordSearchIndexer } from "../src/discord-search-indexer";
 import { composeRequestMessages } from "../src/request-composition";
 import type { CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
 import { buildCancelCustomId } from "../src/discord-cancel";
+import { DiscordRequestDeliveryFailed } from "../src/discord-request-router/publish";
 import { buildDiscordActionCustomIdResult } from "../src/discord-actions";
 import {
   buildDiscordQuestionCustomActionId,
@@ -317,7 +328,7 @@ describe("Discord relay messages", () => {
       reloadCoreConfigIfNeeded: async () => {},
     });
     store.upsertUserName({ userId: "d-owner", displayName: "Stanley", updatedTs: 1 });
-    return { adapter, store, sends };
+    return { adapter, store, sends, channel };
   }
 
   const origin = {
@@ -377,6 +388,130 @@ describe("Discord relay messages", () => {
     store.close();
   });
 
+  it("tells the sender to check Discord when the relay response is lost", async () => {
+    const { adapter, store, channel } = relayAdapter();
+    channel.send = async () => {
+      throw Object.assign(new Error("500"), { status: 500 });
+    };
+    const sent = await adapter.sendRelayMessage({ channelId: "c1", text: "hi", origin });
+    expect(sent).toMatchObject({
+      status: "error",
+      error: {
+        _tag: "SurfaceUnavailable",
+        message: expect.stringMatching(/may have.*check.*before/i),
+      },
+    });
+    expect(store.getRelayMessageByNonce(origin.nonce)?.message_id).toBeNull();
+    store.close();
+  });
+
+  it("attributes a relay in history after losing both the send response and gateway nonce", async () => {
+    const { adapter, store, channel } = relayAdapter();
+    const content = "<@bot>\n-# ↪ Sent from Lilac web for <@d-owner>\nquestion";
+    channel.send = async () => {
+      throw Object.assign(new Error("500"), { status: 500 });
+    };
+    const send = (nonce: string) =>
+      adapter.sendRelayMessage({ channelId: "c1", text: content, origin: { ...origin, nonce } });
+    await send(origin.nonce);
+    const sentAt = store.getRelayMessageByNonce(origin.nonce)!.created_ts;
+    type HistoryPost = Pick<
+      Message,
+      "nonce" | "channelId" | "content" | "editedTimestamp" | "createdTimestamp"
+    >;
+    const read = async (overrides: Partial<HistoryPost> = {}) => {
+      const posted = {
+        ...botMessage({ id: "relay-1", content }),
+        createdTimestamp: sentAt,
+        ...overrides,
+      };
+      Object.assign(adapter, { fetchRequestScopedDiscordMessage: async () => posted });
+      return (
+        await adapter.readMsg({
+          platform: "discord",
+          channelId: posted.channelId,
+          messageId: posted.id,
+        })
+      ).unwrap();
+    };
+    expect(await read()).toMatchObject({ userId: "d-owner", text: "question" });
+    expect(store.getRelayMessageByMessageId("c1", "relay-1")).toBeNull();
+    expect(adapter.relaySourcesForChannel("c1")).toEqual([]);
+    expect((await read({ nonce: "another" }))?.userId).toBe("bot");
+    expect((await read({ channelId: "c2" }))?.userId).toBe("bot");
+    expect((await read({ content: content + "?" }))?.userId).toBe("bot");
+    expect((await read({ editedTimestamp: sentAt + 100 }))?.userId).toBe("bot");
+    expect((await read({ createdTimestamp: sentAt - 1 }))?.userId).toBe("bot");
+    expect((await read({ createdTimestamp: sentAt + 299_999 }))?.userId).toBe("d-owner");
+    expect((await read({ createdTimestamp: sentAt + 300_000 }))?.userId).toBe("d-owner");
+    expect((await read({ createdTimestamp: sentAt + 300_001 }))?.userId).toBe("bot");
+    await send("nonce-2");
+    expect((await read({ createdTimestamp: Date.now() }))?.userId).toBe("bot");
+    store.close();
+  });
+
+  it("sends no relay that it cannot store, and keeps one that it cannot bind", async () => {
+    const { adapter, store, sends } = relayAdapter();
+    const { db } = store as unknown as { db: Database };
+    const refuse = (write: string) =>
+      db.run(
+        `CREATE TRIGGER refuse BEFORE ${write} ON discord_relay_messages BEGIN SELECT RAISE(ABORT, 'database is full'); END`,
+      );
+    const send = () => adapter.sendRelayMessage({ channelId: "c1", text: "hi", origin });
+
+    refuse("INSERT");
+    const refused = await send();
+    expect(refused.isErr() && refused.error).toMatchObject({
+      _tag: "SurfaceUnavailable",
+      message: "Relay could not be stored: database is full",
+    });
+    expect(sends).toEqual([]);
+
+    db.run("DROP TRIGGER refuse");
+    refuse("UPDATE");
+    expect((await send()).unwrap()).toMatchObject({ messageId: "relay-1" });
+    expect(sends).toHaveLength(1);
+    store.close();
+  });
+
+  it.each([
+    ["discord_sessions", "listSessions"],
+    ["discord_relay_messages", "readMsg"],
+    ["discord_message_relations", "planMergeBlockEndingAt"],
+  ] as const)("returns a failure when %s cannot be read in %s", async (table, operation) => {
+    const { adapter, store } = relayAdapter();
+    const { db } = store as unknown as { db: Database };
+    Object.assign(adapter, {
+      fetchRequestScopedDiscordMessage: async () => botMessage({ id: "m1", content: "hi" }),
+    });
+    const ref = { platform: "discord", channelId: "c1", messageId: "m1" } as const;
+    const calls = {
+      listSessions: () => adapter.listSessions(),
+      readMsg: () => adapter.readMsg(ref),
+      planMergeBlockEndingAt: () => adapter.planMergeBlockEndingAt(ref),
+    };
+    const call = () =>
+      Result.gen(async function* () {
+        return Result.ok(yield* Result.await<unknown, SurfaceOperationError>(calls[operation]()));
+      });
+    db.run(`ALTER TABLE ${table} RENAME TO unreadable`);
+    expect(await call()).toMatchObject({
+      status: "error",
+      error: { _tag: "SurfaceUnavailable", message: "The Discord store could not be read" },
+    });
+    db.run(`ALTER TABLE unreadable RENAME TO ${table}`);
+    expect((await call()).isOk()).toBe(true);
+    store.close();
+  });
+
+  it("knows no relay source while the store cannot be read", () => {
+    const { adapter, store } = relayAdapter();
+    const { db } = store as unknown as { db: Database };
+    db.run("DROP TABLE discord_relay_messages");
+    expect(adapter.relaySourcesForChannel("c1")).toEqual([]);
+    store.close();
+  });
+
   it("counts the characters of a relay that Discord gets", async () => {
     const { adapter, store, sends } = relayAdapter();
     Object.assign(adapter, {
@@ -392,6 +527,84 @@ describe("Discord relay messages", () => {
     });
     expect(sends).toEqual([]);
     expect((await send("nonce-2", "x".repeat(2_000))).isOk()).toBe(true);
+    store.close();
+  });
+
+  it.each([
+    {
+      target: "a preview with a Cancel button",
+      button: "discord:c1:m1",
+      found: { kind: "none" } as const,
+      cancelled: "discord:c1:m1",
+      reply: "Cancel requested.",
+    },
+    {
+      target: "a message of a batch",
+      found: { kind: "request", requestId: "batch" } as const,
+      cancelled: "batch",
+      reply: "Cancel requested.",
+    },
+    {
+      target: "a message that still waits",
+      found: { kind: "withdrawn" } as const,
+      reply: "Cancel requested.",
+    },
+    {
+      target: "a message without a request",
+      found: { kind: "none" } as const,
+      reply: "Nothing to cancel here.",
+    },
+    {
+      target: "a message while the database fails",
+      found: undefined,
+      reply: "Could not cancel. Please try again.",
+    },
+  ])("cancels with the menu at $target", async ({ button, found, cancelled, reply }) => {
+    const store = new DiscordSurfaceStore(":memory:");
+    const adapter = createTestDiscordAdapter({
+      cancelMessage: () =>
+        found
+          ? Result.ok(found)
+          : Result.err(new DiscordRequestDeliveryFailed({ message: "disk full" })),
+    });
+    Object.assign(adapter, { cfg: testConfigWithStatusMessage(), store });
+    const events: AdapterEvent[] = [];
+    await adapter.subscribe((event) => {
+      events.push(event);
+    });
+    const replies: unknown[] = [];
+    const onMessageContextMenuCommand = Reflect.get(adapter, "onMessageContextMenuCommand") as (
+      interaction: unknown,
+    ) => Promise<void>;
+
+    await onMessageContextMenuCommand.call(adapter, {
+      commandName: "Cancel Request",
+      channelId: "c1",
+      guildId: "g1",
+      channel: { isDMBased: () => false },
+      targetMessage: {
+        id: "target",
+        components: button
+          ? [
+              {
+                type: ComponentType.ActionRow,
+                components: [
+                  { customId: buildCancelCustomId({ sessionId: "c1", requestId: button }) },
+                ],
+              },
+            ]
+          : [],
+      },
+      user: { id: "u1" },
+      reply: async (options: unknown) => {
+        replies.push(options);
+      },
+    });
+
+    expect(replies).toMatchObject([{ content: reply }]);
+    expect(events.map((event) => "requestId" in event && event.requestId)).toEqual(
+      cancelled ? [cancelled] : [],
+    );
     store.close();
   });
 
@@ -934,6 +1147,333 @@ describe("DiscordAdapter.sendMsg content validation", () => {
     expect(result.error).toBeInstanceOf(SurfaceInvalidInput);
     expect(result.error).toMatchObject({ operation: "send-message", field: "content.text" });
     expect(sends).toEqual([]);
+  });
+
+  it("sends a card with the same nonce for the same key", async () => {
+    const sends: unknown[] = [];
+    const adapter = createTestDiscordAdapter();
+    (adapter as unknown as { client: unknown }).client = {
+      channels: {
+        fetch: async () => ({
+          send: async (payload: unknown) => {
+            sends.push(payload);
+            return { id: "sent-1" };
+          },
+        }),
+      },
+    };
+    const send = (cardKey?: string) =>
+      adapter.sendMsg(
+        { platform: "discord", channelId: "c1" },
+        { text: "Choose", actions: [{ actionId: "choose", label: "1", style: "primary" }] },
+        cardKey === undefined ? undefined : { cardKey },
+      );
+    for (const key of ["card-1", "card-1", "card-2", undefined])
+      expect((await send(key)).isOk()).toBe(true);
+
+    const [first, again, other, unnamed] = sends as Array<Record<string, unknown>>;
+    expect(first).toMatchObject({ enforceNonce: true, nonce: expect.any(String) });
+    expect(String(first?.nonce).length).toBeLessThanOrEqual(25);
+    expect(again?.nonce).toBe(first?.nonce);
+    expect(other?.nonce).not.toBe(first?.nonce);
+    expect(unnamed).not.toHaveProperty("nonce");
+  });
+
+  it("sends a plain text with its key as the nonce, which the output repeats", async () => {
+    const sends: unknown[] = [];
+    const adapter = createTestDiscordAdapter();
+    (adapter as unknown as { client: unknown }).client = {
+      channels: {
+        fetch: async () => ({
+          send: async (payload: unknown) => {
+            sends.push(payload);
+            return { id: "sent-1" };
+          },
+        }),
+      },
+    };
+    const { key } = new AnswerMessages().claim("failure");
+    const sent = await adapter.sendMsg(
+      { platform: "discord", channelId: "c1" },
+      { text: "It failed.", style: "plain" },
+      { cardKey: key },
+    );
+
+    expect(sent.isOk()).toBe(true);
+    expect(sends).toEqual([
+      expect.objectContaining({ content: "It failed.", nonce: key, enforceNonce: true }),
+    ]);
+    expect(sends[0]).not.toHaveProperty("embeds");
+  });
+
+  it.each([
+    { configured: undefined, silent: undefined, pings: true },
+    { configured: false, silent: undefined, pings: false },
+    { configured: undefined, silent: true, pings: false },
+  ])(
+    "pings as often for a plain reply with a key as for one without, configured=$configured silent=$silent",
+    async ({ configured, silent, pings }) => {
+      const sends: Array<{ allowedMentions?: unknown }> = [];
+      const adapter = createTestDiscordAdapter();
+      const cfg = testConfigWithStatusMessage();
+      cfg.surface.discord.outputNotification = configured;
+      const channel = {
+        isTextBased: () => true,
+        send: async (payload: { allowedMentions?: unknown }) => {
+          sends.push(payload);
+          return { id: "sent-1", channelId: "c1", attachments: new Collection() };
+        },
+      };
+      Object.assign(adapter, {
+        cfg,
+        reloadCoreConfigIfNeeded: async () => undefined,
+        client: { channels: { fetch: async () => channel } },
+      });
+      const replyTo = { platform: "discord", channelId: "c1", messageId: "m1" } as const;
+      for (const cardKey of ["key", undefined]) {
+        const sent = await adapter.sendMsg(
+          { platform: "discord", channelId: "c1" },
+          { text: "Send it again.", style: "plain" },
+          { replyTo, silent, cardKey },
+        );
+        expect(sent.isOk()).toBe(true);
+      }
+
+      const expected = { parse: pings ? ["users"] : [], repliedUser: pings };
+      expect(sends.map(({ allowedMentions }) => allowedMentions)).toEqual([expected, expected]);
+    },
+  );
+
+  describe("the requests of discord.js for a card", () => {
+    const START = Date.UTC(2026, 0, 1);
+
+    /** Each request stays without an answer until discord.js gives it up, `waitMs` after it has sent it. */
+    async function sendUnanswered(opts: SendOpts, waitMs: number) {
+      let now = START;
+      using _now = spyOn(Date, "now").mockImplementation(() => now);
+      using requests = spyOn(DefaultRestOptions, "makeRequest").mockImplementation(async () => {
+        now += waitMs;
+        throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+      });
+      const cfg = testConfigWithStatusMessage();
+      const adapter = createTestDiscordAdapter({ config: cfg });
+      const internals = adapter as unknown as {
+        cfg: CoreConfig;
+        client: unknown;
+        createGatewayClient(cfg: CoreConfig, signal: AbortSignal): Client;
+      };
+      const client = internals.createGatewayClient(cfg, new AbortController().signal);
+      client.rest.setToken("token");
+      const send = (body: unknown) => client.rest.post("/channels/1/messages", { body });
+      internals.cfg = cfg;
+      internals.client = { channels: { fetch: async () => ({ send }) } };
+      const sent = await adapter.sendMsg(
+        { platform: "discord", channelId: "1" },
+        { text: "Card" },
+        opts,
+      );
+      await client.destroy();
+      return {
+        requests: requests.mock.calls.length,
+        failure: sent.match({ ok: () => null, err: ({ _tag }) => _tag }),
+      };
+    }
+
+    it.each([
+      { title: "all while Discord knows its key", opts: {}, waitMs: 15_000, requests: 4 },
+      { title: "none after Discord can have forgotten it", opts: {}, waitMs: 200_000, requests: 2 },
+      {
+        title: "none when an earlier start has sent it too long ago",
+        opts: { cardKeySince: START - 300_001 },
+        waitMs: 15_000,
+        requests: 0,
+      },
+    ])("go out $title", async ({ opts, waitMs, requests }) => {
+      expect(await sendUnanswered({ cardKey: "card", ...opts }, waitMs)).toEqual({
+        requests,
+        failure: "SurfaceUnavailable",
+      });
+    });
+  });
+
+  it.each([
+    ["skipped reply", "DELETE"],
+    ["failure notice", "POST"],
+    ["plain message", "POST"],
+    ["action card", "POST"],
+    ["create", "POST"],
+    ["edit", "PATCH"],
+    ["remove preview", "DELETE"],
+  ] as const)("blocks a late discord.js retry of a relay %s", async (operation, method) => {
+    let open = true;
+    const dispatched: string[] = [];
+    using _requests = spyOn(DefaultRestOptions, "makeRequest").mockImplementation(
+      async (_url, init) => {
+        dispatched.push(String(init.method));
+        open = false;
+        throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+      },
+    );
+    const base = testConfigWithStatusMessage();
+    const cfg: CoreConfig = {
+      ...base,
+      surface: {
+        ...base.surface,
+        discord: {
+          ...base.surface.discord,
+          outputMode: "preview",
+          outputPreviewModeFinalStyle: "plain",
+        },
+      },
+    };
+    const adapter = createTestDiscordAdapter({ config: cfg });
+    const internals = adapter as unknown as {
+      cfg: CoreConfig;
+      client: unknown;
+      createGatewayClient(cfg: CoreConfig, signal: AbortSignal): Client;
+    };
+    const client = internals.createGatewayClient(cfg, new AbortController().signal);
+    client.rest.setToken("token");
+    const ref = { platform: "discord", channelId: "1", messageId: "2" } as const;
+    const path = "/channels/1/messages/2";
+    const mayStillWrite = () => open;
+    const remove = () => client.rest.delete(path);
+    internals.cfg = cfg;
+    internals.client = {
+      channels: {
+        fetch: async () => ({
+          send: (body: unknown) => client.rest.post("/channels/1/messages", { body }),
+          messages: {
+            delete: remove,
+            fetch: async ({ message }: { message: string }) => ({
+              id: message,
+              channelId: ref.channelId,
+              content: operation === "edit" ? "Draft" : "Done.",
+              attachments: new Collection(),
+              edit: (body: unknown) => client.rest.patch(path, { body }),
+              delete: remove,
+            }),
+          },
+        }),
+      },
+    };
+
+    const publish = async () => {
+      if (operation === "skipped reply") return adapter.deleteMsg(ref, mayStillWrite);
+      if (operation === "plain message")
+        return adapter.sendMsg(ref, { text: "Notice", style: "plain" }, { mayStillWrite });
+      if (operation === "action card")
+        return adapter.sendMsg(
+          ref,
+          { text: "Choose", actions: [{ actionId: "choose", label: "1", style: "primary" }] },
+          { mayStillWrite },
+        );
+      if (operation === "failure notice")
+        return adapter.sendMsg(
+          ref,
+          { text: "Failed.", style: "plain" },
+          { cardKey: "notice", mayStillWrite },
+        );
+      const messages = new AnswerMessages();
+      if (operation !== "create") messages.adopt("final:0", ref);
+      if (operation === "remove preview") messages.adopt("preview:0:0", { ...ref, messageId: "3" });
+      const output = (
+        await adapter.startOutput(ref, { messages, mayStillWrite, withoutPreview: true })
+      ).unwrap();
+      (await output.push({ type: "text.set", text: "Done." })).unwrap();
+      return output.finish();
+    };
+    await publish();
+    await client.destroy();
+    expect(dispatched).toEqual([method]);
+  });
+
+  describe("a card that it has posted", () => {
+    const postedAfter = Date.UTC(2026, 0, 1);
+    const card = (name: string, afterMs: number, { authorId = "bot", hasButtons = true } = {}) => ({
+      id: SnowflakeUtil.generate({ timestamp: postedAfter + afterMs, increment: 0n }).toString(),
+      author: { id: authorId },
+      embeds: [{ description: name }],
+      components: hasButtons
+        ? [{ type: ComponentType.ActionRow, components: [{ customId: `lilac_action:v1:${name}` }] }]
+        : [],
+    });
+    /** The ID of the message that is found among these, which are in the order of their dates. */
+    const find = async (
+      name: string,
+      messages: readonly ReturnType<typeof card>[],
+      { needsDate = false, requestId }: { needsDate?: boolean; requestId?: string } = {},
+    ) => {
+      const adapter = createTestDiscordAdapter();
+      (adapter as unknown as { client: unknown }).client = {
+        user: { id: "bot" },
+        channels: {
+          fetch: async () => ({
+            messages: {
+              fetch: async ({ after, limit }: { after?: string; limit: number }) => {
+                const page = after
+                  ? messages.filter(({ id }) => BigInt(id) > BigInt(after)).slice(0, limit)
+                  : messages.slice(-limit);
+                return new Collection(page.map((message) => [message.id, message]));
+              },
+            },
+          }),
+        },
+      };
+      const found = await adapter.findCard(
+        { platform: "discord", channelId: "c1" },
+        {
+          postedAfter,
+          ...(requestId === undefined ? {} : { requestId }),
+          isCard: ({ text, actionIds, isDated }) =>
+            text === name && actionIds.every((id) => id === name) && (isDated || !needsDate),
+        },
+      );
+      return found.unwrap()?.messageId;
+    };
+
+    it("is found by its buttons, among later messages", async () => {
+      const wanted = card("wanted", 2_000);
+      const messages = [
+        card("old", -120_000),
+        card("of-a-user", 1_000, { authorId: "user" }),
+        wanted,
+        ...Array.from({ length: 120 }, (_, index) => card("later", 10_000 + index * 1_000)),
+      ];
+
+      expect(await find("wanted", messages)).toBe(wanted.id);
+      expect(await find("later", messages)).toBeDefined();
+      expect(await find("old", messages)).toBeUndefined();
+      expect(await find("of-a-user", messages)).toBeUndefined();
+    });
+
+    it("is found by its text when it is plain", async () => {
+      const plain = { ...card("", 1_000, { hasButtons: false }), embeds: [], content: "wanted" };
+      expect(await find("wanted", [plain])).toBe(plain.id);
+    });
+
+    it("is found by its buttons also when the clock of Core was far ahead", async () => {
+      const wanted = card("wanted", -60 * 60_000);
+      expect(await find("wanted", [wanted])).toBe(wanted.id);
+    });
+
+    it("is found behind the message that has asked for it when the channel has gone on since", async () => {
+      const asked = card("asked", -61 * 60_000, { authorId: "user" });
+      const wanted = card("wanted", -60 * 60_000);
+      const later = Array.from({ length: 120 }, (_, index) => card("later", -50 * 60_000 + index));
+      const messages = [asked, wanted, ...later];
+      expect(await find("wanted", messages)).toBeUndefined();
+      const requestId = `discord:c1:${asked.id}`;
+      expect(await find("wanted", messages, { requestId })).toBe(wanted.id);
+    });
+
+    it("is said to have another date when it is more than a minute older than its record", async () => {
+      const early = card("wanted", -60_000, { hasButtons: false });
+      const old = card("wanted", -120_000, { hasButtons: false });
+      expect(await find("wanted", [old, early], { needsDate: true })).toBe(early.id);
+      expect(await find("wanted", [old], { needsDate: true })).toBeUndefined();
+      expect(await find("wanted", [old])).toBe(old.id);
+    });
   });
 
   it("notifies action-card replies only when explicitly requested", async () => {
@@ -1979,7 +2519,97 @@ describe("DiscordAdapter table image lifecycle", () => {
   });
 });
 
+describe("Discord message intake", () => {
+  it("tries again when its database fails once", async () => {
+    const sleep = spyOn(Bun, "sleep").mockResolvedValue(undefined);
+    const store = new DiscordSurfaceStore(":memory:");
+    const read = spyOn(store, "getRelayMessageByMessageId").mockImplementationOnce(() => {
+      throw new Error("disk I/O error");
+    });
+    const adapter = createTestDiscordAdapter();
+    Object.assign(adapter, {
+      cfg: testConfigWithStatusMessage(),
+      store,
+      client: { user: { id: "bot" } },
+      reloadCoreConfigIfNeeded: async () => {},
+    });
+    const events: AdapterEvent[] = [];
+    await adapter.subscribe((event) => {
+      events.push(event);
+    });
+    const state = adapter as unknown as {
+      receiveMessage(message: Message, receivedAt: number): Promise<void>;
+    };
+    await state.receiveMessage(
+      {
+        id: "reply",
+        channelId: "c1",
+        guildId: "g1",
+        channel: { name: "general", isThread: () => false, isDMBased: () => false },
+        author: { id: "user", bot: false, username: "user" },
+        system: false,
+        type: MessageType.Reply,
+        content: "Hello",
+        embeds: [],
+        attachments: new Collection(),
+        mentions: { users: new Collection(), roles: new Collection(), channels: new Collection() },
+        reference: { channelId: "c1", messageId: "question", type: 0 },
+        createdTimestamp: 1,
+      } as unknown as Message,
+      1,
+    );
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(events.map((event) => event.type)).toEqual(["adapter.message.created"]);
+    store.close();
+    sleep.mockRestore();
+  });
+});
+
 describe("DiscordAdapter.disconnect", () => {
+  it("publishes a message that it has received before it closes its store", async () => {
+    const store = new DiscordSurfaceStore(":memory:");
+    const adapter = createTestDiscordAdapter();
+    const reloading = Promise.withResolvers<void>();
+    const publishing = Promise.withResolvers<void>();
+    const { superviseIngress, onMessageCreate } = adapter as unknown as {
+      superviseIngress(operation: string, callback: () => Promise<void>): void;
+      onMessageCreate(message: Message): Promise<void>;
+    };
+    const steps: string[] = [];
+    Object.assign(adapter, {
+      cfg: testConfigWithStatusMessage(),
+      store,
+      client: { user: { id: "bot" }, destroy: async () => steps.push("destroyed") },
+      reloadCoreConfigIfNeeded: () => reloading.promise,
+    });
+    await adapter.subscribe(async () => {
+      await publishing.promise;
+      steps.push("published");
+    });
+    superviseIngress.call(adapter, "messageCreate", () =>
+      onMessageCreate.call(adapter, {
+        id: "late",
+        channelId: "c1",
+        guildId: "g1",
+        channel: { name: "general", isThread: () => false, isDMBased: () => false },
+        author: { id: "user", bot: false, username: "user" },
+        system: false,
+        type: MessageType.Default,
+        content: "Before the stop",
+        embeds: [],
+        attachments: new Collection(),
+        mentions: { users: new Collection(), roles: new Collection(), channels: new Collection() },
+        reference: null,
+        createdTimestamp: 1,
+      } as unknown as Message),
+    );
+    const disconnected = adapter.disconnect().then(() => steps.push("disconnected"));
+    reloading.resolve();
+    publishing.resolve();
+    await disconnected;
+    expect(steps).toEqual(["destroyed", "published", "disconnected"]);
+  });
+
   it("runs store cleanup before rethrowing the original client Panic", async () => {
     const adapter = createTestDiscordAdapter();
     const panic = new Panic({ message: "discord destroy invariant failed" });
@@ -2185,6 +2815,38 @@ describe("DiscordAdapter failure reasons", () => {
     });
   });
 
+  it("stays disconnected when Discord says too late that it is ready", async () => {
+    await withLoginConfig(async (config) => {
+      const clients: Client[] = [];
+      const login = spyOn(Client.prototype, "login").mockImplementation(async function (
+        this: Client,
+      ) {
+        clients.push(this);
+        return "token";
+      });
+      const adapter = createTestDiscordAdapter({ config });
+      try {
+        await adapter.connect();
+        const client = clients[0]! as Client<true>;
+        let statuses = 0;
+        const setPresence = () => {
+          statuses += 1;
+        };
+        Object.assign(client, { user: { id: "bot", setPresence } });
+        const callbacksEnd = () => new Promise((resolve) => setImmediate(resolve));
+        client.emit("clientReady", client);
+        await callbacksEnd();
+        expect(statuses).toBe(1);
+        await adapter.disconnect();
+        client.emit("clientReady", client);
+        await callbacksEnd();
+        expect(statuses).toBe(1);
+      } finally {
+        login.mockRestore();
+      }
+    });
+  });
+
   it("reports a lost gateway as not ready until discord.js reconnects", async () => {
     await withLoginConfig(async (config) => {
       const clients: Client[] = [];
@@ -2213,6 +2875,486 @@ describe("DiscordAdapter failure reasons", () => {
         login.mockRestore();
         await adapter.disconnect();
       }
+    });
+  });
+
+  describe("messages of the gateway", () => {
+    type Harness = {
+      readonly adapter: DiscordAdapter;
+      readonly config: CoreConfig;
+      readonly client: Client;
+      readonly heard: string[];
+      readonly fetched: string[];
+      write(content: string, options?: { channelId?: string; ageMs?: number }): Message;
+      /** Discord begins a session, as it does when it has forgotten the one before. */
+      begin(): Promise<void>;
+      settle(): Promise<void>;
+    };
+
+    async function withGateway(run: (gateway: Harness) => Promise<void>): Promise<void> {
+      await withLoginConfig(async (config) => {
+        config.surface.discord.allowedChannelIds.push("direct");
+        config.surface.discord.allowedGuildIds.push("another");
+        const clients: Client[] = [];
+        const login = spyOn(Client.prototype, "login").mockImplementation(async function (
+          this: Client,
+        ) {
+          clients.push(this);
+          return "token";
+        });
+        const adapter = createTestDiscordAdapter({ config });
+        const written: Message[] = [];
+        const heard: string[] = [];
+        const fetched: string[] = [];
+        await adapter.subscribe((event) => {
+          if (event.type === "adapter.message.created") heard.push(event.message.text);
+        });
+        try {
+          await adapter.connect();
+          const client = clients[0]!;
+          Object.assign(client, { user: { id: "bot" } });
+          const open = (id: string) => {
+            const isDirect = id.startsWith("direct");
+            const channel = {
+              id,
+              guildId: isDirect ? undefined : "g1",
+              name: id,
+              isTextBased: () => true,
+              isThread: () => false,
+              isDMBased: () => isDirect,
+              get lastMessageId() {
+                return written.findLast(({ channelId }) => channelId === id)?.id ?? null;
+              },
+              messages: {
+                fetch: async ({ limit }: { limit: number }) => {
+                  fetched.push(id);
+                  const page = written.filter(({ channelId }) => channelId === id).toReversed();
+                  return new Collection(
+                    page.slice(0, limit).map((message) => [message.id, message]),
+                  );
+                },
+              },
+            };
+            client.channels.cache.set(id, channel as unknown as TextChannel);
+          };
+          open("c1");
+          open("forbidden");
+          spyOn(client.channels, "fetch").mockImplementation(async (id) => {
+            open(id);
+            return client.channels.cache.get(id) ?? null;
+          });
+          const { ingress } = adapter as unknown as {
+            ingress: ReadonlyMap<Promise<unknown>, unknown>;
+          };
+          const settle = async () => void (await Promise.all(ingress.keys()));
+          await run({
+            adapter,
+            config,
+            client,
+            heard,
+            fetched,
+            settle,
+            write(content, { channelId = "c1", ageMs = 0 } = {}) {
+              const createdTimestamp = Date.now() - ageMs;
+              if (!client.channels.cache.has(channelId)) open(channelId);
+              const message = {
+                id: SnowflakeUtil.generate({ timestamp: createdTimestamp }).toString(),
+                channelId,
+                guildId: channelId.startsWith("direct") ? null : "g1",
+                channel: client.channels.cache.get(channelId),
+                author: { id: "user", bot: false, username: "user" },
+                system: false,
+                type: MessageType.Default,
+                content,
+                embeds: [],
+                attachments: new Collection(),
+                mentions: {
+                  users: new Collection(),
+                  roles: new Collection(),
+                  channels: new Collection(),
+                },
+                reference: null,
+                createdTimestamp,
+              } as unknown as Message;
+              written.push(message);
+              return message;
+            },
+            async begin() {
+              client.emit("raw", { t: "READY" }, 0);
+              client.emit("shardReady", 0, undefined);
+              await settle();
+            },
+          });
+        } finally {
+          login.mockRestore();
+          await adapter.disconnect();
+        }
+      });
+    }
+
+    it("asks for direct messages and receives those of a listed channel only", async () => {
+      await withGateway(async ({ client, heard, write, settle }) => {
+        expect(client.options.intents.has(GatewayIntentBits.DirectMessages)).toBe(true);
+        for (const channelId of ["direct", "direct-unlisted"]) {
+          const message = write(`to ${channelId}`, { channelId });
+          client.emit("messageCreate", message as OmitPartialGroupDMChannel<Message>);
+        }
+        await settle();
+        expect(heard).toEqual(["to direct"]);
+      });
+    });
+
+    it("receives missed ones once and in their order when a session begins", async () => {
+      await withGateway(async ({ client, heard, write, begin, settle }) => {
+        await begin();
+        client.emit("messageCreate", write("told") as OmitPartialGroupDMChannel<Message>);
+        await settle();
+        write("missed 1");
+        write("missed 2");
+        await begin();
+        expect(heard).toEqual(["told", "missed 1", "missed 2"]);
+        await begin();
+        expect(heard).toEqual(["told", "missed 1", "missed 2"]);
+      });
+    });
+
+    it("receives what was written while the last message was on its way", async () => {
+      jest.useFakeTimers();
+      try {
+        await withGateway(async ({ client, heard, write, begin, settle }) => {
+          const slow = write("slow");
+          write("missed");
+          jest.setSystemTime(Date.now() + 5 * 60_000);
+          client.emit("raw", { t: "MESSAGE_CREATE" }, 0);
+          client.emit("messageCreate", slow as OmitPartialGroupDMChannel<Message>);
+          await settle();
+          await begin();
+          expect(heard).toEqual(["slow", "missed"]);
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("does not receive a message a second time when Discord tells of it late", async () => {
+      await withGateway(async ({ client, heard, write, begin, settle }) => {
+        const message = write("missed");
+        await begin();
+        client.emit("messageCreate", message as OmitPartialGroupDMChannel<Message>);
+        await settle();
+        expect(heard).toEqual(["missed"]);
+      });
+    });
+
+    it("receives a message once when Discord repeats its event", async () => {
+      await withGateway(async ({ client, heard, write, settle }) => {
+        const message = write("told") as OmitPartialGroupDMChannel<Message>;
+        client.emit("messageCreate", message);
+        await settle();
+        // The first message of a channel empties the cache in which discord.js would find it again.
+        client.emit("messageCreate", message);
+        await settle();
+        expect(heard).toEqual(["told"]);
+      });
+    });
+
+    it("asks for nothing when the session goes on", async () => {
+      await withGateway(async ({ client, fetched, write, settle }) => {
+        write("told later");
+        client.emit("shardResume", 0, 1);
+        await settle();
+        expect(fetched).toEqual([]);
+      });
+    });
+
+    it("leaves what was written before Core connected", async () => {
+      await withGateway(async ({ heard, write, begin }) => {
+        write("before Core", { ageMs: 30_000 });
+        write("missed");
+        await begin();
+        expect(heard).toEqual(["missed"]);
+      });
+    });
+
+    it("reads a direct channel that is listed, which the session does not name", async () => {
+      await withGateway(async ({ client, heard, write, begin }) => {
+        write("missed", { channelId: "direct" });
+        client.channels.cache.delete("direct");
+        await begin();
+        expect(heard).toEqual(["missed"]);
+      });
+    });
+
+    function directMessage(channel_id: string, content: string) {
+      return {
+        id: SnowflakeUtil.generate().toString(),
+        channel_id,
+        author: { id: "user", username: "user", discriminator: "0", avatar: null },
+        content,
+        timestamp: new Date().toISOString(),
+        edited_timestamp: null,
+        type: MessageType.Default,
+        attachments: [],
+        embeds: [],
+        mentions: [],
+        mention_roles: [],
+      };
+    }
+
+    function deliver(client: Client, d: ReturnType<typeof directMessage>): void {
+      const { actions } = client as unknown as {
+        actions: { MessageCreate: { handle(data: object): void } };
+      };
+      // As discord.js handles what the gateway sends.
+      client.emit("raw", { t: "MESSAGE_CREATE", d }, 0);
+      actions.MessageCreate.handle(d);
+    }
+
+    it("receives direct messages before it knows their channel", async () => {
+      await withGateway(async ({ client, heard, settle }) => {
+        for (const channel_id of ["direct", "direct-unlisted"]) {
+          for (const content of ["first", "second"]) {
+            deliver(client, directMessage(channel_id, `${content} to ${channel_id}`));
+          }
+        }
+        await settle();
+        expect(heard).toEqual(["first to direct", "second to direct"]);
+      });
+    });
+
+    async function readReply(client: Client, target: ReturnType<typeof directMessage>) {
+      const channel = client.channels.cache.get("direct") as DMChannel;
+      const reply = {
+        ...directMessage("direct", "a reply"),
+        type: MessageType.Reply,
+        message_reference: { channel_id: channel.id, message_id: target.id },
+        referenced_message: target,
+      };
+      spyOn(client.rest, "get").mockResolvedValueOnce([reply]);
+      await channel.messages.fetch({ limit: 1, cache: false });
+      return channel.messages.cache.get(target.id);
+    }
+
+    it("receives a gateway message once when a history reply already cached it", async () => {
+      await withGateway(async ({ client, heard, settle }) => {
+        deliver(client, directMessage("direct", "first"));
+        await settle();
+        const message = directMessage("direct", "from the gateway");
+        const cached = await readReply(client, { ...message, content: "from history" });
+        expect(cached?.content).toBe("from history");
+        deliver(client, message);
+        await settle();
+        deliver(client, message);
+        await settle();
+        expect(heard).toEqual(["first", "from the gateway"]);
+      });
+    });
+
+    it("binds a pending relay once when a history reply cached it without its nonce", async () => {
+      await withGateway(async ({ adapter, client, heard, settle }) => {
+        deliver(client, directMessage("direct", "first"));
+        await settle();
+        const { store } = adapter as unknown as { store: DiscordSurfaceStore };
+        const nonce = "pending-relay";
+        store.insertRelayMessage({
+          nonce,
+          channelId: "direct",
+          sourcePlatform: "native",
+          sourceThreadId: "web",
+          sourceUserId: "owner",
+          discordUserId: "user",
+          mode: "steer",
+          createdTs: Date.now(),
+        });
+        const target = directMessage("direct", "from the web");
+        const message = { ...target, author: { ...target.author, id: "bot", bot: true } };
+        const cached = await readReply(client, message);
+        expect(cached?.nonce).toBeNull();
+        const packet = { ...message, nonce };
+        deliver(client, packet);
+        await settle();
+        deliver(client, packet);
+        await settle();
+        expect(heard).toEqual(["first", "from the web"]);
+        expect(store.getRelayMessageByMessageId("direct", message.id)?.nonce).toBe(nonce);
+      });
+    });
+
+    it("asks for a direct channel again when Discord does not answer once", async () => {
+      await withGateway(async ({ client, heard, write, begin }) => {
+        write("missed", { channelId: "direct" });
+        client.channels.cache.delete("direct");
+        spyOn(client.channels, "fetch").mockRejectedValueOnce(
+          Object.assign(new Error("Bad gateway"), { status: 502 }),
+        );
+        await begin();
+        expect(heard).toEqual(["missed"]);
+      });
+    });
+
+    it("receives missed ones although a newer one comes before the session is ready", async () => {
+      jest.useFakeTimers();
+      try {
+        await withGateway(async ({ client, heard, write, settle }) => {
+          write("missed");
+          jest.setSystemTime(Date.now() + 5 * 60_000);
+          client.emit("raw", { t: "READY" }, 0);
+          client.emit("messageCreate", write("told") as OmitPartialGroupDMChannel<Message>);
+          client.emit("shardReady", 0, undefined);
+          await settle();
+          expect(heard).toEqual(["told", "missed"]);
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it.each(["the session begins without it", "it goes away in a session"])(
+      "receives what a guild has missed when it comes back after %s",
+      async (outage) => {
+        jest.useFakeTimers();
+        try {
+          await withGateway(async ({ client, heard, write, begin, settle }) => {
+            const channels = client.channels;
+            const guild = { id: "g1", channels } as unknown as Guild;
+            if (outage === "it goes away in a session") client.emit("guildUnavailable", guild);
+            const guilds = new Set(["g1"]);
+            client.emit("raw", { t: "READY" }, 0);
+            client.emit("shardReady", 0, guilds);
+            await settle();
+            write("missed");
+            jest.setSystemTime(Date.now() + 5 * 60_000);
+            const direct = write("told", { channelId: "direct" });
+            client.emit("messageCreate", direct as OmitPartialGroupDMChannel<Message>);
+            await settle();
+            expect(heard).toEqual(["told"]);
+
+            client.emit("guildAvailable", guild);
+            await settle();
+            expect(heard).toEqual(["told", "missed"]);
+            write("not told of");
+            client.emit("guildAvailable", guild);
+            await settle();
+            expect(heard).toEqual(["told", "missed"]);
+            await begin();
+            expect(heard).toEqual(["told", "missed", "not told of"]);
+          });
+        } finally {
+          jest.useRealTimers();
+        }
+      },
+    );
+
+    it("reads no channel that is not allowed", async () => {
+      await withGateway(async ({ heard, fetched, write, begin }) => {
+        write("private", { channelId: "forbidden" });
+        await begin();
+        expect(fetched).toEqual([]);
+        expect(heard).toEqual([]);
+      });
+    });
+
+    it("reads only the newest messages of a channel", async () => {
+      await withGateway(async ({ heard, write, begin }) => {
+        for (let index = 0; index < 120; index += 1) write(`missed ${index}`);
+        await begin();
+        expect(heard).toHaveLength(100);
+        expect(heard[0]).toBe("missed 20");
+      });
+    });
+
+    it("receives those of a channel although others cannot be read", async () => {
+      await withGateway(async ({ config, client, heard, write, begin }) => {
+        const broken = ["c2", "c3", "c4", "c5"];
+        config.surface.discord.allowedChannelIds.push(...broken);
+        client.channels.cache.delete("c1");
+        for (const channelId of broken) {
+          write("missed there", { channelId });
+          const channel = client.channels.cache.get(channelId) as TextChannel;
+          spyOn(channel.messages, "fetch").mockRejectedValue(new TypeError("unexpected answer"));
+        }
+        write("missed");
+        await begin();
+        expect(heard).toEqual(["missed"]);
+      });
+    });
+
+    it("names those that it could not publish before it disconnects", async () => {
+      await withGateway(async ({ adapter, client, write }) => {
+        const { logger } = adapter as unknown as { logger: Logger };
+        const logged = spyOn(logger, "warn").mockImplementation(() => undefined);
+        const released = Promise.withResolvers<void>();
+        await adapter.subscribe(() => released.promise);
+        const message = write("told");
+        client.emit("messageCreate", message as OmitPartialGroupDMChannel<Message>);
+
+        await adapter.disconnect();
+        released.resolve();
+
+        expect(logged).toHaveBeenCalledWith(
+          "disconnecting before every Discord event was published",
+          { openCount: 1, messageIds: [message.id] },
+        );
+      });
+    });
+
+    it.each([30, 0])(
+      "names them before a caller gives up that waits for %i ms",
+      async (deadlineMs) => {
+        await withGateway(async ({ adapter, client, write }) => {
+          const { logger } = adapter as unknown as { logger: Logger };
+          const logged = spyOn(logger, "warn").mockImplementation(() => undefined);
+          const released = Promise.withResolvers<void>();
+          await adapter.subscribe(() => released.promise);
+          const message = write("told");
+          client.emit("messageCreate", message as OmitPartialGroupDMChannel<Message>);
+
+          jest.useFakeTimers();
+          try {
+            const disconnected = adapter.disconnect({ deadlineMs });
+            expect(logged).toHaveBeenCalledWith(
+              "disconnecting before every Discord event was published",
+              { openCount: 1, messageIds: [message.id] },
+            );
+            released.resolve();
+            await disconnected;
+          } finally {
+            jest.useRealTimers();
+          }
+        });
+      },
+    );
+
+    it("names them although the gateway connection does not close", async () => {
+      await withGateway(async ({ adapter, client, write }) => {
+        const { logger } = adapter as unknown as { logger: Logger };
+        const named = Promise.withResolvers<unknown>();
+        spyOn(logger, "warn").mockImplementation((_, context) => named.resolve(context));
+        const released = Promise.withResolvers<void>();
+        const closed = Promise.withResolvers<void>();
+        spyOn(client, "destroy").mockReturnValue(closed.promise);
+        await adapter.subscribe(() => released.promise);
+        const message = write("told");
+        client.emit("messageCreate", message as OmitPartialGroupDMChannel<Message>);
+
+        const disconnected = adapter.disconnect();
+        expect(await named.promise).toEqual({ openCount: 1, messageIds: [message.id] });
+        closed.resolve();
+        released.resolve();
+        await disconnected;
+      });
+    });
+
+    it("asks again when Discord does not answer once", async () => {
+      await withGateway(async ({ client, heard, write, begin }) => {
+        write("missed");
+        const channel = client.channels.cache.get("c1") as TextChannel;
+        spyOn(channel.messages, "fetch").mockRejectedValueOnce(
+          Object.assign(new Error("Bad gateway"), { status: 502 }),
+        );
+        await begin();
+        expect(heard).toEqual(["missed"]);
+      });
     });
   });
 
@@ -2435,6 +3577,38 @@ describe("DiscordAdapter message writes by id", () => {
     expect(calls).toEqual(["delete:m1"]);
   });
 
+  it.each(["delete", "send"])(
+    "stops a relay %s when repair expires during channel lookup",
+    async (operation) => {
+      let mayWrite = true;
+      const writes: string[] = [];
+      const adapter = createTestDiscordAdapter();
+      (adapter as unknown as { client: unknown }).client = {
+        channels: {
+          fetch: async () => {
+            mayWrite = false;
+            return {
+              messages: { delete: async (id: string) => writes.push(id) },
+              send: async () => writes.push("notice"),
+            };
+          },
+        },
+      };
+      const mayStillWrite = () => mayWrite;
+      const result =
+        operation === "delete"
+          ? await adapter.deleteMsg(ref, mayStillWrite)
+          : await adapter.sendMsg(
+              ref,
+              { text: "It failed.", style: "plain" },
+              { cardKey: "failed", mayStillWrite },
+            );
+      expect(mayWrite).toBe(false);
+      expect(writes).toEqual([]);
+      expect(result.isErr()).toBe(true);
+    },
+  );
+
   it("adds a reaction by id without reading the message first", async () => {
     const calls: string[] = [];
     const adapter = createTestDiscordAdapter();
@@ -2597,6 +3771,29 @@ describe("DiscordAdapter reactions", () => {
 });
 
 describe("DiscordAdapter.editMsg", () => {
+  it("reports an edit as unavailable when the client is destroyed before it is done", async () => {
+    const client = new Client({ intents: [] });
+    client.token = "token";
+    client.rest.setToken("token");
+    const adapter = createTestDiscordAdapter();
+    (adapter as unknown as { client: unknown }).client = {
+      user: { id: "bot" },
+      channels: {
+        fetch: async () => {
+          await client.destroy();
+          return { messages: { fetch: () => client.rest.get("/channels/c1/messages/m1") } };
+        },
+      },
+    };
+
+    const edited = await adapter.editMsg(
+      { platform: "discord", channelId: "c1", messageId: "m1" },
+      { text: "Question interrupted" },
+    );
+
+    expect(edited.isErr() && edited.error).toBeInstanceOf(SurfaceUnavailable);
+  });
+
   it("replaces only the embed description for single-embed bot messages", async () => {
     const editCalls: Array<Record<string, unknown>> = [];
     const fetchCalls: unknown[] = [];

@@ -1,6 +1,8 @@
 import { isMarkedGithubAgentComment } from "@stanley2058/lilac-surface-github/github-comment-marker";
 import type { DiscordSearchService } from "@stanley2058/lilac-discord-store/discord-search-store";
+import { unconfirmedDiscordSend } from "@stanley2058/lilac-discord-store/discord-relay";
 import { captureError } from "@stanley2058/lilac-utils/error-capture";
+import { readBunSqlite } from "@stanley2058/lilac-utils/persistence";
 import { z } from "zod";
 import fs from "node:fs/promises";
 import { basename } from "node:path";
@@ -1076,7 +1078,7 @@ export class Surface extends DefinedServerTool {
         "surface.activities.recentAgentWrites": callable({
           name: "Surface Activities Recent Agent Writes",
           description:
-            "List recent visible messages written by the agent across sessions, with session IDs, message IDs, and short previews.",
+            "List recent visible messages written by the agent across sessions. Prints a JSON array of {sessionId, messageId, alias?, client, requestId, preview, updatedTs, truncated}.",
           inputSchema: activitiesRecentAgentWritesInputSchema,
           validation: "zod",
           run: (input, opts) => this.callActivitiesRecentAgentWrites(input, opts?.context),
@@ -1084,7 +1086,7 @@ export class Surface extends DefinedServerTool {
         "surface.sessions.list": callable({
           name: "Surface Sessions List",
           description:
-            "List sessions or channels through the selected surface adapter (adapters without listing return unsupported).",
+            "List sessions or channels through the selected surface adapter (adapters without listing return unsupported). Prints a JSON array of {channelId, guildId?, parentChannelId?, kind, title?, alias?}.",
           inputSchema: sessionsListInputSchema,
           validation: "zod",
           run: (input, opts) => this.callSessionsList(input, opts?.context),
@@ -1100,7 +1102,7 @@ export class Surface extends DefinedServerTool {
         "surface.messages.list": callable({
           name: "Surface Messages List",
           description:
-            "List messages in a session with cursor pagination and attachment hints (newest-first by default; prefer the Level 1 context tool for normal conversation lookup).",
+            "List messages in a session with cursor pagination and attachment hints (newest-first by default; prefer the Level 1 context tool for normal conversation lookup). Prints {meta, messages: [{messageId, userId, userName?, richText, ts, replyToMessageId?, referenced?, ...}]}.",
           inputSchema: messagesListInputSchema,
           validation: "zod",
           run: (input, opts) => this.callMessagesList(input, opts?.context),
@@ -1108,7 +1110,7 @@ export class Surface extends DefinedServerTool {
         "surface.messages.read": callable({
           name: "Surface Messages Read",
           description:
-            "Read one message by ID, including full attachment metadata, referenced message, and skipped-reply reason if present.",
+            "Read one message by ID, including full attachment metadata, referenced message, and skipped-reply reason if present. Prints {meta, message}, where message has the messages.list fields or is null.",
           inputSchema: messagesReadInputSchema,
           validation: "zod",
           run: (input, opts) => this.callMessagesRead(input, opts?.context),
@@ -1243,7 +1245,7 @@ export class Surface extends DefinedServerTool {
             "Native only. Defaults to false: queue without starting a destination agent run. Set true explicitly to request a run, subject to deployment settings. Heartbeat always queues. Queued messages are absent from reads until the sender finishes and the destination is idle.",
           silent: "When true, suppress all notifications for this send (mentions + reply ping).",
           style:
-            "Discord send style: 'plain' (default) sends regular message content; 'embed' puts text in an embed.",
+            "Discord send style: 'plain' (default) sends regular message content; 'embed' puts text in an embed. In plain messages, wrap URLs as <https://example.com> or [text](<https://example.com>) to suppress link previews unless a preview is wanted.",
           attachments:
             "Outbound: local files offered to the selected adapter (paths resolved relative to request cwd; unsupported adapters reject them explicitly). Inbound: message attachment/media metadata is first-class on surface.messages.read and hinted on surface.messages.list.",
         },
@@ -1473,11 +1475,16 @@ export class Surface extends DefinedServerTool {
       const pageSize = Math.min(200, Math.max(targetLimit, 20));
 
       while (out.length < targetLimit) {
-        const rows = listRecentAgentWrites.call(transcriptStore, {
-          limit: pageSize,
-          offset,
-          client: input.client,
-        });
+        const read = readBunSqlite(() =>
+          listRecentAgentWrites.call(transcriptStore, {
+            limit: pageSize,
+            offset,
+            client: input.client,
+          }),
+        );
+        if (read.isErr())
+          return Result.err(surfaceFailure("unavailable", "Recent messages could not be read"));
+        const rows = read.value;
         if (rows.length === 0) break;
 
         offset += rows.length;
@@ -1922,7 +1929,15 @@ export class Surface extends DefinedServerTool {
               status: "sent" as const,
               ref,
             })),
-      );
+      ).mapError((failure) => {
+        if (target.sessionRef.platform !== "discord" || failure.code !== "surface_unavailable")
+          return failure;
+        return serverToolFailure({
+          ...failure,
+          retryable: false,
+          message: unconfirmedDiscordSend(target.sessionRef.channelId),
+        });
+      });
       if (sent.status === "queued")
         return Result.ok({
           ok: true as const,

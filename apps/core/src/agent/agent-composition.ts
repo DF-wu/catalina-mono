@@ -8,7 +8,7 @@ import {
   isAnthropicModelSpec,
   withStableAnthropicUpstreamOrder,
 } from "./anthropic-fallback-media";
-import type { ModelMessage, ToolSet } from "ai";
+import { wrapLanguageModel, type LanguageModel, type ModelMessage, type ToolSet } from "ai";
 import type {
   AiSdkPiAgentOptions,
   AiSdkPiAgent,
@@ -72,7 +72,8 @@ import {
   withReasoningSummaryDefaultForOpenAIModels,
   withThoughtSummaryDefaultForGeminiModels,
   withProviderOptionsOnLastUserMessage,
-  ANTHROPIC_PROMPT_CACHE_PROVIDER_OPTIONS,
+  anthropicPromptCacheProviderOptions,
+  type AnthropicPromptCacheTtl,
 } from "./provider-options";
 
 const openAIResponsesTransport = createResponsesTransport();
@@ -82,11 +83,13 @@ type CompactionOptions = Parameters<typeof attachAutoCompaction>[1];
 export type CoreAgentBinding = {
   readonly resolved: ResolvedModelRef;
   readonly anthropicPromptCachingEnabled: boolean;
+  readonly anthropicPromptCacheTtl: AnthropicPromptCacheTtl;
 };
 export function createCoreAgentAdapter(
   options: AdapterOptions,
   input: {
     readonly resolved: ResolvedModelRef;
+    readonly anthropicPromptCacheTtl: AnthropicPromptCacheTtl;
     readonly claude: CoreClaudeComposition;
     readonly openai?: Parameters<typeof resolveOpenAIResponsesConnectionOptions>[0];
     readonly diagnosticContext?: ResponsesDiagnosticContext;
@@ -112,6 +115,7 @@ export function createCoreAgentAdapter(
         providerOptions: withDefaultAnthropicAutomaticPromptCache({
           ...call,
           provider: resolved.provider,
+          ttl: input.anthropicPromptCacheTtl,
           baseUrl: env.providers.anthropic.baseUrl,
           anthropicPromptCache: resolved.anthropicPromptCache,
         }),
@@ -179,6 +183,7 @@ function signalCompositionHost(error: Error): never {
   );
 }
 export function createCoreAgentComposition(input: {
+  readonly requireCurrentInput: () => void;
   readonly diagnosticContext?: ResponsesDiagnosticContext;
   readonly getBinding: () => CoreAgentBinding;
   readonly claude: CoreClaudeComposition;
@@ -256,6 +261,8 @@ export function createCoreAgentComposition(input: {
         sourceProviderState: input.sourceProviderState,
         replayHistoricalPrefix: shouldReplayCorePrimaryHistory({
           lineage,
+          canonicalMessages: messages,
+          canonicalStartIndex: context.canonicalStartIndex,
           historicalEnd: lineage?.currentCanonicalStart ?? 0,
           store: input.transcriptStore ?? {},
           targetFamily,
@@ -291,6 +298,21 @@ export function createCoreAgentComposition(input: {
     input.onReplayFallback(error);
     return true;
   };
+  const compactionModel = (model: LanguageModel): LanguageModel => {
+    input.requireCurrentInput();
+    if (typeof model === "string") return model;
+    // The SDK can retry the same chunk or server request without re-entering preflight.
+    return wrapLanguageModel({
+      model,
+      middleware: {
+        specificationVersion: "v4",
+        wrapStream: ({ doStream }) => {
+          input.requireCurrentInput();
+          return doStream();
+        },
+      },
+    });
+  };
   const compaction: Pick<
     CompactionOptions,
     | "summaryModel"
@@ -300,14 +322,16 @@ export function createCoreAgentComposition(input: {
     | "serverCompaction"
     | "serverCompactionEnabled"
   > = {
-    summaryModel: externalToolRuntime
-      ? () =>
-          resolveCoreClaudeCompactionSummaryModel({
-            run: input.claude.run ?? runtime?.currentRun() ?? null,
-            fallback: () => input.getBinding().resolved.model,
-            onFailure: input.onUtilityModelFailure,
-          })
-      : "current",
+    summaryModel: () => {
+      if (!externalToolRuntime) return compactionModel(input.getAgent().state.model);
+      return compactionModel(
+        resolveCoreClaudeCompactionSummaryModel({
+          run: input.claude.run ?? runtime?.currentRun() ?? null,
+          fallback: () => input.getBinding().resolved.model,
+          onFailure: input.onUtilityModelFailure,
+        }),
+      );
+    },
     thresholdInputSource: externalToolRuntime ? "transcript-estimate" : "usage",
     inputEstimateFloor: runtime ? (estimate) => runtime.inputEstimateFloor(estimate) : undefined,
     decorateRequestPayload: (payload) => {
@@ -315,10 +339,11 @@ export function createCoreAgentComposition(input: {
         payload.length === 0 && runtime
           ? [{ role: "user" as const, content: "Continue after the completed tool call." }]
           : [...payload];
-      return input.getBinding().anthropicPromptCachingEnabled
+      const binding = input.getBinding();
+      return binding.anthropicPromptCachingEnabled
         ? withProviderOptionsOnLastUserMessage(
             requestPayload,
-            ANTHROPIC_PROMPT_CACHE_PROVIDER_OPTIONS,
+            anthropicPromptCacheProviderOptions(binding.anthropicPromptCacheTtl),
           )
         : requestPayload;
     },
@@ -330,7 +355,7 @@ export function createCoreAgentComposition(input: {
         );
       const agent = input.getAgent();
       const compacted = await compactWithOpenAIResponsesResult({
-        model: agent.state.model,
+        model: compactionModel(agent.state.model),
         replayKey,
         portableSummary,
         messages,
@@ -363,6 +388,7 @@ export function createCoreAgentComposition(input: {
     adapterFactory: (latest) =>
       createCoreAgentAdapter(latest, {
         resolved: input.getBinding().resolved,
+        anthropicPromptCacheTtl: input.getBinding().anthropicPromptCacheTtl,
         claude: input.claude,
         diagnosticContext: input.diagnosticContext,
       }),
@@ -391,9 +417,11 @@ export function prepareCoreProviderBinding(input: {
   readonly reasoningDisplay: CoreConfig["agent"]["reasoningDisplay"];
   readonly systemPrompt: string;
   readonly sessionId: string;
+  readonly anthropicPromptCacheTtl: AnthropicPromptCacheTtl;
   readonly blobStore: BlobStore;
 }) {
   const { resolved, reasoningDisplay, systemPrompt, sessionId, blobStore } = input;
+  const { anthropicPromptCacheTtl } = input;
   const anthropicModel = isAnthropicModelSpec(resolved.spec);
   const anthropicPromptCachingEnabled = shouldEnableAnthropicPromptCache({
     spec: resolved.spec,
@@ -436,7 +464,7 @@ export function prepareCoreProviderBinding(input: {
     ? {
         role: "system" as const,
         content: systemPrompt,
-        providerOptions: ANTHROPIC_PROMPT_CACHE_PROVIDER_OPTIONS,
+        providerOptions: anthropicPromptCacheProviderOptions(anthropicPromptCacheTtl),
       }
     : systemPrompt;
   const experimentalDownload = buildExperimentalDownloadForAnthropicFallback({
@@ -447,6 +475,7 @@ export function prepareCoreProviderBinding(input: {
   });
   return {
     anthropicPromptCachingEnabled,
+    anthropicPromptCacheTtl,
     providerOptionsForAgent,
     agentSystem,
     experimentalDownload,

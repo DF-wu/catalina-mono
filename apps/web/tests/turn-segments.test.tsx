@@ -292,3 +292,145 @@ test("only the linked message of a turn is marked", () => {
   expect(markup.match(/data-linked="true"/g)).toHaveLength(1);
   expect(markup).toMatch(/data-message-id="answer"[^>]*data-linked="true"/);
 });
+
+test("a scheduled run opens with its card, above the agent's work", () => {
+  const card: DisplayMessage = {
+    id: "card",
+    role: "system",
+    metadata: { createdAt: t0 },
+    parts: [
+      {
+        type: "data-schedule",
+        id: "card",
+        data: { title: "Restock watch", note: "Watch the shop." },
+      },
+    ],
+  };
+  const slot: ReadyTurnSlot = {
+    kind: "ready",
+    slotId: "scheduled-turn",
+    turnId: "scheduled-turn",
+    position: 0,
+    state: "complete",
+    messages: [card, toolMsg("t1", "bash curl", 1_000), finalMsg("f1", "Back in stock.", 2_000)],
+  };
+  const markup = renderToStaticMarkup(
+    <MessageServicesContext
+      value={{ canEdit: false, resourceUrl: (id) => id, onAction: () => {}, onReaction: () => {} }}
+    >
+      <Turn slot={slot} animateArrivals={false} onRewind={() => {}} onLoadMore={() => {}} />
+    </MessageServicesContext>,
+  );
+  const order = ["Restock watch", 'data-ui="work-summary"', "Back in stock."];
+  expect(order.map((text) => markup.indexOf(text))).toEqual(
+    order.map((text) => markup.indexOf(text)).toSorted((left, right) => left - right),
+  );
+  expect(markup).toContain("Restock watch");
+  expect(markup).not.toContain("Watch the shop.");
+  expect(markup.match(/About /g)).toHaveLength(1);
+});
+
+test("a scheduled run that joins the agent's work keeps its place, without a participant avatar", () => {
+  const card: DisplayMessage = {
+    id: "card",
+    role: "user",
+    metadata: { createdAt: t0 + 2_000, inputMode: "steer" },
+    parts: [{ type: "data-schedule", id: "card", data: { title: "Oven", note: "Bread out." } }],
+  };
+  const slot: ReadyTurnSlot = {
+    kind: "ready",
+    slotId: "joined-turn",
+    turnId: "joined-turn",
+    position: 0,
+    state: "complete",
+    messages: [
+      commentaryMsg("c1", "Checking the weather.", 1_000),
+      card,
+      finalMsg("f1", "Take the bread out.", 3_000),
+    ],
+  };
+  const markup = renderToStaticMarkup(
+    <MessageServicesContext
+      value={{ canEdit: false, resourceUrl: (id) => id, onAction: () => {}, onReaction: () => {} }}
+    >
+      <Turn slot={slot} animateArrivals={false} onRewind={() => {}} onLoadMore={() => {}} />
+    </MessageServicesContext>,
+  );
+  const places = ['data-ui="work-summary"', "Oven", "Take the bread out."].map((text) =>
+    markup.indexOf(text),
+  );
+  expect(places).not.toContain(-1);
+  expect(places).toEqual(places.toSorted((left, right) => left - right));
+  expect(markup).not.toContain("About Participant");
+});
+
+describe("a message whose file never arrived", () => {
+  const slot: ReadyTurnSlot = {
+    kind: "ready",
+    slotId: "unsent-turn",
+    turnId: "unsent-turn",
+    position: 0,
+    state: "failed",
+    messages: [
+      {
+        id: "unsent",
+        role: "user",
+        metadata: { authorId: "alex", createdAt: t0, inputMode: "prompt" },
+        parts: [
+          { type: "text", text: "Summarize the report" },
+          {
+            type: "data-resource",
+            id: "report-part",
+            data: {
+              resourceId: "report",
+              name: "report.pdf",
+              mediaType: "application/pdf",
+              size: 1024,
+              state: "canceled",
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const render = (viewerId: string, shown: ReadyTurnSlot = slot) =>
+    renderToStaticMarkup(
+      <MessageIdentityContext
+        value={{ viewerId, agent: { displayName: "Lilac" }, users: new Map() }}
+      >
+        <MessageServicesContext
+          value={{
+            canEdit: true,
+            resourceUrl: (id) => id,
+            onAction: () => {},
+            onReaction: () => {},
+            onResend: async () => true,
+          }}
+        >
+          <Turn slot={shown} animateArrivals={false} onRewind={() => {}} onLoadMore={() => {}} />
+        </MessageServicesContext>
+      </MessageIdentityContext>,
+    );
+
+  test("keeps its text and tells its author what failed, with a way to send it again", () => {
+    const markup = render("alex");
+    expect(markup).toContain("Summarize the report");
+    expect(markup).toContain("Not uploaded");
+    expect(markup).toContain("A file did not finish uploading");
+    expect(markup).not.toContain("Run failed");
+    expect(markup).toContain("Retry</button>");
+  });
+
+  test("offers no retry to other people", () => {
+    const markup = render("morgan");
+    expect(markup).toContain("A file did not finish uploading");
+    expect(markup).not.toContain("Retry");
+  });
+
+  test("is not confused with a run that failed", () => {
+    const answered = { ...slot, messages: [...slot.messages, finalMsg("answer", "Half", 1_000)] };
+    const markup = render("alex", answered);
+    expect(markup).toContain("Run failed");
+    expect(markup).not.toContain("Retry</button>");
+  });
+});

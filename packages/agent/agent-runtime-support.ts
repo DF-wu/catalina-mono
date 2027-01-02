@@ -24,6 +24,7 @@ import {
 } from "./failure-adapters";
 import { cloneAgentMessage as cloneQueuedMessageValue, cloneMessage } from "./message-clone";
 import type { AgentToolCall } from "./tool-call";
+import type { ExecutionBoundaryInput } from "./agent-execution-host";
 import type { ToolBatchExecutionFailed } from "./agent-tool-host";
 import type { AgentRecoveryRequired } from "./agent-adapter";
 export type { StepToolSnapshot, ExternalToolExecutionOutcome } from "./agent-tool-host";
@@ -78,6 +79,15 @@ export type AgentAssistantMessageEvent<_TOOLS extends ToolSet = ToolSet> =
   | { type: "source" }
   | { type: "file" }
   | { type: "reasoning_file" };
+
+/** Why a tool is broken off whose run goes on in the next process. What the tool has begun elsewhere must go on too. */
+export class RunSuspended extends Error {
+  override readonly name = "AbortError";
+
+  constructor() {
+    super("The run goes on after a restart");
+  }
+}
 
 export type TurnAbortReason = "cancel" | "interrupt" | "manual" | "recovery";
 
@@ -138,7 +148,12 @@ export type AgentEvent<TOOLS extends ToolSet = ToolSet> =
       messages: ModelMessage[];
       previousMessageCount: number;
     }
-  | { type: "inputs_applied"; inputIds: AgentInputQueueId[] }
+  | {
+      type: "inputs_applied";
+      inputIds: AgentInputQueueId[];
+      /** Whether the model has them already. Otherwise it gets them with the next request. */
+      read: boolean;
+    }
   /** A message was appended to the transcript (or assistant streaming started). */
   | { type: "message_start"; message: ModelMessage }
   | {
@@ -592,6 +607,36 @@ export function lengthRecoveryContinueMessage(): ModelMessage {
     content: [{ type: "text", text: LENGTH_RECOVERY_CONTINUE_TEXT }],
     providerOptions: LENGTH_RECOVERY_PROVIDER_OPTIONS,
   };
+}
+
+/** How often in a row the model may go on after it has reached the limit of its output. */
+export const MAX_LENGTH_RECOVERIES = 3;
+
+export class ModelOutputLimitReached extends TaggedError("ModelOutputLimitReached")<{
+  readonly message: string;
+}> {}
+
+/** Counts the turns in a row that reached the limit of the output, and says how each of them goes on. */
+export class LengthRecovery {
+  #recoveries = 0;
+
+  after(
+    finishReason: FinishReason,
+  ): Pick<ExecutionBoundaryInput, "continuationMessage" | "unfinished"> {
+    if (finishReason !== "length") {
+      this.#recoveries = 0;
+      return {};
+    }
+    if (this.#recoveries >= MAX_LENGTH_RECOVERIES) {
+      return {
+        unfinished: new ModelOutputLimitReached({
+          message: `The model reached the limit of its output ${this.#recoveries + 1} times in a row and did not finish`,
+        }),
+      };
+    }
+    this.#recoveries += 1;
+    return { continuationMessage: lengthRecoveryContinueMessage() };
+  }
 }
 
 export function completedAssistantPrefix(

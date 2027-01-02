@@ -1104,6 +1104,10 @@ describe("provider-neutral agent executor", () => {
         retained.push(...inputIds);
       },
     });
+    const applied: unknown[] = [];
+    agent.subscribe((event) => {
+      if (event.type === "inputs_applied") applied.push(event);
+    });
     const run = agent.prompt("question");
     const execution = await adapter.created.promise;
     await execution.started.promise;
@@ -1133,6 +1137,57 @@ describe("provider-neutral agent executor", () => {
     expect(agent.getQueuedSteeringIds()).toEqual([]);
     expect(execution.submitted).toHaveLength(1);
     expect(retained).toEqual([id]);
+    expect(applied).toEqual([{ type: "inputs_applied", inputIds: [id], read: true }]);
+  });
+
+  test("native steering keeps deadline-bound inputs and later controls at the boundary", async () => {
+    const adapter = new ControlledAdapter();
+    const agent = new AgentExecutor({ system: "test", adapter });
+    agent.setSteeringMode("all");
+    const run = agent.prompt("question");
+    const execution = await adapter.created.promise;
+    await execution.started.promise;
+    let valid = true;
+    agent.steer("reminder", () => valid);
+    agent.steer("latest");
+    await Promise.resolve();
+    expect(execution.submitted).toEqual([]);
+    valid = false;
+    const boundary = await execution.host.boundary({
+      attemptId: execution.attemptId,
+      finishReason: "stop",
+      modelInputMessages: execution.initialMessages,
+      executedToolCallCount: 0,
+      naturallyRequiresContinuation: false,
+      signal: execution.abort.signal,
+    });
+    expect(boundary.unwrap().action).toBe("continue");
+    expect(agent.state.messages).toEqual([
+      { role: "user", content: "question" },
+      { role: "user", content: "latest" },
+    ]);
+    execution.emit({ type: "terminal", outcome: { status: "completed" } });
+    await run;
+  });
+
+  test("native steering omits expired inputs before joining a valid correction", async () => {
+    const adapter = new ControlledAdapter();
+    const agent = new AgentExecutor({ system: "test", adapter });
+    const run = agent.prompt("question");
+    const execution = await adapter.created.promise;
+    await execution.started.promise;
+    agent.followUp("stale follow-up", () => false);
+    agent.steer("stale steer", () => false);
+    const id = agent.steer("correction");
+    const submitted = await execution.inputSubmitted.promise;
+    expect(submitted.id).toBe(id);
+    expect(submitted.messages).toEqual([{ role: "user", content: "correction" }]);
+    execution.emit({ type: "delivery", status: "provider-owned", inputIds: [id] });
+    execution.emit({ type: "history-commit", inputIds: [id], messages: submitted.messages });
+    execution.emit({ type: "terminal", outcome: { status: "completed" } });
+    await run;
+    expect(agent.getQueuedSteeringIds()).toEqual([]);
+    expect(agent.getQueuedFollowUpIds()).toEqual([]);
   });
 
   test("one native submission commits every input absorbed into its canonical message", async () => {
@@ -1313,6 +1368,42 @@ describe("provider-neutral agent executor", () => {
     execution.emit({ type: "terminal", outcome: { status: "completed" } });
     await run;
     expect(agent.getQueuedSteeringIds()).toEqual([]);
+  });
+  test("a message that joins when the history before it changes counts as read", async () => {
+    const adapter = new ControlledAdapter({
+      steering: "boundary",
+      followUp: "boundary",
+      interruption: "restart",
+    });
+    const agent = new AgentExecutor({ system: "test", adapter });
+    agent.setTurnBoundaryHandler(async () => {
+      if (agent.getQueuedSteeringIds().length > 0)
+        agent.replaceMessages([{ role: "user", content: "summary" }]);
+      return {};
+    });
+    const run = agent.prompt("question");
+    const execution = await adapter.created.promise;
+    await execution.started.promise;
+    const finishTurn = async () => {
+      const boundary = await execution.host.boundary({
+        attemptId: execution.attemptId,
+        finishReason: "stop",
+        modelInputMessages: execution.initialMessages,
+        executedToolCallCount: 0,
+        naturallyRequiresContinuation: false,
+        signal: execution.abort.signal,
+      });
+      if (boundary.isErr()) throw boundary.error;
+      return boundary.value.action;
+    };
+    agent.steer("first");
+    agent.steer("second");
+    expect(await finishTurn()).toBe("continue");
+    expect(await finishTurn()).toBe("continue");
+    expect(await finishTurn()).toBe("complete");
+    execution.emit({ type: "terminal", outcome: { status: "completed" } });
+    await run;
+    expect(agent.state.messages.at(-1)).toEqual({ role: "user", content: "second" });
   });
   test("absorbed follow-up and steering retain both checkpoint IDs for their merged message", async () => {
     const adapter = new ControlledAdapter({

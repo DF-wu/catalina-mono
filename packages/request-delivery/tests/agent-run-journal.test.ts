@@ -1,5 +1,5 @@
-import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
+import { Database, SQLiteError } from "bun:sqlite";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -280,6 +280,51 @@ describe("SqliteAgentRunJournal", () => {
     reopened.close();
   });
 
+  it("keeps progress time across a retry, a delta and a predecessor restore", async () => {
+    const { dbPath, accepted } = await acceptedFixture();
+    let now = 100;
+    const journal = new SqliteAgentRunJournal({ dbPath, now: () => now });
+    const opened = journal.openRun(accepted).unwrap();
+    const messages: StoredMessageV1[] = [{ role: "user", content: "base" }];
+    const initial = createAgentRunCheckpoint({ messages, lastProgressAt: 0 });
+    const first = journal.writeCheckpoint(opened, initial).unwrap();
+    now = 200;
+    const retry = journal.writeCheckpoint(first, initial).unwrap();
+    expect(retry).toEqual(first);
+    const advanced = createAgentRunCheckpoint({ messages, lastProgressAt: 180 });
+    const second = journal.writeCheckpoint(retry, advanced).unwrap();
+    journal.close();
+
+    const reopened = new SqliteAgentRunJournal({ dbPath, now: () => 300 });
+    const [head] = reopened.loadRecoveryHeads().unwrap().heads;
+    expect(head?.checkpoint?.lastProgressAt).toBe(180);
+    expect(head?.previousCheckpoint?.lastProgressAt).toBe(0);
+    reopened.promotePreviousCheckpoint(second, initial).unwrap();
+    const [restored] = reopened.loadRecoveryHeads().unwrap().heads;
+    expect(restored?.checkpoint?.lastProgressAt).toBe(0);
+    reopened.close();
+  });
+
+  it("preserves the original time of an older checkpoint without a progress field", async () => {
+    const { dbPath, accepted } = await acceptedFixture();
+    let now = 10;
+    const journal = new SqliteAgentRunJournal({ dbPath, now: () => now });
+    const opened = journal.openRun(accepted).unwrap();
+    const legacy = createAgentRunCheckpoint({ messages: [{ role: "user", content: "original" }] });
+    const first = journal.writeCheckpoint(opened, legacy).unwrap();
+    now = 20;
+    const second = journal
+      .writeCheckpoint(first, createAgentRunCheckpoint({ messages: [] }))
+      .unwrap();
+    const [head] = journal.loadRecoveryHeads().unwrap().heads;
+    expect(head?.previousCheckpointAt).toBe(10);
+    now = 100;
+    journal.promotePreviousCheckpoint(second, legacy).unwrap();
+    const [restored] = journal.loadRecoveryHeads().unwrap().heads;
+    expect(restored?.updatedAt).toBe(10);
+    journal.close();
+  });
+
   it("appends deltas that rebuild the latest checkpoint and its predecessor", async () => {
     const { dbPath, accepted } = await acceptedFixture();
     const journal = new SqliteAgentRunJournal({ dbPath });
@@ -294,6 +339,7 @@ describe("SqliteAgentRunJournal", () => {
         anthropicThinkingRepaired: step >= 1,
         finishedReply: step === 3 ? { start: 1, text: "step 3" } : undefined,
         publishedText: `step ${step}`,
+        response: { start: 1, compactionCount: step },
       });
       checkpoints.push(checkpoint);
       handle = journal.writeCheckpoint(handle, checkpoint).unwrap();
@@ -757,6 +803,28 @@ describe("SqliteAgentRunJournal", () => {
       },
     ]);
     journal.close();
+  });
+
+  it("keeps every run when the tables cannot be read as it opens", async () => {
+    const { dbPath, accepted } = await acceptedFixture();
+    const journal = new SqliteAgentRunJournal({ dbPath });
+    journal.openRun(accepted).unwrap();
+    journal.close();
+    const run = Database.prototype.run;
+    using failing = spyOn(Database.prototype, "run").mockImplementation(function (
+      this: Database,
+      ...args: Parameters<typeof run>
+    ) {
+      if (!args[0].includes("CREATE TABLE")) return run.apply(this, args);
+      throw Object.assign(new SQLiteError("disk I/O error"), { code: "SQLITE_IOERR_READ" });
+    });
+
+    expect(() => new SqliteAgentRunJournal({ dbPath })).toThrow();
+
+    failing.mockRestore();
+    const reopened = new SqliteAgentRunJournal({ dbPath });
+    expect(reopened.loadRecoveryHeads().unwrap().heads).toHaveLength(1);
+    reopened.close();
   });
 
   it("recreates drifted journal tables without changing accepted work", async () => {

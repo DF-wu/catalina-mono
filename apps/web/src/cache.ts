@@ -1,4 +1,4 @@
-import { questionDraftPrefix } from "./question-reply";
+import { draftThreadId, questionDraftPrefix } from "./question-reply";
 import { Result } from "better-result";
 import { z } from "zod";
 import { uploadReferenceSchema } from "./attachment-reference";
@@ -462,6 +462,13 @@ export class WebNativeCache implements NativeCache {
     if (!db) return undefined;
     this.database = db;
     this.hasOpened = true;
+    db.onclose = () => {
+      if (this.database !== db) return;
+      this.database = undefined;
+      this.connection = undefined;
+      // A page that leaves has no time to open one, and would lose the last text.
+      void this.open();
+    };
     db.onversionchange = () => {
       db.close();
       this.database = undefined;
@@ -837,6 +844,42 @@ export class WebNativeCache implements NativeCache {
       );
   }
 
+  /**
+   * A conversation can have a draft or a send here without a copy: the user wrote it offline, or the
+   * copy made room for others.
+   */
+  async threads(scope: CacheScope): Promise<readonly string[]> {
+    const scopeKey = cacheScopeKey(scope);
+    const drafted = (keys: readonly string[]) =>
+      keys.flatMap((key) => localDraftId(key, scopeKey) ?? []).map(draftThreadId);
+    const stored = await this.run(async (db) => {
+      const tx = db.transaction(["threads", "drafts"], "readonly");
+      const drafts = tx.objectStore("drafts");
+      const rows = await idbRequest(
+        tx.objectStore("threads").index("scope").getAll(anyProjection(scope)),
+      );
+      const keys = await idbRequest(drafts.index("scope").getAllKeys(scopeKey));
+      const sends = await this.scopeSends(drafts, scope);
+      return [
+        ...(Array.isArray(rows)
+          ? rows.flatMap((row) => decodeThreadUsage(row)?.threadId ?? [])
+          : []),
+        ...drafted(Array.isArray(keys) ? keys.filter((key) => typeof key === "string") : []),
+        ...sends.map((row) => row.threadId),
+      ];
+    });
+    return [
+      ...new Set([
+        ...(await this.memory.threads(scope)),
+        ...("value" in stored ? stored.value : []),
+        ...drafted([...this.drafts.keys()]),
+        ...[...this.sends.values()]
+          .filter((row) => row.scopeKey === scopeKey)
+          .map((row) => row.threadId),
+      ]),
+    ];
+  }
+
   async purge(scope: CacheScope): Promise<void> {
     this.epoch++;
     this.draftsPurgedAt = ++this.draftDeletions;
@@ -869,6 +912,32 @@ export class WebNativeCache implements NativeCache {
       await assertCommitted(done);
     });
     // Private data must not stay after a sign-out.
+    if ("failed" in purged && !(await this.deleteDatabase()))
+      signalWebCacheFailure(
+        new Error("This browser could not delete its copies of your conversations."),
+      );
+  }
+  /** Removes what any user has here. */
+  async purgeAll(): Promise<void> {
+    const scopes = [
+      ...[...this.snapshots.values()].map((value) => value.scope),
+      ...[...this.residentThreads.values()].map((value) => value.scope),
+      ...[...this.pendingDrafts.values()].map((draft) => draft.scope),
+    ];
+    const known = new Map(scopes.map((scope) => [cacheScopeKey(scope), scope]));
+    await Promise.all([...known.values()].map((scope) => this.purge(scope)));
+    this.epoch++;
+    this.draftsPurgedAt = ++this.draftDeletions;
+    this.drafts.clear();
+    this.sends.clear();
+    if (!this.factory) return;
+    const purged = await this.run(async (db) => {
+      const stores = ["threads", "slots", "snapshots", "drafts"];
+      const tx = db.transaction(stores, "readwrite");
+      const done = completed(tx);
+      for (const store of stores) tx.objectStore(store).clear();
+      await assertCommitted(done);
+    });
     if ("failed" in purged && !(await this.deleteDatabase()))
       signalWebCacheFailure(
         new Error("This browser could not delete its copies of your conversations."),
@@ -1011,6 +1080,21 @@ export class WebNativeCache implements NativeCache {
       }
     });
   }
+  /** After a failed write the draft can have changed or gone, and the old text must not come back. */
+  private isCurrentDraft({ scope, threadId, value }: PendingDraft): boolean {
+    return (
+      this.drafts.get(threadKey(scope, threadId)) === (draftIsEmpty(value) ? undefined : value)
+    );
+  }
+  /**
+   * The user can type on before a transaction starts. Without the newer text in it, the stored row
+   * would keep the text that became a send.
+   */
+  private latestDraft(draft: PendingDraft): PendingDraft | undefined {
+    if (this.isCurrentDraft(draft)) return draft;
+    const value = this.drafts.get(threadKey(draft.scope, draft.threadId));
+    return value && { ...draft, value };
+  }
   private putDrafts(store: IDBObjectStore, drafts: readonly PendingDraft[]): void {
     for (const { scope, threadId, value } of drafts) {
       const key = threadKey(scope, threadId);
@@ -1023,12 +1107,13 @@ export class WebNativeCache implements NativeCache {
     if (!this.factory) return settled.resolve();
     const key = threadKey(scope, threadId);
     const cleared = draftIsEmpty(value);
-    const store = () => (cleared ? this.deleteDraftRow(key) : this.writeDraft(draft));
+    const store = async () => {
+      if (!this.isCurrentDraft(draft)) return true;
+      return cleared ? this.deleteDraftRow(key) : this.writeDraft(draft);
+    };
     if (!(await store())) {
       await this.dropCopies();
-      // Meanwhile the draft can have changed or gone, and the old text must not come back.
-      const current = this.drafts.get(key) === (cleared ? undefined : value);
-      if (current && !(await store()))
+      if (!(await store()))
         return cleared ? this.reportFailedDeletion(settled, key) : this.reportFailedSave(settled);
     }
     if (!cleared) this.saveFailureReported = false;
@@ -1267,7 +1352,10 @@ export class WebNativeCache implements NativeCache {
       (store) => {
         const latest = this.latestSend(send.commandId);
         if (latest) store.put(latest);
-        this.putDrafts(store, drafts);
+        this.putDrafts(
+          store,
+          drafts.flatMap((draft) => this.latestDraft(draft) ?? []),
+        );
       },
       () => this.latestSend(send.commandId) !== undefined,
     );

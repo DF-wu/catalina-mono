@@ -173,8 +173,8 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
   private steeringMode: SteeringMode = "one-at-a-time";
   private followUpMode: FollowUpMode = "one-at-a-time";
   private nextSteeringId = 1;
-  private steeringQueue: SteeringDeliveryEntry[] = [];
-  private followUpQueue: FollowUpQueueEntry[] = [];
+  private steeringQueue: (SteeringDeliveryEntry & { canApply?: () => boolean })[] = [];
+  private followUpQueue: (FollowUpQueueEntry & { canApply?: () => boolean })[] = [];
   private nextFollowUpId = 1;
   private canonicalInputIdsSinceCheckpoint: AgentInputQueueId[] = [];
   private recoveryCheckpoint: RecoveryCheckpoint | null = null;
@@ -336,14 +336,23 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
     }
   }
 
-  private recordCanonicalInputs(entries: readonly { readonly id: AgentInputQueueId }[]): void {
-    this.markInputsCanonical(entries.map((entry) => entry.id));
+  /** A host does not store input that no model has read, so what came before it is stored first. */
+  private async persistBeforeQueuedInputs(): Promise<void> {
+    if (this.steeringQueue.length === 0 && this.followUpQueue.length === 0) return;
+    await this.persistRecoveryCheckpoint();
   }
 
-  private markInputsCanonical(inputIds: readonly AgentInputQueueId[]): void {
+  private recordCanonicalInputs(entries: readonly { readonly id: AgentInputQueueId }[]): void {
+    this.markInputsCanonical(
+      entries.map((entry) => entry.id),
+      false,
+    );
+  }
+
+  private markInputsCanonical(inputIds: readonly AgentInputQueueId[], read: boolean): void {
     if (inputIds.length === 0) return;
     this.canonicalInputIdsSinceCheckpoint.push(...inputIds);
-    this.emit({ type: "inputs_applied", inputIds: [...inputIds] });
+    this.emit({ type: "inputs_applied", inputIds: [...inputIds], read });
   }
 
   setPrepareFullModelView(prepareFullModelView: PrepareFullModelView | undefined) {
@@ -445,12 +454,13 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
    * Steering is checked at turn boundaries. If a turn is executing tools, queued steering messages
    * are injected after the current tool phase completes.
    */
-  steer(message: string | ModelMessage): SteeringQueueId {
+  steer(message: string | ModelMessage, canApply?: () => boolean): SteeringQueueId {
     const queuedMessage = cloneQueuedMessage(makeUserMessage(message), "queue");
     const id = `steering-${this.nextSteeringId++}`;
     this.steeringQueue.push({
       id,
       message: queuedMessage,
+      canApply,
     });
     this.scheduleNativeDelivery();
     return id;
@@ -461,11 +471,12 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
   }
 
   /** Follow-ups are only injected when a turn finishes without tool calls. */
-  followUp(message: string | ModelMessage): AgentInputQueueId {
+  followUp(message: string | ModelMessage, canApply?: () => boolean): AgentInputQueueId {
     const id = `follow-up-${this.nextFollowUpId++}`;
     this.followUpQueue.push({
       id,
       message: cloneQueuedMessage(makeUserMessage(message), "queue"),
+      canApply,
     });
     return id;
   }
@@ -496,7 +507,7 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
     });
   }
 
-  private requestAbort(reason: TurnAbortReason) {
+  private requestAbort(reason: TurnAbortReason, signalReason?: Error) {
     this.toolHost.clearNormalizedCalls();
     if (reason === "cancel") {
       this.abortRequestedReason = "cancel";
@@ -512,7 +523,7 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
       this.abortRequestedReason = "recovery";
     }
 
-    this.abortController?.abort();
+    this.abortController?.abort(signalReason);
     const execution = this.execution;
     if (execution && reason === "cancel") this.controlWork = execution.cancel();
     else if (execution && execution.capabilities.interruption === "native")
@@ -526,15 +537,15 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
   }
 
   /** Ends the agent loop without rewinding the transcript. */
-  abort() {
+  abort(signalReason?: Error) {
     const awaitedInterrupt = this.awaitedSteeringInterrupt;
     if (awaitedInterrupt) {
       this.settleAwaitedSteeringInterrupt(awaitedInterrupt, { status: "inactive" });
       this.abortRequestedReason = "manual";
-      this.abortController?.abort();
+      this.abortController?.abort(signalReason);
       return;
     }
-    this.requestAbort("manual");
+    this.requestAbort("manual", signalReason);
   }
 
   /**
@@ -686,7 +697,15 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
     this.emit({ type: "message_end", message: cloneMessage(committed) });
   }
 
+  /** The host still owns skipped inputs. */
+  private discardExpiredInputs(): void {
+    const keep = (input: { canApply?: () => boolean }) => input.canApply?.() !== false;
+    this.steeringQueue = this.steeringQueue.filter(keep);
+    this.followUpQueue = this.followUpQueue.filter(keep);
+  }
+
   private selectSteeringDelivery(mode: SteeringMode): SteeringDeliverySelection | undefined {
+    this.discardExpiredInputs();
     const firstState = this.attempt?.inputState(this.steeringQueue[0]?.id ?? "");
     if (firstState === "reserved" || firstState === "provider-owned" || firstState === "unresolved")
       return undefined;
@@ -906,6 +925,7 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
       });
       this.resetMessagesAfterAbort("interrupt");
       this.beginFreshPostInterruptPhase();
+      await this.persistBeforeQueuedInputs();
       this.deliverAwaitedSteeringInterrupt(awaitedInterrupt);
       if (this.cancelResetPending) {
         this.finishCancellation();
@@ -1162,6 +1182,7 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
     if (recoverFromLength) {
       this.appendMessage(input.continuationMessage!);
     }
+    await this.persistBeforeQueuedInputs();
 
     if (this.cancelResetPending) {
       return signalAgentStateHost(new TurnAbortedError({ reason: "cancel", phase: "tools" }));
@@ -1191,6 +1212,14 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
       }
     }
 
+    if (input.unfinished) {
+      return signalExternalToolCallHost(
+        new AgentExternalHostFailed({
+          cause: input.unfinished,
+          message: input.unfinished.message,
+        }),
+      );
+    }
     if (naturallyRequiresNextTurn) {
       return "continue" as const;
     }
@@ -1471,7 +1500,16 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
     const execution = this.execution;
     const attempt = this.attempt;
     if (!execution || !attempt || this.cancelResetPending || this.executionTerminated) return;
-    if (this.steeringQueue.some((entry) => this.boundaryReturnedInputIds.has(entry.id))) return;
+    // Native adapters may hold or return accepted input after its deadline. Keep the batch
+    // at the step boundary so later steers cannot overtake the time-limited input.
+    this.discardExpiredInputs();
+    if (
+      this.steeringQueue.some(
+        (entry) => entry.canApply || this.boundaryReturnedInputIds.has(entry.id),
+      ) ||
+      this.followUpQueue.some((entry) => entry.canApply)
+    )
+      return;
     const batch = this.selectSteeringDelivery(this.steeringMode);
     if (!batch) return;
     this.requireActiveAttempt(execution.attemptId);
@@ -1573,17 +1611,17 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
       (message, index) =>
         message === canonical[index] || isDeepStrictEqual(message, canonical[index]),
     );
+    const inputIds = this.canonicalInputIdsSinceCheckpoint.filter((id) => {
+      const state = attempt.inputState(id);
+      return state === "reserved" || state === "provider-owned";
+    });
     if (!prefixMatches) {
-      const rebased = attempt.rebase(canonical);
+      const rebased = attempt.rebase(canonical, inputIds);
       if (rebased.isErr()) this.failAdapter(rebased.error);
       return;
     }
     const added = canonical.slice(previous.length);
     if (added.length === 0) return;
-    const inputIds = this.canonicalInputIdsSinceCheckpoint.filter((id) => {
-      const state = attempt.inputState(id);
-      return state === "reserved" || state === "provider-owned";
-    });
     this.acceptAttemptEvent({
       attemptId: attempt.attemptId,
       sequence: 0,
@@ -1821,6 +1859,22 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
     const active = () => this.requireActiveAttempt(attemptId);
     return {
       awaitEvent: (context) => this.awaitAdapterEvent(attemptId, context),
+      refreshContinuationPayload: ({ scopeId, messages, signal }) =>
+        this.hostResult(async () => {
+          active();
+          this.requireCurrentScope(scopeId);
+          signal.throwIfAborted();
+          if (!this.decorateRequestPayload) return messages;
+          const decorated = await this.decorateRequestPayload(messages, {
+            system: this.state.system,
+            tools: stripToolExecuteForModel(this.scopes.get(scopeId)!.tools),
+            abortSignal: signal,
+          });
+          active();
+          this.requireCurrentScope(scopeId);
+          signal.throwIfAborted();
+          return decorated;
+        }),
       prepareContinuation: (context) =>
         this.hostResult(async () => {
           active();
@@ -2094,6 +2148,7 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
     }
   }
   private async prepareReplacementInputs(): Promise<void> {
+    await this.persistBeforeQueuedInputs();
     if (this.deliverQueuedSteering(this.steeringMode)) {
       await this.persistRecoveryCheckpoint();
       return;
@@ -2402,7 +2457,7 @@ export class AgentExecutor<TOOLS extends ToolSet = ToolSet> {
       case "history-commit":
         for (const message of event.messages) this.appendMessage(message);
         this.recoveryCheckpoint = null;
-        this.markInputsCanonical(event.inputIds);
+        this.markInputsCanonical(event.inputIds, true);
         this.steeringQueue = this.steeringQueue.filter(
           (entry) => !event.inputIds.includes(entry.id),
         );

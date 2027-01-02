@@ -1,3 +1,4 @@
+import { useOpenThreadSchedules } from "../schedules";
 import { copySessionId } from "./CopySessionIdMenuItem";
 import { copyReferenceLink } from "./ConversationReference";
 import { Fragment, memo, useCallback, useState } from "react";
@@ -7,6 +8,7 @@ import { useQuery } from "@tanstack/react-query";
 import { composerDraftOptions, draftedThreadsOptions } from "../queries";
 import type { Draft } from "./Chat";
 import {
+  CalendarClock,
   Archive,
   ArchiveRestore,
   Pencil,
@@ -102,6 +104,7 @@ export const SidebarThread = memo(function SidebarThread({
   const editable = thread?.capabilities.edit ?? draft?.editable ?? false;
   const touch = useTouchActions();
   const showDiscard = !selected && (thread ? hasReplyDraft : !!draft);
+  const openSchedules = useOpenThreadSchedules();
   const other: ThreadAction[] = [];
   if (editable) other.push({ label: "Rename", icon: Pencil, onClick: () => onRename(id, title) });
   if (thread && editable)
@@ -110,6 +113,8 @@ export const SidebarThread = memo(function SidebarThread({
       icon: RefreshCw,
       onClick: () => onRegenerateTitle(id),
     });
+  if (thread?.hasActiveSchedule)
+    other.push({ label: "Schedules", icon: CalendarClock, onClick: () => openSchedules(id) });
   if (thread)
     other.push(
       {

@@ -109,6 +109,7 @@ export type ModelCapabilityOverride = {
   };
   limit?: {
     context?: number;
+    default?: number;
     output?: number;
   };
   attachment?: boolean;

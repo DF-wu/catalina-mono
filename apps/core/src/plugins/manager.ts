@@ -189,6 +189,8 @@ export function assignOpaqueTool(target: ToolSet, name: string, executable: unkn
 
 export function createCoreToolPluginManager(params: {
   discordSearch?: Parameters<typeof createBuiltinCoreToolPlugins>[0];
+  /** The owner that the native installation started with. A changed setting applies after a restart. */
+  nativeOwnerId?: string;
   runtime: CoreToolPluginRuntime;
   dataDir: string;
   bundledPluginsDir?: string;
@@ -658,7 +660,7 @@ export function createCoreToolPluginManager(params: {
       params.bundledPluginsDir ?? path.resolve(import.meta.dir, "../../bundled-plugins"),
     configPath: resolveCoreConfigPath({ dataDir: params.dataDir }),
     logger,
-    builtinPlugins: createBuiltinCoreToolPlugins(params.discordSearch),
+    builtinPlugins: createBuiltinCoreToolPlugins(params.discordSearch, params.nativeOwnerId),
     getDisabledPluginIds: async () => (await resolveConfig()).plugins?.disabled ?? [],
     getPluginConfig: async (pluginId: string) =>
       resolveOpaquePluginConfig(await resolveConfig(), pluginId),

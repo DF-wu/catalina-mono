@@ -132,6 +132,8 @@ it("keeps shared Compose and Dockerfile environment defaults equal", async () =>
   const coreNames = new Set(
     [...parseEnv.toString().matchAll(/env\.([A-Z][A-Z0-9_]+)/g)].map((match) => match[1]!),
   );
+  // The JavaScript runtime and the system tools read the time zone themselves.
+  coreNames.add("TZ");
   for (const key of Object.keys(environment)) {
     expect(
       coreNames.has(key) || key in imageEnvironment,
@@ -146,4 +148,19 @@ it("keeps shared Compose and Dockerfile environment defaults equal", async () =>
       expect(value, key).toBe(imageEnvironment[key]!);
     }
   }
+});
+
+it("has Redis sync each write to disk before Core takes it for done", async () => {
+  const { draft } = fixture();
+  const command = ["redis-server", "--appendonly", "yes", "--appendfsync", "always"];
+  const deployment = createDeployment("/fixture", draft, {
+    core: "test:1",
+    gateway: "test:1",
+    runner: "test:1",
+  });
+  const source = parseDocument(
+    await readFile(new URL("../../../compose.yaml", import.meta.url), "utf8"),
+  );
+  expect(deployment.toJS().services.redis.command).toEqual(command);
+  expect(source.toJS().services.redis.command).toEqual(command);
 });

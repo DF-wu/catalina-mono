@@ -118,9 +118,12 @@ V3 discovers selectable models from models.dev for configured runtime providers.
 snapshot that seeds a shared SQLite store at `DATA_DIR/cache/models.dev.sqlite`. Every Core worker reads
 single rows from it, and only the main isolate fetches. Reading the catalog
 checks models.dev in the background at most hourly, or 15 minutes after a failed check. Failed refreshes
-retain the last good data. The store is a rebuildable cache: deleting it, or
+retain the last good data. The same check fetches Lilac's curated model list from
+`packages/utils/model-catalog-curated.v1.json` on GitHub `main`. The build bundles a copy, and the newer
+`revision` applies. The store is a rebuildable cache: deleting it, or
 upgrading to a build with a different store version, reseeds it from the snapshot. Upgraded installs can
 delete the unused `DATA_DIR/cache/models.dev.json`.
+See [capability overrides](core-config.md#model-capability-overrides) for exact model keys, inheritance and `limit.default`.
 `models.catalog.providers.<provider>` accepts `auto` (default), `enabled`, or `disabled`.
 Enabling a catalog does not supply credentials or install a provider adapter.
 

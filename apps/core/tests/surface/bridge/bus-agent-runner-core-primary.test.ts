@@ -17,6 +17,9 @@ import { ModelCapability, parseCoreConfigV2ToUniversal } from "@stanley2058/lila
 import { type ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { Result } from "better-result";
+import { buildJobEventMessage } from "@stanley2058/lilac-execution/jobs/job-events";
+import type { JobEvent } from "@stanley2058/lilac-execution/jobs/job-domain";
+import type { JobEventReader } from "@stanley2058/lilac-execution/jobs/job-service";
 import { AiSdkPiAgent, attachAutoCompaction } from "@stanley2058/lilac-agent";
 import {
   ClaudeCodeRunExternalFailure,
@@ -49,6 +52,7 @@ import { createDiscordRelayPolicy } from "@stanley2058/lilac-surface-discord/dis
 import { getTestBlobStore } from "../../../../../packages/blob-storage/tests/helpers/blob-store";
 import { createTestResourceRegistry } from "../../../../../packages/transcript/tests/helpers/resource-registry";
 import type { ResourceAccess } from "@stanley2058/lilac-transcript/resource/service";
+import { formatSurfaceMetadataLine } from "@stanley2058/lilac-surface-contracts/surface-metadata";
 import type { MsgRef } from "@stanley2058/lilac-surface-contracts/types";
 import { inertClaudeControl } from "../../agent/claude-continuation-test-support";
 import { createCorePrimaryClaudeRuntime } from "../../../src/agent/core-primary-continuation";
@@ -72,6 +76,7 @@ import {
   claudeRun,
 } from "./bus-agent-runner-test-support";
 import { useTestBlobStore } from "./bus-agent-runner-test-support";
+import { withMessages } from "../../../../../packages/surface-discord/tests/helpers/request-delivery";
 
 useTestBlobStore();
 
@@ -341,7 +346,10 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
 
     const compactingRequestId = "discord:tool-compaction:compacting";
     const compactingMessages = [
-      { role: "user", content: "compact this prefix" },
+      {
+        role: "user",
+        content: `${formatSurfaceMetadataLine({ platform: "discord", message_id: "102" })}\ncompact this prefix`,
+      },
     ] satisfies ModelMessage[];
     const compactingLineage = extendPrimaryManifest({
       store,
@@ -361,6 +369,7 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
       text: "compact this prefix",
       messages: compactingLineage.segments.flatMap((segment) => segment.canonicalMessages),
       corePrimaryLineage: compactingLineage,
+      raw: { promptMessageIds: ["100", "101"] },
     });
     const compactingTerminal = await compactingLifecycle.terminal;
     if (compactingTerminal !== "resolved") {
@@ -373,6 +382,7 @@ describe("startBusAgentRunner prefix-lineage tool authority", () => {
     const checkpoint = store.getRequestTranscript({ requestId: compactingRequestId }).unwrap();
     expect(checkpoint?.contextMeta).toEqual({ type: "compaction", formatVersion: 1 });
     expect(checkpoint?.loadedCatalogIds).toEqual(["catalog-id"]);
+    expect(checkpoint?.promptMessageIds).toEqual(["100", "101", "102"]);
     if (!checkpoint?.transcriptDigest) throw new Error("compaction checkpoint missing");
     store.linkSurfaceMessagesToRequest({
       requestId: compactingRequestId,
@@ -521,6 +531,7 @@ describe("startBusAgentRunner reply-chain attachments", () => {
       };
       const prompts: string[][] = [];
       await using harness = await startScriptedRunner({
+        resolveDiscordSessionContext: () => ({ parentChannelId: null, guildId: null }),
         config,
         resourceAccess,
         transcriptStore: store,
@@ -690,7 +701,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
         bus,
         blobStore: requestBlobStore,
         resourceRegistry: createTestResourceRegistry(),
-        requestDelivery: {
+        requestDelivery: withMessages({
           async prepareAndPublish({ envelope }) {
             return (
               await bus.publish(lilacEventTypes.CmdRequestMessage, envelope.data, {
@@ -706,7 +717,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
                   }),
               );
           },
-        },
+        }),
         subscriptionId: "production-primary-auto-inject-router",
         config,
         transcriptStore: store,
@@ -731,6 +742,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       transcriptStore: store,
     });
     const runner = await startBusAgentRunner({
+      resolveDiscordSessionContext: () => ({ parentChannelId: null, guildId: null }),
       bus,
       subscriptionId: "production-primary-auto-inject",
       reportFatalPanic: () => undefined,
@@ -802,7 +814,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       userId: "user-1",
       userName: "User One",
       text: `<@bot> ${firstText}`,
-      ts: 1_000,
+      ts: Date.now() - 19_000,
       raw: {
         reference: {},
         discord: {
@@ -915,7 +927,7 @@ describe("startBusAgentRunner Core-primary Claude production path", () => {
       userId: "user-1",
       userName: "User One",
       text: "next",
-      ts: 20_000,
+      ts: Date.now(),
       raw: {
         reference: { messageId: firstOutput.messageId, channelId: sessionId },
         discord: {
@@ -1755,6 +1767,82 @@ describe("Core-primary input that arrives during a run", () => {
         { atoms: [{ messageId: "queued-2" }] },
       ],
     });
+  });
+
+  it("tells of a job again when the run that read of it was cancelled and its history is summarized", async () => {
+    await using transcripts = await temporaryTranscriptStore();
+    const { store } = transcripts;
+    const sessionId = "cancelled-news";
+    const outputTail = `${"step ".repeat(60)}end-of-job`;
+    const event = {
+      job: { jobId: "job-1", label: "build", status: "exited", exitCode: 0 },
+      outputTail,
+      outputTailTruncated: false,
+    } as unknown as JobEvent;
+    const prompts: string[] = [];
+    const readWhenAcknowledged: boolean[] = [];
+    await using harness = await startScriptedRunner({
+      transcriptStore: store,
+      jobs: {
+        subscribe: () => () => undefined,
+        noteUserInput: () => undefined,
+        hasPendingEvents: (_sessionId: string, reader: JobEventReader) => !reader.read.has("job-1"),
+        pendingEvents: async () => [event],
+        acknowledgeEvents: (jobIds: readonly string[]) => {
+          if (jobIds.length > 0)
+            readWhenAcknowledged.push(prompts.some((prompt) => prompt.includes("end-of-job")));
+          return true;
+        },
+        hasActiveAwait: () => false,
+        stopAwaitJobs: async () => undefined,
+        onRunSettled: async () => undefined,
+      } as unknown as NonNullable<Parameters<typeof startScriptedRunner>[0]["jobs"]>,
+      doStream: async ({ prompt }) => {
+        prompts.push(JSON.stringify(prompt));
+        if (prompts.length > 3) throw new Error("the run does not end");
+        return level1TextStep(`answer ${prompts.length}`);
+      },
+    });
+    const corePrimaryLineage = buildCoreLineageManifestV2([
+      admitPrimarySurface(store, sessionId, "cancelled", [
+        { role: "user", content: "start the build" },
+        // Core summarizes a history that has the tool calls of the other provider family.
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "build",
+              toolName: "bash",
+              input: {},
+              providerExecuted: true,
+            },
+            {
+              type: "tool-result",
+              toolCallId: "build",
+              toolName: "bash",
+              output: { type: "text", value: "started" },
+            },
+          ],
+        },
+        buildJobEventMessage(event),
+        { role: "assistant", content: "Cancelled." },
+      ]),
+      admitPrimarySurface(store, sessionId, "next", [{ role: "user", content: "go on" }]),
+    ]).unwrap();
+    await completeLineageRequest(harness, {
+      requestId: `discord:${sessionId}:next`,
+      sessionId,
+      text: "go on",
+      corePrimaryLineage,
+    });
+    await harness.runner.waitForIdle();
+
+    expect(prompts[0]).toContain("[Conversation handoff]");
+    expect(prompts[0]).not.toContain("end-of-job");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("end-of-job");
+    expect(readWhenAcknowledged).toEqual([true]);
   });
 
   it.each(["before the first turn", "during the run"])(

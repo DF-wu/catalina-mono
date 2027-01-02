@@ -7,6 +7,7 @@ import {
   type SurfaceOutputPart,
   type SurfaceOutputPartDisposition,
 } from "@stanley2058/lilac-surface-contracts/adapter";
+import { AnswerMessages } from "@stanley2058/lilac-surface-contracts/answer-messages";
 import { isMarkedGithubAgentComment } from "../src/github-comment-marker";
 import { GithubOutputStream } from "../src/output/github-output-stream";
 import { instantClock } from "../../utils/tests/instant-clock";
@@ -390,4 +391,70 @@ describe("a comment that GitHub does not confirm", () => {
     expect(comments).toHaveLength(1);
     expect(clock.waits).toEqual([]);
   });
+});
+
+it("goes on after a crash without posting a part again", async () => {
+  const text = "x".repeat(140_000);
+  const comments: string[] = [];
+  const posted: Array<{ id: number; body: string }> = [];
+  const messages = new AnswerMessages();
+  const finish = async (createComment: StreamApi["createComment"]) => {
+    const stream = new GithubOutputStream(
+      { platform: "github", channelId: "owner/repo#1" },
+      createApi(comments, { createComment, listCommentsSince: async () => Result.ok(posted) }),
+      { messages, retryClock: instantClock() },
+    );
+    await stream.push({ type: "text.set", text });
+    return stream.finish();
+  };
+
+  const second = Promise.withResolvers<void>();
+  void finish(async (body) => {
+    comments.push(body);
+    posted.push({ id: comments.length, body });
+    if (comments.length === 1) return Result.ok({ id: 1 });
+    // GitHub has the second comment, and Core ends before it hears of it.
+    second.resolve();
+    return new Promise<never>(() => {});
+  });
+  await second.promise;
+  const finished = await finish(async (body) => {
+    comments.push(body);
+    return Result.ok({ id: comments.length });
+  });
+
+  expect(comments).toHaveLength(3);
+  expect(finished.unwrap().created.map(({ messageId }) => messageId)).toEqual(["1", "2", "3"]);
+});
+
+it("finds the comments of an answer that no record has, and posts only the missing one", async () => {
+  const text = "x".repeat(100_000);
+  const comments: string[] = [];
+  const posted: Array<{ id: number; body: string }> = [];
+  const finish = async (otherIds: readonly string[] = []) => {
+    const stream = new GithubOutputStream(
+      { platform: "github", channelId: "owner/repo#1" },
+      createApi(comments, {
+        createComment: async (body) => {
+          comments.push(body);
+          posted.push({ id: comments.length, body });
+          return Result.ok({ id: comments.length });
+        },
+        listCommentsSince: async () => Result.ok(posted),
+      }),
+      {
+        messages: new AnswerMessages(),
+        mayBePosted: true,
+        isOfOtherRequest: ({ messageId }) => otherIds.includes(messageId),
+        retryClock: instantClock(),
+      },
+    );
+    await stream.push({ type: "text.set", text });
+    return (await stream.finish()).unwrap().created.map(({ messageId }) => messageId);
+  };
+  expect(await finish()).toEqual(["1", "2"]);
+
+  posted.pop();
+  expect(await finish()).toEqual(["1", "3"]);
+  expect(await finish(["1"])).toEqual(["4", "3"]);
 });

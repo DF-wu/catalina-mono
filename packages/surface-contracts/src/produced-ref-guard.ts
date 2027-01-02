@@ -1,6 +1,7 @@
 import { Panic, Result } from "better-result";
 
 import type {
+  FindCardOptions,
   SurfaceAdapter,
   SurfaceToolSendResult,
   SurfaceAdapterEventSource,
@@ -187,6 +188,7 @@ function guardOutputStream(
   stream: SurfaceOutputStream,
 ): SurfaceOutputStream {
   const guarded: SurfaceOutputStream = {
+    postsWholeText: stream.postsWholeText,
     push: async (part) => {
       const pushed = await stream.push(part);
       requireOperationResult(
@@ -257,8 +259,8 @@ class DescriptorBoundSurfaceAdapter implements SurfaceAdapter {
     await this.adapter.connect();
   }
 
-  async disconnect(): Promise<void> {
-    await this.adapter.disconnect();
+  async disconnect(options?: { readonly deadlineMs: number }): Promise<void> {
+    await this.adapter.disconnect(options);
   }
 
   async getSelf() {
@@ -462,14 +464,38 @@ class DescriptorBoundSurfaceAdapter implements SurfaceAdapter {
     return listed;
   }
 
+  async findCard(
+    sessionRef: SessionRef,
+    options: FindCardOptions,
+  ): Promise<SurfaceOperationResult<MsgRef | null>> {
+    if (!this.adapter.findCard) return Result.ok(null);
+    const found = await this.adapter.findCard(sessionRef, options);
+    requireOperationResult(
+      this.descriptorPlatform,
+      found,
+      "findCard",
+      sessionRef.channelId,
+      (ref) => {
+        if (!ref) return;
+        requireProducedMsgRef(
+          this.descriptorPlatform,
+          ref,
+          "findCard.result",
+          sessionRef.channelId,
+        );
+      },
+    );
+    return found;
+  }
+
   async editMsg(msgRef: MsgRef, content: Parameters<SurfaceAdapter["editMsg"]>[1]) {
     const edited = await this.adapter.editMsg(msgRef, content);
     requireOperationResult(this.descriptorPlatform, edited, "editMsg", msgRef.channelId);
     return edited;
   }
 
-  async deleteMsg(msgRef: MsgRef) {
-    const deleted = await this.adapter.deleteMsg(msgRef);
+  async deleteMsg(msgRef: MsgRef, mayStillWrite?: () => boolean) {
+    const deleted = await this.adapter.deleteMsg(msgRef, mayStillWrite);
     requireOperationResult(this.descriptorPlatform, deleted, "deleteMsg", msgRef.channelId);
     return deleted;
   }
@@ -651,8 +677,25 @@ export function createDescriptorBoundWorkflowProgressPort<P extends RegisteredSu
   descriptorPlatform: P,
   port: SurfaceWorkflowProgressPort<P>,
 ): SurfaceWorkflowProgressPort<P> {
+  const { findCard } = port;
   return {
     ...port,
+    ...(findCard
+      ? {
+          findCard: async (channelId, options) => {
+            const found = await findCard(channelId, options);
+            return found.tap((ref) => {
+              if (!ref) return;
+              requireProducedMsgRef(
+                descriptorPlatform,
+                ref,
+                "workflowProgress.findCard.result",
+                channelId,
+              );
+            });
+          },
+        }
+      : {}),
     send: async (input) => {
       const sent = await port.send(input);
       if (sent.isErr()) {

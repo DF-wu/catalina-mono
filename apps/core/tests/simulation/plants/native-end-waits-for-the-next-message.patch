@@ -1,0 +1,28 @@
+scenario: native
+cases: 400
+The end of a run waits for the next message of its conversation, and a session never goes on when Core cannot publish that message.
+`work-settles` must notice.
+
+diff --git a/apps/core/src/surface/bridge/bus-agent-runner/request-ends.ts b/apps/core/src/surface/bridge/bus-agent-runner/request-ends.ts
+index f6bbed936..cde599add 100644
+--- a/apps/core/src/surface/bridge/bus-agent-runner/request-ends.ts
++++ b/apps/core/src/surface/bridge/bus-agent-runner/request-ends.ts
+@@ -166,5 +166,5 @@ export function createRequestEnds(context: {
+       for (const { requestDeliveryId } of deliveriesOf(end))
+         context.onRequestSettled?.(requestDeliveryId);
+-      if (!isStored) context.supervise(repeat(end));
++      if (!isStored) await new Promise<void>(() => {});
+       return isStored;
+     },
+diff --git a/packages/surface-native/src/execution.ts b/packages/surface-native/src/execution.ts
+index 71798cb02..fa3caf2eb 100644
+--- a/packages/surface-native/src/execution.ts
++++ b/packages/surface-native/src/execution.ts
+@@ -945,6 +945,5 @@ export function createNativeExecution(options: {
+       yield* completeInput(input, outcome, native.requestDeliveryId);
+       activeCompactions.delete(input.requestId);
+-      await admitNext(native.threadId);
+-      return Result.ok(undefined);
++      return kick(native.threadId);
+     });
+   }

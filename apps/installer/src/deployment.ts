@@ -412,6 +412,7 @@ export function createDeployment(
           environment: {
             REDIS_URL: "redis://redis:6379",
             DATA_DIR: "/data",
+            TZ: "${TZ:-UTC}",
             LL_TOOL_SERVER_PORT: "8080",
             LILAC_WORKSPACE_DIR: "/data/workspace",
             GIT_CONFIG_GLOBAL: "/data/.gitconfig",
@@ -454,7 +455,7 @@ export function createDeployment(
         },
         redis: {
           image: "redis:7-alpine",
-          command: ["redis-server", "--appendonly", "yes"],
+          command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"],
           volumes: ["redis-data:/data"],
           healthcheck: {
             test: ["CMD", "redis-cli", "ping"],

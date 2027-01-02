@@ -10,6 +10,7 @@ import { classifyBunSqliteError, runBunSqliteTransaction } from "@stanley2058/li
 import { Result, type Result as ResultType } from "better-result";
 
 import { configureSqliteConnection } from "@stanley2058/lilac-utils/sqlite";
+import { SqliteAnswerStore } from "./answer-store";
 import {
   RequestDeliveryCodecFailure,
   RequestDeliveryConflict,
@@ -20,6 +21,7 @@ import {
   type PreparedRequestDelivery,
   type RequestDeliveryAcceptanceResult,
   type RequestDeliveryInputTarget,
+  type RequestDeliveryInputMessage,
   type RequestDeliveryPrepareResult,
   type RequestDeliveryPublication,
   type RequestDeliveryRecord,
@@ -64,6 +66,14 @@ type RequestOutputRow = {
   delete_after: number | null;
 };
 
+type RequestInputMessageRow = {
+  request_delivery_id: string | null;
+  request_id: string | null;
+  state: string | null;
+  outcome_kind: string | null;
+  outcome_code: string | null;
+};
+
 export type RequestDeliveryCodecs<TEnvelope, TWork, TOutputMetadata> = {
   readonly envelope: RequestDeliveryValueCodec<TEnvelope>;
   readonly acceptedWork: RequestDeliveryValueCodec<TWork>;
@@ -81,6 +91,15 @@ export type PreparedRecoveryRow<TEnvelope> = {
   /** Grows with each prepared record, so it orders records of the same millisecond too. */
   readonly sequence: number;
   readonly record: ResultType<PreparedRequestDelivery<TEnvelope>, RequestDeliveryCodecFailure>;
+};
+
+/** An unfinished request whose record does not decode. */
+export type DamagedRequestDelivery = {
+  readonly requestDeliveryId: string;
+  readonly requestId: string;
+  readonly error: RequestDeliveryCodecFailure;
+  /** The stored envelope or work, as it is. */
+  readonly storedJson: string | null;
 };
 
 export type InputCleanupRow = {
@@ -275,6 +294,13 @@ const terminalOutcomeCodec: RequestDeliveryValueCodec<RequestDeliveryTerminalOut
   decode: decodeRequestDeliveryTerminalOutcome,
 };
 
+/** A run that fails or is cancelled gives its input no code, except to what joined it. */
+function isUnreadInput({ state, outcome_kind, outcome_code }: RequestInputMessageRow): boolean {
+  if (state !== "terminal") return true;
+  if (outcome_kind === "completed" || outcome_code === null) return false;
+  return outcome_code !== "coalesced-into-active-run";
+}
+
 function requiredString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
@@ -308,6 +334,7 @@ function publicationFromRow(
 export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
   readonly #database: Database;
   readonly #codecs: RequestDeliveryCodecs<TEnvelope, TWork, TOutputMetadata>;
+  readonly answers: SqliteAnswerStore;
 
   constructor(input: {
     readonly dbPath: string;
@@ -360,7 +387,19 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS request_delivery_receipts_expiry_idx
         ON request_delivery_receipts(published_at, request_delivery_id);
+      CREATE TABLE IF NOT EXISTS request_delivery_input_messages (
+        message_key TEXT NOT NULL,
+        request_delivery_id TEXT,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (request_delivery_id) REFERENCES request_delivery_records(request_delivery_id)
+          ON DELETE CASCADE
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS request_delivery_input_messages_key_idx
+        ON request_delivery_input_messages(message_key);
+      CREATE INDEX IF NOT EXISTS request_delivery_input_messages_request_idx
+        ON request_delivery_input_messages(request_delivery_id, created_at);
     `);
+    this.answers = new SqliteAnswerStore(this.#database);
   }
 
   close(): void {
@@ -374,6 +413,8 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
     readonly inputHandles: readonly BlobHandleV1[];
     readonly createdAt: number;
     readonly takesOver?: RequestDeliveryTakeover;
+    /** The messages that the request answers, without those that it only has as context. */
+    readonly inputMessageKeys?: readonly string[];
   }): ResultType<RequestDeliveryPrepareResult<TEnvelope>, RequestDeliveryStoreError> {
     if (!requiredString(input.requestDeliveryId) || !requiredString(input.requestId)) {
       return Result.err(
@@ -422,12 +463,24 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
             return Result.ok({ status: "existing", record } as const);
           });
         }
+        const keys = input.inputMessageKeys ?? [];
+        const answered = keys.filter((key) => this.#needsRequest(key, input.takesOver));
+        if (keys.length > 0 && answered.length === 0) {
+          return Result.err(
+            new RequestDeliveryConflict({
+              message: "The messages of the request were withdrawn, or wait for another request",
+            }),
+          );
+        }
         this.#database.run(
           `INSERT INTO request_delivery_records (
       request_delivery_id, request_id, state, envelope_json, input_handles_json, created_at
     ) VALUES (?, ?, 'prepared', ?, ?, ?)`,
           [input.requestDeliveryId, input.requestId, envelopeJson, handlesJson, input.createdAt],
         );
+        for (const key of answered) {
+          this.#insertInputMessage(key, input.requestDeliveryId, input.createdAt);
+        }
         const created = {
           status: "created",
           record: {
@@ -484,6 +537,165 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
     );
   }
 
+  /** The newest request that answers the message. */
+  findInputMessage(
+    messageKey: string,
+  ): ResultType<RequestDeliveryInputMessage | null, RequestDeliveryStoreError> {
+    return transaction(
+      this.#database,
+      "find-input-message",
+      (): ResultType<RequestDeliveryInputMessage | null, RequestDeliveryStoreError> => {
+        const row = this.#selectInputMessage(messageKey);
+        if (!row) return Result.ok(null);
+        if (row.request_delivery_id === null || row.request_id === null) {
+          return Result.ok({ kind: "withdrawn" });
+        }
+        const missedRequestId = this.#selectMissedRequestId(messageKey);
+        return Result.ok({
+          kind: "request",
+          requestDeliveryId: row.request_delivery_id,
+          requestId: row.request_id,
+          hasEnded: row.state === "terminal",
+          isUnread: isUnreadInput(row),
+          ...(missedRequestId === null ? {} : { missedRequestId }),
+        });
+      },
+    );
+  }
+
+  /** Preparation orders an input and its cancel even when the transport delivers them in reverse. */
+  unfinishedPeers(
+    requestDeliveryId: string,
+    direction: "before" | "after",
+  ): ResultType<readonly RequestDeliveryRecord<TEnvelope, TWork>[], RequestDeliveryStoreError> {
+    return transaction(
+      this.#database,
+      "unfinished-peers",
+      (): ResultType<
+        readonly RequestDeliveryRecord<TEnvelope, TWork>[],
+        RequestDeliveryStoreError
+      > => {
+        const rows = this.#database
+          .query<RequestDeliveryRow, [string, string]>(
+            `SELECT peer.* FROM request_delivery_records owner
+             JOIN request_delivery_records peer ON peer.request_id = owner.request_id
+             WHERE owner.request_delivery_id = ? AND peer.state IN ('prepared', 'accepted')
+             AND CASE WHEN ? = 'before' THEN peer.rowid < owner.rowid ELSE peer.rowid > owner.rowid END
+             ORDER BY peer.rowid`,
+          )
+          .all(requestDeliveryId, direction);
+        const records: RequestDeliveryRecord<TEnvelope, TWork>[] = [];
+        for (const row of rows) {
+          const decoded = this.#decodeRow(row);
+          if (decoded.isErr()) return Result.err(decoded.error);
+          records.push(decoded.value);
+        }
+        return Result.ok(records);
+      },
+    );
+  }
+
+  hasRequestOutcome(
+    requestId: string,
+    code: string,
+  ): ResultType<boolean, RequestDeliveryStoreError> {
+    return transaction(
+      this.#database,
+      "has-request-outcome",
+      (): ResultType<boolean, RequestDeliveryStoreError> =>
+        Result.ok(
+          this.#database
+            .query<{ found: number }, [string, string]>(
+              `SELECT 1 AS found FROM request_delivery_records
+               WHERE request_id = ? AND state = 'terminal'
+                 AND json_extract(terminal_outcome_json, '$.code') = ? LIMIT 1`,
+            )
+            .get(requestId, code) !== null,
+        ),
+    );
+  }
+
+  hasUnfinishedRequest(requestId: string): ResultType<boolean, RequestDeliveryStoreError> {
+    return transaction(
+      this.#database,
+      "has-unfinished-request",
+      (): ResultType<boolean, RequestDeliveryStoreError> =>
+        Result.ok(
+          this.#database
+            .query<{ found: number }, [string]>(
+              `SELECT 1 AS found FROM request_delivery_records
+               WHERE request_id = ? AND state IN ('prepared', 'accepted') LIMIT 1`,
+            )
+            .get(requestId) !== null,
+        ),
+    );
+  }
+
+  #selectInputMessage(messageKey: string): RequestInputMessageRow | null {
+    return this.#database
+      .query<RequestInputMessageRow, [string]>(
+        `SELECT message.request_delivery_id, record.request_id, record.state,
+           json_extract(record.terminal_outcome_json, '$.kind') AS outcome_kind,
+           json_extract(record.terminal_outcome_json, '$.code') AS outcome_code
+         FROM request_delivery_input_messages AS message
+         LEFT JOIN request_delivery_records AS record
+           ON record.request_delivery_id = message.request_delivery_id
+         WHERE message.message_key = ? ORDER BY message.rowid DESC LIMIT 1`,
+      )
+      .get(messageKey);
+  }
+
+  #selectMissedRequestId(messageKey: string): string | null {
+    const row = this.#database
+      .query<{ request_id: string }, [string]>(
+        `SELECT record.request_id
+         FROM request_delivery_input_messages AS message
+         JOIN request_delivery_records AS record
+           ON record.request_delivery_id = message.request_delivery_id
+         WHERE message.message_key = ?
+           AND json_extract(record.terminal_outcome_json, '$.code') = 'target-ended'
+         ORDER BY message.rowid DESC LIMIT 1`,
+      )
+      .get(messageKey);
+    return row?.request_id ?? null;
+  }
+
+  /** Two producers can compose a request for the same message at once, and only one of them answers it. */
+  #needsRequest(messageKey: string, takesOver: RequestDeliveryTakeover | undefined): boolean {
+    const row = this.#selectInputMessage(messageKey);
+    if (!row) return true;
+    if (row.request_delivery_id === null) return false;
+    const isWaiting = row.state === "prepared" || row.state === "accepted";
+    return !isWaiting || row.request_delivery_id === takesOver?.requestDeliveryId;
+  }
+
+  /** Until the receipts expire, `prepare` gives the message no request. */
+  withdrawInputMessage(input: {
+    readonly messageKey: string;
+    readonly withdrawnAt: number;
+  }): ResultType<void, RequestDeliveryStoreError> {
+    return transaction(
+      this.#database,
+      "withdraw-input-message",
+      (): ResultType<void, RequestDeliveryStoreError> => {
+        this.#insertInputMessage(input.messageKey, null, input.withdrawnAt);
+        return Result.ok(undefined);
+      },
+    );
+  }
+
+  #insertInputMessage(
+    messageKey: string,
+    requestDeliveryId: string | null,
+    createdAt: number,
+  ): void {
+    this.#database.run(
+      `INSERT INTO request_delivery_input_messages (message_key, request_delivery_id, created_at)
+       VALUES (?, ?, ?)`,
+      [messageKey, requestDeliveryId, createdAt],
+    );
+  }
+
   /** Leaves out the request itself, which holds the whole history that the model gets. */
   state(requestDeliveryId: string): ResultType<RequestDeliveryState, RequestDeliveryStoreError> {
     return transaction(
@@ -514,6 +726,7 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
     );
   }
 
+  /** Redis has this entry now. It can have lost the one that is recorded, so the newer one replaces that. */
   recordPublication(input: {
     readonly requestDeliveryId: string;
     readonly streamId: string;
@@ -528,13 +741,6 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
           return Result.err(
             new RequestDeliveryNotFound({
               message: "Cannot record publication for a missing request delivery",
-            }),
-          );
-        }
-        if (row.publication_stream_id !== null && row.publication_stream_id !== input.streamId) {
-          return Result.err(
-            new RequestDeliveryConflict({
-              message: "Request delivery publication resolved to a different Redis stream entry",
             }),
           );
         }
@@ -723,7 +929,8 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
           );
         }
 
-        const pendingTargets =
+        // A damaged list only leaves its blobs behind. It must not keep the request open.
+        const targets = (
           row.state === "prepared"
             ? decodeJson(
                 row.input_handles_json ?? "null",
@@ -736,9 +943,8 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
                 "inputReferences",
               ).map((references) =>
                 references.map((blob) => ({ kind: "reference", blob }) as const),
-              );
-        if (pendingTargets.isErr()) return Result.err(pendingTargets.error);
-        const targets = pendingTargets.value;
+              )
+        ).unwrapOr([]);
         const outputCount =
           this.#database
             .query<{ count: number }, [string]>(
@@ -816,21 +1022,10 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
       (): ResultType<void, RequestDeliveryStoreError> => {
         const row = this.#selectRow(input.requestDeliveryId);
         if (!row) return Result.err(this.#missing());
-        if (
-          input.streamId !== undefined &&
-          row.publication_stream_id !== null &&
-          row.publication_stream_id !== input.streamId
-        ) {
-          return Result.err(
-            new RequestDeliveryConflict({
-              message: "Transport commit references a different Redis stream entry",
-            }),
-          );
-        }
         this.#database.run(
           `UPDATE request_delivery_records
          SET transport_committed_at = COALESCE(transport_committed_at, ?),
-             publication_stream_id = COALESCE(publication_stream_id, ?),
+             publication_stream_id = COALESCE(?, publication_stream_id),
              publication_recorded_at = COALESCE(publication_recorded_at, ?)
          WHERE request_delivery_id = ?`,
           [
@@ -1011,6 +1206,35 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
             acceptedAt: row.accepted_at ?? 0,
             record: this.#decodeAccepted(row),
           })),
+        );
+      },
+    );
+  }
+
+  listDamaged(): ResultType<readonly DamagedRequestDelivery[], RequestDeliveryStoreError> {
+    return transaction(
+      this.#database,
+      "list-damaged",
+      (): ResultType<readonly DamagedRequestDelivery[], RequestDeliveryStoreError> => {
+        const rows = this.#database
+          .query<RequestDeliveryRow, []>(
+            "SELECT * FROM request_delivery_records WHERE state IN ('prepared', 'accepted') ORDER BY rowid",
+          )
+          .all();
+        return Result.ok(
+          rows.flatMap((row) =>
+            this.#decodeRow(row).match<readonly DamagedRequestDelivery[]>({
+              ok: () => [],
+              err: (error) => [
+                {
+                  requestDeliveryId: row.request_delivery_id,
+                  requestId: row.request_id,
+                  error,
+                  storedJson: row.envelope_json ?? row.accepted_work_json,
+                },
+              ],
+            }),
+          ),
         );
       },
     );
@@ -1206,8 +1430,13 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
     return transaction(
       this.#database,
       "delete-expired-receipts",
-      (): ResultType<number, RequestDeliveryStoreError> =>
-        Result.ok(
+      (): ResultType<number, RequestDeliveryStoreError> => {
+        this.#database.run(
+          `DELETE FROM request_delivery_input_messages
+           WHERE request_delivery_id IS NULL AND created_at < ?`,
+          [input.publishedBefore],
+        );
+        return Result.ok(
           this.#database.run(
             `DELETE FROM request_delivery_receipts WHERE request_delivery_id IN (
                SELECT request_delivery_id FROM request_delivery_receipts
@@ -1216,7 +1445,8 @@ export class SqliteRequestDeliveryStore<TEnvelope, TWork, TOutputMetadata> {
              )`,
             [input.publishedBefore, 1_000],
           ).changes,
-        ),
+        );
+      },
     );
   }
 

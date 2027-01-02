@@ -15,7 +15,7 @@ integrations add computer use and GitHub access.
 <p align="center">
   <a href="https://github.com/DF-wu/catalina-mono/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/DF-wu/catalina-mono/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/stanley2058/lilac-mono"><img alt="Upstream" src="https://img.shields.io/badge/upstream-stanley2058%2Flilac--mono-6f42c1"></a>
-  <a href="./package.json"><img alt="Bun 1.4.5" src="https://img.shields.io/badge/Bun-1.4.5-14151a?logo=bun&logoColor=white"></a>
+  <a href="./package.json"><img alt="Bun 1.5.0" src="https://img.shields.io/badge/Bun-1.5.0-14151a?logo=bun&logoColor=white"></a>
   <a href="./LICENSE"><img alt="License: MIT + MITNC-1.1" src="https://img.shields.io/badge/license-MIT%20%2B%20MITNC--1.1-2ea44f"></a>
 </p>
 
@@ -49,6 +49,10 @@ Catalina adds Telegram, Native queued-draft restoration, reply usage, read aloud
 
 ### Core request flow
 
+[Sync 189](./docs/fork-differences.md#upstream-sync-189) covers schedules, heartbeat and upgrade considerations.
+See [prompt cache lifetime](./docs/core-config.md#openai-prompt-cache-lifetime) and the bundled
+[T3 thread and workflow watches](./examples/plugins/t3-completion/README.md). Workflow watches require Workflows enabled in Labs.
+
 ```mermaid
 flowchart LR
     Discord[Discord] --> Bus[Typed Redis Streams bus]
@@ -64,6 +68,10 @@ flowchart LR
     Output --> Discord
     Output --> Telegram
     Output --> GitHub
+    Native[Native Web] --> Request
+    Output --> Native
+    Schedule[Schedules and heartbeat] --> Request
+    Jobs[Background jobs] --> Request
     Workflow[Durable workflow engine] <--> Request
 ```
 
@@ -89,12 +97,12 @@ Git conflicts open fork review PRs for human resolution. See the
 
 ### Core: Docker Compose
 
-Requirements: Docker Compose 2.30 or newer, Bun 1.4.5, and at least one model provider credential matching the `models.main` configuration. A valid `DISCORD_TOKEN` is required only when Discord is enabled. All surface allowlists remain fail-closed.
+Requirements: Docker Compose 2.30 or newer, Bun 1.5.0, and at least one model provider credential matching the `models.main` configuration. A valid `DISCORD_TOKEN` is required only when Discord is enabled. All surface allowlists remain fail-closed.
 
 ```bash
 git clone https://github.com/DF-wu/catalina-mono.git
 cd catalina-mono
-bun install
+bun install --frozen-lockfile
 
 cp .env.example .env
 chmod 600 .env
@@ -118,7 +126,7 @@ Before starting, complete these two steps:
 docker compose up -d --build --wait --wait-timeout 120
 bun run docker:verify
 docker compose ps
-curl -fsS http://localhost:8080/readyz
+curl -fsS http://127.0.0.1:8080/readyz
 ```
 
 `compose.yaml` also starts Redis and mounts `./data` at `/data`. See [`docs/docker-deployment.md`](./docs/docker-deployment.md) for production deployment, operator tokens, UID, persistence, and diagnostics.
@@ -126,16 +134,17 @@ curl -fsS http://localhost:8080/readyz
 For the guided installer, provider authentication, terminal-only access, and native Web sign-in, see [`docs/installation.md`](./docs/installation.md). The temporary operator TUI is available with `docker compose exec --user root lilac lilac-tui`; when native Web is enabled, open `http://localhost:8789`.
 
 > [!WARNING]
+> Compose binds 8080 to host loopback. Use an SSH tunnel from another machine.
 > Core's tool server has no general-purpose public HTTP authentication. Keep `8080` on a trusted host or network boundary; do not expose it directly to the public internet.
 
 ### Core: Run from Source
 
-Install the dependencies, [build the workflow parser](./DEVELOPMENT.md#workflow-parser) with Cargo,
+Install the dependencies, [build the workflow parser and remote runner](./DEVELOPMENT.md#workflow-parser) with Cargo,
 and prepare a reachable Redis instance:
 
 ```bash
-bun install
-bun run build:workflow-parser
+bun install --frozen-lockfile
+bun run build:native
 docker run --rm -d --name lilac-source-redis -p 127.0.0.1:6380:6379 redis:7-alpine
 
 export REDIS_URL=redis://127.0.0.1:6380
@@ -170,7 +179,7 @@ Telegram supports the full conversation path, workflow cards, and same-surface t
 
 Core divides agent capabilities into three levels:
 
-1. **Level 1**: Run-local tools such as `bash`, file I/O, search, patch, batch, and subagent delegation.
+1. **Level 1**: Run-local tools such as `bash`, file I/O, search, patch, `job`, `schedule`, `find_tools`, `request_secret`, and subagent delegation.
 2. **Level 2**: Callables provided by the HTTP tool server, including web, surface, workflow, MCP, attachments, generation, and SSH.
 3. **Level 3**: `SKILL.md` bundles discovered on disk and loaded on demand.
 
@@ -186,7 +195,7 @@ bun run build
 Connect to another backend:
 
 ```bash
-TOOL_SERVER_BACKEND_URL=http://host:8080 ./apps/tool-bridge/dist/index.js --list
+TOOL_SERVER_BACKEND_URL=http://127.0.0.1:8080 ./apps/tool-bridge/dist/index.js --list
 ```
 
 External plugins go in `DATA_DIR/plugins/<plugin-id>/`. They run in the same process as Core and have the Core process's permissions; read [`PLUGIN_AUTHORING.md`](./PLUGIN_AUTHORING.md) before developing one.
@@ -196,7 +205,7 @@ External plugins go in `DATA_DIR/plugins/<plugin-id>/`. They run in the same pro
 ### Enable Telegram
 
 ```yaml
-configVersion: 2
+configVersion: 3
 
 surface:
   telegram:
@@ -241,7 +250,7 @@ See [`docs/generate-image-openai-compatible.md`](./docs/generate-image-openai-co
 ### Search the Web Through OpenAI
 
 ```yaml
-configVersion: 2
+configVersion: 3
 
 tools:
   web:
@@ -289,7 +298,7 @@ See [`examples/plugins/custom-media/README.md`](./examples/plugins/custom-media/
 This repo uses Bun workspaces:
 
 ```bash
-bun install
+bun install --frozen-lockfile
 bun run ci
 ```
 

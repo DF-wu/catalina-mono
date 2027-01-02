@@ -1,5 +1,8 @@
 import {
+  gateway,
   streamText,
+  wrapLanguageModel,
+  type UserModelMessage,
   NoSuchToolError,
   type AssistantContent,
   type AssistantModelMessage,
@@ -18,6 +21,7 @@ import {
   normalizeToolCallInputValue,
 } from "@stanley2058/lilac-utils/tool-call-input-normalization";
 import {
+  type AiSdkPiAgentOptions,
   canonicalToolName,
   projectAiSdkTextStreamPart,
   extractToolCallsFromMessages,
@@ -47,6 +51,7 @@ export interface AiSdkModelCallInput {
   providerOptions?: Parameters<typeof streamText>[0]["providerOptions"];
   download?: DownloadFunction;
   maxRetries?: number;
+  beforeProviderDispatch?: AiSdkPiAgentOptions["beforeProviderDispatch"];
   abortSignal?: AbortSignal;
   host: {
     emit(event: AgentEvent<ToolSet>): void;
@@ -139,11 +144,45 @@ function normalizeMessageProviderOptions<T extends ModelMessage>(message: T): T 
   };
 }
 
+// The SDK can await downloads and retry a prepared prompt without another agent step.
+// Check each handoff synchronously, with no await between the event and provider dispatch.
+function withDispatchNotices(
+  input: AiSdkModelCallInput,
+  notices: UserModelMessage[],
+): LanguageModel {
+  const model =
+    typeof input.model === "string"
+      ? (globalThis.AI_SDK_DEFAULT_PROVIDER ?? gateway).languageModel(input.model)
+      : input.model;
+  return wrapLanguageModel({
+    model,
+    middleware: {
+      specificationVersion: "v4",
+      wrapStream: ({ model, params }) => {
+        notices.push(...(input.beforeProviderDispatch?.([...input.messages, ...notices]) ?? []));
+        const additions = notices.map(({ content, providerOptions }) => ({
+          role: "user" as const,
+          content:
+            typeof content === "string"
+              ? [{ type: "text" as const, text: content }]
+              : content.filter((part) => part.type === "text"),
+          providerOptions,
+        }));
+        input.host.emit({ type: "model_request_sent" });
+        return model.doStream(
+          additions.length ? { ...params, prompt: [...params.prompt, ...additions] } : params,
+        );
+      },
+    },
+  });
+}
+
 export async function executeAiSdkModelCall(
   input: AiSdkModelCallInput,
 ): Promise<AiSdkModelCallResult> {
+  const notices: UserModelMessage[] = [];
   const result = streamText({
-    model: input.model,
+    model: withDispatchNotices(input, notices),
     instructions: input.system,
     messages: input.messages,
     ...(input.tools === undefined ? {} : { tools: input.tools }),
@@ -488,6 +527,6 @@ export async function executeAiSdkModelCall(
     usage,
     totalUsage,
     reportedUsage,
-    modelInputMessages: input.messages.map(cloneMessage),
+    modelInputMessages: [...input.messages, ...notices].map(cloneMessage),
   };
 }

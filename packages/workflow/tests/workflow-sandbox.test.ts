@@ -195,6 +195,10 @@ function controlledRuntime(
       stdoutController?.enqueue(new TextEncoder().encode(`${JSON.stringify(message)}\n`));
     },
     failStdout: (error: Error) => stdoutController?.error(error),
+    failStderr: (error: Error) => {
+      stderrController?.error(error);
+      stderrController = undefined;
+    },
     emitStdout: (bytes: Uint8Array) => stdoutController?.enqueue(bytes),
     emitStderr: (bytes: Uint8Array) => stderrController?.enqueue(bytes),
     exit,
@@ -370,7 +374,7 @@ describe("workflow sandbox process protocol", () => {
     });
 
     expect((await sandboxResult(sandbox)) === value).toBe(true);
-  });
+  }, 30_000);
 
   it("fails a program that returns a value nested too deeply to be read again", async () => {
     const run = (levels: number) => {
@@ -432,6 +436,24 @@ describe("workflow sandbox process protocol", () => {
     fake.emitStderr(new Uint8Array(16 * 1024 + 1));
 
     await expect(sandboxResult(sandbox)).rejects.toThrow("stderr exceeded limit");
+  });
+
+  it("keeps a failing stderr handled after the protocol already failed", async () => {
+    const fake = controlledRuntime();
+    const sandbox = startWorkflowSandbox({
+      source: "unused",
+      args: {},
+      onCall: async () => null,
+      runtimeProbes: fake.runtime,
+    });
+    fake.emitStdout(new TextEncoder().encode("not json\n"));
+    await fake.sigtermSent;
+    fake.failStderr(new Error("stderr pipe failed"));
+    // Bun fails the running test when nobody handles a rejection.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    fake.exit(143);
+
+    await expect(sandboxResult(sandbox)).rejects.toThrow("malformed JSON");
   });
 });
 

@@ -15,30 +15,39 @@ import { QUESTION_INACTIVITY_TIMEOUT_MS } from "@stanley2058/lilac-request-deliv
 import type { SurfaceQuestionPort } from "@stanley2058/lilac-surface-contracts/question";
 import { nativeSurfaceError } from "./adapter";
 import { nativeFailure } from "@stanley2058/lilac-native-store/errors";
-import type { NativeStore } from "@stanley2058/lilac-native-store/store";
+import type { NativeStore, NativeStoreError } from "@stanley2058/lilac-native-store/store";
+import { isRefusal, LateCloses, STORE_RETRY_MS } from "./store-refusal";
+
+type QuestionOutcome = Result<QuestionAnswers, QuestionServiceError>;
+type ClosedState = "cancelled" | "expired" | "interrupted";
 
 function questionFailure(error: { message: string }): QuestionUnavailable {
   return new QuestionUnavailable({ message: error.message });
 }
 
+function incompleteQuestion() {
+  return nativeSurfaceError(
+    "send-message",
+    nativeFailure("invalid", "Native questions require a complete question call"),
+  );
+}
+
 export class NativeQuestions {
   private readonly syncStops = new Set<() => void>();
+  private readonly lateCloses = new LateCloses();
 
   constructor(private readonly store: NativeStore) {}
 
   readonly port: SurfaceQuestionPort<"native"> = {
     begin: (input) => this.begin(input),
-    present: async () =>
-      Result.err(
-        nativeSurfaceError(
-          "send-message",
-          nativeFailure("invalid", "Native questions require a complete question call"),
-        ),
-      ),
+    present: async () => Result.err(incompleteQuestion()),
+    presentEnd: async () => Result.err(incompleteQuestion()),
+    update: async () => Result.ok(undefined),
     finish: async () => Result.ok(undefined),
     subscribeAnswers: async () => ({
       stop: async () => {
         for (const stop of this.syncStops) stop();
+        this.lateCloses.stop();
       },
     }),
   };
@@ -106,84 +115,101 @@ export class NativeQuestions {
     return this.store.dismissQuestion(actorId, input);
   }
 
-  private waitForReply(
+  /** What the user has made of the question, or null while it is open. */
+  private outcomeOf(
     input: QuestionRequest,
-    initial: NativeQuestion,
-  ): Promise<Result<QuestionAnswers, QuestionServiceError>> {
+    messageId: string,
+  ): Result<QuestionOutcome | null, NativeStoreError> {
+    return Result.gen(function* (this: NativeQuestions) {
+      const { view } = yield* this.read(input.userId, { threadId: input.sessionId, messageId });
+      switch (view.state) {
+        case "pending":
+          return Result.ok(null);
+        case "cancelled":
+          return Result.ok(Result.err(new QuestionCancelled({ message: "Question cancelled" })));
+        case "expired":
+          return Result.ok(Result.err(new QuestionTimedOut({ message: "Question timed out" })));
+      }
+      if (view.state !== "answered" || !view.replyInputId)
+        return Result.ok(
+          Result.err(new QuestionInterrupted({ message: "Question closed without a reply" })),
+        );
+      const reply = yield* this.store.getInput(view.replyInputId);
+      const answers: QuestionAnswers = [
+        {
+          questionId: messageId,
+          answer: {
+            kind: "message",
+            text: reply.text,
+            messageId: reply.messageId,
+            attachmentIds: reply.attachmentIds,
+          },
+        },
+      ];
+      return Result.ok(Result.ok(answers));
+    }, this);
+  }
+
+  private waitForReply(input: QuestionRequest, initial: NativeQuestion): Promise<QuestionOutcome> {
+    const messageId = initial.questionCallId;
     return new Promise((resolve) => {
       let settled = false;
       let unsubscribe = () => {};
       let timeout: ReturnType<typeof setTimeout> | undefined;
-      const settle = (result: Result<QuestionAnswers, QuestionServiceError>) => {
+      let recheck: ReturnType<typeof setTimeout> | undefined;
+      const settle = (result: QuestionOutcome) => {
         if (settled) return;
         settled = true;
         unsubscribe();
         clearTimeout(timeout);
+        clearTimeout(recheck);
         input.signal?.removeEventListener("abort", abort);
         this.syncStops.delete(stop);
         resolve(result);
       };
-      const terminal = (
-        state: "cancelled" | "expired" | "interrupted",
-        error: QuestionServiceError,
-      ) => {
-        check();
-        if (settled) return;
-        const result = this.store
-          .finishQuestion(input.userId, input.sessionId, initial.questionCallId, state)
-          .mapError(questionFailure);
-        settle(result.andThen(() => Result.err(error)));
-      };
-      const abort = () =>
-        terminal("cancelled", new QuestionCancelled({ message: "Question cancelled" }));
-      const stop = () =>
-        terminal("interrupted", new QuestionInterrupted({ message: "Question interrupted" }));
       const check = () => {
-        const result = Result.gen(function* (this: NativeQuestions) {
-          const question = yield* this.read(input.userId, {
-            threadId: input.sessionId,
-            messageId: initial.questionCallId,
-          }).mapError(questionFailure);
-          if (question.view.state === "pending") return Result.ok(null);
-          if (question.view.state === "cancelled")
-            return Result.err(new QuestionCancelled({ message: "Question cancelled" }));
-          if (question.view.state === "expired")
-            return Result.err(new QuestionTimedOut({ message: "Question timed out" }));
-          if (question.view.state !== "answered" || !question.view.replyInputId)
-            return Result.err(
-              new QuestionInterrupted({ message: "Question closed without a reply" }),
-            );
-          const reply = yield* this.store
-            .getInput(question.view.replyInputId)
-            .mapError(questionFailure);
-          const answers: QuestionAnswers = [
-            {
-              questionId: initial.questionCallId,
-              answer: {
-                kind: "message",
-                text: reply.text,
-                messageId: reply.messageId,
-                attachmentIds: reply.attachmentIds,
-              },
-            },
-          ];
-          return Result.ok(answers);
-        }, this);
-        result.match({
-          ok: (answers) => {
-            if (answers) settle(Result.ok(answers));
+        if (settled) return;
+        this.outcomeOf(input, messageId).match({
+          ok: (outcome) => {
+            if (outcome) settle(outcome);
           },
-          err: (error) => settle(Result.err(error)),
+          err: (error) => {
+            if (!isRefusal(error)) return settle(Result.err(questionFailure(error)));
+            clearTimeout(recheck);
+            recheck = setTimeout(check, STORE_RETRY_MS);
+          },
         });
       };
+      const close = (state: ClosedState) =>
+        this.store.finishQuestion(input.userId, input.sessionId, messageId, state);
+      const finish = (state: ClosedState, onRefusal: () => void) => {
+        close(state).match({
+          // An answer that came first counts.
+          ok: check,
+          err: (error) => {
+            if (isRefusal(error)) return onRefusal();
+            settle(Result.err(questionFailure(error)));
+          },
+        });
+      };
+      // Until the store takes the end, the user can still answer.
+      const expire = () =>
+        finish("expired", () => {
+          timeout = setTimeout(expire, STORE_RETRY_MS);
+        });
+      const leave = (state: ClosedState, error: QuestionServiceError) => {
+        finish(state, () => this.lateCloses.add(() => close(state)));
+        settle(Result.err(error));
+      };
+      const abort = () =>
+        leave("cancelled", new QuestionCancelled({ message: "Question cancelled" }));
+      const stop = () =>
+        leave("interrupted", new QuestionInterrupted({ message: "Question interrupted" }));
       this.syncStops.add(stop);
       unsubscribe = this.store.subscribe((threadId) => {
         if (threadId === input.sessionId) check();
       });
-      timeout = setTimeout(
-        () => terminal("expired", new QuestionTimedOut({ message: "Question timed out" })),
-        QUESTION_INACTIVITY_TIMEOUT_MS,
-      );
+      timeout = setTimeout(expire, QUESTION_INACTIVITY_TIMEOUT_MS);
       input.signal?.addEventListener("abort", abort, { once: true });
       if (input.signal?.aborted) abort();
       check();

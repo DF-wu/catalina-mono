@@ -1,4 +1,8 @@
-import { lengthRecoveryContinueMessage } from "../agent-runtime-support";
+import {
+  LENGTH_RECOVERY_CONTINUE_TEXT,
+  lengthRecoveryContinueMessage,
+  MAX_LENGTH_RECOVERIES,
+} from "../agent-runtime-support";
 import { Result } from "better-result";
 import { AgentStateTransitionFailed } from "../agent-runtime-support";
 import { describe, expect, it, spyOn } from "bun:test";
@@ -24,6 +28,7 @@ import {
   computeInputCompactionBudget,
   __autoCompactionInternals,
 } from "../auto-compaction";
+import { buildGeneratedMessage } from "../generated-message";
 import { AiSdkPiAgent } from "../ai-sdk-pi-agent";
 import { commitMessage } from "../message-clone";
 import {
@@ -588,6 +593,20 @@ describe("auto-compaction internals", () => {
     expect(fullOutputWindow.reservedOutputTokens).toBe(100_000);
     expect(fullOutputWindow.safeInputBudget).toBe(400_000);
     expect(fullOutputWindow.inputBudget).toBe(400_000);
+
+    const cappedBudget = (contextLimit: number) =>
+      computeInputCompactionBudget({ contextLimit, outputLimit: 0, thresholdTokens: 200_000 })
+        .inputBudget;
+    expect(cappedBudget(1_000_000)).toBe(200_000);
+    expect(cappedBudget(128_000)).toBe(102_400);
+
+    const earlyWindow = computeInputCompactionBudget({
+      contextLimit: 1_050_000,
+      defaultContext: 272_000,
+      outputLimit: 128_000,
+    });
+    expect(earlyWindow.inputBudget).toBe(217_600);
+    expect(earlyWindow.safeInputBudget).toBe(840_000);
     expect(__autoCompactionInternals.resolveRetainedTailTokenCap(20_000, 20_000)).toBe(5_000);
   });
 
@@ -830,6 +849,64 @@ describe("auto-compaction internals", () => {
     expect(JSON.stringify(agent.state.messages)).toContain("finished answer");
   });
 
+  describe("turns in a row that reach the output limit", () => {
+    let calls = 0;
+    const truncated = () =>
+      streamOf(toolCallPart(`truncated-${(calls += 1)}`, "write_file", "{}"), finish("length"));
+    const written = () =>
+      streamOf(toolCallPart("whole-call", "write_file", "{}"), finish("tool-calls"));
+
+    function writer(turns: () => ReturnType<typeof streamOf>[]) {
+      const model = new MockLanguageModelV4({ doStream: turns() });
+      const agent = new AiSdkPiAgent({
+        system: "test",
+        model,
+        modelSpecifier: "test/main",
+        tools: {
+          write_file: tool({ inputSchema: jsonSchema({ type: "object" }), execute: () => "ok" }),
+        },
+      });
+      return { agent, model };
+    }
+
+    it("fail the run when there are too many", async () => {
+      const { agent, model } = writer(() => [
+        ...Array.from({ length: MAX_LENGTH_RECOVERIES + 1 }, truncated),
+        summaryResponse("never asked"),
+      ]);
+      await expect(agent.prompt("write the file")).rejects.toThrow("limit of its output 4 times");
+      expect(agent.state.error).toContain("limit of its output 4 times");
+      expect(model.doStreamCalls).toHaveLength(MAX_LENGTH_RECOVERIES + 1);
+    });
+
+    it("count from anew after a turn that ends well", async () => {
+      const { agent, model } = writer(() => [
+        ...Array.from({ length: MAX_LENGTH_RECOVERIES }, truncated),
+        written(),
+        ...Array.from({ length: MAX_LENGTH_RECOVERIES }, truncated),
+        summaryResponse("finished"),
+      ]);
+      await agent.prompt("write the file");
+      expect(model.doStreamCalls).toHaveLength(2 * MAX_LENGTH_RECOVERIES + 2);
+      expect(JSON.stringify(agent.state.messages.at(-1))).toContain("finished");
+    });
+
+    it("go on with a message that waits", async () => {
+      const { agent } = writer(() => [
+        ...Array.from({ length: MAX_LENGTH_RECOVERIES + 1 }, truncated),
+        summaryResponse("read the other message"),
+      ]);
+      let turns = 0;
+      agent.subscribe((event) => {
+        if (event.type !== "turn_start") return;
+        turns += 1;
+        if (turns === MAX_LENGTH_RECOVERIES + 1) agent.steer("do something else");
+      });
+      await agent.prompt("write the file");
+      expect(JSON.stringify(agent.state.messages.at(-1))).toContain("read the other message");
+    });
+  });
+
   it("does not execute a length-truncated tool call and closes it before recovery", async () => {
     const mainModel = new MockLanguageModelV4({
       doStream: [
@@ -957,6 +1034,49 @@ describe("auto-compaction internals", () => {
 
     expect(mainCalls).toBe(2);
     expect(summaryCalls).toBe(0);
+  });
+
+  it("counts the tokens of the last answer before the next model call", async () => {
+    let mainCalls = 0;
+    const mainModel = new MockLanguageModelV4({
+      doStream: async () => {
+        mainCalls += 1;
+        if (mainCalls > 1) return summaryResponse("done");
+        return summaryResponse(`long answer ${"x".repeat(12_000)}`, {
+          usage: { ...usage(6_000), outputTokens: { total: 3_000, text: 3_000, reasoning: 0 } },
+        });
+      },
+    });
+    let callsBeforeSummary = 0;
+    const summaryModel = new MockLanguageModelV4({
+      doStream: async () => {
+        callsBeforeSummary = mainCalls;
+        return summaryResponse("Summary of the long answer.");
+      },
+    });
+    const agent = new AiSdkPiAgent({
+      system: "test",
+      model: mainModel,
+      modelSpecifier: "test/main",
+    });
+    const detach = await attachAutoCompaction(agent, {
+      model: "test/main",
+      modelCapability: new ModelCapability({ catalog: emptyCatalog }),
+      summaryModel,
+      thresholdInputSource: "usage",
+      keepRecentTokens: 100,
+      resolveContextLimit: async () => ({ context: 10_000, output: 1_000 }),
+    });
+
+    try {
+      await agent.prompt("first");
+      await agent.prompt("second");
+    } finally {
+      detach();
+    }
+
+    expect(mainCalls).toBe(2);
+    expect(callsBeforeSummary).toBe(1);
   });
 
   it("does not infer fresh-request occupancy from inline media bytes", async () => {
@@ -1172,6 +1292,27 @@ describe("auto-compaction internals", () => {
     expect(agent.state.messages[0]?.content).toContain("<context-compaction>");
     expect(agent.state.messages.at(-2)?.content).toBe("later request");
     expect(agent.state.messages.at(-1)?.role).toBe("assistant");
+  });
+
+  it("compacts for the model's default context window", async () => {
+    const agent = new AiSdkPiAgent({
+      system: "test",
+      model: fakeModel(),
+      modelSpecifier: "custom/private-model",
+    });
+    const resolved = await __autoCompactionInternals.resolveContextLimit({
+      agent,
+      options: {
+        model: "custom/private-model",
+        modelCapability: new ModelCapability({
+          catalog: emptyCatalog,
+          overrides: {
+            "custom/private-model": { limit: { context: 1_000_000, default: 200_000 } },
+          },
+        }),
+      },
+    });
+    expect(resolved).toMatchObject({ contextLimit: 1_000_000, defaultContext: 200_000 });
   });
 
   it("uses explicit context and output limits without fetching model capabilities", async () => {
@@ -2331,7 +2472,7 @@ it("rejects a failed transcript replacement before reporting compaction success"
   }
 });
 
-it("drops a reconstructed threshold trailer when a real user prompt supersedes it", async () => {
+it("leaves a superseded threshold trailer out of the model input only", async () => {
   let modelInput = "";
   const model = new MockLanguageModelV4({
     doStream: async ({ prompt }) => {
@@ -2346,15 +2487,16 @@ it("drops a reconstructed threshold trailer when a real user prompt supersedes i
       throw new Error("stale small marker must not force compaction");
     },
   });
+  const stored: ModelMessage[] = [
+    { role: "user", content: "old request" },
+    { role: "assistant", content: "old response" },
+    lengthRecoveryContinueMessage(),
+  ];
   const agent = new AiSdkPiAgent({
     system: "test",
     model,
     modelSpecifier: "test/main",
-    messages: [
-      { role: "user", content: "old request" },
-      { role: "assistant", content: "old response" },
-      lengthRecoveryContinueMessage(),
-    ],
+    messages: stored,
   });
   const detach = await attachAutoCompaction(agent, {
     model: "test/main",
@@ -2369,16 +2511,15 @@ it("drops a reconstructed threshold trailer when a real user prompt supersedes i
     detach();
   }
 
+  expect(modelInput).toContain("new actual request");
   expect(modelInput).not.toContain("autoCompactionContinue");
+  expect(modelInput).not.toContain(LENGTH_RECOVERY_CONTINUE_TEXT);
   expect(summaryCalls).toBe(0);
-  expect(agent.state.messages.map((message) => message.role)).toEqual([
-    "user",
-    "assistant",
-    "user",
-    "assistant",
+  expect(agent.state.messages.slice(0, stored.length)).toEqual(stored);
+  expect(agent.state.messages.slice(stored.length)).toMatchObject([
+    { role: "user", content: "new actual request" },
+    { role: "assistant" },
   ]);
-  expect(agent.state.messages[2]?.content).toBe("new actual request");
-  expect(JSON.stringify(agent.state.messages)).not.toContain("autoCompactionContinue");
 });
 
 it("compacts an over-budget restored transcript after removing a superseded trailer", async () => {
@@ -2525,6 +2666,22 @@ describe("newest user message", () => {
         replacementSuffixStart: 1,
       },
     ]);
+  });
+
+  it("stays word for word in front of a restart notice", async () => {
+    const notice = buildGeneratedMessage({
+      kind: "restart_notice",
+      id: "restart-1",
+      content: "the server restarted",
+    });
+    const { outcome, agent } = await promptWith({
+      messages: [...answered, { role: "user", content: large }],
+      prompt: notice,
+    });
+
+    expect(outcome).toBe("completed");
+    expect(JSON.stringify(agent.state.messages[0])).toContain("Condensed history.");
+    expect(agent.state.messages[1]).toEqual({ role: "user", content: large });
   });
 
   it("stays word for word when the steps after it are summarized", async () => {

@@ -113,6 +113,7 @@ describe("durable workflow store minimal dispatch schema", () => {
       db.run("DROP INDEX idx_workflow_runs_claim");
       db.run("DROP INDEX idx_workflow_waits_deadline");
       db.run("DROP INDEX idx_workflow_runs_origin_user");
+      db.run("DROP TRIGGER workflow_run_card_due");
       db.run("DELETE FROM workflow_schema_migrations WHERE version >= 28");
       expect(
         db
@@ -318,7 +319,7 @@ describe("durable workflow store minimal dispatch schema", () => {
       db.close();
     }
   });
-  for (const historicalVersion of [25, 26, 27, 28, 29]) {
+  for (const historicalVersion of [25, 26, 27, 28, 29, 30]) {
     it(`opens v${historicalVersion} online only after the blob migration baseline`, () => {
       const db = new Database(":memory:");
       try {
@@ -367,6 +368,79 @@ describe("durable workflow store minimal dispatch schema", () => {
       }
     });
   }
+  it("finds the cards that an earlier version left behind the end of their run", () => {
+    const file = emptyDbPath("cards-left-behind");
+    const db = new Database(file);
+    let store: DurableWorkflowStore | null = null;
+    try {
+      applyWorkflowSchemaMigrations(db);
+      store = new DurableWorkflowStore(file);
+      const cards = { behind: 30, shown: 31, running: null } as const;
+      for (const [runId, changedAt] of Object.entries(cards)) {
+        store.createInvocation({
+          revision: revision(),
+          run: { ...run(), runId },
+        });
+        store.upsertSurfaceBinding({
+          runId,
+          target: { platform: "discord", channelId: "channel", replyToMessageId: null },
+          messageRef: { platform: "discord", channelId: "channel", messageId: `card-${runId}` },
+          lastRenderedSha256: null,
+          lastError: null,
+          retryCount: 0,
+          nextAttemptAt: null,
+          permanentFailure: null,
+          createdAt: 20,
+          updatedAt: changedAt ?? 20,
+        });
+      }
+      db.run(`DROP TRIGGER workflow_run_card_due;
+        DELETE FROM workflow_schema_migrations WHERE version = 30`);
+      for (const runId of ["behind", "shown"])
+        store.transitionRun({ runId, from: "queued", to: "cancelled", now: 30 });
+
+      expect(applyWorkflowSchemaMigrations(db).isOk()).toBe(true);
+      const nextAttempts = Object.keys(cards).map(
+        (runId) => store?.getSurfaceBinding(runId).unwrap()?.nextAttemptAt,
+      );
+      expect(nextAttempts).toEqual([0, null, null]);
+    } finally {
+      store?.close();
+      db.close();
+      rmSync(file, { force: true });
+    }
+  });
+
+  it("marks the card with each change of the run, unless it waits for its next attempt", () => {
+    const store = new DurableWorkflowStore(dbPath("card-due"));
+    try {
+      store.createInvocation({ revision: revision(), run: run() });
+      const { runId } = run();
+      const card: WorkflowSurfaceBinding = {
+        runId,
+        target: { platform: "discord", channelId: "channel", replyToMessageId: null },
+        messageRef: { platform: "discord", channelId: "channel", messageId: "card" },
+        lastRenderedSha256: null,
+        lastError: null,
+        retryCount: 0,
+        nextAttemptAt: null,
+        permanentFailure: null,
+        createdAt: 20,
+        updatedAt: 20,
+      };
+      const nextAttemptAt = () => store.getSurfaceBinding(runId).unwrap()?.nextAttemptAt;
+      store.upsertSurfaceBinding(card);
+      expect(store.tryClaimRun({ runId, claimerId: "engine", now: 20 })).not.toBeNull();
+      expect(nextAttemptAt()).toBe(0);
+
+      store.upsertSurfaceBinding({ ...card, retryCount: 1, nextAttemptAt: 1_000 });
+      expect(store.transitionRun({ runId, from: "running", to: "failed", now: 20 })).toBe(true);
+      expect(nextAttemptAt()).toBe(1_000);
+    } finally {
+      store.close();
+    }
+  });
+
   it("rejects workflow databases migrated by an unknown future runtime", () => {
     const file = emptyDbPath("future-schema");
     const db = new Database(file);
@@ -929,7 +1003,6 @@ describe("durable workflow store minimal dispatch schema", () => {
             },
           },
           now: 21,
-          staleOwnerBefore: 21,
         });
       expect(dispatch(oldEpoch)).not.toBeNull();
       expect(dispatch(liveEpoch)).not.toBeNull();
@@ -1002,7 +1075,6 @@ describe("durable workflow store minimal dispatch schema", () => {
           platform: "unknown",
           policy,
           now: 21,
-          staleOwnerBefore: 21,
         }),
       ).toMatchObject({ state: "dispatched" });
       expect(JSON.stringify(store.getWorkflowRequestDispatchPolicy("agent-request").unwrap())).toBe(
@@ -1034,7 +1106,6 @@ describe("durable workflow store minimal dispatch schema", () => {
           platform: "unknown",
           policy: refreshedFallbackPolicy,
           now: 22,
-          staleOwnerBefore: 22,
         }),
       ).toMatchObject({ state: "dispatched" });
       expect(JSON.stringify(store.getWorkflowRequestDispatchPolicy("agent-request").unwrap())).toBe(
@@ -1058,7 +1129,6 @@ describe("durable workflow store minimal dispatch schema", () => {
             },
           },
           now: 23,
-          staleOwnerBefore: 23,
         }),
       ).toBeNull();
       expect(JSON.stringify(store.getWorkflowRequestDispatchPolicy("agent-request").unwrap())).toBe(
@@ -1131,7 +1201,6 @@ describe("durable workflow store minimal dispatch schema", () => {
           platform: "unknown",
           policy: { ...policy, stableNamedContinuation },
           now: 21,
-          staleOwnerBefore: 21,
         });
       expect(authorize()).toBeNull();
       expect(

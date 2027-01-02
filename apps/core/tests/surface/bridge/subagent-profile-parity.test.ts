@@ -152,6 +152,7 @@ describe("subagent permission profile prompts", () => {
         reasoningDisplay: config.agent.reasoningDisplay,
         systemPrompt,
         sessionId: "child-session",
+        anthropicPromptCacheTtl: "5m",
         blobStore,
       });
       await blobStore.close({ deadlineAtMs: Date.now() + 1_000 });

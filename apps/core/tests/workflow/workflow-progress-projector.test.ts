@@ -30,8 +30,11 @@ import {
   SurfaceMessageNotFound,
   SurfaceOperationPartiallyCompleted,
   SurfaceOperationUnsupported,
+  SurfacePermissionDenied,
   SurfaceRateLimited,
   SurfaceUnavailable,
+  type FindCardOptions,
+  type PostedCard,
   type SurfaceOperationError,
 } from "@stanley2058/lilac-surface-contracts/adapter";
 import { createDiscordWorkflowProgressPort } from "@stanley2058/lilac-surface-discord/discord-runtime-descriptor";
@@ -57,6 +60,7 @@ import {
 } from "@stanley2058/lilac-workflow/durable-workflow-store";
 import { startWorkflowActionResolver as startWorkflowActionResolverProduction } from "@stanley2058/lilac-workflow/workflow-action-resolver";
 import { sha256 } from "@stanley2058/lilac-workflow/workflow-definition";
+import type { WorkflowSurfaceBinding } from "@stanley2058/lilac-workflow/workflow-domain";
 import { WorkflowProgressProjector } from "@stanley2058/lilac-workflow/workflow-progress-projector";
 import { migratedWorkflowDb } from "../../../../packages/workflow/tests/helpers/migrated-workflow-db";
 const HASH_A = "a".repeat(64);
@@ -156,6 +160,9 @@ class ProjectionAdapter extends SurfaceAdapterStub {
   readonly contents: ContentOpts[] = [];
   readonly messages = new Map<string, SurfaceMessage>();
   readonly removedRemoteMessageIds = new Set<string>();
+  readonly cardKeys: Array<string | undefined> = [];
+  readonly cardKeysSince: Array<number | undefined> = [];
+  readonly sent: ContentOpts[] = [];
   sends = 0;
   edits = 0;
   editAttempts = 0;
@@ -169,7 +176,10 @@ class ProjectionAdapter extends SurfaceAdapterStub {
   constructor(readonly platform: "discord" | "github" | "telegram" = "discord") {
     super();
   }
-  override async sendMsg(session: SessionRef, content: ContentOpts, _opts?: SendOpts) {
+  override async sendMsg(session: SessionRef, content: ContentOpts, opts?: SendOpts) {
+    this.cardKeys.push(opts?.cardKey);
+    this.cardKeysSince.push(opts?.cardKeySince);
+    this.sent.push(content);
     if (this.sendRejection) {
       const rejection = this.sendRejection.value;
       this.sendRejection = null;
@@ -214,6 +224,25 @@ class ProjectionAdapter extends SurfaceAdapterStub {
       ts: Date.now(),
     });
     this.removedRemoteMessageIds.delete(ref.messageId);
+    return Result.ok(ref);
+  }
+  /** The messages that Core has not heard of. */
+  readonly posted: PostedCard[] = [];
+  searches = 0;
+  searchFailure: SurfaceOperationError | null = null;
+  searchedFor: Array<string | undefined> = [];
+  async findCard(session: SessionRef, { requestId, isCard }: FindCardOptions) {
+    this.searches += 1;
+    this.searchedFor.push(requestId);
+    if (this.searchFailure) return Result.err(this.searchFailure);
+    const card = this.posted.find(isCard);
+    if (!card) return Result.ok(null);
+    const ref = {
+      platform: "discord",
+      channelId: session.channelId,
+      messageId: card.messageId,
+    } as const;
+    this.messages.set(card.messageId, { ref, session, userId: "bot", text: card.text, ts: 0 });
     return Result.ok(ref);
   }
   override async readMsg(ref: MsgRef) {
@@ -847,6 +876,46 @@ describe("WorkflowProgressProjector", () => {
     expect(adapter.edits).toBe(0);
     expect(store.listSurfaceBindings().unwrap()).toHaveLength(1);
   });
+  it.each([
+    { refused: "upsertSurfaceBinding", dueAgain: null },
+    { refused: "commitSurfaceProjection", dueAgain: 0 },
+    { refused: "getRun", dueAgain: null },
+  ] as const)("draws the card of an ended run after the store refused $refused", async (row) => {
+    const clock = { now: 100 };
+    const scheduler = new FakeProjectionScheduler(clock);
+    const adapter = new ProjectionAdapter();
+    await using fixture = createProjectorFixture({
+      adapter,
+      now: () => clock.now,
+      scheduleTimeout: scheduler.scheduleTimeout,
+      coalesceMs: 0,
+      minEditIntervalMs: 0,
+    });
+    const { store, projector } = fixture;
+    createInvocation(store);
+    store.cancelRunAndChildren({ runId: "run-1", now: 50, detail: "Cancelled" });
+    const full = new DurableWorkflowSqliteDriverFailure({ code: "SQLITE_FULL", message: "full" });
+    const refused = spyOn(store, row.refused).mockImplementation(() => {
+      if (row.refused === "getRun") return Result.err(full);
+      throw full;
+    });
+    projector.requestProjection("run-1");
+    scheduler.advanceTo(100);
+    await scheduler.whenScheduledAt(1_100);
+    scheduler.advanceTo(1_100);
+    await scheduler.whenScheduledAt(3_100);
+    refused.mockRestore();
+    expect(store.getSurfaceBinding("run-1").unwrap()?.messageRef ?? null).toBeNull();
+
+    scheduler.advanceTo(3_100);
+    await projector.stop();
+
+    expect(store.getSurfaceBinding("run-1").unwrap()).toMatchObject({
+      messageRef: { platform: "discord" },
+      nextAttemptAt: row.dueAgain,
+    });
+    expect(new Set(adapter.cardKeys).size).toBe(1);
+  });
   it("coalesces repeated wakeups into one changed-state edit", async () => {
     const adapter = new ProjectionAdapter();
     const edited = Promise.withResolvers<void>();
@@ -1219,7 +1288,7 @@ describe("WorkflowProgressProjector", () => {
           messageRef: recreated,
           lastError: null,
           retryCount: 0,
-          nextAttemptAt: null,
+          nextAttemptAt: 0,
         });
         expect(store.getSurfaceBinding("run-1").unwrap()?.lastRenderedSha256).not.toBe(HASH_A);
 
@@ -1324,7 +1393,7 @@ describe("WorkflowProgressProjector", () => {
       rmSync(dbPath, { force: true });
     }
   });
-  it("clears a missing edit target and recreates the card on the next projection", async () => {
+  it("keeps the missing edit identity and recreates the card on the next projection", async () => {
     const dbPath = tempDbPath("workflow-projector-missing-edit");
     const store = new DurableWorkflowStore(migratedWorkflowDb(dbPath));
     const adapter = new ProjectionAdapter();
@@ -1349,7 +1418,7 @@ describe("WorkflowProgressProjector", () => {
         "initial progress card could not be created",
       );
       expect(store.getSurfaceBinding("run-1").unwrap()).toMatchObject({
-        messageRef: null,
+        messageRef: firstRef,
         lastRenderedSha256: null,
         retryCount: 1,
         lastError: "Workflow progress message was not found",
@@ -1366,6 +1435,505 @@ describe("WorkflowProgressProjector", () => {
       rmSync(dbPath, { force: true });
     }
   });
+  const unavailable = (operation: "send-message" | "edit-message" | "list-messages") =>
+    new SurfaceUnavailable({ platform: "discord", operation, message: "Discord is unavailable" });
+  const cancelRun = (store: DurableWorkflowStore, now: number) =>
+    expect(store.transitionRun({ runId: "run-1", from: "queued", to: "cancelled", now })).toBe(
+      true,
+    );
+  /** Another life of Core, which has only the store. */
+  const restart = (
+    { bus, store, adapter }: Pick<ProjectorFixture, "bus" | "store" | "adapter">,
+    now: () => number,
+  ) =>
+    createWorkflowProgressProjectorForTest({
+      bus,
+      store,
+      ports: projectionPorts(adapter),
+      subscriptionId: "projector-restarted",
+      now,
+    });
+
+  it("draws an end that came in the millisecond of the last draw, after a restart", async () => {
+    await using fixture = createProjectorFixture({ now: () => 20 });
+    const { store, adapter, projector } = fixture;
+    createInvocation(store);
+    await projector.ensureInitialCard("run-1");
+    cancelRun(store, 20);
+    expect(store.getSurfaceBinding("run-1").unwrap()?.nextAttemptAt).toBe(0);
+    await projector.stop();
+
+    const next = restart(fixture, () => 20);
+    await next.reconcile();
+    expect(adapter.contents.at(-1)?.text).toContain("**Cancelled**");
+    await next.stop();
+  });
+
+  it("draws an end that came while the card was being drawn", async () => {
+    await using fixture = createProjectorFixture({ now: () => 20 });
+    const { store, adapter, projector } = fixture;
+    createInvocation(store);
+    await projector.ensureInitialCard("run-1");
+    expect(store.tryClaimRun({ runId: "run-1", claimerId: "engine", now: 20 })).not.toBeNull();
+    const edit = adapter.editMsg.bind(adapter);
+    using _edit = spyOn(adapter, "editMsg").mockImplementationOnce(async (ref, content) => {
+      expect(
+        store.transitionRun({ runId: "run-1", from: "running", to: "cancelled", now: 20 }),
+      ).toBe(true);
+      return await edit(ref, content);
+    });
+    await projector.reconcile();
+    expect(adapter.contents.at(-1)?.text).not.toContain("**Cancelled**");
+    expect(store.getSurfaceBinding("run-1").unwrap()?.nextAttemptAt).toBe(0);
+
+    await projector.reconcile();
+    expect(adapter.contents.at(-1)?.text).toContain("**Cancelled**");
+    expect(store.getSurfaceBinding("run-1").unwrap()?.nextAttemptAt).toBeNull();
+  });
+
+  it("keeps a card due from the check until the draw", async () => {
+    await using fixture = createProjectorFixture({ now: () => 20 });
+    const { store, adapter, projector } = fixture;
+    createInvocation(store);
+    await projector.ensureInitialCard("run-1");
+    expect(store.tryClaimRun({ runId: "run-1", claimerId: "engine", now: 20 })).not.toBeNull();
+    const edit = adapter.editMsg.bind(adapter);
+    using _edit = spyOn(adapter, "editMsg").mockImplementationOnce(async (ref, content) => {
+      expect(adapter.reads).toBe(1);
+      expect(store.getSurfaceBinding("run-1").unwrap()?.nextAttemptAt).toBe(0);
+      return await edit(ref, content);
+    });
+    await projector.reconcile();
+    expect(adapter.edits).toBe(1);
+  });
+
+  it("creates a card again under the same name, and then brings it up to date", async () => {
+    let now = 20;
+    await using fixture = createProjectorFixture({ now: () => now });
+    const { store, adapter, projector } = fixture;
+    createInvocation(store);
+    adapter.sendFailure = unavailable("send-message");
+    await expect(projector.ensureInitialCard("run-1")).rejects.toThrow("could not be created");
+    adapter.sendFailure = null;
+    now = 1_020;
+    await projector.ensureInitialCard("run-1");
+    expect(adapter.cardKeys).toHaveLength(2);
+    expect(adapter.cardKeys[0]).toBeString();
+    expect(adapter.cardKeys[1]).toBe(adapter.cardKeys[0]);
+
+    // Discord may have returned the first message, with what the run was then.
+    await projector.reconcile();
+    expect(adapter.edits).toBe(1);
+
+    // A new card for a deleted one needs a name of its own, because Discord still remembers the first.
+    adapter.messages.clear();
+    await projector.reconcile();
+    expect(adapter.cardKeys).toHaveLength(3);
+    expect(adapter.cardKeys[2]).not.toBe(adapter.cardKeys[0]);
+  });
+
+  describe("when Core ends between the record of a card and its message", () => {
+    /** The run has ended before its card was first drawn. */
+    function endedRun(store: DurableWorkflowStore): void {
+      createInvocation(store);
+      cancelRun(store, 20);
+    }
+
+    const recordOf = (store: DurableWorkflowStore): WorkflowSurfaceBinding => ({
+      runId: "run-1",
+      target: store.getRun("run-1").unwrap()!.progressTarget!,
+      messageRef: null,
+      lastRenderedSha256: null,
+      lastError: null,
+      retryCount: 0,
+      nextAttemptAt: null,
+      permanentFailure: null,
+      createdAt: 20,
+      updatedAt: 20,
+    });
+
+    it("posts the card of a run that has ended at the next start, once", async () => {
+      await using fixture = createProjectorFixture({ now: () => 20 });
+      const { store, adapter, projector } = fixture;
+      endedRun(store);
+      using _send = spyOn(adapter, "sendMsg").mockRejectedValueOnce(new Error("Core ends here"));
+      await expect(projector.ensureInitialCard("run-1")).rejects.toThrow("Core ends here");
+      await projector.stop();
+      expect(store.getSurfaceBinding("run-1").unwrap()?.messageRef).toBeNull();
+
+      const next = restart(fixture, () => 1_020);
+      await next.reconcile();
+      expect(adapter.sends).toBe(1);
+      expect(adapter.contents.at(-1)?.text).toContain("**Cancelled**");
+      await restart(fixture, () => 2_020).reconcile();
+      expect(adapter.sends).toBe(1);
+    });
+
+    it("posts it also when the surface had refused the card under an earlier configuration", async () => {
+      await using fixture = createProjectorFixture({ now: () => 20 });
+      const { store, adapter, projector } = fixture;
+      endedRun(store);
+      store.upsertSurfaceBinding({
+        ...recordOf(store),
+        permanentFailure: {
+          operation: "send",
+          reason: "unsupported",
+          configurationRevision: "earlier",
+          message: "refused",
+          failedAt: 20,
+        },
+      });
+      using _send = spyOn(adapter, "sendMsg").mockRejectedValueOnce(new Error("Core ends here"));
+      await expect(projector.ensureInitialCard("run-1")).rejects.toThrow("Core ends here");
+      await projector.stop();
+
+      await restart(fixture, () => 1_020).reconcile();
+      expect(adapter.sends).toBe(1);
+    });
+
+    it("posts no card for an ended run whose record an earlier version has left without a message", async () => {
+      await using fixture = createProjectorFixture({ now: () => 20 });
+      const { store, adapter, projector } = fixture;
+      endedRun(store);
+      store.upsertSurfaceBinding(recordOf(store));
+      await projector.reconcile();
+      expect(adapter.sends).toBe(0);
+    });
+  });
+
+  describe("a card that an earlier start may have posted", () => {
+    const LATER = 20 + 5 * 60_000 + 1;
+    const HEADING = "## audit\nAudit routes\n\n**Queued** · 0s";
+
+    function createUnheard() {
+      const clock = { now: 20 };
+      const fixture = createProjectorFixture({ now: () => clock.now });
+      const { store, adapter, projector } = fixture;
+      return { clock, fixture, store, adapter, projector };
+    }
+
+    /** A start of Core sends the card, and dies before it hears of it. */
+    async function postUnheard() {
+      const { clock, fixture, store, adapter, projector } = createUnheard();
+      createInvocation(store);
+      adapter.sendFailure = unavailable("send-message");
+      await expect(projector.ensureInitialCard("run-1")).rejects.toThrow("could not be created");
+      adapter.sendFailure = null;
+      await projector.stop();
+      const actionIds = adapter.sent.at(-1)!.actions!.map(({ actionId }) => actionId);
+      return { clock, fixture, store, adapter, actionIds, next: restart(fixture, () => clock.now) };
+    }
+
+    it.each(["its buttons", "its heading"])("is found by %s and not posted again", async (by) => {
+      const { clock, fixture, store, adapter, actionIds, next } = await postUnheard();
+      await using _ = fixture;
+      const byButtons = by === "its buttons";
+      expect(actionIds).not.toEqual([]);
+      adapter.posted.push({
+        messageId: "unheard",
+        text: byButtons ? "anything" : HEADING,
+        actionIds: byButtons ? actionIds : [],
+        isDated: !byButtons,
+      });
+
+      clock.now = LATER;
+      await next.ensureInitialCard("run-1");
+
+      expect({ sends: adapter.sends, edits: adapter.edits }).toEqual({ sends: 0, edits: 1 });
+      expect(adapter.searchedFor).toEqual([store.getRun("run-1").unwrap()!.origin.requestId!]);
+      expect(store.getSurfaceBinding("run-1").unwrap()?.messageRef?.messageId).toBe("unheard");
+      await next.stop();
+    });
+
+    it.each([
+      { shows: "how the run has ended", change: (text: string) => text, sends: 0 },
+      {
+        shows: "another end",
+        change: (text: string) => text.replace("**Cancelled**", "**Failed**"),
+        sends: 1,
+      },
+      {
+        shows: "how the run has ended, with an earlier time of the next run",
+        change: (text: string) => `${text}\nNext run: <t:1:R>`,
+        sends: 0,
+      },
+    ])("that is of another date and shows $shows is posted again $sends times", async (row) => {
+      const { clock, fixture, store, adapter, projector } = createUnheard();
+      await using _ = fixture;
+      createInvocation(store);
+      cancelRun(store, clock.now);
+      adapter.sendFailure = unavailable("send-message");
+      await expect(projector.ensureInitialCard("run-1")).rejects.toThrow("could not be created");
+      adapter.sendFailure = null;
+      await projector.stop();
+      const { text, actions } = adapter.sent.at(-1)!;
+      expect(actions).toEqual([]);
+      adapter.posted.push({
+        messageId: "unheard",
+        text: row.change(text!),
+        actionIds: [],
+        isDated: false,
+      });
+
+      clock.now = LATER;
+      const next = restart(fixture, () => clock.now);
+      await next.ensureInitialCard("run-1");
+      expect({ searches: adapter.searches, sends: adapter.sends }).toEqual({
+        searches: 1,
+        sends: row.sends,
+      });
+      await next.stop();
+    });
+
+    it("is not posted again while the store cannot say whose buttons it has", async () => {
+      const { clock, fixture, store, adapter, actionIds, next } = await postUnheard();
+      await using _ = fixture;
+      adapter.posted.push({ messageId: "unheard", text: HEADING, actionIds, isDated: true });
+      clock.now = LATER;
+      const failure = new DurableWorkflowSqliteDriverFailure({ code: "SQLITE_IOERR", message: "" });
+      using _read = spyOn(store, "getSurfaceActionByTokenSha256").mockReturnValueOnce(
+        Result.err(failure),
+      );
+
+      await expect(next.ensureInitialCard("run-1")).rejects.toBe(failure);
+      expect(adapter.sends).toBe(0);
+
+      await next.ensureInitialCard("run-1");
+      expect({ sends: adapter.sends, edits: adapter.edits }).toEqual({ sends: 0, edits: 1 });
+      expect(store.getSurfaceBinding("run-1").unwrap()?.messageRef?.messageId).toBe("unheard");
+      await next.stop();
+    });
+
+    it("is posted when the channel only has cards of other runs", async () => {
+      const { clock, fixture, store, adapter, next } = await postUnheard();
+      await using _ = fixture;
+      createInvocation(store, { runId: "run-2" });
+      await next.ensureInitialCard("run-2");
+      const other = store.getSurfaceBinding("run-2").unwrap()!.messageRef!.messageId;
+      adapter.posted.push(
+        { messageId: other, text: HEADING, actionIds: [], isDated: true },
+        { messageId: "of-other-buttons", text: HEADING, actionIds: ["unknown"], isDated: true },
+        {
+          messageId: "of-other-workflow",
+          text: "## audit\nOther routes",
+          actionIds: [],
+          isDated: true,
+        },
+      );
+
+      clock.now = LATER;
+      const sends = adapter.sends;
+      await next.ensureInitialCard("run-1");
+
+      expect(adapter.searches).toBe(1);
+      expect(adapter.sends).toBe(sends + 1);
+      await next.stop();
+    });
+
+    it("is not looked for while the surface still knows its key", async () => {
+      const { clock, fixture, adapter, next } = await postUnheard();
+      await using _ = fixture;
+      clock.now = LATER - 1;
+      await next.ensureInitialCard("run-1");
+      expect({ searches: adapter.searches, sends: adapter.sends }).toEqual({
+        searches: 0,
+        sends: 1,
+      });
+      await next.stop();
+    });
+
+    it("is sent only for as long as the surface knows its key, counted from its record or from the last search", async () => {
+      const { clock, fixture, adapter, next } = await postUnheard();
+      await using _ = fixture;
+      expect(adapter.cardKeysSince).toEqual([20]);
+      adapter.sendFailure = unavailable("send-message");
+      clock.now = LATER - 1;
+      await expect(next.ensureInitialCard("run-1")).rejects.toThrow();
+      expect(adapter.cardKeysSince).toEqual([20, 20]);
+
+      clock.now += 300_000;
+      await expect(next.ensureInitialCard("run-1")).rejects.toThrow();
+      expect(adapter.cardKeysSince).toEqual([20, 20, clock.now]);
+      await next.stop();
+    });
+
+    it.each([
+      {
+        when: "the clock has been set back since",
+        failure: unavailable("send-message"),
+        now: 30_000_000,
+        later: 20_000_000,
+      },
+      {
+        when: "the last attempt has failed for a reason of its own",
+        failure: new SurfacePermissionDenied({
+          platform: "discord",
+          operation: "send-message",
+          message: "Missing Access",
+        }),
+        now: 20,
+        later: LATER,
+      },
+    ])("is looked for when $when", async ({ failure, now, later }) => {
+      const { clock, fixture, store, adapter, projector } = createUnheard();
+      await using _ = fixture;
+      clock.now = now;
+      createInvocation(store);
+      adapter.sendFailure = failure;
+      await expect(projector.ensureInitialCard("run-1")).rejects.toThrow("could not be created");
+      adapter.sendFailure = null;
+      const binding = store.getSurfaceBinding("run-1").unwrap()!;
+      store.upsertSurfaceBinding({ ...binding, nextAttemptAt: 0 });
+      const actionIds = adapter.sent.at(-1)!.actions!.map(({ actionId }) => actionId);
+      adapter.posted.push({ messageId: "unheard", text: "anything", actionIds, isDated: false });
+
+      clock.now = later;
+      await projector.ensureInitialCard("run-1");
+      expect({ searches: adapter.searches, sends: adapter.sends }).toEqual({
+        searches: 1,
+        sends: 0,
+      });
+      expect(store.getSurfaceBinding("run-1").unwrap()?.messageRef?.messageId).toBe("unheard");
+    });
+
+    it("waits when the surface cannot say whether it is there", async () => {
+      const { clock, fixture, adapter, next } = await postUnheard();
+      await using _ = fixture;
+      clock.now = LATER;
+      adapter.searchFailure = unavailable("list-messages");
+      await expect(next.ensureInitialCard("run-1")).rejects.toThrow();
+      expect(adapter.sends).toBe(0);
+
+      adapter.searchFailure = null;
+      clock.now += 300_000;
+      await next.ensureInitialCard("run-1");
+      expect({ searches: adapter.searches, sends: adapter.sends }).toEqual({
+        searches: 2,
+        sends: 1,
+      });
+      await next.stop();
+    });
+
+    it("is posted when the surface refuses to list its messages", async () => {
+      const { clock, fixture, adapter, next } = await postUnheard();
+      await using _ = fixture;
+      clock.now = LATER;
+      adapter.searchFailure = new SurfacePermissionDenied({
+        platform: "discord",
+        operation: "list-messages",
+        message: "Missing Access",
+      });
+      await next.ensureInitialCard("run-1");
+      expect(adapter.sends).toBe(1);
+      await next.stop();
+    });
+  });
+
+  it("writes a card once more after an edit that nobody has heard back from", async () => {
+    let now = 20;
+    await using fixture = createProjectorFixture({ now: () => now });
+    const { store, adapter, projector } = fixture;
+    createInvocation(store);
+    await projector.ensureInitialCard("run-1");
+    cancelRun(store, now);
+    adapter.editOperationFailure = unavailable("edit-message");
+    await projector.reconcile();
+    adapter.editOperationFailure = null;
+    now = 1_020;
+    await projector.ensureInitialCard("run-1");
+    expect(adapter.edits).toBe(1);
+    expect(store.getSurfaceBinding("run-1").unwrap()?.nextAttemptAt).toBe(121_020);
+
+    now = 121_020;
+    await projector.ensureInitialCard("run-1");
+    expect(adapter.edits).toBe(2);
+    expect(store.getSurfaceBinding("run-1").unwrap()?.nextAttemptAt).toBeNull();
+  });
+
+  it("does not bring back the deleted card of an ended run", async () => {
+    let now = 20;
+    await using fixture = createProjectorFixture({ now: () => now });
+    const { store, adapter, projector } = fixture;
+    createInvocation(store);
+    await projector.ensureInitialCard("run-1");
+    await projector.stop();
+    cancelRun(store, now);
+    const next = restart(fixture, () => now);
+    await next.reconcile();
+    adapter.messages.clear();
+
+    now = 120_020;
+    await next.ensureInitialCard("run-1");
+    expect(adapter.sends).toBe(1);
+    expect(store.getSurfaceBinding("run-1").unwrap()?.nextAttemptAt).toBeNull();
+    await next.stop();
+  });
+
+  it("takes a press on a button of an earlier draw, and draws again after a refused one", async () => {
+    await using fixture = createProjectorFixture({ now: () => 20 });
+    const { store, adapter, projector } = fixture;
+    createInvocation(store);
+    const messageRef = await projector.ensureInitialCard("run-1");
+    const [pause, cancel] = [actionToken(adapter, "Pause"), actionToken(adapter, "Cancel")];
+    await projector.stop();
+    expect(store.tryClaimRun({ runId: "run-1", claimerId: "engine", now: 20 })).not.toBeNull();
+    const next = restart(fixture, () => 20);
+    await next.reconcile();
+    expect(actionToken(adapter, "Pause")).not.toBe(pause);
+
+    const press = (token: string) =>
+      appliedSurfaceActionStatus(
+        store.applySurfaceAction({
+          tokenSha256: sha256(token),
+          platform: "discord",
+          userId: "user-1",
+          messageRef,
+          now: 21,
+        }),
+      );
+    expect(press(cancel)).toBe("applied");
+    await next.reconcile();
+    const { edits } = adapter;
+    expect(press(pause)).toBe("stale");
+    await next.reconcile();
+    expect(adapter.edits).toBe(edits + 1);
+    await next.stop();
+  });
+
+  it("offers a new button when a run is resumed and paused again between two draws", async () => {
+    await using fixture = createProjectorFixture({ now: () => 20 });
+    const { store, adapter, projector } = fixture;
+    createInvocation(store);
+    const messageRef = await projector.ensureInitialCard("run-1");
+    const pause = actionToken(adapter, "Pause");
+    await projector.stop();
+    expect(store.tryClaimRun({ runId: "run-1", claimerId: "engine", now: 20 })).not.toBeNull();
+    const next = restart(fixture, () => 20);
+    await next.reconcile();
+    const newerPause = actionToken(adapter, "Pause");
+
+    const press = (token: string) =>
+      appliedSurfaceActionStatus(
+        store.applySurfaceAction({
+          tokenSha256: sha256(token),
+          platform: "discord",
+          userId: "user-1",
+          messageRef,
+          now: 21,
+        }),
+      );
+    expect(press(pause)).toBe("applied");
+    await next.reconcile();
+    const resume = actionToken(adapter, "Resume");
+    expect(press(resume)).toBe("applied");
+    expect(press(newerPause)).toBe("applied");
+    await next.reconcile();
+
+    expect(actionToken(adapter, "Resume")).not.toBe(resume);
+    expect(press(actionToken(adapter, "Resume"))).toBe("applied");
+    await next.stop();
+  });
+
   it("does not republish or reproject completed durable action outbox entries after restart", async () => {
     const dbPath = tempDbPath("workflow-action-outbox");
     let store = new DurableWorkflowStore(migratedWorkflowDb(dbPath));
@@ -1544,6 +2112,42 @@ describe("WorkflowProgressProjector", () => {
       await resolver?.stop();
     }
   });
+  it.each(["markActionOutboxPublished", "recordActionOutboxFailure"] as const)(
+    "goes on when the database refuses %s once",
+    async (method) => {
+      await using fixture = createProjectorFixture({ now: () => 20 });
+      const { store, adapter, raw, bus, projector } = fixture;
+      createInvocation(store);
+      const messageRef = await projector.ensureInitialCard("run-1");
+      store.applySurfaceAction({
+        tokenSha256: sha256(actionToken(adapter, "Pause")),
+        platform: "discord",
+        userId: "user-1",
+        messageRef,
+        now: 21,
+      });
+      if (method === "recordActionOutboxFailure")
+        raw.outboxPublicationFailure = new Error("outbox transport unavailable");
+      const refused = spyOn(store, method).mockImplementationOnce(() => {
+        throw new DurableWorkflowSqliteDriverFailure({
+          code: "SQLITE_FULL",
+          message: "database or disk is full",
+        });
+      });
+      const resolver = await startWorkflowActionResolver({
+        bus,
+        store,
+        subscriptionId: `outbox-${method}`,
+        now: () => 30,
+      });
+      try {
+        expect(refused).toHaveBeenCalledTimes(1);
+        expect(store.listPendingActionOutboxEvents(10000).unwrap()).toHaveLength(2);
+      } finally {
+        await resolver.stop();
+      }
+    },
+  );
   it("applies a button press again after its store failed", async () => {
     await using fixture = createProjectorFixture({ now: () => 20 });
     const { store, adapter, bus, projector } = fixture;
@@ -1931,7 +2535,7 @@ describe.each(["discord", "github"] as const)("%s workflow progress port contrac
           }),
         ),
         retryCount: 0,
-        nextAttemptAt: null,
+        nextAttemptAt: 121_020,
         lastError: null,
         permanentFailure: null,
       });
@@ -1947,7 +2551,7 @@ describe.each(["discord", "github"] as const)("%s workflow progress port contrac
         "initial progress card could not be created",
       );
       expect(store.getSurfaceBinding("run-1").unwrap()).toMatchObject({
-        messageRef: null,
+        messageRef: partialRef,
         lastRenderedSha256: null,
         retryCount: 1,
         lastError: "Workflow progress message was not found",
@@ -2016,7 +2620,7 @@ describe.each(["discord", "github"] as const)("%s workflow progress port contrac
       expect(send).toHaveBeenCalledTimes(2);
       expect(store.getSurfaceBinding("run-1").unwrap()).toMatchObject({
         retryCount: 0,
-        nextAttemptAt: null,
+        nextAttemptAt: reason === "unavailable" ? 0 : null,
         lastError: null,
       });
     },
@@ -2192,7 +2796,7 @@ describe.each(["discord", "github"] as const)("%s workflow progress port contrac
       expect(send).toHaveBeenCalledTimes(2);
       expect(store.getSurfaceBinding("run-1").unwrap()).toMatchObject({
         permanentFailure: null,
-        nextAttemptAt: null,
+        nextAttemptAt: 0,
       });
     } finally {
       send.mockRestore();
@@ -2431,7 +3035,7 @@ describe.each(["discord", "github"] as const)("%s workflow progress port contrac
     });
   });
 
-  it("authorizes actions only for the correlated identity, platform, channel, and message and commits outbox atomically", async () => {
+  it("authorizes actions only for the correlated identity, platform, and channel, on any message, and commits outbox atomically", async () => {
     await using fixture = createProjectorFixture({
       adapter: new ProjectionAdapter(platform),
       now: () => 20,
@@ -2450,7 +3054,6 @@ describe.each(["discord", "github"] as const)("%s workflow progress port contrac
       { platform, userId: "wrong-user", messageRef },
       { platform: otherPlatform, userId: "user-1", messageRef: wrongPlatformRef },
       { platform, userId: "user-1", messageRef: { ...messageRef, channelId: "wrong-channel" } },
-      { platform, userId: "user-1", messageRef: { ...messageRef, messageId: "wrong-message" } },
     ] as const;
     for (const attempt of attempts) {
       expect(
@@ -2464,7 +3067,7 @@ describe.each(["discord", "github"] as const)("%s workflow progress port contrac
           tokenSha256,
           platform,
           userId: "user-1",
-          messageRef,
+          messageRef: { ...messageRef, messageId: "other-copy" },
           now: 22,
         }),
       ),
@@ -2543,7 +3146,7 @@ describe.each(["discord", "github"] as const)("%s workflow progress port contrac
         END`);
 
     await expect(projector.ensureInitialCard("run-1")).rejects.toThrow(
-      "reject atomic workflow action revocation",
+      "Durable workflow SQLite operation failed",
     );
     expect(store.getSurfaceBinding("run-1").unwrap()?.permanentFailure).toBeNull();
     expect(store.getSurfaceActionByTokenSha256(tokenSha256).unwrap()?.expiresAt).toBe(

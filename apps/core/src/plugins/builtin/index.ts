@@ -7,6 +7,7 @@ import { createBuiltinLocalToolsPlugin } from "./local-tools";
 import { createBuiltinOrchestratePlugin } from "./orchestrate";
 import { createBuiltinQuestionPlugin } from "./question";
 import { createBuiltinRequestSecretPlugin } from "./request-secret";
+import { createBuiltinSchedulePlugin } from "./schedule";
 import {
   createBuiltinAttachmentPlugin,
   createBuiltinCodexPlugin,
@@ -26,6 +27,7 @@ import {
 
 export function createBuiltinCoreToolPlugins(
   discordSearch?: Parameters<typeof createBuiltinSurfacePlugin>[0],
+  nativeOwnerId?: string,
 ): CoreToolPlugin[] {
   return [
     createBuiltinLocalToolsPlugin(),
@@ -46,6 +48,7 @@ export function createBuiltinCoreToolPlugins(
     createBuiltinQuestionPlugin(),
     createBuiltinRequestSecretPlugin(),
     createBuiltinJobPlugin(),
+    createBuiltinSchedulePlugin(nativeOwnerId),
     createBuiltinContextPlugin(),
     createBuiltinOrchestratePlugin(),
     createBuiltinWebPlugin(),

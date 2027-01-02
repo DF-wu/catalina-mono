@@ -231,4 +231,17 @@ export type SendOpts = {
   notifyReply?: boolean;
   /** Disable all Discord notifications (mentions + reply ping). */
   silent?: boolean;
+  /**
+   * Names a card with buttons, or another message that must not come twice. Another send with the same key returns the
+   * first message, as it is, for as long as the surface remembers it: some minutes on Discord. Other surfaces ignore
+   * the key.
+   */
+  cardKey?: string;
+  /**
+   * When the surface can first have got the key, by the clock of Core. Without it, this is the first send. The surface
+   * fails the send, also one of its own retries, as soon as it may have forgotten the key.
+   */
+  cardKeySince?: number;
+  /** Recheck before posting a relay failure notice after a channel lookup. */
+  mayStillWrite?: () => boolean;
 };

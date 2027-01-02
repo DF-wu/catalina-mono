@@ -18,7 +18,6 @@ import {
   LOST_FILES_ERROR,
   opensTurn,
   UNCERTAIN_SEND_ERROR,
-  UNSENT_ERROR,
   type PendingInput,
 } from "./pending-input";
 import type { Attachment, UploadReference } from "./types";
@@ -100,9 +99,13 @@ export function storedSend(
   };
 }
 
-function unsentError(send: StoredSend): string {
-  if (send.filesLost) return LOST_FILES_ERROR;
-  return send.error ?? UNSENT_ERROR;
+/**
+ * Nothing here shows whether Core has the send, not even a refusal. A later try goes out without a stored
+ * trace when the browser database hangs.
+ */
+function restoredError({ input, filesLost, error }: StoredSend): string {
+  if (filesLost && !input) return LOST_FILES_ERROR;
+  return error ? `${UNCERTAIN_SEND_ERROR} Last error: ${error}` : UNCERTAIN_SEND_ERROR;
 }
 
 export function restoredInput(send: StoredSend): PendingInput {
@@ -125,9 +128,9 @@ export function restoredInput(send: StoredSend): PendingInput {
     restored: { opensTurn: send.opensTurn },
     filesLost: send.filesLost,
     questionClosed: send.questionClosed,
-    ...(send.input
-      ? { input: send.input, state: "uncertain", error: UNCERTAIN_SEND_ERROR }
-      : { state: "rejected", error: unsentError(send) }),
+    input: send.input,
+    state: "uncertain",
+    error: restoredError(send),
   };
 }
 
@@ -148,26 +151,29 @@ export type SendCache = Partial<
 >;
 
 /** Brings the stored sends of one thread in line with a change of its pending ones. */
-export function storePendingChange(
+export async function storePendingChange(
   cache: SendCache,
   scope: CacheScope,
   threadId: string,
   before: readonly PendingInput[],
   after: readonly PendingInput[],
   uploads: readonly Attachment[],
-): void {
+): Promise<void> {
+  const writes: (Promise<void> | undefined)[] = [];
   const previous = new Map(before.map((entry) => [entry.commandId, entry]));
   for (const entry of after) {
     const old = previous.get(entry.commandId);
     if (old === entry) continue;
     if (entry.state === "accepted") {
-      void cache.deleteSend?.(scope, threadId, entry.commandId);
+      writes.push(cache.deleteSend?.(scope, threadId, entry.commandId));
       continue;
     }
     const send = storedSend(entry, uploads);
-    if (old) void cache.updateSend?.(scope, threadId, send);
-    else void cache.createSend?.(scope, threadId, send);
+    const store = old ? cache.updateSend : cache.createSend;
+    writes.push(store?.call(cache, scope, threadId, send));
   }
   const kept = new Set(after.map((entry) => entry.commandId));
-  for (const id of previous.keys()) if (!kept.has(id)) void cache.deleteSend?.(scope, threadId, id);
+  for (const id of previous.keys())
+    if (!kept.has(id)) writes.push(cache.deleteSend?.(scope, threadId, id));
+  await Promise.all(writes);
 }

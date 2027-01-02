@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { type CoreConfig } from "@stanley2058/lilac-utils";
 import { type ModelMessage } from "ai";
-import { buildPersistedHeartbeatMessages } from "../../../src/surface/bridge/bus-agent-runner";
 import {
   appendConfiguredAliasPromptBlock,
   appendAdditionalSessionMemoBlock,
   buildHeartbeatOverlayForRequest,
+  buildRestrictedSessionOverlay,
   buildSurfaceMetadataOverlay,
   resolveSessionAdditionalPrompts,
 } from "../../../src/surface/bridge/bus-agent-runner/prompt-overlays";
@@ -162,12 +162,31 @@ describe("heartbeat overlays", () => {
       requestId: "discord:1:2",
       sessionId: "chan",
       runProfile: "primary",
+      safetyMode: "trusted",
       nowMs: 0,
     });
 
     expect(overlay).toContain("Heartbeat Context");
-    expect(overlay).toContain("sourceSessionId='chan'");
-    expect(overlay).toContain("sourceRequestId='discord:1:2'");
+    expect(overlay).toContain("sessionId='chan'");
+    expect(overlay).toContain("requestId='discord:1:2'");
+    expect(overlay).toContain(
+      "target 'heartbeat', with the destination in the note: 'keep an eye on X'",
+    );
+    expect(overlay).toContain("all: true");
+  });
+
+  it("leaves out the heartbeat in a restricted session, which cannot schedule", () => {
+    const overlay = buildHeartbeatOverlayForRequest({
+      cfg: { surface: { heartbeat: { enabled: true } } } as unknown as Pick<CoreConfig, "surface">,
+      requestId: "discord:1:2",
+      sessionId: "chan",
+      runProfile: "primary",
+      safetyMode: "restricted",
+      nowMs: 0,
+    });
+
+    expect(overlay).toBeNull();
+    expect(buildRestrictedSessionOverlay()).toContain("You cannot schedule later work here.");
   });
 
   it("adds heartbeat quiet-hours context for heartbeat session", () => {
@@ -192,19 +211,12 @@ describe("heartbeat overlays", () => {
       requestId: "heartbeat:1",
       sessionId: "__heartbeat__",
       runProfile: "primary",
+      safetyMode: "trusted",
       nowMs: Date.UTC(2026, 2, 11, 23, 30, 0),
     });
 
     expect(overlay).toContain("Heartbeat Quiet Hours");
     expect(overlay).toContain("Current local quiet-hours state: inside");
-  });
-});
-
-describe("buildPersistedHeartbeatMessages", () => {
-  it("stores heartbeat summary as a single assistant message", () => {
-    expect(buildPersistedHeartbeatMessages("summary")).toEqual([
-      { role: "assistant", content: "summary" },
-    ]);
   });
 });
 

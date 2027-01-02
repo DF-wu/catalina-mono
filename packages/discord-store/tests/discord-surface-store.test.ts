@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { DiscordSurfaceStore } from "../src/discord-surface-store";
 
@@ -25,6 +29,110 @@ describe("discord surface store message relations", () => {
       ["newer", 200],
       ["older", 100],
     ]);
+    store.close();
+  });
+  it("goes on when a write fails", () => {
+    const store = new DiscordSurfaceStore(":memory:");
+    const { db } = store as unknown as { db: Database };
+    db.run("DROP TABLE discord_user_names");
+    store.upsertUserName({ userId: "user", username: "user", updatedTs: 1 });
+    store.upsertChannelName({ channelId: "channel", name: "general", updatedTs: 1 });
+    expect(store.getChannelName("channel")?.name).toBe("general");
+    store.close();
+  });
+  it("keeps the id of a name that cannot be read", () => {
+    const store = new DiscordSurfaceStore(":memory:");
+    const { db } = store as unknown as { db: Database };
+    for (const table of [
+      "discord_user_names",
+      "discord_user_ids_by_username",
+      "discord_channel_names",
+    ])
+      db.run(`DROP TABLE ${table}`);
+    expect(store.getUserName("user")).toBeNull();
+    expect(store.getUserIdByUsername("name")).toBeNull();
+    expect(store.getChannelName("channel")).toBeNull();
+    store.close();
+  });
+
+  it("upgrades a relay store without inventing fingerprints for old rows", () => {
+    const directory = mkdtempSync(join(tmpdir(), "lilac-old-relays-"));
+    const file = join(directory, "discord-surface.db");
+    try {
+      new DiscordSurfaceStore(file).close();
+      const old = new Database(file);
+      old.run("DROP INDEX idx_discord_relay_messages_pending");
+      old.run("ALTER TABLE discord_relay_messages DROP COLUMN post_hash");
+      old.run(`INSERT INTO discord_relay_messages VALUES
+        ('old', 'channel', 'message', 'native', 'web', 'owner', 'user', 'steer', 1)`);
+      old.close();
+      const reopened = new DiscordSurfaceStore(file);
+      expect(reopened.getRelayMessageByMessageId("channel", "message")).toMatchObject({
+        nonce: "old",
+        post_hash: null,
+      });
+      reopened.close();
+    } finally {
+      rmSync(directory, { recursive: true });
+    }
+  });
+
+  it("matches a pending relay to its reply target until Discord confirms its id", () => {
+    const store = new DiscordSurfaceStore(":memory:");
+    const post = { content: "question", replyToMessageId: "parent" };
+    const relay = {
+      channelId: "channel",
+      sourcePlatform: "native",
+      sourceThreadId: "web",
+      sourceUserId: "owner",
+      discordUserId: "user",
+      mode: "steer",
+      createdTs: 1,
+    };
+    store.insertRelayMessage({ ...relay, nonce: "old" });
+    store.insertRelayMessage({ ...relay, nonce: "new", post });
+    expect(store.findPendingRelayForHistory("channel", 2, { content: "question" })).toBeNull();
+    expect(store.findPendingRelayForHistory("channel", 2, post)?.nonce).toBe("new");
+    store.bindRelayMessage({ nonce: "new", channelId: "channel", messageId: "relay", ts: 3 });
+    expect(store.findPendingRelayForHistory("channel", 2, post)).toBeNull();
+    store.close();
+  });
+
+  it("binds a relay at the next read of its message after a refused write", () => {
+    const store = new DiscordSurfaceStore(":memory:");
+    const { db } = store as unknown as { db: Database };
+    store.insertRelayMessage({
+      nonce: "nonce",
+      channelId: "channel",
+      sourcePlatform: "native",
+      sourceThreadId: "web",
+      sourceUserId: "owner",
+      discordUserId: "user",
+      mode: "steer",
+      createdTs: 1,
+    });
+    const bind = () =>
+      store.bindRelayMessage({ nonce: "nonce", channelId: "channel", messageId: "relay", ts: 2 });
+    for (const write of ["INSERT ON discord_relay_refs", "UPDATE ON discord_relay_messages"]) {
+      db.run(
+        `CREATE TRIGGER refuse BEFORE ${write} BEGIN SELECT RAISE(ABORT, 'database is full'); END`,
+      );
+      bind();
+      expect(store.getRelayMessageByNonce("nonce")?.message_id).toBeNull();
+      db.run("DROP TRIGGER refuse");
+    }
+    bind();
+    expect(store.getRelayMessageByMessageId("channel", "relay")?.nonce).toBe("nonce");
+    expect(store.listRelaySourcesForChannel("channel")).toHaveLength(1);
+
+    db.run("DROP TABLE discord_relay_refs");
+    store.insertRelayRef({
+      channelId: "channel",
+      messageId: "output",
+      nonce: "nonce",
+      kind: "output",
+      ts: 3,
+    });
     store.close();
   });
   it("stores and reads relation metadata", () => {

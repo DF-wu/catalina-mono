@@ -7,8 +7,21 @@ import { authFailure } from "../src/auth";
 import { nativeFailure } from "@stanley2058/lilac-native-store/errors";
 import { afterEach, describe, expect, test, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
-import { createMemoryBlobStore } from "@stanley2058/lilac-blob-storage";
+import {
+  BlobAdapterFailure,
+  BlobReadSourceFailure,
+  BlobResolveTimeout,
+  type BlobRefV1,
+  createMemoryBlobStore,
+} from "@stanley2058/lilac-blob-storage";
+import {
+  ResourceCacheUnavailable,
+  ResourceNotFound,
+} from "@stanley2058/lilac-transcript/resource/errors";
 import { Result } from "better-result";
+import { event, text } from "./helpers/native-output";
+import { createOutputFileSnapshots } from "../src/resources-live";
+import { projectNativeOutput } from "../src/output-projection";
 import { NativeStore } from "@stanley2058/lilac-native-store/store";
 import { NativeResourceService, NativeUploadSettlementFailed } from "../src/resources";
 import {
@@ -19,7 +32,7 @@ import { NativeDisplayImages } from "../src/display-image";
 import { Semaphore } from "@stanley2058/lilac-workflow/workflow-semaphore";
 import { ResourceOriginAdapterRegistry } from "@stanley2058/lilac-transcript/resource/origin";
 import { TemporaryTranscriptStore } from "../../transcript/tests/helpers/migrated-transcript-db";
-import { hasHeicDecoder, heicBytes } from "../../../apps/core/tests/test-support/heic";
+import { hasHeicDecoder, heicBytes } from "../../transcript/tests/resource/heic-decoder";
 
 const opened: TemporaryTranscriptStore[] = [];
 afterEach(() => {
@@ -102,7 +115,150 @@ async function fixture() {
   };
 }
 
+async function snapshotFixture() {
+  const f = await fixture();
+  const reads: string[] = [];
+  const snapshot = createOutputFileSnapshots({
+    files: {
+      readRunFile: async (_actor, _thread, path) => {
+        reads.push(path);
+        return Result.ok({
+          path: path === "./file.txt" ? "/workspace/file.txt" : path,
+          bytes: Buffer.from(f.bytes),
+        });
+      },
+    },
+    resources: f.service,
+    threadId: f.thread.id,
+    starterId: () => "alice",
+    sessionId: "session",
+    getSafetyMode: () => "trusted",
+  });
+  return { reads, snapshot };
+}
+
 describe("native resources", () => {
+  test("a split code example stays literal and equivalent destinations share a snapshot", async () => {
+    const { reads, snapshot } = await snapshotFixture();
+    for (const [index, marker] of ["> ~~~", "    ~~~", "- ~~~", "\t~~~", "~~~extra"].entries()) {
+      const position = index + 1;
+      await snapshot(
+        event(text(position, "~~~md\n" + "x".repeat(8200) + "\n\n" + marker + "\n\n")),
+      );
+      const example = "![Example](./example.png)\n~~~\n";
+      const result = await snapshot(
+        event(text(position, example + "[A](./file.txt) [B](/workspace/file.txt)"), "attempt", 2),
+      );
+      if (result.payload.type !== "text") throw new Error("Expected text");
+      expect(reads).not.toContain("./example.png");
+      expect(result.payload.linkedUploadIds).toHaveLength(1);
+      const href = "/api/resources/" + result.payload.linkedUploadIds![0];
+      expect(result.payload.text).toBe(example + "[A](" + href + ") [B](" + href + ")");
+    }
+    await snapshot(event(text(6, "    ~~~\n\n")));
+    await snapshot(event(text(6, "[Real](./real.txt)"), "attempt", 2));
+    expect(reads).toContain("./real.txt");
+  });
+
+  test.each([
+    [
+      "a table with backticks in separate cells",
+      "| Name | Report |\n| --- | --- |\n| ` | [B](./file.txt) |\n| ` | x |",
+    ],
+    ["math", "$$\n![Example](./ignored.png)\n$$\n\n[B](./file.txt)"],
+    ["a bracket-heavy example", "~~~\n" + "]".repeat(2001) + "\n~~~\n\n[B](./file.txt)"],
+    ["a long example", "```ts\n" + "line\n".repeat(5001) + "```\n\n[B](./file.txt)"],
+  ])("captures only rendered links in %s", async (_name, source) => {
+    const { reads, snapshot } = await snapshotFixture();
+    const result = await snapshot(event(text(1, source)));
+    expect(reads).toEqual(["./file.txt"]);
+    if (result.payload.type !== "text") throw new Error("Expected text");
+    expect(result.payload.text).toBe(
+      source.replace("./file.txt", "/api/resources/" + result.payload.linkedUploadIds![0]),
+    );
+  });
+
+  test("delegated files survive delayed replay and expire after parent rewind", async () => {
+    const { native, thread, service, bytes, advanceClock } = await fixture();
+    const receipt = native
+      .acceptInput("alice", {
+        threadId: thread.id,
+        commandId: "parent",
+        historyGeneration: 0,
+        mode: "prompt",
+        text: "Research",
+        attachmentIds: [],
+        skillIds: [],
+      })
+      .unwrap();
+    const input = native.prepareInput(receipt.inputId).unwrap()!;
+    native.settleInput(input.id, "admitted").unwrap();
+    const stream = native
+      .ensureAgentStream({
+        parentThreadId: thread.id,
+        parentRequestId: input.requestId,
+        requestId: "child",
+        runId: "job",
+        messages: [],
+        state: "running",
+        startedAt: 1,
+      })
+      .unwrap();
+    const pendingOutput = { turnId: stream.turnId, run: 1 };
+    const stage = async () =>
+      (
+        await service.ingest("alice", thread.id, {
+          filename: "file.txt",
+          mediaType: "text/plain",
+          bytes,
+          pendingOutput,
+        })
+      ).unwrap();
+    const upload = await stage();
+    await stage();
+    native.settleAgentStream(stream, "complete").unwrap();
+    advanceClock(25 * 60 * 60_000);
+    expect(service.reconcileReferences().unwrap()).toBe(0);
+    const link = {
+      ...text(1, "[A](/api/resources/" + upload.id + ")"),
+      linkedUploadIds: [upload.id],
+    };
+    const output = { ...event(link), ...pendingOutput, threadId: stream.id };
+    native
+      .projectTurn(stream.id, 0, output.eventId, stream.turnId, (slot, prior) =>
+        native
+          .publishUpload("alice", upload.id, { turnKept: true })
+          .map(() => projectNativeOutput(slot, output, prior)),
+      )
+      .unwrap();
+    const end = {
+      ...event({ type: "terminal", state: "complete" }, "attempt", 2),
+      ...pendingOutput,
+      threadId: stream.id,
+    };
+    native
+      .projectTurn(stream.id, 0, end.eventId, stream.turnId, (slot, prior) =>
+        Result.ok(projectNativeOutput(slot, end, prior)),
+      )
+      .unwrap();
+    expect(service.reconcileReferences().unwrap()).toBe(1);
+    expect(service.authorize("bob", upload.resourceUri!).isOk()).toBe(true);
+    native.markInputCompleted(input.id).unwrap();
+    const rewind = native
+      .beginRewind("alice", {
+        threadId: thread.id,
+        commandId: "rewind",
+        turnId: input.turnId!,
+        historyGeneration: 0,
+        revision: native.getThreadRecord(thread.id).unwrap().revision,
+      })
+      .unwrap();
+    native.finishMutation(thread.id, rewind.historyGeneration!).unwrap();
+    expect(native.getUpload(upload.id).unwrap().published).toBe(false);
+    expect(service.reconcileReferences().unwrap()).toBe(1);
+    expect(service.authorize("alice", upload.resourceUri!).isErr()).toBe(true);
+  });
+
   test("rejects first admission of an expired upload and preserves an accepted command retry", async () => {
     const f = await fixture();
     const acceptedUpload = (await f.service.upload("alice", f.reserve().id, f.source())).unwrap();
@@ -287,6 +443,35 @@ describe("native resources", () => {
     expect((await f.service.upload("alice", upload.id, f.source())).status).toBe("error");
   });
 
+  test("a later try counts as progress, but not for ever", async () => {
+    const f = await fixture();
+    const { id, size } = f.reserve();
+    const progress = () => f.service.uploadProgress(id);
+    const breakOffAfter = async (bytes: number) => {
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(f.bytes.slice(0, bytes));
+          controller.close();
+        },
+      });
+      expect((await f.service.upload("alice", id, source)).isErr()).toBe(true);
+      return progress();
+    };
+    const first = await breakOffAfter(5);
+    const second = await breakOffAfter(4);
+    expect(second).toBeGreaterThan(first);
+
+    const seen: number[] = [];
+    for (let tries = 0; tries < 10; tries += 1) seen.push(await breakOffAfter(5));
+    expect(seen.at(-1)).toBe(seen.at(-2)!);
+    expect(await breakOffAfter(6)).toBeGreaterThan(seen.at(-1)!);
+
+    const last = progress();
+    (await f.service.upload("alice", id, f.source())).unwrap();
+    expect(progress()).toBeGreaterThan(last);
+    expect(progress()).toBe(3 * size);
+  });
+
   test("shutdown propagates failed-state persistence failures", async () => {
     const f = await fixture();
     const upload = f.reserve();
@@ -414,6 +599,94 @@ describe("native resources", () => {
       "bob",
     ))!;
     expect(invalid.status).toBe(416);
+  });
+
+  test("the storage is told to keep bytes only after their record names them", async () => {
+    const f = await fixture();
+    const upload = f.reserve();
+    const kept: unknown[] = [];
+    const adopt = f.blobs.adopt.bind(f.blobs);
+    // The storage does what it was told, and its answer is lost.
+    const lost = spyOn(f.blobs, "adopt").mockImplementationOnce(async (handle) => {
+      kept.push((await adopt(handle)).unwrap().objectId);
+      return Result.err(new BlobResolveTimeout({ message: "No answer" }));
+    });
+    const recorded = () =>
+      f.resources
+        .listNativeResourceReferences()
+        .unwrap()
+        .map(({ resourceId }) => {
+          const record = f.resources.getRetained(resourceId).unwrap();
+          return record?.cache?.blob.objectId;
+        });
+    expect((await f.service.upload("alice", upload.id, f.source())).isErr()).toBe(true);
+    expect(recorded()).toEqual(kept as string[]);
+
+    const ready = (await f.service.upload("alice", upload.id, f.source())).unwrap();
+
+    lost.mockRestore();
+    expect(ready.state).toBe("ready");
+    expect(recorded()).not.toEqual(kept as string[]);
+    expect(await f.blobs.delete({ version: 1, objectId: String(kept[0]) })).toMatchObject({
+      value: "absent",
+    });
+    expect(
+      new TextDecoder().decode(
+        (await f.service.readBytes("alice", ready.resourceUri!)).unwrap().bytes,
+      ),
+    ).toBe("hello world");
+  });
+
+  test("a file answers 503 while its storage fails, and 404 when it is gone", async () => {
+    const f = await fixture();
+    const ready = (await f.service.upload("alice", f.reserve().id, f.source())).unwrap();
+    const get = async () =>
+      (await f.service.handle(new Request(`http://lilac/api/resources/${ready.id}`), "alice"))
+        ?.status;
+    const failing = spyOn(f.access, "open").mockResolvedValueOnce(
+      Result.err(new ResourceCacheUnavailable({ retryable: true, message: "No answer" })),
+    );
+    expect(await get()).toBe(503);
+    failing.mockResolvedValueOnce(Result.err(new ResourceNotFound({ message: "Gone" })));
+    expect(await get()).toBe(404);
+    failing.mockRestore();
+    expect(await get()).toBe(200);
+  });
+
+  test("a file answers 503 when its storage breaks off a read, and then has its bytes again", async () => {
+    const f = await fixture();
+    const ready = (await f.service.upload("alice", f.reserve().id, f.source())).unwrap();
+    const get = () =>
+      f.service.handle(new Request(`http://lilac/api/resources/${ready.id}`), "alice");
+    const { blob } = f.service.authorize("alice", ready.resourceUri!).unwrap().cache!;
+    spyOn(f.blobs, "open").mockResolvedValueOnce(Result.ok(brokenRead(blob, f.bytes.slice(0, 5))));
+    expect((await get())?.status).toBe(503);
+    const again = await get();
+    expect(again?.status).toBe(200);
+    expect(await again?.text()).toBe("hello world");
+  });
+
+  test("a text preview answers 503 when its storage breaks off a read, and then has its text", async () => {
+    const f = await fixture();
+    const bytes = new TextEncoder().encode("line\n".repeat(40_000));
+    const ready = (
+      await f.service.ingest("alice", f.thread.id, {
+        filename: "notes.txt",
+        mediaType: "text/plain",
+        bytes,
+      })
+    ).unwrap();
+    const { blob } = f.service.authorize("alice", ready.resourceUri!).unwrap().cache!;
+    const get = () =>
+      f.service.handle(new Request(`http://lilac/api/resources/${ready.id}/preview`), "alice");
+    // Core finds the type of the file in these bytes, so the read breaks off after that.
+    spyOn(f.blobs, "open").mockResolvedValueOnce(
+      Result.ok(brokenRead(blob, bytes.slice(0, 65_536))),
+    );
+    expect((await get())?.status).toBe(503);
+    const again = await get();
+    expect(again?.status).toBe(200);
+    expect(await again?.json()).toMatchObject({ byteLength: bytes.byteLength });
   });
 
   test("native ownership cannot reparent resources and release permits existing maintenance", async () => {
@@ -1002,6 +1275,23 @@ test("public avatar URLs round-trip encoded user IDs and reject malformed encodi
   ).toBe(400);
 });
 
+/** The storage sends these bytes, and then its connection is gone. */
+function brokenRead(ref: BlobRefV1, bytes: Uint8Array) {
+  let pulls = 0;
+  return {
+    ref,
+    stream: new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulls++ === 0) return controller.enqueue(bytes);
+        controller.error(new Error("The storage reset the connection"));
+      },
+    }),
+    completion: Promise.resolve(
+      Result.err(new BlobReadSourceFailure({ message: "The storage reset the connection" })),
+    ),
+  };
+}
+
 async function retainedDiscordAttachment(bytes: Uint8Array, filename: string, mediaType: string) {
   const f = await fixture();
   const id = `r1_${"a".repeat(32)}` as const;
@@ -1118,6 +1408,30 @@ test("retained transcript files support previews and ranges without exposing blo
   ))!;
   expect(preview.status).toBe(200);
   expect(await preview.json()).toMatchObject({ text: "hello world" });
+
+  const unreachable = new BlobAdapterFailure({
+    kind: "unavailable",
+    operation: "read",
+    message: "No answer",
+  });
+  const status = async (suffix = "") =>
+    (await service.handle(new Request(`http://local/api/resources/xo_test${suffix}`), "owner"))
+      ?.status;
+  const resolving = spyOn(f.blobs, "resolve");
+  const opening = spyOn(f.blobs, "open");
+  for (const suffix of ["", "/preview"]) {
+    resolving.mockResolvedValueOnce(Result.err(unreachable));
+    expect(await status(suffix)).toBe(503);
+    resolving.mockResolvedValueOnce(
+      Result.err(new BlobResolveTimeout({ message: "Still uploading" })),
+    );
+    expect(await status(suffix)).toBe(503);
+    opening.mockResolvedValueOnce(Result.err(unreachable));
+    expect(await status(suffix)).toBe(503);
+    opening.mockResolvedValueOnce(Result.ok(brokenRead(blob, f.bytes.slice(0, 5))));
+    expect(await status(suffix)).toBe(503);
+    expect(await status(suffix)).toBe(200);
+  }
   (await f.blobs.delete(blob)).unwrap();
   expect(
     (await service.handle(new Request("http://local/api/resources/xo_test"), "owner"))?.status,

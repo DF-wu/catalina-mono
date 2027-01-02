@@ -20,7 +20,7 @@ import {
 } from "@stanley2058/lilac-event-bus";
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
 import { APICallError, jsonSchema, tool, type ModelMessage, type ToolSet } from "ai";
-import { MockLanguageModelV4 } from "ai/test";
+import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { Result } from "better-result";
 import { createMemoryBlobStore, type BlobStore } from "@stanley2058/lilac-blob-storage";
 import { AiSdkPiAgent } from "@stanley2058/lilac-agent";
@@ -52,6 +52,20 @@ import { useTestBlobStore } from "./bus-agent-runner-test-support";
 import { projectAssistantTextHistory } from "@stanley2058/lilac-transcript/assistant-text-history";
 
 useTestBlobStore();
+
+/** A model that loses its connection after its first words. */
+function brokenTextStep(text: string) {
+  const error = Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
+  return {
+    stream: simulateReadableStream({
+      chunks: [
+        { type: "text-start" as const, id: "text" },
+        { type: "text-delta" as const, id: "text", delta: text },
+        { type: "error" as const, error },
+      ],
+    }),
+  };
+}
 
 function skipReplyPluginManager() {
   const toolset = level1TestToolset();
@@ -163,6 +177,7 @@ describe("startBusAgentRunner production path", () => {
             requestClient: "discord",
             queue: "prompt",
             raw: originRaw("discord", "user-a", sessionId, "first"),
+            safetyMode: "trusted",
             messages: [
               {
                 role: "user",
@@ -214,6 +229,53 @@ describe("startBusAgentRunner production path", () => {
       await harness.close();
       (await blobStore.close({ deadlineAtMs: Date.now() + 1_000 })).unwrap();
     }
+  });
+
+  it("takes back the text of a model that breaks off before it asks again", async () => {
+    const config = parseCoreConfigV2ToUniversal({});
+    config.models.main = { model: "openai/primary" };
+    config.models.capability = FICTIONAL_OPENAI_MODELS;
+    config.agent.retry = { enabled: true, maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0 };
+    let calls = 0;
+    await using harness = await startScriptedRunner({
+      config,
+      createAgent: (options) =>
+        new AiSdkPiAgent({
+          ...options,
+          model: new MockLanguageModelV4({
+            modelId: "primary",
+            doStream: async () =>
+              ++calls === 1 ? brokenTextStep("Half an") : level1TextStep("Done."),
+          }),
+        }),
+    });
+    const requestId = "github:retried-text:request";
+    const lifecycle = await harness.observe(requestId);
+    const shown = Promise.withResolvers<{ streamed: string; finalText: string }>();
+    let streamed = "";
+    const subscription = (
+      await harness.bus.subscribeTopic(
+        outReqTopic(requestId),
+        { mode: "tail", offset: { type: "begin" } },
+        async (message) => {
+          if (message.type === lilacEventTypes.EvtAgentOutputDeltaText)
+            streamed += message.data.delta;
+          if (message.type === lilacEventTypes.EvtAgentOutputTextReset)
+            streamed = message.data.text;
+          if (message.type === lilacEventTypes.EvtAgentOutputResponseText)
+            shown.resolve({ streamed, finalText: message.data.finalText });
+          return Result.ok(undefined);
+        },
+        () => "dead-letter",
+      )
+    ).unwrap();
+
+    await harness.publish({ requestId, sessionId: "retried-text", text: "answer me" });
+
+    await expect(lifecycle.terminal).resolves.toBe("resolved");
+    expect(calls).toBe(2);
+    expect(await shown.promise).toEqual({ streamed: "Done.", finalText: "Done." });
+    (await subscription.stop()).unwrap();
   });
 
   it("publishes OpenAI phases and honors a final-answer NO_REPLY", async () => {
@@ -444,8 +506,8 @@ Alex, can you check?`,
         (
           await runner.resumeAcceptedDelivery(accepted, {
             state: "active",
-            createdAt: 1,
-            updatedAt: 2,
+            createdAt: Date.now() - 1,
+            updatedAt: Date.now(),
             handle: { runId: requestDeliveryId, requestId, sessionId: "channel", sequence: 2 },
             checkpoint: {
               version: 1,
@@ -641,6 +703,58 @@ Alex, can you check?`,
     }
   });
 
+  it("ends a skipped reply whose preview cannot be taken back", async () => {
+    const logged = spyOn(Logger.prototype, "error");
+    try {
+      await using transcripts = await temporaryTranscriptStore();
+      const { store } = transcripts;
+      let refusedResets = 0;
+      await using harness = await startScriptedRunner({
+        bus: createLilacBus(
+          createInMemoryRawBus({
+            onPublish: (type) => {
+              if (type !== lilacEventTypes.EvtAgentOutputTextReset) return;
+              refusedResets += 1;
+              throw new Error("Redis refused the write");
+            },
+          }),
+        ),
+        config: fictionalModelConfig("openai/skip-refused"),
+        pluginManager: skipReplyPluginManager(),
+        transcriptStore: store,
+        doStream: async () =>
+          level1ToolCallStep([
+            {
+              toolName: "skip_reply",
+              toolCallId: "skip",
+              input: JSON.stringify({ reason: "Others are talking." }),
+            },
+          ]),
+      });
+      const requestId = "discord:channel:101";
+      const lifecycle = await harness.observe(requestId);
+      await harness.publish({
+        requestId,
+        sessionId: "channel",
+        requestClient: "discord",
+        text: "Alex, can you check?",
+        raw: originRaw("discord", "user", "channel", "101"),
+        corePrimaryLineage: createCorePrimaryLineageFreshOnlyV2("empty-selection", 0).unwrap(),
+      });
+
+      expect(await lifecycle.terminal).toBe("resolved");
+      // Bun fails the running test when nobody handles a rejection.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(refusedResets).toBeGreaterThan(0);
+      expect(logged.mock.calls.map((call) => call[0])).toContain(
+        "failed to take back the preview of a skipped reply",
+      );
+      expect(store.getRequestTranscript({ requestId }).unwrap()?.finalText).toBe("");
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
   it("silences an intermediate NO_REPLY turn while preserving its tool exchange", async () => {
     const config = fictionalModelConfig("openai/silent-turn");
     config.agent.retry = { enabled: false, maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0 };
@@ -783,7 +897,7 @@ it.each([
       blobStore,
       ...(!resume ? { agentRunJournal: journal } : {}),
       nativeExecution: {
-        validate: () => Result.ok({ safetyMode: "restricted" }),
+        validate: () => Result.ok({ safetyMode: "trusted" }),
         settled: async () => Result.ok(undefined),
       },
       issueHeartbeatCapability: () => "test-heartbeat-capability",
@@ -958,7 +1072,7 @@ it.each([
           buildGeneratedMessage({
             kind: "heartbeat_context",
             id: `${requestId}:heartbeat-context`,
-            content: `Original heartbeat sourceRequestId='${requestId}'`,
+            content: `Original heartbeat this request is requestId='${requestId}'`,
           }),
         ];
         (
@@ -970,8 +1084,8 @@ it.each([
               sequence: 2,
             },
             state: "active",
-            createdAt: 1,
-            updatedAt: 2,
+            createdAt: Date.now() - 1,
+            updatedAt: Date.now(),
             checkpoint: {
               version: 1,
               messages: await persistMessages(checkpointMessages),
@@ -1038,7 +1152,7 @@ it.each([
       if (!resume) expect(JSON.stringify(prompts[0])).toContain("old-signature");
       expect(JSON.stringify(prompts.at(-1))).not.toContain("old-signature");
       expect(JSON.stringify(prompts.at(-1))).toContain("first answer");
-      expect(JSON.stringify(prompts.at(-1))).toContain(`sourceRequestId='${requestId}'`);
+      expect(JSON.stringify(prompts.at(-1))).toContain(`this request is requestId='${requestId}'`);
       expect(JSON.stringify(liveAgent!.state.messages)).not.toContain("old-signature");
       const generated = liveAgent!.state.messages.filter(
         (message) => generatedMessageMetadata(message)?.kind === "heartbeat_context",
@@ -1074,6 +1188,7 @@ it("keeps the custom command result in response-only transcripts with heartbeat 
     config,
     customCommands,
     transcriptStore: store,
+    resolveDiscordSessionContext: () => ({ parentChannelId: null, guildId: null }),
     doStream: async ({ prompt }) => {
       prompts.push(prompt);
       return level1TextStep("answer");
@@ -1091,7 +1206,7 @@ it("keeps the custom command result in response-only transcripts with heartbeat 
   });
 
   expect(await lifecycle.terminal).toBe("resolved");
-  expect(JSON.stringify(prompts[0])).toContain(`sourceRequestId='${requestId}'`);
+  expect(JSON.stringify(prompts[0])).toContain(`this request is requestId='${requestId}'`);
   const saved = store.getRequestTranscript({ requestId }).unwrap();
   expect(JSON.stringify(saved?.messages)).toContain("command result");
   expect(JSON.stringify(saved?.messages)).not.toContain("heartbeat_context");

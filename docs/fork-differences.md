@@ -64,24 +64,29 @@ image identities and [review snapshot rules](./upstream-sync.md#open-review-snap
 - Identical compatibility schemas share one stored file. Expansion preserves every previous-release
   Catalina schema byte for byte. [Upgrade notes](../MIGRATIONS.md#upstream-sync-176)
 
+## Upstream sync 189
+
+[Catalina #189](https://github.com/DF-wu/catalina-mono/pull/189) combines Catalina
+`3a72dd38` with [Lilac `27f4706a`](https://github.com/stanley2058/lilac-mono/commit/27f4706a0bd534d379ae7f3bd91fd29a34ece97b).
+The earlier snapshots above describe their own releases.
+
+- Core uses upstream pipeline startup and recovery, schedule authority, workflow actions,
+  persistent local login, file snapshots and [live model curation](./core-config.md#model-capability-overrides).
+  Trusted conversations share the heartbeat. Review access and [cutover risks](../MIGRATIONS.md#upstream-sync-189).
+- [Send Now](./native-surface.md#send-now) converts one queued follow-up into an active-run steer.
+  The composer and the other entries keep their contents and order. Ordinary steering and
+  scheduled turns follow Lilac admission.
+- T3 service watches can wake the same session beyond ten completions. Stop holds wakes
+  until user input. An opt-in [workflow watch](../examples/plugins/t3-completion/README.md#watch-a-durable-workflow)
+  keeps the request open and needs Workflows enabled in Labs.
+
 ## Automatic subagent steers
 
-When a new automatic steer misses a workflow child, Core uses the accepted delivery ID to
-create or recover one follow-up. Recovery checks the invocation receipt first, even while the
-target is finishing its answer. Without a committed follow-up, an active child keeps its steer
-and an interrupted child stays cancelled. This also covers steers that arrive after the interrupt,
-including redelivery after a restart. Core checks again before committing a new follow-up.
-A transient dispatch failure leaves the steer accepted for the next startup. Separate sends get
-separate IDs even when their text matches.
-
-Only automatic steers from the new producer use UUIDv7. Earlier deliveries (v4 or v8) may
-already have started a follow-up without a receipt, so they keep their earlier recovery
-behavior. Forced steers keep their previous behavior.
-
-Concurrent or repeated dispatch of the same child registration returns the original run.
-Each new delegation gets a fresh child request ID, even for the same task in the same session.
-Both paths use the existing workflow invocation receipt, which stays with the run after it ends.
-[Rollback](../MIGRATIONS.md#automatic-subagent-steer-recovery) · [Restart tests](../apps/core/tests/workflow/workflow-subagent-replay.test.ts)
+Core follows Lilac for automatic and forced steers. An accepted message that a child misses
+gets a follow-up keyed by the accepted delivery. It bypasses the ordinary capacity limit.
+If it cannot start, Core records a failed run. The former UUIDv7 convention, separate
+registration receipts and cancellation checks are retired.
+[Migration](../MIGRATIONS.md#automatic-subagent-steer-recovery) · [Dispatcher](../packages/workflow/src/workflow-subagent-dispatcher.ts)
 
 ## Roadmap summary
 
@@ -129,12 +134,12 @@ on startup and reconciles individual requests on delivery and output changes.
 | OpenAI prompt caching | An `openai/` Responses alias can request a 12-hour minimum over SSE. Omitting the lifetime preserves the provider default. | Keep the [decision adapter](../packages/utils/openai-decision-model.ts) aligned with the installed `ai` when updating the OpenAI SDK. [Configuration and write costs](./core-config.md#openai-prompt-cache-lifetime) |
 | Agent and compatible providers | Catalina executes parsed local tool calls on nonstandard finish reasons such as `other` and tracks provider-reported usage. | [Adapter](../packages/agent/adapters/ai-sdk/adapter.ts) |
 | Origin-session authority and context reads | Scoped tools use the initiator's session. `context` reads Native and Discord refs and handles lists and search. Telegram recall keeps conversation thread IDs and offsets. Thread sends and interrupts use the run's own surface. A Native run with a linked Discord account can read, list and search there. Discord reads return posted channel messages and reject message-target transcript reads. Catalina omits Lilac's relay-derived Native read path for Discord agents. | Recheck the caller and the allowed surface for each operation when syncing. [Tool authority](../apps/core/src/tool-server/request-control-authority.ts) · [Discord reads](../packages/surface-discord/src/discord-thread-control.ts) · [Orchestrate](../apps/core/src/tools/orchestrate.ts) |
-| Delivery and retry | Native Send Now uses the shared delivery lifecycle. An unpublished steer returns to its original position after its target ends. Later turns wait for earlier steers still owned by the runner. For current subagent behavior, see [automatic steers](#automatic-subagent-steers). | [Send Now](./native-surface.md#send-now) · [Delivery](../packages/request-delivery/src/coordinator.ts) |
+| Delivery and retry | Native Send Now uses the shared delivery lifecycle. An unpublished steer returns to its original position after its target ends. Later turns wait while a Send Now delivery remains unresolved. For current subagent behavior, see [automatic steers](#automatic-subagent-steers). | [Send Now](./native-surface.md#send-now) · [Delivery](../packages/request-delivery/src/coordinator.ts) |
 | GitHub publication and replacement | Issue and review prompts explain automatic final publication and request `NO_REPLY` after explicit publication or successful `gh pr review`. Replacement keeps pending interrupts retryable after the new prompt is committed. | Publication guidance depends on the model. Keep redelivery coverage for unfinished interrupts. [Webhook](../packages/surface-github/src/webhook/github-webhook-server.ts) · [Durable delivery tests](../packages/surface-github/tests/github-webhook-durable-delivery.test.ts) |
 | Native HTML previews | The shared single-file preview has Catalina-specific local capture checks and producing-session temp paths. The visualize helper decodes escaped local paths and rejects `<base href>`. | Compare file access and asset inlining when syncing preview changes. [Preview capture](../packages/surface-native/src/resources-live.ts) · [Visualize skill](../packages/utils/builtin-skills/visualize/SKILL.md) |
 | SSH and filesystem | Catalina retains bounded file reads. Lilac owns SSH execution and remote working directories. | [SSH execution](../packages/execution/src/ssh/ssh-exec.ts) · [Runner byte reads](../apps/remote-runner/src/files/read.rs) |
 | Build and compatibility tooling | [Upgrade tests](../DEVELOPMENT.md#end-to-end-agent-scenarios) rebuild the selected Catalina predecessor's native dependencies even on cache hits. Remote macOS cross-builds reuse stable Zig linker paths in Cargo's cache. The previous-release protocol schema exporter stages files before replacing its baseline. | Recheck cache reuse and failed exports when updating release tooling. [Runner build](../scripts/build-remote-runner.ts) · [Schema exporter](../apps/core/scripts/generate-client-protocol-compat.ts) |
-| Core diagnostics and fault handling | Worker heap probes add per-isolate counters to memory incidents. Periodic samples include RSS and peaks. Catalina also has its own startup Result boundary and preserves deferred Bash-output Panics through cleanup. | Keep upstream watchdog restart policy, and check worker responses and failure preservation on runtime updates. [Memory diagnostics](./docker-deployment.md#core-memory-diagnostics) · [Startup](../apps/core/src/runtime/start-core-runtime.ts) · [Output sanitizer](../packages/execution/src/bash-output-sanitizer.ts) |
+| Core diagnostics and fault handling | Worker heap probes add per-isolate counters to memory incidents. Periodic samples include RSS and peaks. Catalina uses shared pipeline startup and preserves deferred Bash-output Panics through cleanup. | Keep upstream watchdog restart policy, and check worker responses and failure preservation on runtime updates. [Memory diagnostics](./docker-deployment.md#core-memory-diagnostics) · [Startup](../apps/core/src/runtime/main.ts) · [Output sanitizer](../packages/execution/src/bash-output-sanitizer.ts) |
 
 ## Upstream Contributions
 
@@ -209,7 +214,7 @@ Group changes under fork-owned modules where practical. Paths under Core are rel
 | Origin-session authority and Orchestrate | — | `tool-server/create-tool-server.ts`, `request-control-authority.ts`, `tool-server/tools/surface.ts`, `packages/execution/src/bash-impl.ts`, `apps/tool-bridge/client.ts` and `packages/plugin-runtime/types.ts` carry or use the initiator's session. `tools/agent-targets.ts`, `tools/context.ts`, `tools/orchestrate.ts` and `packages/surface-discord/src/discord-thread-control.ts` own routing and posted-message restrictions. |
 | GitHub publication and replacement | — | `packages/surface-github/src/webhook/github-webhook-server.ts` owns publication prompts and redelivery checks. `packages/surface-github/src/github-state.ts` tracks pending interrupts. Permalink generation and UUID derivation are inherited from PRs #35 and #36. |
 | Agent and delivery | — | `packages/agent/adapters/ai-sdk/adapter.ts` handles local tool calls and usage. `packages/request-delivery` coordinates delivery and `packages/event-bus/redis-streams-bus.ts` owns subscription shutdown. |
-| Core startup and memory diagnostics | `runtime/start-core-runtime.ts` owns startup Result settlement. `packages/utils/isolate-memory.ts` owns the probe and collector, and `runtime/memory-sampler.ts` owns periodic sampling. | `runtime/main.ts` delegates startup and `create-core-runtime.ts` wires the collector, incident diagnostics and sampler. `thread-search-worker.ts`, `thread-materializer-worker-isolate.ts` and `thread-summarization-worker.ts` install responders. The restart watchdog policy is shared. |
+| Core startup and memory diagnostics | `runtime/main.ts` owns startup Result settlement. `packages/utils/isolate-memory.ts` owns the probe and collector, and `runtime/memory-sampler.ts` owns periodic sampling. | `runtime/main.ts` delegates startup and `create-core-runtime.ts` wires the collector, incident diagnostics and sampler. `thread-search-worker.ts`, `thread-materializer-worker-isolate.ts` and `thread-summarization-worker.ts` install responders. The restart watchdog policy is shared. |
 | Architecture gate | — | `scripts/architecture/manifest.ts`, `precise-exception-identities.ts` and `boundary-decoders.ts` register Catalina boundaries. `architecture.test.ts` covers the Telegram router consumer registration. |
 
 Earlier evidence lives in the [November 11 inventory](./fork-integration-20261111/README.md) and [October maintenance review](./fork-review-2026-10-22.md).

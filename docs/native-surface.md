@@ -120,9 +120,9 @@ surface:
 
 Set `LILAC_NATIVE_LOCAL_USERNAME`, `LILAC_NATIVE_LOCAL_PASSWORD_HASH` and
 `LILAC_NATIVE_SESSION_SECRET` in the existing process environment or credential configuration. The
-password hash must use Argon2id; the session signing secret must contain at least 32 bytes. Keep these
+password hash must use Argon2id; the session secret must contain at least 32 bytes. Keep these
 values outside core-config and source control. Local authentication has one configured owner and no
-user creation endpoint. Restarting Core invalidates its local sessions.
+user creation endpoint. See [Session lifetime](#session-lifetime).
 
 Start Core normally and open `http://localhost:8789`. Discord credentials are optional when the native
 surface is enabled. The listener defaults to loopback and remains disabled on existing installations.
@@ -170,14 +170,22 @@ Settings → Account embeds Clerk's profile and security controls, including con
 Local-password installations keep the name and avatar editor. Thread preferences and the access
 summary are in Settings → Options.
 
-### Clerk session lifetime
+### Session lifetime
 
-After a Clerk sign-in, Core issues its own session in an HttpOnly cookie. The session lasts 90 days and
-extends while the device is in use, so Clerk's session limit (7 days on its free plan) does not sign a
-device out. Sessions survive Core restarts. Chrome caps every cookie at 400 days, which extending resets.
+After a local or Clerk sign-in, Core issues its own session in an HttpOnly cookie. The session lasts 90 days
+and extends while the device is in use. Sessions survive Core restarts. Chrome caps every cookie at 400 days,
+which extending resets.
 
 Settings → Account lists the devices that hold a session, named from their browser and system, with their
-last use accurate to about an hour. Safari on iPad identifies itself as macOS.
+last use accurate to about an hour. Safari on iPad identifies itself as macOS. One device or all of them can
+be signed out there, which also removes their push subscriptions.
+
+A change of the local username, password hash or session secret ends the local sessions from before it when
+Core restarts.
+
+### Clerk sessions
+
+Clerk's own session limit (7 days on its free plan) does not sign a device out of Lilac.
 
 Core asks Clerk once a day whether the account still exists and is not banned. A deleted or banned account
 loses its sessions at that check, up to 25 hours after its last one. If Clerk is unreachable the session
@@ -277,9 +285,9 @@ them at the same URLs when the client accepts gzip. Range requests and builds wi
 use the original files.
 
 The browser caches versioned app assets and scoped conversation projections separately. Private
-API responses never enter the service worker cache. Logout clears cached conversation data. An app update
-offers a Reload button; drafts remain on the device until sent or cleared. If a stored conversation
-checkpoint cannot be read, the next update replaces the whole cached conversation instead of patching it.
+API responses never enter the service worker cache. The end of a session removes the cached conversations
+and the drafts from the browser. An app update offers a Reload button; drafts remain on the device until
+sent, cleared, or signed out.
 
 ## Conversation behavior
 
@@ -316,7 +324,8 @@ position. If you move the same conversation in another tab or device before this
 
 Settling or archiving a conversation stops its background jobs without telling the agent, as deleting
 it does. Settling is a per-user preference, so it stops jobs only when that person has edit access.
-Moving a conversation back does not restart them.
+Moving a conversation back does not restart them. Archiving or deleting also ends the conversation's
+schedules; settling does not.
 
 The thread's response model applies to new full turns. Active runs retain their selected model.
 With config v3, **Response model** searches configured aliases and the provider catalog. Open the
@@ -355,7 +364,10 @@ the original text into the composer. Steering messages are not rewind targets. R
 external tool effects.
 
 Attachments upload over HTTP. Sending accepts the message while upload continues; execution waits
-for all file resources. Resource access follows the file's original thread, including when another
+for all file resources. The page that sent the message retries a failed upload. After 10 minutes without
+progress, Core fails the message, but only after the messages before it have their place in the history.
+Its text stays in the history, and its author can send it again. That asks for the file again if the
+browser no longer has it. Resource access follows the file's original thread, including when another
 thread references it. Text previews return at most 64 KiB, with a truncation indicator for larger
 files and an error for binary data. Local and SSH filepath previews read only that prefix of the
 latest file and show an error when it is gone.
@@ -414,23 +426,17 @@ controls. The button is available in Native Web.
 If another tab claims or withdraws the entry first, Core reports a conflict and Web refreshes the
 queue. If the run has already changed, the entry follows its normal queue.
 
-Core checks delivery state on admission, at startup and during periodic maintenance. If the run
-ends before Core prepares a durable delivery, or the runner abandons an unread steer, Core
-returns the eligible message to its original queue position. It gets a fresh delivery ID as a
-follow-up. A prepared or accepted delivery keeps its place until it settles, even if the run
-fails. Later turns in that thread wait. Other threads can continue.
+Core converts the selected entry to a steer for the run you saw. It does not move it to
+the front. If that run ends before publication or the delivery is known to be unread, the
+message returns to its original position with a fresh delivery ID. While delivery is unresolved,
+later ordinary turns wait behind that entry. The old delivery cannot steer a replacement run.
+On restart the same admission path checks durable delivery state. A completed, failed or
+explicitly canceled delivery is terminal. Avoid repeating a message until you check the thread.
 
-Once Core settles a run, the runner releases it even if the next admission fails while reading
-a delivery receipt or stored attachment, or while publishing. Core logs the admission error and
-retries through the existing publication and maintenance cycles. Errors settling the original
-input still reach the runner. An earlier queued message keeps its place even when you use Send Now
-on the second message and both publications have to wait.
-
-A completed, failed or canceled delivery releases the queue without replay. If only a publication
-receipt remains, Core cannot tell whether the runner consumed the steer. Once its target ends,
-Core marks it `target-ended` and continues. A steer that loses eligibility, for example after a
-rewind, also cannot be replayed. Receipts expire after seven days. Once both the delivery record
-and receipt are gone, Core cannot distinguish prior publication from failed preparation.
+The selected message appears in the active turn while delivery is pending. If the turn's
+transcript expires, Core includes that message in reconstructed model history only when its
+own delivery completed. A later prompt cannot inherit an unread instruction or its attachments
+from the display alone.
 
 If an attachment is deleted before a queued follow-up runs, Send Now becomes unavailable for
 that entry. Core marks the affected follow-up failed at admission and continues processing the
@@ -462,6 +468,12 @@ range links page backward, preferring recent content. A range fixes its endpoint
 retained edits. Attachment bytes are not fetched by reference expansion.
 
 ## Rich content and previews
+
+In new agent replies, Core saves local Markdown images and file links as native uploads when
+publishing the text. For example, `![Chart](/tmp/chart.png)` and `[Report](./report.pdf)` keep
+their original contents after the file changes or disappears. The run must be allowed to read the
+file and it must fit the upload size limit. A failed snapshot stays unavailable. Inline code paths
+such as `/workspace/app.ts:42` and links in older replies still read the live file.
 
 Select assistant text to create an `lilac-citation://v1/quote` reference with an optional comment.
 Core expands valid citations into quoted context for prompts, follow-ups, and steering. The quote and

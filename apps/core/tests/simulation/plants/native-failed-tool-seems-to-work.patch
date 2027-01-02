@@ -1,0 +1,15 @@
+scenario: native
+cases: 600
+parameters: extra=tools
+The page shows a tool that has failed as done. `complete-turn-shows-its-tools` must notice.
+
+diff --git a/apps/core/src/surface/bridge/bus-agent-runner.ts b/apps/core/src/surface/bridge/bus-agent-runner.ts
+--- a/apps/core/src/surface/bridge/bus-agent-runner.ts
++++ b/apps/core/src/surface/bridge/bus-agent-runner.ts
+@@ -3899,5 +3899,5 @@
+       const stepId = prior?.stepId ?? nativeStepId();
+       nativeToolSteps.set(toolCallId, { stepId, ended: status === "end" });
+-      const terminalState = ok === false ? "failed" : "complete";
++      const terminalState = "complete";
+       nativeOutput?.activity({
+         activityId: toolCallId,

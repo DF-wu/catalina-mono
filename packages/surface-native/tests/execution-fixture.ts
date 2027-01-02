@@ -64,10 +64,12 @@ export function fixture(
   const transcripts = new TemporaryTranscriptStore();
   const published: { data: CmdRequestMessageData; headers: Record<string, string> }[] = [];
   let cancellations = 0;
+  const stoppedRequests: { requestId: string; requestDeliveryId: string }[] = [];
   let cancellationFailure: Error | undefined;
   let cancellationWait: (() => Promise<void>) | undefined;
   type PublicationFailure = EventPublishContractInvalid | EventPublishTransportFailed;
   let publicationFailure: PublicationFailure | undefined;
+  let publicationWait: (() => Promise<void>) | undefined;
   let failsPublication = (_headers: Record<string, string>) => true;
   const warnings: { message: string; error: Error }[] = [];
   const bus: Pick<LilacBus, "publish"> = {
@@ -75,6 +77,7 @@ export function fixture(
       if (type === lilacEventTypes.CmdRequestMessage) {
         published.push({ data: data as CmdRequestMessageData, headers: options?.headers ?? {} });
       }
+      await publicationWait?.();
       if (publicationFailure && failsPublication(options?.headers ?? {}))
         return Result.err(publicationFailure);
       return Result.ok({
@@ -84,7 +87,9 @@ export function fixture(
       });
     },
   };
+  const uploaded = new Map<string, number>();
   const execution = createNativeExecution({
+    uploadProgress: (id) => uploaded.get(id) ?? 0,
     store,
     transcriptStore: transcripts,
     blobStore,
@@ -97,8 +102,9 @@ export function fixture(
       warnings.push({ message, error });
     },
     runner: () => ({
-      cancelNativeSession: async () => {
+      cancelNativeSession: async (_, stopped = []) => {
         cancellations += 1;
+        stoppedRequests.push(...stopped);
         await cancellationWait?.();
         return cancellationFailure ? Result.err(cancellationFailure) : Result.ok(undefined);
       },
@@ -178,11 +184,16 @@ export function fixture(
     execution,
     published,
     warnings,
+    uploaded,
     submit,
     request,
     sent,
     finish,
     cancellations: () => cancellations,
+    stoppedRequests,
+    waitForPublication: (wait?: () => Promise<void>) => {
+      publicationWait = wait;
+    },
     waitForCancellation: (wait?: () => Promise<void>) => {
       cancellationWait = wait;
     },

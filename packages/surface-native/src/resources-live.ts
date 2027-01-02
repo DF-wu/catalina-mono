@@ -1,11 +1,11 @@
 import { parseReferenceHref } from "@stanley2058/lilac-client-protocol";
 import { nativeSessionId } from "@stanley2058/lilac-surface-contracts/native/native-protocol";
-import { fromMarkdown } from "mdast-util-from-markdown";
-import type { Root, RootContent } from "mdast";
-import { constants } from "node:fs";
-import { open, realpath, type FileHandle } from "node:fs/promises";
+import { markdownDestinations } from "./readable-files";
+import type { NativeResourceService } from "./resources";
+import type { NativeOutputEvent } from "./output";
+import { realpath } from "node:fs/promises";
 import { basename, posix } from "node:path";
-import { canonicalizeDenyPaths, type FileSystem } from "@stanley2058/lilac-fs";
+import type { FileSystem } from "@stanley2058/lilac-fs";
 import type { PersistedDataError } from "@stanley2058/lilac-utils";
 import { Result, type Result as ResultType } from "better-result";
 import { RESOURCE_MAX_BYTES } from "@stanley2058/lilac-transcript/resource/contracts";
@@ -19,7 +19,7 @@ import { parseSshCwdTarget } from "@stanley2058/lilac-execution/ssh/ssh-cwd";
 import { remoteReadFileBytes } from "@stanley2058/lilac-execution/fs/remote-fs";
 import type { SessionSafetyMode } from "@stanley2058/lilac-surface-contracts/session-policy";
 import type { NativeThreadRecord, NativeUser } from "@stanley2058/lilac-native-store/codec";
-import { NATIVE_TEXT_PREVIEW_BYTES, textPreview } from "./resource-preview";
+import { NATIVE_TEXT_PREVIEW_BYTES, previewErrorStatus, textPreview } from "./resource-preview";
 import { nativeFailure, type NativeStoreFailure } from "@stanley2058/lilac-native-store/errors";
 import { isCostlyMarkdown } from "./markdown-cost";
 
@@ -31,7 +31,6 @@ export class NativeLiveFileService {
   // The filesystem checks the revision and then writes asynchronously, so competing editor saves
   // for one file must run one at a time or both can pass the same revision check.
   private readonly saves = new Map<string, Promise<void>>();
-  private readonly runFileDenyPaths: readonly string[];
 
   constructor(
     readonly dependencies: {
@@ -56,9 +55,7 @@ export class NativeLiveFileService {
       toolRoot: string;
       remoteDenyPaths: readonly string[];
     },
-  ) {
-    this.runFileDenyPaths = canonicalizeDenyPaths(dependencies.remoteDenyPaths);
-  }
+  ) {}
 
   async resolve(
     actorId: string,
@@ -97,30 +94,12 @@ export class NativeLiveFileService {
         inputPath,
         context: { sessionId: run.sessionId, safetyMode: restricted ? "restricted" : "trusted" },
       }).mapError(() => nativeFailure("forbidden", "File path is outside this thread's access"));
-      const canonical = yield* Result.await(
-        this.canonicalPath(resolved, restricted ? run.sessionId : undefined).then((result) =>
-          result.mapError((error) =>
-            error.code === "not-found"
-              ? nativeFailure("not-found", "File is missing or unreadable")
-              : error,
-          ),
-        ),
-      );
-      if (
-        this.runFileDenyPaths.some(
-          (deny) => isPathInside(deny, resolved) || isPathInside(deny, canonical),
-        )
-      )
-        return Result.err(nativeFailure("forbidden", "File path is outside this thread's access"));
-      const read = yield* Result.await(
-        Result.tryPromise({
-          try: () => readRunPreviewBytes(canonical, maxBytes),
-          catch: () => nativeFailure("not-found", "File is missing or unreadable"),
-        }),
-      );
-      if (read.kind === "oversized")
+      if (restricted) yield* Result.await(this.canonicalPath(resolved, run.sessionId));
+      // The reader checks deny paths against both the requested and the canonical path.
+      const read = await this.dependencies.filesystem.readFileBytes({ path: resolved, maxBytes });
+      if (!read.success && read.error.code === "MEDIA_TOO_LARGE")
         return Result.err(nativeFailure("invalid", "File exceeds the preview size limit"));
-      if (read.kind === "not-file")
+      if (!read.success)
         return Result.err(nativeFailure("not-found", "File is missing or unreadable"));
       return Result.ok({ bytes: read.bytes, path: resolved });
     }, this);
@@ -411,7 +390,7 @@ export class NativeLiveFileService {
         Response.json(
           { error: "File is missing or unavailable" },
           {
-            status: error._tag === "NativeStoreFailure" && error.code === "forbidden" ? 403 : 404,
+            status: fileErrorStatus(error),
             headers: { "Cache-Control": "no-store" },
           },
         ),
@@ -419,46 +398,81 @@ export class NativeLiveFileService {
   }
 }
 
-async function readRunPreviewBytes(path: string, maxBytes: number) {
-  await using file = await openRunPreviewFile(path);
-  if (file === undefined) return { kind: "not-file" } as const;
-  if (!(await file.stat()).isFile()) return { kind: "not-file" } as const;
-  const bytes = Buffer.alloc(maxBytes + 1);
-  let length = 0;
-  while (length < bytes.length) {
-    const read = await file.read(bytes, length, bytes.length - length, length);
-    if (read.bytesRead === 0) break;
-    length += read.bytesRead;
+function localFileLinks(text: string) {
+  const { nodes, destinations } = markdownDestinations(text);
+  const links: { start: number; end: number; path: string }[] = [];
+  for (const node of nodes) {
+    if (node.type !== "link" && node.type !== "image") continue;
+    const span = destinations.get(node);
+    const path = publishedFilesystemPath(node.url);
+    if (span && path !== null) links.push({ ...span, path });
   }
-  if (length > maxBytes) return { kind: "oversized" } as const;
-  return { kind: "read", bytes: bytes.subarray(0, length) } as const;
+  return links.sort((a, b) => a.start - b.start);
 }
 
-async function openRunPreviewFile(path: string): Promise<FileHandle | undefined> {
-  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-  // Darwin's O_NOFOLLOW_ANY rejects symlinks in every component, including a raced ancestor.
-  if (process.platform === "darwin") return open(path, flags | 0x20000000);
-  if (process.platform !== "linux") return undefined;
-  return openRunPreviewSegment("/", path.split("/").filter(Boolean), flags);
+/** Stage the bytes before the event goes to the bus. Replaying it never reads the source again. */
+export function createOutputFileSnapshots(input: {
+  files: Pick<NativeLiveFileService, "readRunFile">;
+  resources: Pick<NativeResourceService, "ingest">;
+  threadId: string;
+  starterId: () => string | undefined;
+  sessionId: string;
+  getSafetyMode: () => SessionSafetyMode | undefined;
+}) {
+  const prefixes = new Map<number, string>();
+  const captured = new Map<string, string>();
+  const destinations = new Map<string, string>();
+  async function capture(event: NativeOutputEvent, position: number, path: string) {
+    const actorId = input.starterId();
+    if (!actorId) return;
+    const run = { sessionId: input.sessionId, safetyMode: input.getSafetyMode() ?? "restricted" };
+    const file = (
+      await input.files.readRunFile(actorId, input.threadId, path, run, RESOURCE_MAX_BYTES)
+    ).unwrapOr(null);
+    if (!file || file.bytes.byteLength > RESOURCE_MAX_BYTES) return;
+    const key = JSON.stringify([event.attemptId, position, file.path]);
+    const known = captured.get(key);
+    if (known) return known;
+    const filename = basename(file.path);
+    const upload = await input.resources.ingest(actorId, input.threadId, {
+      filename,
+      mediaType: inferMimeTypeFromFilename(filename),
+      bytes: file.bytes,
+      pendingOutput: { turnId: event.turnId, run: event.run ?? 0 },
+    });
+    const id = upload.unwrapOr(null)?.id;
+    if (id) captured.set(key, id);
+    return id;
+  }
+  return async (event: NativeOutputEvent): Promise<NativeOutputEvent> => {
+    const { payload } = event;
+    if (payload.type !== "text") return event;
+    // Only the full Markdown prefix can distinguish a link from a continuation of a code example.
+    const prefix = prefixes.get(payload.position) ?? "";
+    const source = prefix + payload.text;
+    prefixes.set(payload.position, source);
+    if (!payload.text.includes("](")) return event;
+    const linkedUploadIds = new Set<string>();
+    let text = "";
+    let offset = prefix.length;
+    for (const link of localFileLinks(source)) {
+      if (link.start < prefix.length) continue;
+      const key = JSON.stringify([event.attemptId, payload.position, link.path]);
+      const id = destinations.get(key) ?? (await capture(event, payload.position, link.path));
+      if (id) {
+        destinations.set(key, id);
+        linkedUploadIds.add(id);
+      }
+      // Never let a missing file point at a future file with the same path.
+      text += source.slice(offset, link.start) + "/api/resources/" + (id ?? "unavailable");
+      offset = link.end;
+    }
+    text += source.slice(offset);
+    return { ...event, payload: { ...payload, text, linkedUploadIds: [...linkedUploadIds] } };
+  };
 }
 
-async function openRunPreviewSegment(
-  path: string,
-  segments: readonly string[],
-  flags: number,
-): Promise<FileHandle> {
-  if (segments.length === 0) return open(path, flags);
-  await using directory = await open(path, flags | constants.O_DIRECTORY);
-  // The only followed link is the kernel-owned descriptor; each caller-controlled component
-  // is opened with O_NOFOLLOW relative to an already open directory.
-  return await openRunPreviewSegment(
-    `/proc/self/fd/${directory.fd}/${segments[0]}`,
-    segments.slice(1),
-    flags,
-  );
-}
-
-/** Publishes the files a reply links. Markdown that would stall Core to parse stays as written. */
+/** Events written before file snapshots carry only the original Markdown. */
 export function rewriteNativePublishedFileLinks(input: {
   text: string;
   threadId: string;
@@ -472,32 +486,18 @@ export function rewriteNativePublishedFileLinks(input: {
   ) => NativeFileResult<PublishedNativePath>;
 }): NativeFileResult<string> {
   if (!input.text.includes("](") || isCostlyMarkdown(input.text)) return Result.ok(input.text);
-  const links: { start: number; end: number; marker: number; path: string }[] = [];
-  function inspect(node: Root | RootContent): void {
-    if (node.type === "link" || node.type === "image") {
-      const start = node.position?.start.offset;
-      const end = node.position?.end.offset;
-      const path = publishedFilesystemPath(node.url);
-      if (start !== undefined && end !== undefined && path !== null) {
-        const marker = input.text.slice(start, end).lastIndexOf("](");
-        if (marker >= 0) links.push({ start, end, marker, path });
-      }
-    }
-    if ("children" in node) for (const child of node.children) inspect(child);
-  }
-  inspect(fromMarkdown(input.text));
   return Result.gen(function* () {
     let text = input.text;
-    for (const link of links.toReversed()) {
+    for (const link of localFileLinks(input.text).toReversed()) {
       const reference = yield* input.register(input.actorId, input.threadId, link.path, input.cwd);
-      const prefix = input.text.slice(link.start, link.start + link.marker + 2);
-      text = `${text.slice(0, link.start)}${prefix}/api/files/${reference.id})${text.slice(link.end)}`;
+      text = `${text.slice(0, link.start)}/api/files/${reference.id}${text.slice(link.end)}`;
     }
     return Result.ok(text);
   });
 }
 
 function publishedFilesystemPath(url: string): string | null {
+  if (url.startsWith("/api/resources/") || url.startsWith("/api/files/")) return null;
   if (url.startsWith("/?") && parseReferenceHref(url)) return null;
   if (url.startsWith("/") && !url.startsWith("//")) return url;
   if (url.startsWith("./") || url.startsWith("../")) return url;
@@ -508,18 +508,7 @@ function publishedFilesystemPath(url: string): string | null {
   return decoded.unwrapOr(null);
 }
 
-function previewErrorStatus(error: NativeFileError): number {
-  if (error._tag !== "NativeStoreFailure") return 503;
-  switch (error.code) {
-    case "forbidden":
-      return 403;
-    case "invalid":
-      return 422;
-    case "not-found":
-      return 404;
-    case "sqlite":
-    case "conflict":
-    case "stale":
-      return 503;
-  }
+function fileErrorStatus(error: NativeFileError): number {
+  if (error._tag === "NativeStoreFailure" && error.code === "invalid") return 404;
+  return previewErrorStatus(error);
 }

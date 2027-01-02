@@ -18,6 +18,13 @@
 
 `plugin_t3_completion_attach` (via `find_tools`) wakes this session when T3 finishes or needs input. Attach once per new run with the exact `threadId` and non-null `runId` from launch or send, plus `environmentId` for linked targets only. End the turn without polling. On `job_event`, use `t3_thread_read` to verify the result run against the task.
 
+For an authorized durable workflow, verify that Workflows is enabled in Labs on the
+target and that `t3_workflow` and `plugin_t3_completion_watch_workflow` are available.
+Discovery alone cannot confirm Labs. Pass the workflow start receipt's `run.runId` as
+`runId` to the watch tool once. Yield with the request open. On `job_event`, verify the
+same workflow on the original server. Recheck lost watches before reattaching. Never restart
+a workflow to resume observation. If unavailable, supervise the workflow directly.
+
 ### Optional speech plugin
 
 Check `tools --list` for `speech.transcribe` and `speech.synthesize`. Each callable requires operator setup and a trusted request. Use `tools --help speech.transcribe` or `tools --help speech.synthesize` for the available inputs.

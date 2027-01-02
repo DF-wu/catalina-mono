@@ -63,7 +63,9 @@ creates a temporary conversation that is deleted on exit. Agent-created files re
 If you enabled Web, open `http://localhost:8789` and sign in. Container health means services started;
 your first prompt exercises the configured model provider.
 
-Next, [personalize Lilac's prompt files](../README.md#after-installation-make-lilac-your-own).
+To personalize Lilac, edit the files in your installation's `data/prompts/` directory.
+Start with [USER.md](../packages/utils/prompt-templates/USER.md) for your preferences and
+[IDENTITY.md](../packages/utils/prompt-templates/IDENTITY.md) for the assistant's voice and style.
 Edit them yourself or ask Lilac to walk you through your preferences and update the files.
 
 ### Model providers
@@ -110,9 +112,18 @@ Select specific channels or allow an entire server. The initial trigger mode is 
 responds when mentioned or replied to. You can select active mode and optionally customize Lilac's
 bot name and status message.
 
+Lilac also answers direct messages, but only in a direct channel that you list. Add the ID of that
+channel to `surface.discord.allowedChannelIds`. It is the number after `/channels/@me/` in the address
+of the conversation in Discord's web client. A user's ID does not work there, and allowing a server does
+not allow the direct messages of its members.
+
 Lilac reads Discord messages from its live gateway session. Messages sent while Core is stopped or
 restarting go unanswered, including mentions and replies, because Lilac does not scan channels for
-missed messages at startup. Mention Lilac again after Core is back.
+missed messages at startup. Mention Lilac again after Core is back. Core reads messages from the time in
+its log entry `connecting, older Discord messages stay unread`.
+
+When Discord ends the session while Core runs, Lilac reads what the allowed channels got in the
+meantime, up to the newest 100 messages of each channel.
 
 ### Optional setup
 

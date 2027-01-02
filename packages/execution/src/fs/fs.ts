@@ -84,6 +84,7 @@ const warningZod = z.object({
 
 const RESOURCE_URI_PREFIX = "resource://";
 const REDACTED_RESOURCE_LOG_PATH = "resource://[redacted]";
+const REMOTE_MEDIA_TIMEOUT_MS = 120_000;
 
 export type ReadRemoteMedia = (input: {
   readonly url: URL;
@@ -1050,10 +1051,12 @@ export function fsTool(
       };
     }
 
+    const timeout = AbortSignal.timeout(REMOTE_MEDIA_TIMEOUT_MS);
+    const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, timeout]) : timeout;
     const downloaded = (
       await download({
         url,
-        abortSignal: options.abortSignal,
+        abortSignal: signal,
         maxBytes: maxInlineMediaBytesPerPart,
       })
     ).match<
@@ -1063,6 +1066,13 @@ export function fsTool(
       ok: (value) => ({ ok: true, ...value }),
       err: (error) => ({ ok: false, error }),
     });
+    if (timeout.aborted && !options.abortSignal?.aborted) {
+      return remoteMediaDownloadFailure(
+        resolvedPath,
+        filenameHint,
+        new Error(`Remote media download timed out after ${REMOTE_MEDIA_TIMEOUT_MS / 1000}s`),
+      );
+    }
     if (!downloaded.ok) {
       return remoteMediaDownloadFailure(resolvedPath, filenameHint, downloaded.error);
     }
@@ -1323,14 +1333,14 @@ export function fsTool(
                     maxOutputBytes,
                   }),
                 )
-              : { ok: false as const };
+              : { ok: false as const, message: TOOL_RESULT_UNAVAILABLE_MESSAGE };
             if (!artifact.ok) {
               return {
                 success: false as const,
                 resolvedPath: input.path,
                 error: {
                   code: "UNKNOWN" as const,
-                  message: TOOL_RESULT_UNAVAILABLE_MESSAGE,
+                  message: artifact.message,
                 },
               };
             }
@@ -1702,12 +1712,9 @@ export function fsTool(
             ? adaptToolResultArtifactReadToAvailability(
                 await transientResourceAccess.read(targetPath),
               )
-            : { ok: false as const };
+            : { ok: false as const, message: TOOL_RESULT_UNAVAILABLE_MESSAGE };
           if (!artifact.ok) {
-            return boundGrepOutput(
-              grepFailure(mode, TOOL_RESULT_UNAVAILABLE_MESSAGE),
-              maxOutputBytes,
-            );
+            return boundGrepOutput(grepFailure(mode, artifact.message), maxOutputBytes);
           }
           if (mode === "hashline") {
             return boundGrepOutput(

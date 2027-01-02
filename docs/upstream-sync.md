@@ -154,7 +154,7 @@ The workflow pins Claude Code Action **v1.0.298** to commit
 [GHSA-3p87-cmgv-85j2](https://github.com/anthropics/claude-code-action/security/advisories/GHSA-3p87-cmgv-85j2).
 When upgrading, update the SHA and its version comment together.
 
-- `ANTHROPIC_BASE_URL`: `https://llm-api.dfder.tw`. This is the root URL;
+- `ANTHROPIC_BASE_URL` uses the endpoint configured in the workflow. Example only — `https://api.example.invalid`.
   Claude Code uses the Anthropic Messages protocol at `/v1/messages`.
 - `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`: Claude Code uses streaming
   requests by default; disable its fallback to non-streaming after a stream

@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { EventDeadLetterNotReady, type EventDeadLetterAcceptFailed } from "./event-dead-letter";
 import type {
   EventDeliveryDoneError,
   EventDeliveryStartFailed,
@@ -11,6 +12,7 @@ import type {
 } from "./event-delivery";
 
 export type EventBusFailure =
+  | EventDeadLetterAcceptFailed
   | EventDeliveryDoneError
   | EventDeliveryStartFailed
   | EventDeliveryStopFailed
@@ -31,12 +33,13 @@ const CONNECTION_ERROR_CODES = new Set([
 ]);
 /** What ioredis gives a command that it could not send or that got no answer. */
 const CONNECTION_ERROR_MESSAGES = new Set([
+  "Command aborted due to connection close",
   "Command timed out",
   "Connection is closed.",
   "Stream isn't writeable and enableOfflineQueue options is false",
 ]);
-/** Redis answers these while it loads its data or changes its role. */
-const TEMPORARY_REPLY = /^(?:CLUSTERDOWN|LOADING|MASTERDOWN|READONLY|TRYAGAIN)\b/u;
+/** Redis answers these while it loads its data, changes its role, or has no room to write. */
+const TEMPORARY_REPLY = /^(?:CLUSTERDOWN|LOADING|MASTERDOWN|MISCONF|OOM|READONLY|TRYAGAIN)\b/u;
 
 const redisErrorSchema = z.object({
   name: z.string(),
@@ -48,7 +51,12 @@ const redisErrorSchema = z.object({
 export function isEventBusUnavailable(error: EventBusFailure): boolean {
   if (error._tag === "EventPublishTransportFailed" && error.pending) return true;
   if (!("cause" in error)) return false;
-  const redisError = redisErrorSchema.safeParse(error.cause);
+  return EventDeadLetterNotReady.is(error.cause) || isRedisUnavailable(error.cause);
+}
+
+/** The same question about what ioredis rejects a command with. */
+export function isRedisUnavailable(cause: unknown): boolean {
+  const redisError = redisErrorSchema.safeParse(cause);
   return redisError.success && isRedisOutage(redisError.data);
 }
 

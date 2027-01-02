@@ -1,17 +1,26 @@
-import { describe, expect, it } from "bun:test";
+import { discordInputKeys } from "@stanley2058/lilac-surface-discord/discord-input";
+import { describe, expect, it, spyOn } from "bun:test";
+import { createTestAnswers } from "../../../../../packages/request-delivery/tests/helpers/answer-store";
+import { AnswerStoreFailed } from "@stanley2058/lilac-request-delivery/answer-store";
 import {
   buildCoreLineageManifestV2,
   createLilacBus,
+  lilacEventTypes,
   type StoredMessageV1,
 } from "@stanley2058/lilac-event-bus";
-import { jsonSchema, tool } from "ai";
+import { APICallError, jsonSchema, tool } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { Panic, Result } from "better-result";
-import { type BlobStore } from "@stanley2058/lilac-blob-storage";
-import { AiSdkPiAgent } from "@stanley2058/lilac-agent";
+import {
+  BlobAdapterFailure,
+  BlobStoreClosed,
+  type BlobStore,
+} from "@stanley2058/lilac-blob-storage";
+import { AiSdkPiAgent, RunSuspended } from "@stanley2058/lilac-agent";
 import { mergeToSingleUserMessage } from "../../../src/surface/bridge/bus-agent-runner/controls";
 import {
   mergeQueuedForSameRequest,
+  readDiscordMessageIds,
   shouldCancelRunPolicyRequest,
   shouldCancelIdleOnlyGlobalRequest,
   unconsumedControlDisposition,
@@ -20,13 +29,21 @@ import {
 import type { BusAgentRunnerRequestDelivery } from "../../../src/surface/bridge/bus-agent-runner";
 import { RequestDeliverySqliteFailure } from "@stanley2058/lilac-request-delivery";
 import { nativeFailure } from "@stanley2058/lilac-native-store/errors";
-import type { AgentRunnerRaw } from "../../../src/surface/bridge/bus-agent-runner/raw";
+import { TranscriptStoreSqliteDriverFailure } from "@stanley2058/lilac-transcript/transcript-store";
 import {
-  mergeQueuedControlsForRecovery,
+  parseRequestControlFromRaw,
+  type AgentRunnerRaw,
+} from "../../../src/surface/bridge/bus-agent-runner/raw";
+import {
+  isEndedBy,
   takeRecoveredCancel,
   type Enqueued,
 } from "../../../src/surface/bridge/bus-agent-runner/session-queue";
-import type { AgentRunRecoveryHead } from "@stanley2058/lilac-request-delivery/agent-run-journal";
+import {
+  AgentRunJournalConflict,
+  type AgentRunRecoveryHead,
+} from "@stanley2058/lilac-request-delivery/agent-run-journal";
+import type { WorkflowLiveParentBridge } from "@stanley2058/lilac-workflow/workflow-live-parent-bridge";
 import { formatSurfaceMetadataLine } from "@stanley2058/lilac-surface-contracts/surface-metadata";
 import { ResourceNotFound } from "@stanley2058/lilac-transcript/resource/errors";
 import type { ResourceAccess } from "@stanley2058/lilac-transcript/resource/service";
@@ -41,6 +58,7 @@ import {
   scriptedModelConfig,
   TEST_BLOB_STORE,
   startBusAgentRunner,
+  level1TestToolset,
   level1TextStep,
   level1ToolCallStep,
   createInMemoryRawBus,
@@ -55,15 +73,43 @@ useTestBlobStore();
 
 type TerminalizedDelivery = { requestDeliveryId: string; kind: string; code?: string };
 
+function reminder(deadline: number) {
+  const dueAt = Date.now() - 100;
+  return {
+    jobWake: true,
+    scheduledWake: { scheduleId: "morning", dueAt, composedAt: dueAt, deadline },
+  };
+}
+
+/** The relay reads no output before the reply, and takes a final text above it for one of an earlier run. */
+function recordingAnswers() {
+  const answers: string[] = [];
+  const told = Promise.withResolvers<void>();
+  const bus = createLilacBus(
+    createInMemoryRawBus({
+      onPublish: (type, data) => {
+        if (type === lilacEventTypes.EvtRequestReply) answers.push("reply");
+        if (type !== lilacEventTypes.EvtAgentOutputResponseText) return;
+        answers.push((data as { finalText: string }).finalText);
+        told.resolve();
+      },
+    }),
+  );
+  return { bus, answers, told: told.promise };
+}
+
+type MissedScheduledRun = Parameters<
+  NonNullable<Parameters<typeof startBusAgentRunner>[0]["resubmitMissedScheduledRun"]>
+>[0];
 type MissedInput = Parameters<
   NonNullable<Parameters<typeof startBusAgentRunner>[0]["resubmitMissedInput"]>
 >[0];
 
-function fromDiscordMessage(messageId: string, channelId: string) {
+function fromDiscordMessage(messageId: string, channelId: string, userId = "user") {
   return {
     authenticatedOrigin: {
       platform: "discord",
-      userId: "user",
+      userId,
       messageRef: { platform: "discord", channelId, messageId },
     },
   };
@@ -80,9 +126,9 @@ function recordingDelivery(
       const record = accepted.get(requestDeliveryId);
       return { disposition: "accepted", record, source: "new" };
     },
-    replaceAcceptedWork: () => {
-      throw new Error("replaceAcceptedWork is not used here");
-    },
+    hasEnded: (requestDeliveryId: string) =>
+      Result.ok(terminalized.some((ended) => ended.requestDeliveryId === requestDeliveryId)),
+    replaceAcceptedWork: () => Result.ok(undefined),
     terminalize: async (input: {
       requestDeliveryId: string;
       outcome: { kind: string; code?: string };
@@ -217,6 +263,62 @@ describe("lineage of queued input that a request has already", () => {
   });
 });
 
+describe("the messages that a merged prompt covers", () => {
+  const entry = (promptMessageIds?: readonly string[]) =>
+    ({ requestId: "request", storedMessages: [], promptMessageIds }) as unknown as Enqueued;
+
+  it.each([
+    { name: "are those of all parts", next: ["101", "99"], expected: ["99", "100", "101"] },
+    {
+      name: "are those of the first when the next does not tell",
+      next: undefined,
+      expected: ["100", "101"],
+    },
+  ])("$name", ({ next, expected }) => {
+    const first = entry(["100", "101"]);
+    mergeQueuedForSameRequest(first, [entry(next)], new Set());
+    expect(first.promptMessageIds).toEqual(expected);
+  });
+});
+
+it("counts no message as read that still waits for the model", () => {
+  const [read, queued, unread] = ["1", "2", "3"].map((id) => ({
+    storedMessages: [{ role: "user" as const, content: discordText(id, "said") }],
+  })) as unknown as Enqueued[];
+  const all = [read!, queued!, unread!].flatMap(({ storedMessages }) => storedMessages);
+  expect(
+    readDiscordMessageIds({
+      heldDiscordInput: discordInputKeys(all),
+      queuedControlEntries: new Map([["input", queued!]]),
+      unreadControls: [unread!],
+    }),
+  ).toEqual(["1"]);
+});
+
+describe("input that comes before the prompt of its request", () => {
+  const entry = (requestClient: string, queue: string, text: string) =>
+    ({
+      requestId: "request",
+      requestClient,
+      queue,
+      storedMessages: [{ role: "user", content: text }],
+      currentTurnUserId: `user of ${text}`,
+    }) as unknown as Enqueued;
+
+  it.each([
+    { client: "native", order: ["prompt", "first steer", "second steer"] },
+    { client: "discord", order: ["first steer", "prompt", "second steer"] },
+  ])("is merged in the order of a $client turn", ({ client, order }) => {
+    const first = entry(client, "steer", "first steer");
+    const queue = [entry(client, "prompt", "prompt"), entry(client, "steer", "second steer")];
+
+    const { storedMessages } = mergeQueuedForSameRequest(first, queue, new Set());
+
+    expect(storedMessages.map(({ content }) => content)).toEqual([...order]);
+    expect(first.currentTurnUserId).toBe("user of second steer");
+  });
+});
+
 describe("session queue admission", () => {
   function gatedBlobStore() {
     const gate = Promise.withResolvers<void>();
@@ -294,6 +396,43 @@ describe("session queue admission", () => {
       blobs.gate.resolve(undefined);
     }
   });
+  it("honors a live stop while a recovered request is still loading its files", async () => {
+    const blobs = gatedBlobStore();
+    let calls = 0;
+    await using harness = await startScriptedRunner({
+      blobStore: blobs.store,
+      startPaused: true,
+      doStream: async () => {
+        calls++;
+        return level1TextStep("unexpected");
+      },
+    });
+    const request = { sessionId: "loading", requestId: "github:loading:first" };
+    const accepted = acceptedRunnerDelivery({
+      ...request,
+      requestDeliveryId: crypto.randomUUID(),
+      queue: "prompt",
+      messages: [await uploadedBlobMessage("recovered work")],
+    });
+    const lifecycle = await harness.observe(request.requestId);
+    (await harness.runner.resumeAcceptedDelivery(accepted)).unwrap();
+    harness.runner.activate();
+    try {
+      await blobs.opened.promise;
+      await harness.publish({
+        ...request,
+        queue: "interrupt",
+        raw: { cancel: true, requiresActive: true },
+        text: "",
+      });
+    } finally {
+      blobs.gate.resolve(undefined);
+    }
+    await expect(lifecycle.terminal).resolves.toBe("cancelled");
+    await harness.runner.waitForIdle();
+    expect(calls).toBe(0);
+  });
+
   it("keeps recovered work queued when its materialization outlives the drain deadline", async () => {
     const bus = createLilacBus(createInMemoryRawBus({ waitForActiveHandlersOnStop: true }));
     const blobs = gatedBlobStore();
@@ -332,6 +471,189 @@ describe("session queue admission", () => {
       blobs.gate.resolve(undefined);
     }
   });
+  it.each(["pending events", "active await"] as const)(
+    "resumes without repeating work when the job store cannot read %s within the retry budget",
+    async (lookup) => {
+      const delivery = acceptedRunnerDelivery({
+        requestDeliveryId: "job-delivery",
+        requestId: "github:job:unread",
+        sessionId: "job",
+        queue: "prompt",
+        messages: [{ role: "user", content: "run" }],
+      });
+      const terminalized: TerminalizedDelivery[] = [];
+      const prompts: string[] = [];
+      let checkpoint: AgentRunRecoveryHead | undefined;
+      let now = 0;
+      let started = 0;
+      let settled = 0;
+      let recovered = false;
+      const builtinExecute = () => {
+        started++;
+        return "started-once";
+      };
+      await using harness = await startScriptedRunner({
+        startPaused: true,
+        requestDelivery: recordingDelivery(terminalized),
+        agentRunJournal: {
+          openRun: (owner) => Result.ok({ ...owner, runId: owner.requestDeliveryId, sequence: 1 }),
+          writeCheckpoint: (previous, data) => {
+            const handle = { ...previous, sequence: previous.sequence + 1 };
+            checkpoint = {
+              handle,
+              state: "active",
+              checkpoint: data,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            };
+            return Result.ok(handle);
+          },
+          markTerminal: (handle) => Result.ok({ ...handle, sequence: handle.sequence + 1 }),
+          resetRun: () => Result.ok(undefined),
+          removeReconciled: () => Result.ok(undefined),
+        },
+        retryClock: {
+          now: () => now,
+          sleep: async (ms) => {
+            now += ms;
+          },
+        },
+        jobs: idleJobs({
+          hasActiveAwait: () => (recovered ? false : null),
+          hasPendingEvents: (_session: string, reader: { read: ReadonlySet<string> }) =>
+            recovered ? !reader.read.has("awaited") : started > 0 && lookup === "pending events",
+          pendingEvents: async () =>
+            recovered ? [{ job: { jobId: "awaited", status: "exited", exitCode: 0 } }] : null,
+          onRunSettled: async () => {
+            settled++;
+          },
+        }),
+        pluginManager: corePrimaryTestPluginManager(
+          undefined,
+          level1TestToolset({ builtinExecute }),
+        ),
+        doStream: async ({ prompt }) => {
+          const text = JSON.stringify(prompt);
+          prompts.push(text);
+          if (!text.includes("started-once"))
+            return level1ToolCallStep([{ toolCallId: "launch", toolName: "builtin", input: "{}" }]);
+          return level1TextStep("done");
+        },
+      });
+      const { runner } = harness;
+      const lifecycle = await harness.observe(delivery.requestId);
+      (await runner.resumeAcceptedDelivery(delivery)).unwrap();
+      runner.activate();
+      await runner.waitForIdle();
+      expect(now).toBe(15_000);
+      expect(settled).toBe(0);
+      expect(terminalized).toEqual([]);
+      expect(lifecycle.states).not.toContain("failed");
+      expect(
+        runner.unheldDeliveries([{ requestDeliveryId: "job-delivery", sessionId: "job" }]),
+      ).toEqual(["job-delivery"]);
+      expect(checkpoint).toBeDefined();
+      const calls = prompts.length;
+      expect(calls).toBe(lookup === "pending events" ? 1 : 2);
+      recovered = true;
+      (await runner.resumeAcceptedDelivery(delivery, checkpoint)).unwrap();
+      await runner.waitForIdle();
+      expect(started).toBe(1);
+      expect(prompts).toHaveLength(calls + 1);
+      expect(prompts.at(-1)).toContain("awaited");
+      expect(terminalized.map(({ kind }) => kind)).toEqual(["completed"]);
+      expect(settled).toBe(1);
+    },
+  );
+
+  it("drains a job that ended while the await lookup was unavailable", async () => {
+    let checks = 0;
+    let waiting = false;
+    let now = 0;
+    const prompts: string[] = [];
+    await using harness = await startScriptedRunner({
+      retryClock: {
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms;
+          waiting = true;
+        },
+      },
+      jobs: idleJobs({
+        hasActiveAwait: () => (++checks === 1 ? null : false),
+        hasPendingEvents: () => waiting,
+        pendingEvents: async () => [{ job: { jobId: "awaited", status: "exited", exitCode: 0 } }],
+        acknowledgeEvents: () => {
+          waiting = false;
+          return true;
+        },
+      }),
+      doStream: async ({ prompt }) => {
+        prompts.push(JSON.stringify(prompt));
+        return level1TextStep("done");
+      },
+    });
+    const requestId = "github:job:recheck";
+    const lifecycle = await harness.observe(requestId);
+    await harness.publish({ requestId, sessionId: "job", queue: "prompt", text: "run" });
+    await expect(lifecycle.terminal).resolves.toBe("resolved");
+    expect(checks).toBe(2);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("awaited");
+  });
+
+  it.each([
+    ["before its first turn", 1],
+    ["between two turns", 3],
+  ] as const)("reads a message that joins the run %s", async (_, joinsAt) => {
+    const waiting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let looks = 0;
+    let isPending = true;
+    const jobs = idleJobs({
+      hasPendingEvents: () => isPending,
+      pendingEvents: async () => {
+        looks += 1;
+        if (looks < joinsAt) return [];
+        if (looks === joinsAt) {
+          isPending = false;
+          waiting.resolve(undefined);
+          await release.promise;
+          isPending = true;
+        }
+        return [{ job: { jobId: "job-1", status: "exited", exitCode: 0 } }];
+      },
+      acknowledgeEvents: (jobIds: readonly string[]) => {
+        if (jobIds.length > 0) isPending = false;
+      },
+    });
+    const prompts: string[] = [];
+    await using harness = await startScriptedRunner({
+      jobs,
+      doStream: async ({ prompt }) => {
+        prompts.push(JSON.stringify(prompt));
+        return level1TextStep("done");
+      },
+    });
+    const requestId = "github:joining:request";
+    const lifecycle = await harness.observe(requestId);
+    const publish = (queue: "prompt" | "steer", text: string) =>
+      harness.publish({ requestId, sessionId: "joining", queue, text });
+    try {
+      await publish("prompt", "first message");
+      await waiting.promise;
+      await publish("steer", "joined message");
+      release.resolve(undefined);
+      await expect(lifecycle.terminal).resolves.toBe("resolved");
+      await harness.runner.waitForIdle();
+      expect(prompts.at(-1)).toContain("first message");
+      expect(prompts.at(-1)).toContain("joined message");
+      expect(prompts.at(-1)).toContain("job-1");
+    } finally {
+      release.resolve(undefined);
+    }
+  });
+
   it("does not start the model when run setup outlives the drain deadline", async () => {
     const setupEntered = Promise.withResolvers<void>();
     const releaseSetup = Promise.withResolvers<void>();
@@ -370,6 +692,171 @@ describe("session queue admission", () => {
       expect(lifecycle.states).not.toContain("failed");
     } finally {
       releaseSetup.resolve(undefined);
+    }
+  });
+  it("keeps recovered work whose messages cannot load any more during the drain", async () => {
+    const opened = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const blobStore = new Proxy(TEST_BLOB_STORE, {
+      get(target, property, receiver) {
+        const value: unknown = Reflect.get(target, property, receiver);
+        if (property !== "open") return typeof value === "function" ? value.bind(target) : value;
+        return async () => {
+          opened.resolve(undefined);
+          await gate.promise;
+          return Result.err(new BlobStoreClosed({ message: "closed" }));
+        };
+      },
+    });
+    const terminalized: TerminalizedDelivery[] = [];
+    await using harness = await startScriptedRunner({
+      blobStore,
+      startPaused: true,
+      requestDelivery: recordingDelivery(terminalized),
+    });
+    const { runner } = harness;
+    const sessionId = "closed-storage-drain";
+    const accepted = acceptedRunnerDelivery({
+      requestDeliveryId: crypto.randomUUID(),
+      requestId: "github:closed-storage-drain:a",
+      sessionId,
+      queue: "prompt",
+      messages: [await uploadedBlobMessage("recovered work")],
+    });
+    try {
+      (await runner.resumeAcceptedDelivery(accepted)).unwrap();
+      runner.activate();
+      await opened.promise;
+      await runner.beginDrain({ deadlineMs: 20 });
+      gate.resolve(undefined);
+      await runner.waitForIdle();
+      expect(terminalized).toEqual([]);
+      expect(runner.isSessionBusy(sessionId)).toBe(true);
+    } finally {
+      gate.resolve(undefined);
+    }
+  });
+  it("leaves a run for the next start that hears of the stop only after it", async () => {
+    const asked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let abortSignal: AbortSignal | undefined;
+    const builtinExecute = async (...[, options]: readonly unknown[]) => {
+      ({ abortSignal } = options as { abortSignal: AbortSignal });
+      asked.resolve(undefined);
+      await release.promise;
+      return "late result";
+    };
+    await using harness = await startScriptedRunner({
+      pluginManager: corePrimaryTestPluginManager(undefined, level1TestToolset({ builtinExecute })),
+      doStream: async () =>
+        level1ToolCallStep([{ toolCallId: "call-1", toolName: "builtin", input: "{}" }]),
+    });
+    const { runner } = harness;
+    const requestId = "github:late-end:request";
+    const lifecycle = await harness.observe(requestId);
+    try {
+      await harness.publish({ requestId, sessionId: "late-end", text: "request" });
+      await asked.promise;
+      await runner.beginDrain({ deadlineMs: 20 });
+      expect(abortSignal?.reason).toBeInstanceOf(RunSuspended);
+      const running = runner.waitForIdle();
+      await runner.stop({ deadlineAtMs: Date.now() });
+      release.resolve(undefined);
+      await running;
+      expect(lifecycle.states).not.toContain("failed");
+      expect(lifecycle.states).not.toContain("resolved");
+    } finally {
+      release.resolve(undefined);
+    }
+  });
+  it("breaks its runs off when it stops without a drain", async () => {
+    const asked = Promise.withResolvers<AbortSignal | undefined>();
+    const terminalized: TerminalizedDelivery[] = [];
+    await using harness = await startScriptedRunner({
+      startPaused: true,
+      requestDelivery: recordingDelivery(terminalized),
+      doStream: async ({ abortSignal }) => {
+        asked.resolve(abortSignal);
+        await untilAborted(abortSignal);
+        throw abortSignal?.reason;
+      },
+    });
+    const { runner } = harness;
+    const [running, waiting] = ["first", "second"].map((name) =>
+      acceptedRunnerDelivery({
+        requestDeliveryId: crypto.randomUUID(),
+        requestId: `github:undrained:${name}`,
+        sessionId: "undrained",
+        queue: "prompt",
+        messages: [{ role: "user", content: name }],
+      }),
+    );
+    const lifecycle = await harness.observe(running!.requestId);
+    const next = await harness.observe(waiting!.requestId);
+    (await runner.resumeAcceptedDelivery(running!)).unwrap();
+    (await runner.resumeAcceptedDelivery(waiting!)).unwrap();
+    runner.activate();
+    const abortSignal = await asked.promise;
+    const idle = runner.waitForIdle();
+    await runner.stop({ deadlineAtMs: Date.now() });
+    expect(abortSignal?.reason).toBeInstanceOf(RunSuspended);
+    await idle;
+    expect(terminalized).toEqual([]);
+    expect(lifecycle.states).toEqual(["running"]);
+    expect(next.states).not.toContain("running");
+  });
+  it("ends nothing of a run that finishes after the runner has stopped", async () => {
+    const answered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const base = createLilacBus(createInMemoryRawBus());
+    const bus: typeof base = {
+      ...base,
+      publish: async (type, ...rest) => {
+        if (type === lilacEventTypes.EvtAgentOutputResponseText) {
+          answered.resolve();
+          await release.promise;
+        }
+        return base.publish(type, ...rest);
+      },
+    };
+    const terminalized: TerminalizedDelivery[] = [];
+    const panics: Panic[] = [];
+    const useClosedStore = (): never => {
+      throw new Panic({
+        message: "generator body threw",
+        cause: new RangeError("Cannot use a closed database"),
+      });
+    };
+    await using harness = await startScriptedRunner({
+      bus,
+      startPaused: true,
+      requestDelivery: recordingDelivery(terminalized),
+      jobs: idleJobs({ onRunSettled: useClosedStore }),
+      onRequestSettled: useClosedStore,
+      reportFatalPanic: (panic) => panics.push(panic),
+      doStream: async () => level1TextStep("late answer"),
+    });
+    const { runner } = harness;
+    const delivery = acceptedRunnerDelivery({
+      requestDeliveryId: crypto.randomUUID(),
+      requestId: "github:late-answer:request",
+      sessionId: "late-answer",
+      queue: "prompt",
+      messages: [{ role: "user", content: "request" }],
+    });
+    try {
+      (await runner.resumeAcceptedDelivery(delivery)).unwrap();
+      runner.activate();
+      await answered.promise;
+      const idle = runner.waitForIdle();
+      await runner.beginDrain({ deadlineMs: 1 });
+      await runner.stop({ deadlineAtMs: Date.now() });
+      release.resolve();
+      await idle;
+      expect(panics).toEqual([]);
+      expect(terminalized).toEqual([]);
+    } finally {
+      release.resolve();
     }
   });
   it("aborts the active run at the drain deadline while a bus handler blocks shutdown", async () => {
@@ -417,11 +904,127 @@ describe("session queue admission", () => {
       releaseIntake.resolve(undefined);
     }
   });
+  it.each(["discord", "github"] as const)(
+    "tells a %s user of a run that fails before it begins its answer",
+    async (requestClient) => {
+      const { bus, answers, told } = recordingAnswers();
+      await using harness = await startScriptedRunner({
+        bus,
+        workflowLiveParentBridge: {
+          registerParent: () => {
+            throw new Error("disk I/O error");
+          },
+        } as unknown as WorkflowLiveParentBridge,
+        doStream: async () => level1TextStep("must not run"),
+      });
+      const requestId = `${requestClient}:unread-parent:1`;
+      const lifecycle = await harness.observe(requestId);
+      await harness.publish({
+        requestId,
+        sessionId: "unread-parent",
+        requestClient,
+        text: "hello",
+      });
+      await expect(lifecycle.terminal).resolves.toBe("failed");
+      await told;
+      expect(answers).toEqual(["reply", expect.stringContaining("disk I/O error")]);
+    },
+  );
+  function missingAttachment(): StoredMessageV1 {
+    return {
+      role: "user",
+      content: [
+        {
+          type: "blob",
+          blob: {
+            version: 1,
+            objectId: `b1_${"33".repeat(16)}`,
+            sha256: "44".repeat(32),
+            byteLength: 1,
+          },
+          mediaType: "text/plain",
+          filename: "missing.txt",
+        },
+      ],
+    };
+  }
+
+  it.each(["prompt", "checkpoint"])(
+    "honors a pending cancel when a recovered %s attachment cannot load",
+    async (source) => {
+      const terminalized: TerminalizedDelivery[] = [];
+      const { bus, answers } = recordingAnswers();
+      let calls = 0;
+      let attempts = 0;
+      await using harness = await startScriptedRunner({
+        bus,
+        startPaused: true,
+        requestDelivery: recordingDelivery(terminalized),
+        createNativeOutput: () => {
+          if (++attempts === 1) throw new Error("output temporarily unavailable");
+          return undefined;
+        },
+        doStream: async () => {
+          calls++;
+          return level1TextStep("unexpected");
+        },
+      });
+      const request = { requestId: "github:unread:one", sessionId: "unread" };
+      const prompt = acceptedRunnerDelivery({
+        ...request,
+        requestDeliveryId: crypto.randomUUID(),
+        queue: "prompt",
+        messages: source === "prompt" ? [missingAttachment()] : [{ role: "user", content: "read" }],
+      });
+      const head: AgentRunRecoveryHead | undefined =
+        source === "checkpoint"
+          ? {
+              handle: { ...request, runId: prompt.requestDeliveryId, sequence: 1 },
+              state: "active",
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              checkpoint: {
+                version: 1,
+                messages: [missingAttachment()],
+                anthropicThinkingRepaired: true,
+                retainedRequestDeliveries: [],
+              },
+            }
+          : undefined;
+      const cancel = acceptedRunnerDelivery({
+        ...request,
+        requestDeliveryId: crypto.randomUUID(),
+        queue: "interrupt",
+        messages: [],
+        raw: { cancel: true, cancelQueued: true },
+      });
+      const lifecycle = await harness.observe(prompt.requestId);
+      (await harness.runner.resumeAcceptedDelivery(prompt, head)).unwrap();
+      (await harness.runner.resumeAcceptedDelivery(cancel)).unwrap();
+      harness.runner.activate();
+      expect(await lifecycle.terminal).toBe("cancelled");
+      await harness.runner.waitForIdle();
+      expect(attempts).toBe(2);
+      expect(calls).toBe(0);
+      expect(answers).toEqual(["reply", "Cancelled."]);
+      expect(terminalized).toEqual([
+        { requestDeliveryId: prompt.requestDeliveryId, kind: "cancelled", code: undefined },
+        {
+          requestDeliveryId: cancel.requestDeliveryId,
+          kind: "completed",
+          code: "active-cancel-applied",
+        },
+      ]);
+    },
+  );
+
   it("fails recovered work whose messages cannot load and runs the next request", async () => {
     const terminalized: TerminalizedDelivery[] = [];
     const settled: string[] = [];
     let modelCalls = 0;
+    const { bus, answers } = recordingAnswers();
     await using harness = await startScriptedRunner({
+      bus,
       startPaused: true,
       requestDelivery: recordingDelivery(terminalized),
       onRequestSettled: (requestDeliveryId) => settled.push(requestDeliveryId),
@@ -437,24 +1040,7 @@ describe("session queue admission", () => {
       requestId: "github:unmaterializable-recovery:broken",
       sessionId,
       queue: "prompt",
-      messages: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "blob",
-              blob: {
-                version: 1,
-                objectId: `b1_${"33".repeat(16)}`,
-                sha256: "44".repeat(32),
-                byteLength: 1,
-              },
-              mediaType: "text/plain",
-              filename: "missing.txt",
-            },
-          ],
-        },
-      ],
+      messages: [missingAttachment()],
     });
     const following = acceptedRunnerDelivery({
       requestDeliveryId: crypto.randomUUID(),
@@ -471,6 +1057,10 @@ describe("session queue admission", () => {
     await expect(brokenLifecycle.terminal).resolves.toBe("failed");
     await expect(followingLifecycle.terminal).resolves.toBe("resolved");
     expect(modelCalls).toBe(1);
+    expect(answers.slice(0, 2)).toEqual([
+      "reply",
+      "Error: I could not process your message. Please send it again.",
+    ]);
     expect(terminalized).toContainEqual({
       requestDeliveryId: broken.requestDeliveryId,
       kind: "failed",
@@ -818,7 +1408,14 @@ describe("session queue admission", () => {
     }
   });
 
-  async function startNativeStoreRunner(readFails: (validation: number) => boolean) {
+  async function startNativeStoreRunner(
+    readFails: (validation: number) => boolean,
+    failure: Error = nativeFailure("sqlite", "database is locked"),
+    createNativeOutput?: NonNullable<
+      Parameters<typeof startBusAgentRunner>[0]["createNativeOutput"]
+    >,
+    createdAt?: number,
+  ) {
     const terminalized: TerminalizedDelivery[] = [];
     const settled: string[] = [];
     const modelCalls: string[] = [];
@@ -835,12 +1432,13 @@ describe("session queue admission", () => {
     const harness = await startScriptedRunner({
       startPaused: true,
       requestDelivery: recordingDelivery(terminalized),
+      createNativeOutput,
       nativeExecution: {
         validate: () => {
           validations += 1;
           return readFails(validations)
-            ? Result.err(nativeFailure("sqlite", "database is locked"))
-            : Result.ok({ safetyMode: "restricted" });
+            ? Result.err(failure)
+            : Result.ok({ safetyMode: "restricted", createdAt });
         },
         settled: async (_, outcome) => {
           settled.push(outcome);
@@ -855,6 +1453,26 @@ describe("session queue admission", () => {
     return Object.assign(harness, { delivery, sessionId, terminalized, settled, modelCalls });
   }
 
+  it("expires a day-old native follow-up even when delivery was created just now", async () => {
+    await using harness = await startNativeStoreRunner(
+      () => false,
+      undefined,
+      undefined,
+      Date.now() - 24 * 60 * 60_000,
+    );
+    (await harness.runner.resumeAcceptedDelivery(harness.delivery)).unwrap();
+    harness.runner.activate();
+    await harness.runner.waitForIdle();
+    expect(harness.modelCalls).toEqual([]);
+    expect(harness.terminalized).toEqual([
+      {
+        requestDeliveryId: harness.delivery.requestDeliveryId,
+        kind: "failed",
+        code: "interactive-expired",
+      },
+    ]);
+  });
+
   it.each([2, 3])("runs accepted native work when store read %i fails once", async (failed) => {
     await using harness = await startNativeStoreRunner((validation) => validation === failed);
     const lifecycle = await harness.observe(harness.delivery.requestId);
@@ -867,24 +1485,348 @@ describe("session queue admission", () => {
     expect(harness.terminalized.map(({ kind }) => kind)).toEqual(["completed"]);
   });
 
-  it("fails accepted native work whose store stays unreadable", async () => {
-    await using harness = await startNativeStoreRunner((validation) => validation > 1);
-    (await harness.runner.resumeAcceptedDelivery(harness.delivery)).unwrap();
+  it.each([
+    ["the native store", nativeFailure("sqlite", "database is locked"), 1],
+    ["the native store", nativeFailure("sqlite", "database is locked"), 2],
+    [
+      "the transcripts",
+      new TranscriptStoreSqliteDriverFailure({
+        code: "SQLITE_IOERR",
+        operation: "get transcript",
+        message: "disk I/O error",
+      }),
+      1,
+    ],
+  ])(
+    "keeps native work until %s can be read (%p, from read %i on)",
+    async (_name, failure, first) => {
+      let readable = false;
+      await using harness = await startNativeStoreRunner(
+        (validation) => !readable && validation >= first,
+        failure,
+      );
+      const lifecycle = await harness.observe(harness.delivery.requestId);
+      (await harness.runner.resumeAcceptedDelivery(harness.delivery)).unwrap();
+      harness.runner.activate();
+      await harness.runner.waitForIdle();
+      expect(harness.terminalized).toEqual([]);
+
+      readable = true;
+      await expect(lifecycle.terminal).resolves.toBe("resolved");
+      await harness.runner.waitForIdle();
+      expect(harness.modelCalls).toEqual(["native"]);
+      expect(harness.terminalized.map(({ kind }) => kind)).toEqual(["completed"]);
+    },
+  );
+
+  it.each(["message", "checkpoint"] as const)(
+    "keeps a request whose %s the storage cannot give now",
+    async (unread) => {
+      let failures = 1;
+      const blobStore = new Proxy(TEST_BLOB_STORE, {
+        get(target, property, receiver) {
+          if (property === "open" && failures > 0)
+            return async () => {
+              failures -= 1;
+              return Result.err(
+                new BlobAdapterFailure({
+                  kind: "unavailable",
+                  operation: "open",
+                  message: "The storage does not answer",
+                }),
+              );
+            };
+          const value: unknown = Reflect.get(target, property, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const terminalized: TerminalizedDelivery[] = [];
+      const prompts: string[] = [];
+      await using harness = await startScriptedRunner({
+        blobStore,
+        startPaused: true,
+        requestDelivery: recordingDelivery(terminalized),
+        doStream: async ({ prompt }) => {
+          prompts.push(JSON.stringify(prompt));
+          return level1TextStep("answer");
+        },
+      });
+      const attached = await uploadedBlobMessage("attached note");
+      const plain: StoredMessageV1 = { role: "user", content: "question" };
+      const delivery = acceptedRunnerDelivery({
+        requestDeliveryId: crypto.randomUUID(),
+        requestId: "github:unread-blob:request",
+        sessionId: "unread-blob",
+        queue: "prompt",
+        messages: [unread === "message" ? attached : plain],
+      });
+      const head: AgentRunRecoveryHead = {
+        handle: {
+          runId: delivery.requestDeliveryId,
+          requestId: delivery.requestId,
+          sessionId: "unread-blob",
+          sequence: 1,
+        },
+        state: "active",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        checkpoint: {
+          version: 1,
+          messages: [attached, { role: "assistant", content: "earlier work" }],
+          retainedRequestDeliveries: [],
+        },
+      };
+      const lifecycle = await harness.observe(delivery.requestId);
+      (
+        await harness.runner.resumeAcceptedDelivery(
+          delivery,
+          unread === "checkpoint" ? head : undefined,
+        )
+      ).unwrap();
+      harness.runner.activate();
+      await expect(lifecycle.terminal).resolves.toBe("resolved");
+      await harness.runner.waitForIdle();
+
+      expect(failures).toBe(0);
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain("attached note");
+      expect(prompts[0]?.includes("earlier work")).toBe(unread === "checkpoint");
+      expect(terminalized.map(({ kind }) => kind)).toEqual(["completed"]);
+    },
+  );
+
+  it("leaves a run to the next start when a stop ends its wait for the storage", async () => {
+    let isRunning = false;
+    const refused = Promise.withResolvers<void>();
+    const blobStore = new Proxy(TEST_BLOB_STORE, {
+      get(target, property, receiver) {
+        if (property === "open" && isRunning)
+          return async () => {
+            refused.resolve();
+            return Result.err(
+              new BlobAdapterFailure({
+                kind: "unavailable",
+                operation: "open",
+                message: "The storage does not answer",
+              }),
+            );
+          };
+        const value: unknown = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const terminalized: TerminalizedDelivery[] = [];
+    await using harness = await startScriptedRunner({
+      blobStore,
+      startPaused: true,
+      requestDelivery: recordingDelivery(terminalized),
+      doStream: async () => level1TextStep("must not run"),
+      issueControlCapability: () => {
+        isRunning = true;
+        return { capability: "test-capability", principal: null };
+      },
+    });
+    const delivery = acceptedRunnerDelivery({
+      requestDeliveryId: crypto.randomUUID(),
+      requestId: "github:stopped-read:request",
+      sessionId: "stopped-read",
+      queue: "prompt",
+      messages: [await uploadedBlobMessage("attached note")],
+    });
+    const lifecycle = await harness.observe(delivery.requestId);
+    (await harness.runner.resumeAcceptedDelivery(delivery)).unwrap();
     harness.runner.activate();
+    await refused.promise;
+    await harness.runner.beginDrain({ deadlineMs: 1_000 });
     await harness.runner.waitForIdle();
 
-    expect(harness.modelCalls).toEqual([]);
-    expect(harness.terminalized.map(({ kind }) => kind)).toEqual(["failed"]);
-    expect(harness.settled).toEqual(["failed"]);
-    expect(harness.runner.isSessionBusy(harness.sessionId)).toBe(false);
+    expect(lifecycle.states).toEqual(["running"]);
+    expect(terminalized).toEqual([]);
   });
 
-  it("leaves native work accepted when its store cannot be read at recovery", async () => {
-    await using harness = await startNativeStoreRunner(() => true);
-    const resumed = await harness.runner.resumeAcceptedDelivery(harness.delivery);
+  it("holds the news of jobs after the stop of a user, not of a workflow", async () => {
+    const calls: string[] = [];
+    const jobs = idleJobs({
+      noteUserInput: () => calls.push("input"),
+      holdWakes: () => calls.push("hold"),
+    });
+    const started = Promise.withResolvers<void>();
+    await using harness = await startScriptedRunner({
+      jobs,
+      doStream: async ({ abortSignal }) => {
+        started.resolve();
+        await untilAborted(abortSignal);
+        throw Object.assign(new Error("cancelled"), { name: "AbortError" });
+      },
+    });
+    const requestId = "req:stopped-session";
+    const sessionId = "stopped-session";
+    const stop = (requestClient: "unknown" | "github") =>
+      harness.publish({
+        requestId,
+        sessionId,
+        text: "",
+        queue: "interrupt",
+        requestClient,
+        raw: { cancel: true },
+      });
+    const lifecycle = await harness.observe(requestId);
+    await harness.publish({ requestId, sessionId, text: "work" });
+    await started.promise;
+    await stop("unknown");
+    await stop("github");
+    await lifecycle.terminal;
+    expect(calls).toEqual(["input", "hold"]);
+  });
 
-    expect(resumed.isErr()).toBe(true);
-    expect(harness.terminalized).toEqual([]);
+  it("ends what a native run had taken when a user stopped it before a restart", async () => {
+    const terminalized: TerminalizedDelivery[] = [];
+    const removed: string[] = [];
+    const rejected: string[] = [];
+    const run = { requestId: "native:stopped:input", sessionId: "native:stopped" };
+    await using harness = await startScriptedRunner({
+      startPaused: true,
+      requestDelivery: recordingDelivery(terminalized),
+      agentRunJournal: {
+        openRun: () => Result.err(new AgentRunJournalConflict({ message: "No run may start" })),
+        writeCheckpoint: (handle) => Result.ok(handle),
+        markTerminal: (handle) => Result.ok(handle),
+        resetRun: () => Result.ok(undefined),
+        removeReconciled: (runId) => {
+          removed.push(runId);
+          return Result.ok(undefined);
+        },
+      },
+      nativeExecution: {
+        validate: () => Result.err(nativeFailure("stale", "The user stopped the run")),
+        settled: async () => Result.ok(undefined),
+        rejected: async (requestDeliveryId) => {
+          rejected.push(requestDeliveryId);
+          return Result.ok(undefined);
+        },
+      },
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const messages: StoredMessageV1[] = [{ role: "user", content: "stopped work" }];
+    const resumed = await harness.runner.resumeAcceptedDelivery(
+      acceptedRunnerDelivery({
+        ...run,
+        requestDeliveryId: "run",
+        requestClient: "native",
+        queue: "prompt",
+        messages,
+      }),
+      {
+        handle: { ...run, runId: "run", sequence: 1 },
+        state: "active",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        checkpoint: {
+          version: 1,
+          messages,
+          retainedRequestDeliveries: [
+            {
+              requestDeliveryId: "steer",
+              outcome: { kind: "completed", code: "active-input-applied" },
+            },
+          ],
+        },
+      },
+    );
+    expect(resumed.isOk()).toBe(true);
+    expect(terminalized).toEqual([
+      { requestDeliveryId: "run", kind: "cancelled", code: "native-admission-rejected" },
+      { requestDeliveryId: "steer", kind: "completed", code: "active-input-applied" },
+    ]);
+    expect(removed).toEqual(["run"]);
+    expect(rejected).toEqual(["run"]);
+  });
+
+  it("starts a native run again when its output could not begin", async () => {
+    let refusals = 1;
+    await using harness = await startNativeStoreRunner(
+      () => false,
+      undefined,
+      () => {
+        refusals -= 1;
+        if (refusals === 0) throw nativeFailure("sqlite", "disk I/O error");
+        return undefined;
+      },
+    );
+    const lifecycle = await harness.observe(harness.delivery.requestId);
+    (await harness.runner.resumeAcceptedDelivery(harness.delivery)).unwrap();
+    harness.runner.activate();
+    await expect(lifecycle.terminal).resolves.toBe("resolved");
+    await harness.runner.waitForIdle();
+
+    expect(harness.modelCalls).toEqual(["native"]);
+    expect(harness.terminalized.map(({ kind }) => kind)).toEqual(["completed"]);
+  });
+
+  it("reports a request as unheld only when no part of the runner knows it", async () => {
+    const terminalized: TerminalizedDelivery[] = [];
+    const modelStarted = Promise.withResolvers<void>();
+    const releaseModel = Promise.withResolvers<void>();
+    const cleanupStarted = Promise.withResolvers<void>();
+    const releaseCleanup = Promise.withResolvers<void>();
+    let cleanups = 0;
+    await using harness = await startScriptedRunner({
+      startPaused: true,
+      requestDelivery: recordingDelivery(terminalized),
+      questions: {
+        subscribe: () => () => {},
+        listDeferred: () => Result.ok([]),
+        cancelRequest: async () => {
+          cleanups += 1;
+          if (cleanups > 1) return;
+          cleanupStarted.resolve(undefined);
+          await releaseCleanup.promise;
+          throw new Error("disk I/O error");
+        },
+      } as unknown as NonNullable<Parameters<typeof startBusAgentRunner>[0]["questions"]>,
+      doStream: async ({ prompt }) => {
+        if (!JSON.stringify(prompt).includes("first")) return level1TextStep("second answer");
+        modelStarted.resolve(undefined);
+        await releaseModel.promise;
+        return level1TextStep("first answer");
+      },
+    });
+    const sessionId = "unheld";
+    const [first, second] = ["first", "second"].map((name) =>
+      acceptedRunnerDelivery({
+        requestDeliveryId: name,
+        requestId: `github:unheld:${name}`,
+        sessionId,
+        queue: "prompt",
+        messages: [{ role: "user", content: name }],
+      }),
+    );
+    const unheld = (names = ["first", "second"]) =>
+      harness.runner.unheldDeliveries(
+        names.map((requestDeliveryId) => ({ requestDeliveryId, sessionId })),
+      );
+    const lifecycle = await harness.observe("github:unheld:second");
+    expect(unheld()).toEqual([]);
+    for (const delivery of [first!, second!])
+      (await harness.runner.resumeAcceptedDelivery(delivery)).unwrap();
+    harness.runner.activate();
+    await modelStarted.promise;
+    expect(unheld(["first", "second", "stranger"])).toEqual(["stranger"]);
+
+    releaseModel.resolve(undefined);
+    await cleanupStarted.promise;
+    expect(unheld(["first", "second", "stranger"])).toEqual([]);
+
+    releaseCleanup.resolve(undefined);
+    await expect(lifecycle.terminal).resolves.toBe("resolved");
+    await harness.runner.waitForIdle();
+    expect(terminalized).toEqual([
+      { requestDeliveryId: "second", kind: "completed", code: undefined },
+    ]);
+    expect(unheld(["first"])).toEqual(["first"]);
+
+    await harness.runner.beginDrain({ deadlineMs: 1 });
+    expect(unheld(["first"])).toEqual([]);
   });
 
   it("waits for a finalizing native run when another drain starts during its cleanup", async () => {
@@ -1174,6 +2116,104 @@ describe("session queue admission", () => {
       releaseHandOver.resolve(undefined);
     }
   });
+  it("cancels runs while a message that joins one loads its file", async () => {
+    const loading = Promise.withResolvers<void>();
+    const releaseFile = Promise.withResolvers<void>();
+    const resourceAccess = {
+      describe: (uri: string) =>
+        Result.ok({ uri, detectedMediaType: "image/png", declaredMediaType: "image/png" }),
+      open: async () => {
+        loading.resolve(undefined);
+        await releaseFile.promise;
+        return Result.err(new ResourceNotFound({ message: "gone" }));
+      },
+    } as unknown as Pick<ResourceAccess, "describe" | "open">;
+    const accepted = new Map<string, ReturnType<typeof acceptedRunnerDelivery>>();
+    const ended: Parameters<typeof recordingDelivery>[0] = [];
+    const names = new Map<string, string>();
+    const prompts: string[] = [];
+    const bothRun = Promise.withResolvers<void>();
+    await using harness = await startScriptedRunner({
+      resourceAccess,
+      requestDelivery: recordingDelivery(ended, accepted),
+      doStream: async ({ prompt, abortSignal }) => {
+        prompts.push(JSON.stringify(prompt));
+        if (prompts.length === 2) bothRun.resolve();
+        await new Promise((_, reject) =>
+          abortSignal?.addEventListener("abort", () => reject(abortSignal.reason)),
+        );
+        return level1TextStep("done");
+      },
+    });
+    const send = (
+      sessionId: string,
+      text: string,
+      queue: "prompt" | "steer" | "interrupt",
+      parts: Exclude<StoredMessageV1["content"], string> = [],
+    ) => {
+      const requestDeliveryId = crypto.randomUUID();
+      names.set(requestDeliveryId, text);
+      const delivery = acceptedRunnerDelivery({
+        requestDeliveryId,
+        requestId: `discord:${sessionId}:prompt`,
+        sessionId,
+        requestClient: "discord",
+        queue,
+        messages: [{ role: "user", content: [{ type: "text", text }, ...parts] }] as never,
+        raw: queue === "interrupt" ? { cancel: true } : fromDiscordMessage(text, sessionId),
+      });
+      accepted.set(requestDeliveryId, delivery);
+      return harness.publish({
+        ...delivery.work.data,
+        ...delivery,
+        sessionId,
+        requestClient: "discord",
+        text,
+      });
+    };
+    const other = await harness.observe("discord:other:prompt");
+    const joined = await harness.observe("discord:joined:prompt");
+    try {
+      await send("other", "other prompt", "prompt");
+      await send("joined", "joined prompt", "prompt");
+      await bothRun.promise;
+      await send("joined", "with a file", "steer", [
+        {
+          type: "resource",
+          uri: "resource://r1_00000000000000000000000000000001",
+          mediaType: "image/png",
+          filename: "image.png",
+        },
+      ]);
+      await loading.promise;
+      await send("joined", "without a file", "steer");
+
+      await send("other", "cancel other", "interrupt");
+      await expect(other.terminal).resolves.toBe("cancelled");
+      const waiting = [...names].filter(([, text]) => text.endsWith("a file"));
+      expect(
+        harness.runner.unheldDeliveries(
+          waiting.map(([requestDeliveryId]) => ({ requestDeliveryId, sessionId: "joined" })),
+        ),
+      ).toEqual([]);
+      await send("joined", "cancel joined", "interrupt");
+      await expect(joined.terminal).resolves.toBe("cancelled");
+      await harness.runner.waitForIdle();
+    } finally {
+      releaseFile.resolve(undefined);
+    }
+
+    expect(prompts).toHaveLength(2);
+    const cancelled = { kind: "cancelled", code: "cancelled-while-queued" };
+    expect(
+      ended
+        .map(({ requestDeliveryId, ...outcome }) => [names.get(requestDeliveryId), outcome])
+        .filter(([name]) => String(name).endsWith("a file")),
+    ).toEqual([
+      ["with a file", cancelled],
+      ["without a file", cancelled],
+    ]);
+  });
   it("returns from an interrupt delivery before the agent settles", async () => {
     const stuckStarted = Promise.withResolvers<void>();
     const releaseStuck = Promise.withResolvers<void>();
@@ -1281,6 +2321,7 @@ describe("session queue admission", () => {
     const lifecycle = await observeRequestLifecycle(baseBus, requestId);
     const requestClient = "discord";
     const resubmitted: MissedInput[] = [];
+    const resubmittedRuns: MissedScheduledRun[] = [];
     const accepted = new Map<string, ReturnType<typeof acceptedRunnerDelivery>>();
     const terminalized: TerminalizedDelivery[] = [];
     const prompts: string[][] = [];
@@ -1307,6 +2348,10 @@ describe("session queue admission", () => {
         resubmitted.push(input);
         return hooks.resubmit?.(input) ?? "settled";
       },
+      resubmitMissedScheduledRun: async (input) => {
+        resubmittedRuns.push(input);
+        return "settled";
+      },
       issueControlCapability: () => ({ capability: "unconsumed-controls", principal: null }),
       createAgent: scriptedAgent("unconsumed-controls", async ({ prompt }) => {
         modelCalls += 1;
@@ -1322,7 +2367,7 @@ describe("session queue admission", () => {
     });
 
     const publish = async (input: {
-      readonly queue: "prompt" | "followUp" | "steer";
+      readonly queue: "prompt" | "followUp" | "steer" | "interrupt";
       readonly text: string;
       readonly requestId?: string;
       readonly raw?: object;
@@ -1371,6 +2416,7 @@ describe("session queue admission", () => {
       states: lifecycle.states,
       terminalized,
       resubmitted,
+      resubmittedRuns,
       prompts,
       firstStarted,
       releaseFirst,
@@ -1437,6 +2483,67 @@ describe("session queue admission", () => {
     }
   });
 
+  it("skips a scheduled steer that expires in the agent queue", async () => {
+    const harness = await startUnconsumedControlRunner({ firstCallSucceeds: true });
+    const clock = spyOn(Date, "now");
+    try {
+      await harness.publish({ queue: "prompt", text: "original question" });
+      await harness.firstStarted.promise;
+      const deadline = Date.now() + 60_000;
+      const id = await harness.publish({
+        queue: "steer",
+        text: "no longer authorized",
+        raw: reminder(deadline),
+      });
+      await harness.handled(id);
+      clock.mockReturnValue(deadline);
+      harness.releaseFirst.resolve(undefined);
+      await harness.runner.waitForIdle();
+      expect(harness.modelCalls()).toBe(1);
+      expect(harness.resubmittedRuns).toEqual([]);
+      expect(harness.terminalized).toContainEqual({
+        requestDeliveryId: id,
+        kind: "abandoned",
+        code: "schedule-expired",
+      });
+    } finally {
+      clock.mockRestore();
+      await harness.close();
+    }
+  });
+
+  it("hands over an unread scheduled run by its text, not by the message it answers", async () => {
+    const harness = await startUnconsumedControlRunner({});
+    try {
+      await harness.publish({ queue: "prompt", text: "first request" });
+      await harness.firstStarted.promise;
+      const scheduled = await harness.publish({
+        queue: "steer",
+        text: "Scheduled run",
+        raw: {
+          ...fromDiscordMessage("origin", "channel"),
+          jobWake: true,
+          participantUserIds: ["user"],
+        },
+      });
+      harness.releaseFirst.resolve(undefined);
+      await harness.runner.waitForIdle();
+
+      expect(harness.resubmitted).toEqual([]);
+      expect(harness.resubmittedRuns).toMatchObject([
+        {
+          requestDeliveryId: scheduled,
+          endedRequestId: "discord:unconsumed-controls:request",
+          origins: [{ messageId: "origin", userId: "user" }],
+          promptText: "Scheduled run",
+        },
+      ]);
+      expect(harness.prompts).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
   it("hands over a message that was buffered for a request that has ended", async () => {
     const harness = await startUnconsumedControlRunner({ firstCallSucceeds: true });
     try {
@@ -1489,6 +2596,32 @@ describe("session queue admission", () => {
     }
   });
 
+  it.each([
+    ["the one that waits", "m2", ["m3"]],
+    ["one that no longer waits", "earlier", ["m2", "m3"]],
+  ])("cancels only %s of the messages that wait behind a run", async (_, messageId, kept) => {
+    const harness = await startUnconsumedControlRunner({ firstCallSucceeds: true });
+    const bufferedId = "queued:discord:unconsumed-controls:request";
+    try {
+      await harness.publish({ queue: "prompt", text: "first request" });
+      await harness.firstStarted.promise;
+      for (const text of ["m2", "m3"])
+        await harness.publish({
+          queue: "prompt",
+          text,
+          requestId: bufferedId,
+          raw: { bufferedForActiveRequestId: "discord:unconsumed-controls:request" },
+        });
+      await harness.cancel({ cancelQueued: true, messageId }, bufferedId);
+      harness.releaseFirst.resolve(undefined);
+      await harness.runner.waitForIdle();
+
+      expect(harness.resubmitted.map(({ messageRef }) => messageRef?.messageId)).toEqual(kept);
+    } finally {
+      await harness.close();
+    }
+  });
+
   it("does not hand over a message that a queued prompt contains", async () => {
     const harness = await startUnconsumedControlRunner({});
     try {
@@ -1509,6 +2642,96 @@ describe("session queue admission", () => {
         kind: "abandoned",
         code: "target-ended",
       });
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it.each([
+    ["first request", "cancelled"],
+    ["queued input", "completed"],
+  ])(
+    "applies a live cancel at %s with a queued follow-up sharing the request ID",
+    async (messageId, kind) => {
+      const harness = await startUnconsumedControlRunner({ firstCallSucceeds: true });
+      try {
+        const first = await harness.publish({ queue: "prompt", text: "first request" });
+        await harness.firstStarted.promise;
+        const followUp = acceptedRunnerDelivery({
+          requestDeliveryId: crypto.randomUUID(),
+          requestId: "discord:unconsumed-controls:request",
+          sessionId: "unconsumed-controls",
+          requestClient: "discord",
+          queue: "followUp",
+          messages: [{ role: "user", content: "queued input" }],
+          raw: fromDiscordMessage("queued input", "unconsumed-controls"),
+        });
+        (await harness.runner.resumeAcceptedDelivery(followUp)).unwrap();
+        await harness.cancel({ cancelQueued: true, messageId });
+        harness.releaseFirst.resolve(undefined);
+        await harness.runner.waitForIdle();
+        expect(harness.terminalized).toContainEqual({
+          requestDeliveryId: first,
+          kind,
+          code: undefined,
+        });
+        expect(harness.terminalized).toContainEqual({
+          requestDeliveryId: followUp.requestDeliveryId,
+          kind: "cancelled",
+          code: "cancelled-while-queued",
+        });
+        expect(harness.resubmitted).toEqual([]);
+      } finally {
+        await harness.close();
+      }
+    },
+  );
+
+  it("stops an active run when maintenance recovers an unheld cancel", async () => {
+    const harness = await startUnconsumedControlRunner({ firstCallSucceeds: true });
+    try {
+      const first = await harness.publish({ queue: "prompt", text: "first request" });
+      await harness.firstStarted.promise;
+      const cancel = acceptedRunnerDelivery({
+        requestDeliveryId: crypto.randomUUID(),
+        requestId: "discord:unconsumed-controls:request",
+        sessionId: "unconsumed-controls",
+        requestClient: "discord",
+        queue: "interrupt",
+        messages: [],
+        raw: { cancel: true, cancelQueued: true },
+      });
+      (await harness.runner.resumeAcceptedDelivery(cancel)).unwrap();
+      harness.releaseFirst.resolve(undefined);
+      await harness.runner.waitForIdle();
+      expect(harness.terminalized).toEqual([
+        { requestDeliveryId: first, kind: "cancelled", code: undefined },
+        {
+          requestDeliveryId: cancel.requestDeliveryId,
+          kind: "completed",
+          code: "active-cancel-applied",
+        },
+      ]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("hands over a message that comes after the cancel of its request", async () => {
+    const harness = await startUnconsumedControlRunner({});
+    try {
+      await harness.publish({ queue: "prompt", text: "first request" });
+      await harness.firstStarted.promise;
+      await harness.publish({
+        queue: "interrupt",
+        text: "cancel",
+        raw: { cancel: true, cancelQueued: true },
+      });
+      const followUp = await harness.publish({ queue: "followUp", text: "another question" });
+      harness.releaseFirst.resolve(undefined);
+      await harness.runner.waitForIdle();
+
+      expect(harness.resubmitted).toMatchObject([{ requestDeliveryId: followUp }]);
     } finally {
       await harness.close();
     }
@@ -1595,6 +2818,45 @@ describe("session queue admission", () => {
       expect(harness.terminalized).toEqual([
         { requestDeliveryId: first, kind: "failed", code: undefined },
       ]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("hands a missed input over later without holding up its session", async () => {
+    const handedOver = Promise.withResolvers<void>();
+    let routerWorks = false;
+    const harness = await startUnconsumedControlRunner({
+      resubmit: async () => {
+        if (!routerWorks) return "deferred";
+        handedOver.resolve(undefined);
+        return "settled";
+      },
+    });
+    try {
+      await harness.publish({ queue: "prompt", text: "first request" });
+      await harness.firstStarted.promise;
+      const steer = await harness.publish({ queue: "steer", text: "steer" });
+      await harness.publish({
+        queue: "prompt",
+        text: "next request",
+        requestId: "discord:unconsumed-controls:next",
+      });
+      harness.releaseFirst.resolve(undefined);
+      await harness.runner.waitForIdle();
+      expect(harness.prompts).toEqual([["next request"]]);
+      expect(harness.terminalized.map(({ requestDeliveryId }) => requestDeliveryId)).not.toContain(
+        steer,
+      );
+
+      routerWorks = true;
+      await handedOver.promise;
+      await harness.runner.waitForIdle();
+      expect(harness.terminalized).toContainEqual({
+        requestDeliveryId: steer,
+        kind: "abandoned",
+        code: "target-ended",
+      });
     } finally {
       await harness.close();
     }
@@ -1815,7 +3077,7 @@ describe("controls that a restart recovers", () => {
   const sessionId = "recovered-controls";
   const requestId = "discord:recovered-controls:request";
 
-  /** Recovers the inputs in order; the first one is the run that the restart interrupted. */
+  /** Recovers the inputs in order; the first one is the run that the restart interrupted, unless it comes last. */
   async function recover(input: {
     readonly checkpointed: boolean;
     readonly controls: readonly {
@@ -1826,18 +3088,72 @@ describe("controls that a restart recovers", () => {
     }[];
     readonly firstRaw?: unknown;
     readonly firstText?: string;
+    readonly firstCreatedAt?: number;
+    readonly answers?: ReturnType<typeof createTestAnswers>["answers"];
+    readonly onSetup?: () => void;
+    readonly onPrepare?: () => void;
+    readonly onDispatch?: () => void;
+    readonly onAttempt?: (attempt: number) => void;
+    readonly startupSteer?: boolean;
+    readonly cancelReminder?: boolean;
     readonly failFirstRun?: boolean;
+    readonly failFirstOutput?: boolean;
+    readonly runComesLast?: boolean;
   }) {
     const terminalized: TerminalizedDelivery[] = [];
     const resubmitted: string[] = [];
+    const schedules: MissedScheduledRun[] = [];
+    const contexts: unknown[] = [];
     const prompts: string[] = [];
     const promptsAtCheckpoints: number[] = [];
     let agentsCreated = 0;
+    let outputsOpened = 0;
     const advance = (handle: AgentRunRecoveryHead["handle"]) =>
       Result.ok({ ...handle, sequence: handle.sequence + 1 });
+    const live = acceptedRunnerDelivery({
+      requestDeliveryId: crypto.randomUUID(),
+      requestId,
+      sessionId,
+      requestClient: "discord",
+      queue: "steer",
+      messages: [{ role: "user", content: "live steer" }],
+      raw: { ...fromDiscordMessage("live", sessionId, "latest"), requiresActive: true },
+    });
+    const cancel = acceptedRunnerDelivery({
+      requestDeliveryId: crypto.randomUUID(),
+      requestId,
+      sessionId,
+      requestClient: "discord",
+      queue: "interrupt",
+      messages: [],
+      raw: { cancel: true, cancelQueued: true, messageId: "message-0" },
+    });
+    const beforeMerge = Promise.withResolvers<void>();
+    const resumeMerge = Promise.withResolvers<void>();
+    let joining = input.startupSteer;
     await using harness = await startScriptedRunner({
       startPaused: true,
-      requestDelivery: recordingDelivery(terminalized),
+      answers: input.answers,
+      jobs: idleJobs({
+        hasPendingEvents: () => Boolean(joining),
+        pendingEvents: async () => {
+          joining = false;
+          beforeMerge.resolve();
+          await resumeMerge.promise;
+          return [];
+        },
+      }),
+      requestDelivery: recordingDelivery(
+        terminalized,
+        new Map([
+          [live.requestDeliveryId, live],
+          [cancel.requestDeliveryId, cancel],
+        ]),
+      ),
+      resubmitMissedScheduledRun: async (run) => {
+        schedules.push(run);
+        return "settled";
+      },
       resubmitMissedInput: async ({ requestDeliveryId }) => {
         resubmitted.push(requestDeliveryId);
         return "settled";
@@ -1852,11 +3168,18 @@ describe("controls that a restart recovers", () => {
         resetRun: () => Result.ok(undefined),
         removeReconciled: () => Result.ok(undefined),
       },
+      createNativeOutput: () => {
+        outputsOpened += 1;
+        if (input.failFirstOutput && outputsOpened === 1) throw new Error("the store is full");
+        return undefined;
+      },
       createAgent: (options) => {
+        input.onSetup?.();
         agentsCreated += 1;
         if (input.failFirstRun && agentsCreated === 1) throw new Error("the agent did not start");
-        return scriptedAgent("recovered-controls", async ({ prompt }) => {
+        const agent = scriptedAgent("recovered-controls", async ({ prompt }) => {
           prompts.push(JSON.stringify(prompt.filter(({ role }) => role === "user")));
+          input.onAttempt?.(prompts.length);
           return level1TextStep("done");
         })({
           ...options,
@@ -1866,6 +3189,25 @@ describe("controls that a restart recovers", () => {
             for (let turn = 0; turn < 5; turn += 1) await new Promise(setImmediate);
           },
         });
+        if (input.onDispatch) {
+          agent.subscribe((event) => {
+            if (event.type === "model_request_sent") input.onDispatch?.();
+          });
+        }
+        const setContext = agent.setContext.bind(agent);
+        agent.setContext = (context) => {
+          contexts.push(context);
+          setContext(context);
+        };
+        if (input.onPrepare) {
+          const install = agent.setDecorateRequestPayload.bind(agent);
+          agent.setDecorateRequestPayload = (decorate) =>
+            install((messages, context) => {
+              input.onPrepare?.();
+              return decorate?.(messages, context) ?? [...messages];
+            });
+        }
+        return agent;
       },
     });
     const first = acceptedRunnerDelivery({
@@ -1878,15 +3220,15 @@ describe("controls that a restart recovers", () => {
       raw: input.firstRaw,
     });
     const lifecycle = await harness.observe(requestId);
-    (
-      await harness.runner.resumeAcceptedDelivery(
-        first,
+    const resumeRun = () =>
+      harness.runner.resumeAcceptedDelivery(
+        input.firstCreatedAt === undefined ? first : { ...first, createdAt: input.firstCreatedAt },
         input.checkpointed
           ? {
               handle: { runId: "first", requestId, sessionId, sequence: 1 },
               state: "active",
-              createdAt: 1,
-              updatedAt: 1,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
               checkpoint: {
                 version: 1,
                 messages: [{ role: "user", content: input.firstText ?? "first request" }],
@@ -1894,8 +3236,8 @@ describe("controls that a restart recovers", () => {
               },
             }
           : undefined,
-      )
-    ).unwrap();
+      );
+    if (!input.runComesLast) (await resumeRun()).unwrap();
     for (const [index, control] of input.controls.entries()) {
       (
         await harness.runner.resumeAcceptedDelivery(
@@ -1911,11 +3253,41 @@ describe("controls that a restart recovers", () => {
         )
       ).unwrap();
     }
+    if (input.runComesLast) (await resumeRun()).unwrap();
     harness.runner.activate();
+    if (input.startupSteer) {
+      await beforeMerge.promise;
+      try {
+        await harness.publish({
+          requestDeliveryId: live.requestDeliveryId,
+          requestId,
+          sessionId,
+          requestClient: "discord",
+          queue: "steer",
+          text: "live steer",
+          raw: live.work.data.raw,
+        });
+        if (input.cancelReminder)
+          await harness.publish({
+            requestDeliveryId: cancel.requestDeliveryId,
+            requestId,
+            sessionId,
+            requestClient: "discord",
+            queue: "interrupt",
+            text: "",
+            raw: cancel.work.data.raw,
+          });
+      } finally {
+        resumeMerge.resolve();
+      }
+    }
+    if (input.failFirstOutput) await lifecycle.terminal;
     await harness.runner.waitForIdle();
     return {
       prompts,
       resubmitted,
+      schedules,
+      contexts,
       promptsAtCheckpoints,
       states: lifecycle.states,
       outcomes: Object.fromEntries(
@@ -1994,10 +3366,38 @@ describe("controls that a restart recovers", () => {
     },
   );
 
-  it("cancels a recovered run that the cancel names by its message", async () => {
+  it("does not cancel a recovered run that only has the message in its conversation", async () => {
     const recovered = await recover({
       checkpointed: true,
       firstRaw: { chainMessageIds: ["message-1"] },
+      controls: [
+        {
+          queue: "interrupt",
+          requestId: "discord:recovered-controls:cancel",
+          raw: { cancel: true, cancelQueued: true, messageId: "message-1" },
+        },
+      ],
+    });
+    expect(recovered.outcomes).toEqual({
+      first: "completed",
+      "control-0": "abandoned control-target-absent",
+    });
+  });
+
+  it("cancels a recovered run that the cancel names by its message", async () => {
+    const recovered = await recover({
+      checkpointed: true,
+      firstRaw: {
+        authenticatedOrigin: {
+          platform: "discord",
+          userId: "user",
+          messageRef: {
+            platform: "discord",
+            channelId: "recovered-controls",
+            messageId: "message-1",
+          },
+        },
+      },
       controls: [
         {
           queue: "interrupt",
@@ -2032,6 +3432,352 @@ describe("controls that a restart recovers", () => {
       "control-0": "abandoned target-ended",
       "control-1": "abandoned target-ended",
       "control-2": "completed",
+    });
+  });
+
+  it.each([true, false])(
+    "excludes a cancelled follow-up from recovery (checkpoint %s)",
+    async (checkpointed) => {
+      const recovered = await recover({
+        checkpointed,
+        controls: [
+          { queue: "followUp", text: "withdrawn input" },
+          { queue: "interrupt", raw: { cancel: true, cancelQueued: true, messageId: "message-0" } },
+        ],
+      });
+      expect(recovered.prompts).toHaveLength(1);
+      expect(recovered.prompts[0]).not.toContain("withdrawn input");
+      expect(recovered.outcomes).toEqual({
+        first: "completed",
+        "control-0": "cancelled cancelled-while-queued",
+        "control-1": "completed queued-cancel-applied",
+      });
+    },
+  );
+
+  it.each([false, true])(
+    "checks a scheduled steer after setup without dropping the original input (checkpoint %s)",
+    async (checkpointed) => {
+      const deadline = Date.now() + 60_000;
+      const clock = spyOn(Date, "now");
+      const { answers, database } = createTestAnswers();
+      try {
+        const recovered = await recover({
+          checkpointed,
+          answers,
+          onSetup: () => clock.mockReturnValue(deadline),
+          controls: [
+            { queue: "steer", text: "stale instruction", raw: reminder(deadline) },
+            { queue: "steer", text: "valid instruction", raw: reminder(deadline + 60_000) },
+          ],
+        });
+        expect(recovered.prompts).toHaveLength(1);
+        expect(recovered.prompts[0]).toContain("first request");
+        expect(recovered.prompts[0]).toContain("valid instruction");
+        expect(recovered.prompts[0]).not.toContain("stale instruction");
+        expect(recovered.prompts[0]).toContain("expired before it reached the agent");
+        expect(recovered.outcomes["control-0"]).toBe("abandoned schedule-expired");
+      } finally {
+        clock.mockRestore();
+        database.close();
+      }
+    },
+  );
+
+  it.each(["onSetup", "onPrepare", "onDispatch"] as const)(
+    "does not send a reminder that expires before the first model request (%s)",
+    async (stage) => {
+      const deadline = Date.now() + 60_000;
+      const clock = spyOn(Date, "now");
+      const { answers, database } = createTestAnswers();
+      try {
+        const recovered = await recover({
+          checkpointed: false,
+          answers,
+          firstRaw: reminder(deadline),
+          [stage]: () => clock.mockReturnValue(deadline),
+          controls: [],
+        });
+        expect(recovered.prompts).toEqual([]);
+        expect(recovered.outcomes.first).toBe("cancelled schedule-expired");
+        expect(
+          answers
+            .pendingDisruptions(sessionId)
+            .unwrap()
+            .map(({ text }) => text)
+            .join(" "),
+        ).toContain("expired before it reached the agent");
+      } finally {
+        clock.mockRestore();
+        database.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "keeps a reminder before a later user's steer (checkpoint %s)",
+    async (checkpointed) => {
+      const recovered = await recover({
+        checkpointed,
+        firstRaw: fromDiscordMessage("request", sessionId),
+        controls: [
+          { queue: "steer", text: "scheduled first", raw: reminder(Date.now() + 60_000) },
+          {
+            queue: "steer",
+            text: "personal second",
+            raw: fromDiscordMessage("message-1", sessionId, "latest-user"),
+          },
+        ],
+      });
+      expect(recovered.prompts[0]).toMatch(/scheduled first.*personal second/);
+      expect(recovered.contexts.at(-1)).toMatchObject({
+        currentTurnUserId: "latest-user",
+        currentTurnMessageRef: { messageId: "message-1" },
+      });
+    },
+  );
+
+  it("keeps a later live steer attached when its preceding reminder is cancelled", async () => {
+    const recovered = await recover({
+      checkpointed: true,
+      firstRaw: fromDiscordMessage("request", sessionId),
+      controls: [{ queue: "steer", text: "earlier reminder", raw: reminder(Date.now() + 60_000) }],
+      startupSteer: true,
+      cancelReminder: true,
+    });
+    expect(recovered.outcomes["control-0"]).toBe("cancelled cancelled-while-queued");
+    expect(recovered.resubmitted).toEqual([]);
+    expect(recovered.prompts).toHaveLength(1);
+    expect(recovered.prompts[0]).not.toContain("earlier reminder");
+    expect(recovered.prompts[0]).toContain("live steer");
+    expect(recovered.contexts.at(-1)).toMatchObject({ currentTurnUserId: "latest" });
+  });
+
+  it("keeps a live steer received during startup after an earlier queued reminder", async () => {
+    const recovered = await recover({
+      checkpointed: true,
+      firstRaw: fromDiscordMessage("request", sessionId),
+      controls: [{ queue: "steer", text: "earlier reminder", raw: reminder(Date.now() + 60_000) }],
+      startupSteer: true,
+    });
+    expect(recovered.prompts[0]).toMatch(/earlier reminder.*live steer/);
+    expect(recovered.contexts.at(-1)).toMatchObject({
+      currentTurnUserId: "latest",
+      currentTurnMessageRef: { messageId: "live" },
+    });
+  });
+
+  it.each([
+    { standalone: false, joined: false, checkpointed: false },
+    { standalone: true, joined: false, checkpointed: false },
+    { standalone: true, joined: true, checkpointed: false },
+    { standalone: true, joined: true, checkpointed: true },
+  ])(
+    "keeps unread reminder deadlines after a 429 (standalone $standalone, joined $joined, checkpoint $checkpointed)",
+    async ({ standalone, joined, checkpointed }) => {
+      const deadline = Date.now() + 60_000;
+      const clock = spyOn(Date, "now");
+      try {
+        const recovered = await recover({
+          checkpointed,
+          firstRaw: standalone ? reminder(deadline) : undefined,
+          controls: joined
+            ? [{ queue: "steer", text: "a user message" }]
+            : standalone
+              ? []
+              : [{ queue: "steer", text: "remind me", raw: reminder(deadline) }],
+          onAttempt: (attempt) => {
+            if (attempt !== 1) return;
+            clock.mockReturnValue(deadline);
+            throw new APICallError({
+              message: "rate limited",
+              url: "https://provider.test",
+              requestBodyValues: {},
+              statusCode: 429,
+              responseHeaders: { "retry-after-ms": "0" },
+              isRetryable: true,
+            });
+          },
+        });
+        expect(recovered.prompts).toHaveLength(1);
+        expect(recovered.promptsAtCheckpoints).toEqual([]);
+        if (joined) expect(recovered.prompts[0]).toContain("a user message");
+        expect(recovered.resubmitted).toEqual(joined ? ["control-0"] : []);
+        expect(recovered.outcomes).toEqual({
+          ...(standalone ? { first: "cancelled schedule-expired" } : {}),
+          ...(joined ? { "control-0": "abandoned target-ended" } : {}),
+        });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it("keeps a joined steer applied after the scheduled turn responds", async () => {
+    const recovered = await recover({
+      checkpointed: false,
+      firstRaw: reminder(Date.now() + 60_000),
+      controls: [{ queue: "steer", text: "a user message" }],
+    });
+    expect(recovered.prompts).toHaveLength(1);
+    expect(recovered.prompts[0]).toContain("a user message");
+    expect(recovered.resubmitted).toEqual([]);
+    expect(recovered.outcomes).toEqual({
+      first: "completed",
+      "control-0": "completed coalesced-into-active-run",
+    });
+  });
+
+  it("waits for the first submission before checkpointing a standalone reminder", async () => {
+    const recovered = await recover({
+      checkpointed: false,
+      firstRaw: reminder(Date.now() + 60_000),
+      controls: [],
+    });
+    expect(recovered.prompts).toHaveLength(1);
+    expect(recovered.promptsAtCheckpoints.length).toBeGreaterThan(0);
+    expect(recovered.promptsAtCheckpoints).not.toContain(0);
+  });
+
+  it("expires a reminder with only a preflight checkpoint", async () => {
+    const recovered = await recover({
+      checkpointed: true,
+      firstRaw: reminder(Date.now()),
+      controls: [],
+    });
+    expect(recovered.prompts).toEqual([]);
+    expect(recovered.outcomes.first).toBe("cancelled schedule-expired");
+  });
+
+  it("leaves unsent input accepted if a reminder expires after merging", async () => {
+    const deadline = Date.now() + 60_000;
+    const clock = spyOn(Date, "now");
+    try {
+      const recovered = await recover({
+        checkpointed: true,
+        onPrepare: () => clock.mockReturnValue(deadline),
+        controls: [{ queue: "steer", text: "stale instruction", raw: reminder(deadline) }],
+      });
+      expect(recovered.prompts).toEqual([]);
+      expect(recovered.outcomes).toEqual({});
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("leaves an expired steer accepted while storage refuses its missed notice", async () => {
+    const { answers, database } = createTestAnswers();
+    try {
+      const save = spyOn(answers, "recordDisruption").mockReturnValue(
+        Result.err(new AnswerStoreFailed({ code: "SQLITE_FULL", message: "database is full" })),
+      );
+      const recovered = await recover({
+        checkpointed: true,
+        answers,
+        controls: [{ queue: "steer", text: "stale instruction", raw: reminder(Date.now()) }],
+      });
+      expect(save).toHaveBeenCalledWith(
+        sessionId,
+        expect.stringContaining("schedule:morning:"),
+        expect.stringContaining("expired before it reached the agent"),
+      );
+      expect(recovered.prompts).toEqual([]);
+      expect(recovered.outcomes["control-0"]).toBeUndefined();
+      expect(recovered.schedules).toEqual([]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("hands a valid scheduled steer back with its deadline after the target expires", async () => {
+    const raw = reminder(Date.now() + 60_000);
+    const recovered = await recover({
+      checkpointed: false,
+      firstCreatedAt: Date.now() - 86_400_000,
+      controls: [{ queue: "steer", text: "still due", raw }],
+    });
+    expect(recovered.schedules).toMatchObject([
+      { scheduledWake: raw.scheduledWake, promptText: "still due" },
+    ]);
+    expect(recovered.outcomes["control-0"]).toBe("abandoned target-ended");
+  });
+
+  it("expires earlier-listed controls with their prompt and runs an independent prompt", async () => {
+    const recovered = await recover({
+      checkpointed: false,
+      firstCreatedAt: Date.now() - 86_400_000,
+      runComesLast: true,
+      controls: [
+        { queue: "steer", text: "old steer" },
+        { queue: "interrupt", text: "old interrupt" },
+        { queue: "followUp", text: "old follow-up" },
+        { queue: "prompt", requestId: "discord:recovered-controls:next", text: "next request" },
+      ],
+    });
+    expect(recovered.prompts).toHaveLength(1);
+    expect(recovered.prompts[0]).toContain("next request");
+    expect(recovered.resubmitted).toEqual([]);
+    expect(recovered.outcomes).toEqual({
+      first: "failed interactive-expired",
+      "control-0": "abandoned target-expired",
+      "control-1": "abandoned target-expired",
+      "control-2": "abandoned target-expired",
+      "control-3": "completed",
+    });
+  });
+
+  it("honors a recovered cancel listed before a prompt even at expiry", async () => {
+    const recovered = await recover({
+      checkpointed: false,
+      firstCreatedAt: Date.now() - 86_400_000,
+      runComesLast: true,
+      controls: [{ queue: "interrupt", raw: { cancel: true, cancelQueued: true } }],
+    });
+    expect(recovered.prompts).toEqual([]);
+    expect(recovered.outcomes).toEqual({
+      first: "cancelled",
+      "control-0": "completed active-cancel-applied",
+    });
+  });
+
+  it("goes on with an interrupted run that the store lists after its steer", async () => {
+    const recovered = await recover({
+      checkpointed: true,
+      runComesLast: true,
+      controls: [{ queue: "steer", text: "recovered steer" }],
+    });
+    expect(recovered.prompts).toHaveLength(1);
+    expect(recovered.prompts[0]).toMatch(/first request.*recovered steer/u);
+    expect(recovered.outcomes).toEqual({
+      first: "completed",
+      "control-0": "completed active-control-projection-recovered",
+    });
+  });
+
+  it("reads a recovered steer although the first attempt to resume its run was put off", async () => {
+    const recovered = await recover({
+      checkpointed: true,
+      failFirstOutput: true,
+      controls: [{ queue: "steer", text: "recovered steer" }],
+    });
+    expect(recovered.prompts).toHaveLength(1);
+    expect(recovered.prompts[0]).toMatch(/first request.*recovered steer/u);
+    expect(recovered.outcomes).toEqual({
+      first: "completed",
+      "control-0": "completed active-control-projection-recovered",
+    });
+  });
+
+  it("stops a recovered run although the first attempt to take its cancel was put off", async () => {
+    const recovered = await recover({
+      checkpointed: true,
+      failFirstOutput: true,
+      controls: [{ queue: "interrupt", raw: { cancel: true, requiresActive: true } }],
+    });
+    expect(recovered.prompts).toEqual([]);
+    expect(recovered.outcomes).toEqual({
+      first: "cancelled",
+      "control-0": "completed active-cancel-applied",
     });
   });
 
@@ -2071,6 +3817,192 @@ describe("controls that a restart recovers", () => {
   });
 });
 
+describe("input that a run takes before its next model request", () => {
+  const sessionId = "taken-input";
+  const requestId = "discord:taken-input:request";
+  const deliveryIds = { prompt: crypto.randomUUID(), steer: crypto.randomUUID() };
+  const nameOf = (id: string) =>
+    Object.entries(deliveryIds).find(([, deliveryId]) => deliveryId === id)?.[0] ?? "cancel";
+
+  /** The steer comes during the first model call, and `beforeRequest` runs before each request goes out. */
+  async function steerRun(hooks: {
+    readonly beforeRequest?: (step: number, cancel: () => Promise<unknown>) => Promise<void>;
+    readonly secondCall?: () => Promise<Awaited<ReturnType<typeof level1TextStep>>>;
+    readonly joined?: boolean;
+  }) {
+    const terminalized: TerminalizedDelivery[] = [];
+    const resubmitted: string[] = [];
+    const prompts: string[] = [];
+    const checkpoints: { readonly retained: readonly string[]; readonly messages: string }[] = [];
+    const firstStarted = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const accepted = new Map(
+      (["prompt", "steer"] as const).map((queue) => {
+        const delivery = acceptedRunnerDelivery({
+          requestDeliveryId: deliveryIds[queue],
+          requestId,
+          sessionId,
+          requestClient: "discord",
+          queue,
+          messages: [{ role: "user", content: `the ${queue}` }],
+          raw: fromDiscordMessage(queue, sessionId),
+        });
+        return [delivery.requestDeliveryId, delivery] as const;
+      }),
+    );
+    const advance = (handle: AgentRunRecoveryHead["handle"]) =>
+      Result.ok({ ...handle, sequence: handle.sequence + 1 });
+    await using harness = await startScriptedRunner({
+      startPaused: hooks.joined === true,
+      requestDelivery: recordingDelivery(terminalized, accepted),
+      resubmitMissedInput: async ({ requestDeliveryId }) => {
+        resubmitted.push(nameOf(requestDeliveryId));
+        return "settled";
+      },
+      agentRunJournal: {
+        openRun: (owner) => Result.ok({ ...owner, runId: owner.requestDeliveryId, sequence: 1 }),
+        writeCheckpoint: (handle, checkpoint) => {
+          checkpoints.push({
+            retained: checkpoint.retainedRequestDeliveries.map(({ requestDeliveryId }) =>
+              nameOf(requestDeliveryId),
+            ),
+            messages: JSON.stringify(checkpoint.messages),
+          });
+          return advance(handle);
+        },
+        markTerminal: advance,
+        resetRun: () => Result.ok(undefined),
+        removeReconciled: () => Result.ok(undefined),
+      },
+      createAgent: (options) =>
+        scriptedAgent("taken-input", async ({ prompt }) => {
+          prompts.push(JSON.stringify(prompt.filter(({ role }) => role !== "system")));
+          if (prompts.length > 1) return hooks.secondCall?.() ?? level1TextStep("second answer");
+          firstStarted.resolve();
+          await releaseFirst.promise;
+          return level1TextStep("first answer");
+        })({
+          ...options,
+          recoveryCheckpointHandler: async (...checkpoint) => {
+            await options.recoveryCheckpointHandler?.(...checkpoint);
+            // Lets the background write finish before the agent goes on.
+            for (let turn = 0; turn < 5; turn += 1) await new Promise(setImmediate);
+          },
+          beforeStep: async (context) => {
+            await options.beforeStep?.(context);
+            await hooks.beforeRequest?.(context.step, () =>
+              harness.publish({
+                requestId,
+                sessionId,
+                requestClient: "discord",
+                queue: "interrupt",
+                text: "",
+                raw: { cancel: true },
+              }),
+            );
+          },
+        }),
+    });
+    const publish = (name: "prompt" | "steer") =>
+      harness.publish({
+        requestDeliveryId: deliveryIds[name],
+        requestId,
+        sessionId,
+        requestClient: "discord",
+        queue: name,
+        text: `the ${name}`,
+        raw: fromDiscordMessage(name, sessionId),
+      });
+    if (hooks.joined) {
+      for (const delivery of accepted.values())
+        (await harness.runner.resumeAcceptedDelivery(delivery)).unwrap();
+      harness.runner.activate();
+    } else {
+      await publish("prompt");
+      await firstStarted.promise;
+      await publish("steer");
+    }
+    releaseFirst.resolve();
+    await harness.runner.waitForIdle();
+    return {
+      prompts,
+      checkpoints,
+      resubmitted,
+      outcomes: Object.fromEntries(
+        terminalized.map(({ requestDeliveryId, kind, code }) => [
+          nameOf(requestDeliveryId),
+          code ? `${kind} ${code}` : kind,
+        ]),
+      ),
+    };
+  }
+
+  it("hands over a steer when the run fails before the request", async () => {
+    const run = await steerRun({
+      beforeRequest: async (step) => {
+        if (step === 2) throw new Error("compaction failed");
+      },
+    });
+    expect(run.prompts).toHaveLength(1);
+    expect(run.resubmitted).toEqual(["steer"]);
+    expect(run.outcomes).toEqual({ prompt: "failed", steer: "abandoned target-ended" });
+  });
+
+  it("checkpoints what came before the steer, and the steer only once a model has it", async () => {
+    const run = await steerRun({});
+    expect(run.outcomes).toEqual({
+      prompt: "completed",
+      steer: "completed active-input-applied",
+    });
+    const unread = run.checkpoints.filter(({ messages }) => !messages.includes("the steer"));
+    expect(unread.at(-1)?.messages).toContain("first answer");
+    expect(unread.flatMap(({ retained }) => retained)).toEqual([]);
+    const read = run.checkpoints.slice(unread.length);
+    expect(read.length).toBeGreaterThan(0);
+    for (const checkpoint of read) {
+      expect(checkpoint.messages).toContain("second answer");
+      expect(checkpoint.retained).toEqual(["steer"]);
+    }
+  });
+
+  it("cancels a steer when the run is cancelled before the request", async () => {
+    const run = await steerRun({
+      beforeRequest: async (step, cancel) => {
+        if (step === 2) await cancel();
+      },
+    });
+    expect(run.prompts).toHaveLength(1);
+    expect(run.resubmitted).toEqual([]);
+    expect(run.outcomes).toMatchObject({
+      prompt: "cancelled",
+      steer: "cancelled cancelled-while-queued",
+    });
+  });
+
+  it("applies a steer whose model call fails", async () => {
+    const run = await steerRun({
+      secondCall: async () => {
+        throw new Error("provider rejected the request");
+      },
+    });
+    expect(run.prompts.at(-1)).toContain("the steer");
+    expect(run.resubmitted).toEqual([]);
+    expect(run.outcomes).toEqual({ prompt: "failed", steer: "completed active-input-applied" });
+  });
+
+  it("fails an input that joined the request with it, and does not checkpoint it unread", async () => {
+    const run = await steerRun({
+      joined: true,
+      beforeRequest: async () => {
+        throw new Error("compaction failed");
+      },
+    });
+    expect(run.prompts).toEqual([]);
+    expect(run.checkpoints).toEqual([]);
+    expect(run.outcomes).toEqual({ prompt: "failed", steer: "failed coalesced-into-active-run" });
+  });
+});
+
 describe("takeRecoveredCancel", () => {
   const entry = (queueEntryId: string, raw?: AgentRunnerRaw): Enqueued => ({
     requestDeliveryId: queueEntryId,
@@ -2105,33 +4037,34 @@ describe("takeRecoveredCancel", () => {
     expect(queue).toEqual([newer, newerCancel]);
   });
 
-  it("keeps new automatic steers with their request during recovery and cancellation", () => {
-    const first = prompt("active", "dispatch-epoch-old");
-    const steer = (id: string, requestId: string): Enqueued => ({
-      ...entry(id, {
-        requiresActive: true,
-        autoFollowUp: { parentRequestId: "parent", parentToolCallId: "call" },
-      }),
-      queue: "steer",
-      requestId,
+  it.each([
+    ["prompt", "m1", ["m1", "m2"]],
+    ["follow-up", "m2", ["m2"]],
+    ["earlier message of the prompt", "m0", ["m1", "m2"]],
+  ])("ends what a cancel at the %s means", (_, messageId, ended) => {
+    const input = (id: string, queue: Enqueued["queue"]): Enqueued => ({
+      ...entry(id, fromDiscordMessage(id, "chan")),
+      queue,
     });
-    const same = steer(Bun.randomUUIDv7(), first.requestId);
-    const other = steer(Bun.randomUUIDv7(), "wfr:other");
-    const legacy = steer(crypto.randomUUID(), "wfr:other");
-    const keyed = steer("00000000-0000-8000-8000-000000000001", "wfr:other");
-    const queue = [other, same, legacy, keyed];
-    expect(mergeQueuedControlsForRecovery(first, queue, new Set()).reapplied).toEqual([
-      same,
-      legacy,
-      keyed,
-    ]);
-    expect(queue).toEqual([other]);
-    queue.push(same, cancel);
-    expect(takeRecoveredCancel(first, queue, new Set())).toEqual({
-      cancel,
-      cancelledInput: [same],
-    });
-    expect(queue).toEqual([other]);
+    const queue = [input("m1", "prompt"), input("m2", "followUp")];
+    const control = parseRequestControlFromRaw({ cancel: true, cancelQueued: true, messageId });
+
+    const matched = queue.filter((one) =>
+      isEndedBy({ requestId: "wfr:agent", control }, one, queue),
+    );
+    expect(matched.map(({ requestDeliveryId }) => requestDeliveryId)).toEqual(ended);
+  });
+
+  it("leaves a run whose neighbour behind the same request was cancelled", () => {
+    const waiting = (id: string): Enqueued =>
+      entry(id, { ...fromDiscordMessage(id, "chan"), bufferedForActiveRequestId: "ended" });
+    const cancelled = waiting("m2");
+    const cancelOne = entry("cancel", { cancel: true, cancelQueued: true, messageId: "m2" });
+    const queue = [cancelled, cancelOne];
+
+    expect(takeRecoveredCancel(waiting("m3"), queue, new Set())).toBeNull();
+    expect(queue).toEqual([cancelled, cancelOne]);
+    expect(takeRecoveredCancel(waiting("m2"), [cancelOne], new Set())).not.toBeNull();
   });
 
   it("leaves a newer dispatch running", () => {
@@ -2148,18 +4081,36 @@ describe("unconsumedControlDisposition", () => {
 
   const ended = { terminalPanic: false, terminalized: true, cancelled: false };
 
+  it("ends unconsumed controls with an expired run unless a cancellation won", () => {
+    const expired = { ...ended, expired: true, workflowRequest: false };
+    expect(unconsumedControlDisposition(expired)).toBe("expire");
+    expect(unconsumedControlDisposition({ ...expired, cancelled: true })).toBe("cancel");
+  });
+
   it("ends a workflow request's unconsumed controls with it", () => {
     expect(unconsumedControlDisposition({ ...ended, workflowRequest: true })).toBe("abandon");
   });
 
-  it("releases controls after a panic, a cancel, or a run left for recovery", () => {
+  it("cancels the controls of a cancelled run", () => {
+    for (const workflowRequest of [false, true])
+      expect(unconsumedControlDisposition({ ...ended, cancelled: true, workflowRequest })).toBe(
+        "cancel",
+      );
+  });
+
+  it("releases controls after a panic, or when a run is left for recovery", () => {
     for (const workflowRequest of [false, true]) {
       expect(unconsumedControlDisposition({ ...ended, terminalPanic: true, workflowRequest })).toBe(
         "release",
       );
-      expect(unconsumedControlDisposition({ ...ended, cancelled: true, workflowRequest })).toBe(
-        "release",
-      );
+      expect(
+        unconsumedControlDisposition({
+          ...ended,
+          terminalized: false,
+          cancelled: true,
+          workflowRequest,
+        }),
+      ).toBe("release");
       expect(unconsumedControlDisposition({ ...ended, terminalized: false, workflowRequest })).toBe(
         "release",
       );

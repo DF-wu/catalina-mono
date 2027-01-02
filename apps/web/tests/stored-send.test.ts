@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { IDBFactory, IDBKeyRange, IDBObjectStore } from "fake-indexeddb";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
+import { IDBDatabase, IDBFactory, IDBKeyRange, IDBObjectStore } from "fake-indexeddb";
 import type { CacheScope, CommandOutcome } from "@stanley2058/lilac-client";
 import type { NativeInput } from "@stanley2058/lilac-client-protocol";
 import { WebNativeCache } from "../src/cache";
@@ -7,6 +7,7 @@ import {
   canRetryInput,
   deliverPendingInput,
   LOST_FILES_ERROR,
+  UNCERTAIN_SEND_ERROR,
   patchPendingInputs,
   type PendingInput,
 } from "../src/pending-input";
@@ -96,7 +97,7 @@ function page(cache: WebNativeCache) {
   const patch = (update: (entries: PendingInput[]) => PendingInput[]) => {
     const before = pending.get("thread") ?? [];
     pending = patchPendingInputs(pending, "thread", update);
-    storePendingChange(cache, scope, "thread", before, pending.get("thread") ?? [], []);
+    return storePendingChange(cache, scope, "thread", before, pending.get("thread") ?? [], []);
   };
   return {
     entries: () => pending.get("thread") ?? [],
@@ -121,26 +122,75 @@ function page(cache: WebNativeCache) {
 }
 
 describe("a page that ends during a send", () => {
-  test("before the payload was ready, the send was not made", async () => {
+  test("has stored what it sends before Core gets it", async () => {
+    const { cache } = tabs.open();
+    const written: (NativeInput | undefined)[] = [];
+    const update = cache.updateSend.bind(cache);
+    spyOn(cache, "updateSend").mockImplementation(async (...args) => {
+      await update(...args);
+      written.push(args[2].input);
+    });
+    const sending = page(cache);
+    void sending.add(entry());
+    let known: typeof written = [];
+    await sending.deliver(entry(), async (): Promise<CommandOutcome> => {
+      known = [...written];
+      return { kind: "uncertain", commandId: "command" };
+    });
+    expect(known).toEqual([payload]);
+  });
+
+  test("sends although the browser database hangs", async () => {
+    jest.useFakeTimers();
+    const submit = mock(async (): Promise<CommandOutcome> => ({
+      kind: "uncertain",
+      commandId: "command",
+    }));
+    const delivery = deliverPendingInput(
+      entry(),
+      async () => payload,
+      submit,
+      () => new Promise<void>(() => {}),
+      true,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(submit).not.toHaveBeenCalled();
+    jest.runAllTimers();
+    jest.useRealTimers();
+    await delivery;
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  test("before the payload was stored, may have made the send, and a retry prepares it again", async () => {
     const first = tabs.open();
-    page(first.cache).add(entry());
+    void page(first.cache).add(entry());
     first.close();
     const [restored] = await restore(tabs.open().cache);
     expect(restored?.threadId).toBe("thread");
-    expect(restoredInput(restored!.send)).toMatchObject({
+    const waiting = restoredInput(restored!.send);
+    expect(waiting).toMatchObject({
       commandId: "command",
       text: "Hello",
-      state: "rejected",
-      error: "This message was not sent.",
+      state: "uncertain",
+      error: UNCERTAIN_SEND_ERROR,
       submission: { skillIds: ["skill"], mode: "steer", modelId: "openai/gpt-5.1" },
       restored: { opensTurn: true },
     });
+    expect(waiting.input).toBeUndefined();
+    expect(canRetryInput(waiting)).toBe(true);
+    const sent: NativeInput[] = [];
+    await page(tabs.open().cache).deliver(waiting, async (input) => {
+      sent.push(input);
+      return { kind: "uncertain", commandId: "command" };
+    });
+    expect(sent).toEqual([payload]);
   });
 
   test("without a receipt, a retry repeats the exact payload and then clears the entry", async () => {
     const first = tabs.open();
     const before = page(first.cache);
-    before.add(entry());
+    void before.add(entry());
     const sending = Promise.withResolvers<void>();
     void before.deliver(entry(), () => {
       sending.resolve();
@@ -154,7 +204,7 @@ describe("a page that ends during a send", () => {
     expect(waiting).toMatchObject({ state: "uncertain", input: payload });
 
     const after = page(second.cache);
-    after.add(waiting);
+    void after.add(waiting);
     const sent: NativeInput[] = [];
     await after.deliver(waiting, async (input) => {
       sent.push(input);
@@ -173,7 +223,7 @@ describe("a page that ends during a send", () => {
   test("after a refusal, the reason stays and a retry prepares a new payload", async () => {
     const first = tabs.open();
     const before = page(first.cache);
-    before.add(entry());
+    void before.add(entry());
     await before.deliver(entry(), async () => ({
       kind: "rejected",
       error: { kind: "conflict", message: "Thread history is changing" },
@@ -181,23 +231,62 @@ describe("a page that ends during a send", () => {
     first.close();
     const [restored] = await restore(tabs.open().cache);
     const waiting = restoredInput(restored!.send);
-    expect(waiting).toMatchObject({ state: "rejected", error: "Thread history is changing" });
+    expect(waiting).toMatchObject({
+      state: "uncertain",
+      error: `${UNCERTAIN_SEND_ERROR} Last error: Thread history is changing`,
+    });
     expect(waiting.input).toBeUndefined();
     expect(canRetryInput(waiting)).toBe(true);
+  });
+
+  test("after a refusal, may have sent it again while the browser stored nothing, and a retry clears it", async () => {
+    const accepted: CommandOutcome = {
+      kind: "accepted",
+      receipt: { inputId: "input", messageId: "message", turnId: "turn", state: "admitted" },
+    };
+    const first = tabs.open();
+    const before = page(first.cache);
+    void before.add(entry());
+    await before.deliver(entry(), async () => ({
+      kind: "rejected",
+      error: { kind: "conflict", message: "Thread history is changing" },
+    }));
+    for (const write of ["updateSend", "deleteSend"] as const)
+      spyOn(first.cache, write).mockImplementation(() => new Promise<void>(() => {}));
+    jest.useFakeTimers();
+    const core = mock(async (_input: NativeInput) => accepted);
+    const again = before.deliver(before.entries()[0]!, core);
+    for (let step = 0; step < 5; step++) await Promise.resolve();
+    jest.runAllTimers();
+    jest.useRealTimers();
+    await again;
+    expect(core).toHaveBeenCalledTimes(1);
+    first.close();
+
+    const second = tabs.open();
+    const [restored] = await restore(second.cache);
+    const waiting = restoredInput(restored!.send);
+    expect(waiting.state).toBe("uncertain");
+    expect(waiting.error).toStartWith(UNCERTAIN_SEND_ERROR);
+    const after = page(second.cache);
+    void after.add(waiting);
+    await after.deliver(waiting, core);
+    expect(core.mock.calls.map(([input]) => input.commandId)).toEqual(["command", "command"]);
+    expect(after.entries()).toEqual([]);
   });
 
   test("a receipt or the user's removal leaves nothing behind", async () => {
     const first = tabs.open();
     const accepted = page(first.cache);
-    accepted.add(entry());
+    void accepted.add(entry());
     await accepted.deliver(entry(), async () => ({
       kind: "accepted",
       receipt: { inputId: "input", messageId: "message", turnId: "turn", state: "queued" },
     }));
     expect(accepted.entries()[0]?.state).toBe("accepted");
     const removed = page(first.cache);
-    removed.add(entry({ commandId: "removed" }));
-    removed.remove();
+    void removed.add(entry({ commandId: "removed" }));
+    void removed.remove();
     first.close();
     expect(await restore(tabs.open().cache)).toEqual([]);
   });
@@ -239,6 +328,63 @@ describe("the draft that a send came from", () => {
     expect(await restore(second)).toEqual([]);
   });
 
+  test("does not come back over a newer one when the send is stored again", async () => {
+    const { cache } = tabs.open({ draftWriteDelayMs: 60_000 });
+    const original = IDBObjectStore.prototype.put;
+    let isFull = true;
+    const put = spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      ...args
+    ) {
+      if (!isFull || this.name !== "drafts") return original.apply(this, args);
+      isFull = false;
+      void cache.saveDraft(scope, "thread", { text: "Newer", skillIds: [] });
+      void cache.flushDrafts();
+      throw new DOMException("quota", "QuotaExceededError");
+    });
+    void cache.saveDraft(scope, "thread", { text: "Older", skillIds: [] });
+    await cache.createSend(scope, "thread", storedSend(entry(), []));
+    await cache.flushDrafts();
+    put.mockRestore();
+    expect((await tabs.open().cache.readDraft(scope, "thread")).text).toBe("Newer");
+  });
+
+  describe("when the browser closed its database and the user types on", () => {
+    async function sendThenType(typed: string, leave: (cache: WebNativeCache) => void = () => {}) {
+      const first = tabs.open({ draftWriteDelayMs: 60_000 });
+      void first.cache.saveDraft(scope, "thread", { text: "Hello", skillIds: [] });
+      await first.cache.flushDrafts();
+      spyOn(IDBDatabase.prototype, "transaction").mockImplementationOnce(() => {
+        throw new DOMException("The connection is closing", "InvalidStateError");
+      });
+      void first.cache.saveDraft(scope, "thread", { text: "", skillIds: [] });
+      const sent = first.cache.createSend(scope, "thread", storedSend(entry(), []));
+      void first.cache.saveDraft(scope, "thread", { text: typed, skillIds: [] });
+      leave(first.cache);
+      await sent;
+      first.close();
+      const second = tabs.open().cache;
+      const sends = await restore(second);
+      return {
+        draft: (await second.readDraft(scope, "thread")).text,
+        sends: sends.map(({ send }) => send.text),
+      };
+    }
+
+    test("the next text takes the place of the one that was sent", async () => {
+      expect(await sendThenType("Next")).toEqual({ draft: "Next", sends: ["Hello"] });
+    });
+
+    test("the sent text goes also when the next one was cleared", async () => {
+      expect(await sendThenType("")).toEqual({ draft: "", sends: ["Hello"] });
+    });
+
+    test("a removed conversation gets no text back", async () => {
+      const left = await sendThenType("Next", (cache) => void cache.remove(scope, "thread"));
+      expect(left).toEqual({ draft: "", sends: [] });
+    });
+  });
+
   test("a send never lists as a draft", async () => {
     const { cache } = tabs.open();
     await cache.createSend(scope, "thread", storedSend(entry(), []));
@@ -273,7 +419,7 @@ describe("files", () => {
 
   test("a send that lost its file cannot go out without it", () => {
     const restored = restoredInput(storedSend(withFile("uploading"), []));
-    expect(restored).toMatchObject({ state: "rejected", error: LOST_FILES_ERROR });
+    expect(restored).toMatchObject({ state: "uncertain", error: LOST_FILES_ERROR });
     expect(canRetryInput(restored)).toBe(false);
   });
 
@@ -299,7 +445,7 @@ test("a conversation that was not created keeps its command and then moves to it
     title: "Hello",
     autoTitle: true,
     modelId: "openai/gpt-5.1",
-    entry: { commandId: "command", text: "Hello" },
+    entry: { commandId: "command", text: "Hello", state: "uncertain", error: UNCERTAIN_SEND_ERROR },
   });
   await second.cache.updateSend(scope, "created", storedSend(entry(), []), "draft:one");
   second.close();
@@ -345,6 +491,14 @@ describe("private text", () => {
       return request;
     });
   }
+
+  test("the send alone names its conversation, so that a page asks whether it still exists", async () => {
+    const first = tabs.open();
+    await first.cache.createSend(scope, "thread", storedSend(entry(), []));
+    expect(await first.cache.threads(scope)).toEqual(["thread"]);
+    first.close();
+    expect(await tabs.open().cache.threads(scope)).toEqual(["thread"]);
+  });
 
   test("a send that was never stored is not stored after another tab removed its conversation", async () => {
     const first = tabs.open();

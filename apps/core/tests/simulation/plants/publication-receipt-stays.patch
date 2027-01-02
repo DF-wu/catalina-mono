@@ -1,0 +1,25 @@
+scenario: publication
+cases: 20
+Core confirms a publication, but its receipt stays in Redis without an expiry. `leftovers` must notice.
+
+diff --git a/packages/event-bus/redis-streams-bus.ts b/packages/event-bus/redis-streams-bus.ts
+index 377a363..8c0a910 100644
+--- a/packages/event-bus/redis-streams-bus.ts
++++ b/packages/event-bus/redis-streams-bus.ts
+@@ -177,7 +177,7 @@ if not claim or claim ~= ARGV[1] then return {"fenced"} end
+ local existing = redis.call("GET", KEYS[3])
+ if existing then return {"observed", existing} end
+ local id = redis.call("XADD", KEYS[1], unpack(ARGV, 3))
+-redis.call("SET", KEYS[3], id, "PX", ARGV[2])
++redis.call("SET", KEYS[3], id)
+ return {"published", id}
+ `;
+ 
+@@ -192,7 +192,6 @@ if marker and marker ~= ARGV[2] then
+   redis.call("DEL", KEYS[2])
+   return "entry-missing"
+ end
+-redis.call("DEL", KEYS[1])
+ if is_missing then return "entry-missing" end
+ redis.call("DEL", KEYS[2])
+ if marker then return "confirmed" end

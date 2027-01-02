@@ -2,9 +2,11 @@ import { isGeneratedMessage } from "@stanley2058/lilac-agent";
 import type { BusMessageV2, StoredMessageV1 } from "@stanley2058/lilac-event-bus";
 import {
   parseSurfaceMetadataLine,
+  stripLeadingSurfaceMetadataLine,
   SURFACE_METADATA_OPEN_TAG,
 } from "@stanley2058/lilac-surface-contracts/surface-metadata";
 
+import { compareSnowflakes } from "./discord-message-position";
 import { stripRoutingDirectives } from "./discord-request-router/common";
 
 type UserMessage = Extract<StoredMessageV1, { readonly role: "user" }>;
@@ -73,16 +75,18 @@ function mentionedName(section: InputSection): string[] {
 
 function sectionKey(section: InputSection): string | undefined {
   if (section.messageId === undefined) return undefined;
-  return JSON.stringify(
-    section.parts.map((part) => {
-      if (part.type === "text") return part.text.trim();
+  return JSON.stringify([
+    section.messageId,
+    ...section.parts.map((part) => {
+      if (part.type === "text") return stripLeadingSurfaceMetadataLine(part.text).trim();
       return part.type === "resource" ? part.uri : part;
     }),
-  );
+  ]);
 }
 
 /**
  * A key covers the text and attachments too, so an edited message differs from its first version.
+ * Of the metadata it has only the ID, because reactions and names change without an edit.
  * Input from history also gets the key that it has when routing took its directives out.
  */
 export function discordInputKeys(messages: readonly StoredMessageV1[]): Set<string> {
@@ -98,24 +102,60 @@ export function discordInputKeys(messages: readonly StoredMessageV1[]): Set<stri
   );
 }
 
+/** The messages that these keys are for. */
+export function discordInputKeyMessageIds(keys: Iterable<string>): string[] {
+  return [...keys].flatMap((key) => /^\["([^"]+)"/u.exec(key)?.[1] ?? []);
+}
+
+/** A row would grow with its conversation without a limit. */
+const PROMPT_MESSAGE_LIMIT = 1_000;
+
+/** The messages that are certain to be in a prompt, or in a summary that it has. A summary of an older version has no list. */
+export function joinPromptMessageIds(
+  ...lists: readonly (Iterable<string> | undefined)[]
+): string[] {
+  const ids = new Set(lists.flatMap((list) => [...(list ?? [])]));
+  return [...ids].toSorted(compareSnowflakes).slice(-PROMPT_MESSAGE_LIMIT);
+}
+
+function* inputSections(messages: readonly (BusMessageV2 | StoredMessageV1)[]) {
+  for (const message of messages) {
+    if (message.role !== "user" || isGeneratedMessage(message)) continue;
+    if (typeof message.content === "string") {
+      yield* splitSections(message.content);
+      continue;
+    }
+    for (const part of message.content) {
+      if (part.type === "text") yield* splitSections(part.text);
+    }
+  }
+}
+
+/** History and a batch can have many timestamps. Only the originating message dates this input. */
+export function discordInputTime(
+  messages: readonly (BusMessageV2 | StoredMessageV1)[],
+  messageId: string,
+): number | undefined {
+  for (const text of inputSections(messages)) {
+    const meta = parseSurfaceMetadataLine(text)?.meta;
+    if (meta?.platform !== "discord" || meta.message_id !== messageId) continue;
+    if (typeof meta.message_time !== "string") continue;
+    const time = Date.parse(meta.message_time);
+    if (Number.isFinite(time)) return time;
+  }
+  return undefined;
+}
+
 /** The history of a prompt can leave out messages that its reply chain has. */
 export function discordInputMessageIds(
   messages: readonly (BusMessageV2 | StoredMessageV1)[],
 ): Set<string> {
-  return new Set(
-    messages.flatMap((message) => {
-      if (message.role !== "user" || isGeneratedMessage(message)) return [];
-      const parts =
-        typeof message.content === "string"
-          ? [{ type: "text" as const, text: message.content }]
-          : message.content;
-      return parts.flatMap((part) =>
-        part.type === "text"
-          ? splitSections(part.text).flatMap((text) => discordMessageIdOf(text) ?? [])
-          : [],
-      );
-    }),
-  );
+  const ids = new Set<string>();
+  for (const text of inputSections(messages)) {
+    const id = discordMessageIdOf(text);
+    if (id !== undefined) ids.add(id);
+  }
+  return ids;
 }
 
 export function withoutDiscordInput(
@@ -127,12 +167,31 @@ export function withoutDiscordInput(
     const key = sectionKey(section);
     return key !== undefined && held.has(key);
   };
+  return withoutSections(
+    messages,
+    (section) => isHeld(section) || isHeld(asRouted(section, botNames)),
+  );
+}
+
+/** Also removes a message that has another text or another form of its files here. */
+export function withoutDiscordMessages(
+  messages: readonly StoredMessageV1[],
+  messageIds: ReadonlySet<string>,
+): StoredMessageV1[] {
+  return withoutSections(
+    messages,
+    ({ messageId }) => messageId !== undefined && messageIds.has(messageId),
+  );
+}
+
+function withoutSections(
+  messages: readonly StoredMessageV1[],
+  isLeftOut: (section: InputSection) => boolean,
+): StoredMessageV1[] {
   return messages.flatMap((message) => {
     if (message.role !== "user" || isGeneratedMessage(message)) return [message];
     const sections = splitInput(message);
-    const kept = sections.filter(
-      (section) => !isHeld(section) && !isHeld(asRouted(section, botNames)),
-    );
+    const kept = sections.filter((section) => !isLeftOut(section));
     if (kept.length === sections.length) return [message];
     if (kept.length === 0) return [];
     const content = kept.flatMap((section, index): UserPart[] =>

@@ -9,25 +9,32 @@ import {
 } from "@stanley2058/lilac-surface-native/output";
 import { describe, expect, it, spyOn } from "bun:test";
 import path from "node:path";
+import { existsSync } from "node:fs";
 import {
   buildCoreLineageManifestV2,
   createLilacBus,
+  repeatPublications,
   lilacEventTypes,
   outReqTopic,
   type StoredMessageV1,
 } from "@stanley2058/lilac-event-bus";
 import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
-import { jsonSchema, tool, type ModelMessage } from "ai";
+import { APICallError, jsonSchema, tool, type ModelMessage } from "ai";
+import { SERVER_COMPACTION_REQUEST_HEADER } from "@stanley2058/lilac-utils/server-compaction-request";
 import { MockLanguageModelV4 } from "ai/test";
 import { Result } from "better-result";
 import { createMemoryBlobStore, type BlobStore } from "@stanley2058/lilac-blob-storage";
 import {
   AiSdkPiAgent,
   buildGeneratedMessage,
+  generatedMessageMetadata,
   INTERRUPTED_TOOL_CALL_ERROR,
 } from "@stanley2058/lilac-agent";
 import { type ClaudeNativeSessionStart } from "@stanley2058/lilac-claude-code-bridge";
-import { type BusAgentRunnerRequestDelivery } from "../../../src/surface/bridge/bus-agent-runner";
+import {
+  buildDeferredSubagentResultMessages,
+  type BusAgentRunnerRequestDelivery,
+} from "../../../src/surface/bridge/bus-agent-runner";
 import { type CoreToolPluginManager } from "../../../src/plugins";
 import {
   CORE_SURFACE_PROJECTION_FORMAT_VERSION,
@@ -42,13 +49,22 @@ import {
   type AgentRunCheckpointV1,
   type AgentRunRecoveryHead,
 } from "@stanley2058/lilac-request-delivery/agent-run-journal";
+import { AnswerStoreFailed } from "@stanley2058/lilac-request-delivery/answer-store";
+import { createTestAnswers } from "../../../../../packages/request-delivery/tests/helpers/answer-store";
 import {
   RequestDeliveryCoordinator,
+  RequestDeliverySqliteFailure,
   SqliteRequestDeliveryStore,
   coreRequestDeliveryCodecs,
   createCoreRequestDeliveryAdmission,
 } from "@stanley2058/lilac-request-delivery";
-import type { AuthenticatedSurfaceOrigin } from "@stanley2058/lilac-surface-contracts/types";
+import type {
+  AuthenticatedSurfaceOrigin,
+  MsgRef,
+} from "@stanley2058/lilac-surface-contracts/types";
+import type { JobEvent } from "@stanley2058/lilac-execution/jobs/job-domain";
+import type { JobEventReader } from "@stanley2058/lilac-execution/jobs/job-service";
+import { buildJobEventMessage } from "@stanley2058/lilac-execution/jobs/job-events";
 import { HEARTBEAT_SESSION_ID } from "@stanley2058/lilac-surface-contracts/heartbeat-session";
 import { testDeliveriesRemainOpenOnPolicyStop } from "../../../../../packages/event-bus/tests/helpers/result-raw-bus";
 import {
@@ -58,6 +74,7 @@ import {
   temporaryTranscriptStore,
   scriptedModelConfig,
   temporaryDirectory,
+  panicCommand,
   FICTIONAL_OPENAI_MODELS,
   TEST_BLOB_STORE,
   level1PhasedTextStep,
@@ -77,18 +94,22 @@ import {
   claudeRun,
 } from "./bus-agent-runner-test-support";
 import { useTestBlobStore } from "./bus-agent-runner-test-support";
+import { fixture as nativeFixture } from "../../../../../packages/surface-native/tests/execution-fixture";
+import { nativeDeliveryState } from "@stanley2058/lilac-surface-native/runtime";
+import { corePreparedRequestEnvelopeSchema } from "@stanley2058/lilac-request-delivery/core-integration";
 
 useTestBlobStore();
 
 type TestJournal = NonNullable<RunnerParams["agentRunJournal"]>;
 
-function openRequestDelivery(blobStore: BlobStore = TEST_BLOB_STORE) {
+function openRequestDelivery(blobStore: BlobStore = TEST_BLOB_STORE, now = Date.now) {
   const store = new SqliteRequestDeliveryStore({
     dbPath: ":memory:",
     codecs: coreRequestDeliveryCodecs,
   });
   const requestDelivery = new RequestDeliveryCoordinator({
     store,
+    now,
     blobStore,
     admission: createCoreRequestDeliveryAdmission(blobStore),
   });
@@ -132,6 +153,8 @@ async function blobStoreHoldingFirstUpload() {
   };
 }
 
+const firstDeliveryAt = Date.now() - 1_000;
+
 type TestDeliveryStore = ReturnType<typeof openRequestDelivery>["store"];
 type PreparedRequest = Parameters<TestDeliveryStore["prepare"]>[0];
 
@@ -141,7 +164,7 @@ function prepareGithubRequest(
     requestDeliveryId: string;
     requestId: string;
     sessionId: string;
-    queue?: "prompt" | "steer";
+    queue?: "prompt" | "steer" | "interrupt";
     messages: PreparedRequest["envelope"]["data"]["messages"];
     raw?: unknown;
     inputHandles?: PreparedRequest["inputHandles"];
@@ -166,7 +189,7 @@ function prepareGithubRequest(
         },
       },
       inputHandles: input.inputHandles ?? [],
-      createdAt: input.createdAt ?? 1,
+      createdAt: input.createdAt ?? firstDeliveryAt,
     })
     .unwrap();
 }
@@ -206,13 +229,16 @@ function activeRecoveryHead(
       sequence,
     },
     state: "active",
-    createdAt: 1,
-    updatedAt: sequence,
+    createdAt: accepted.createdAt,
+    updatedAt: accepted.acceptedAt,
     ...checkpoints,
   };
 }
 
-function idleLiveParentBridge(close: () => Promise<void>) {
+function idleLiveParentBridge(
+  close: () => Promise<void>,
+  cancelAll: (detail: string) => Promise<void> = async () => undefined,
+) {
   return {
     registerParent: () => ({
       ready: Promise.resolve(),
@@ -222,17 +248,161 @@ function idleLiveParentBridge(close: () => Promise<void>) {
         hasOutstandingRuns: false,
       }),
       waitForSignalSince: async () => undefined,
-      listPendingIdentities: () => [],
+      listUnreadIdentities: () => [],
+      listRead: () => [],
       listPendingSettledAsync: async () => [],
-      acknowledge: async () => undefined,
+      acknowledge: () => undefined,
       isPending: () => false,
       clearMaterializationFailure: () => undefined,
       recordMaterializationFailure: () => 0,
-      cancelAll: async () => undefined,
+      cancelAll,
       close,
     }),
   } as unknown as NonNullable<RunnerParams["workflowLiveParentBridge"]>;
 }
+
+describe("interactive expiry during compaction", () => {
+  const day = 24 * 60 * 60_000;
+  it.each([
+    ["preparation", []],
+    ["between chunks", ["summary"]],
+    ["before server", ["summary"]],
+    ["summary retry", ["summary"]],
+    ["server retry", ["summary", "server"]],
+    ["still current", ["summary", "server", "main"]],
+  ] as const)(
+    "checks each dispatch against the last progress time, expiry at %s",
+    async (suspension, expected) => {
+      let now = Date.now();
+      using delivery = openRequestDelivery(TEST_BLOB_STORE, () => now);
+      const { store, requestDelivery } = delivery;
+      const requestDeliveryId = crypto.randomUUID();
+      const sessionId = "compact";
+      const requestId = "github:compact:1";
+      const messages: StoredMessageV1[] = [];
+      for (let i = 0; i < (suspension === "between chunks" ? 3 : 1); i++) {
+        messages.push(
+          { role: "user", content: `question ${i} ${"word ".repeat(12_500)}` },
+          { role: "assistant", content: "earlier answer" },
+        );
+      }
+      messages.push({ role: "user", content: "the next question" });
+      prepareGithubRequest(store, {
+        requestDeliveryId,
+        requestId,
+        sessionId,
+        messages,
+        createdAt: now,
+      });
+      await requestDelivery.handleDelivery(requestDeliveryId);
+      const accepted = requestDelivery.loadAccepted(requestDeliveryId).unwrap()!;
+      const config = scriptedModelConfig();
+      const model = "openai/test-compaction";
+      config.models.main = {
+        model,
+        ...(suspension === "between chunks" ? {} : { options: { openai_server_compaction: true } }),
+      };
+      config.models.capability = {
+        forceUnknownProviders: ["openai"],
+        overrides: { [model]: { limit: { context: 20_000, output: 1_000 } } },
+      };
+      const calls: string[] = [];
+      const clock = spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        await using harness = await startScriptedRunner({
+          config,
+          requestDelivery,
+          startPaused: true,
+          createAgent: (options) =>
+            new AiSdkPiAgent({
+              ...options,
+              beforeStep: async (step) => {
+                await options.beforeStep?.(step);
+                if (suspension === "preparation") now += day;
+                if (suspension === "still current") now += day - 1;
+              },
+              model: new MockLanguageModelV4({
+                doStream: async ({ prompt, headers }) => {
+                  const summary = JSON.stringify(prompt).includes("anchored context summarization");
+                  const kind = summary
+                    ? "summary"
+                    : headers?.[SERVER_COMPACTION_REQUEST_HEADER]
+                      ? "server"
+                      : "main";
+                  calls.push(kind);
+                  if (suspension === `${kind} retry` && calls.indexOf(kind) === calls.length - 1) {
+                    now += day;
+                    throw new APICallError({
+                      message: "rate limited",
+                      url: "https://provider.test",
+                      requestBodyValues: {},
+                      statusCode: 429,
+                      responseHeaders: { "retry-after-ms": "0" },
+                      isRetryable: true,
+                    });
+                  }
+                  if (summary && suspension === "between chunks") now += day;
+                  if (summary && suspension === "before server") now += day + 1;
+                  return level1TextStep("done");
+                },
+              }),
+            }),
+        });
+        (await harness.runner.resumeAcceptedDelivery(accepted)).unwrap();
+        harness.runner.activate();
+        await harness.runner.waitForIdle();
+        expect(calls).toEqual([...expected]);
+        expect(store.load(requestDeliveryId).unwrap()).toMatchObject({
+          state: "terminal",
+          outcome:
+            suspension === "still current"
+              ? { kind: "completed" }
+              : { kind: "failed", code: "interactive-expired" },
+        });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+});
+
+it("uses the window of the model selected after a config reload during preparation", async () => {
+  const config = scriptedModelConfig();
+  const bridge = idleLiveParentBridge(async () => undefined);
+  const register = bridge.registerParent.bind(bridge);
+  bridge.registerParent = (...args) => {
+    const model = "openrouter/test/reloaded";
+    config.models.main = { model };
+    config.models.capability = {
+      forceUnknownProviders: ["openrouter"],
+      overrides: { [model]: { limit: { context: 8_000, output: 1_000 } } },
+    };
+    return register(...args);
+  };
+  let summaries = 0;
+  await using harness = await startScriptedRunner({
+    config,
+    workflowLiveParentBridge: bridge,
+    doStream: async ({ prompt }) => {
+      if (JSON.stringify(prompt).includes("anchored")) summaries += 1;
+      return level1TextStep("done");
+    },
+  });
+  const requestId = "github:reloaded";
+  const lifecycle = await harness.observe(requestId);
+  await harness.publish({
+    requestId,
+    sessionId: "reloaded",
+    text: "",
+    messages: [
+      { role: "user", content: "word ".repeat(9_000) },
+      { role: "assistant", content: "answer" },
+      { role: "user", content: "the next question" },
+    ],
+  });
+  expect(await lifecycle.terminal, JSON.stringify(lifecycle.details)).toBe("resolved");
+  expect(summaries).toBeGreaterThan(0);
+});
 
 describe("durable accepted runner recovery", () => {
   it.each([false, true])(
@@ -311,6 +481,7 @@ describe("durable accepted runner recovery", () => {
           if (failureStage !== "ready") throw new Error("parent registration unavailable");
           return {
             ready: Promise.reject(new Error("child subscription unavailable")),
+            listRead: () => [],
             close: async () => {
               closes += 1;
             },
@@ -323,6 +494,7 @@ describe("durable accepted runner recovery", () => {
           settled.push(id);
         },
         requestDelivery: {
+          replaceAcceptedWork: () => Result.ok(undefined),
           terminalize: async ({ requestDeliveryId }: { requestDeliveryId: string }) => {
             terminalized.push(requestDeliveryId);
             if (failureStage === "terminalize") {
@@ -489,7 +661,7 @@ describe("durable accepted runner recovery", () => {
       messages: controlMessages,
       raw: { requiresActive: true },
       inputHandles: [uploaded.handle],
-      createdAt: 2,
+      createdAt: firstDeliveryAt + 1,
     });
     const firstStarted = Promise.withResolvers<void>();
     const releaseFirst = Promise.withResolvers<void>();
@@ -567,6 +739,7 @@ describe("durable accepted runner recovery", () => {
       await runner.waitForIdle();
       expect(store.load(controlDeliveryId).unwrap().state).toBe("terminal");
       expect(reconciledControlStates).toEqual(["terminal"]);
+      (await requestDelivery.maintain()).unwrap();
       expect((await TEST_BLOB_STORE.open(reference)).status).toBe("error");
     } finally {
       releaseFirst.resolve(undefined);
@@ -594,7 +767,7 @@ describe("durable accepted runner recovery", () => {
       queue: "steer",
       messages: controlMessages,
       raw: { requiresActive: true },
-      createdAt: 2,
+      createdAt: firstDeliveryAt + 1,
     });
     const firstStarted = Promise.withResolvers<void>();
     const releaseFirst = Promise.withResolvers<void>();
@@ -820,7 +993,7 @@ describe("durable accepted runner recovery", () => {
     }
   });
 
-  it("keeps recovery ownership when both terminal surface publications fail", async () => {
+  it("keeps recovery ownership when the terminal surface publication fails", async () => {
     let terminalSurfaceAttempts = 0;
     const terminalSurfaceFailed = Promise.withResolvers<void>();
     const liveParentClosed = Promise.withResolvers<void>();
@@ -831,7 +1004,7 @@ describe("durable accepted runner recovery", () => {
       onPublish: (eventType) => {
         if (eventType !== lilacEventTypes.EvtAgentOutputResponseText) return;
         terminalSurfaceAttempts += 1;
-        if (terminalSurfaceAttempts === 2) terminalSurfaceFailed.resolve(undefined);
+        terminalSurfaceFailed.resolve(undefined);
         throw new Error("injected terminal surface publication failure");
       },
     });
@@ -924,7 +1097,7 @@ describe("durable accepted runner recovery", () => {
       await expect(lifecycle.terminal).resolves.toBe("resolved");
       await runner.waitForIdle();
 
-      expect(terminalSurfaceAttempts).toBe(2);
+      expect(terminalSurfaceAttempts).toBe(1);
       expect(terminalMarks).toBe(0);
       expect(reconciliations).toBe(0);
       expect(store.load(requestDeliveryId).unwrap().state).toBe("accepted");
@@ -933,24 +1106,33 @@ describe("durable accepted runner recovery", () => {
     }
   });
 
-  describe("when the bus refuses events at the end of a finished answer", () => {
+  describe("when the bus refuses events of a run", () => {
+    type PublishedEvent = { type: string; state?: string; finalText?: string };
+    const outage = () => new Error("Connection is closed.");
+    const refusal = () => new Error("WRONGTYPE Operation against a key");
+
     async function answerWhile(
-      refuses: (event: { state?: string; finalText?: string }) => boolean,
-      options: { readonly untilEnd?: boolean } = {},
+      refuse: (event: PublishedEvent, stop: () => void) => Error | undefined,
+      answer = () => level1TextStep("the answer"),
     ) {
-      const events: Array<{ state?: string; finalText?: string }> = [];
+      const events: PublishedEvent[] = [];
       const attempted: string[] = [];
-      const ended = Promise.withResolvers<void>();
-      const bus = createLilacBus(
-        createInMemoryRawBus({
-          onPublish: (_type, data) => {
-            const event = data as { state?: string; finalText?: string };
-            if (event.finalText !== undefined) attempted.push(event.finalText);
-            if (refuses(event)) throw new Error("injected publication failure");
-            events.push(event);
-            if (event.state === "resolved") ended.resolve(undefined);
-          },
-        }),
+      const taken = Promise.withResolvers<void>();
+      const publications = new AbortController();
+      const bus = repeatPublications(
+        createLilacBus(
+          createInMemoryRawBus({
+            onPublish: (type, data) => {
+              const event = { ...(data as object), type } as PublishedEvent;
+              if (event.state === "running") taken.resolve();
+              if (event.finalText !== undefined) attempted.push(event.finalText);
+              const failure = refuse(event, () => publications.abort());
+              if (failure) throw failure;
+              events.push(event);
+            },
+          }),
+        ),
+        publications.signal,
       );
       using delivery = openRequestDelivery();
       const requestDeliveryId = crypto.randomUUID();
@@ -960,22 +1142,18 @@ describe("durable accepted runner recovery", () => {
         requestDeliveryId,
         messages: [{ role: "user", content: "question" }],
       });
-      const modelCalled = Promise.withResolvers<void>();
       await using harness = await startScriptedRunner({
         bus,
         requestDelivery: delivery.requestDelivery,
         reportFatalPanic: () => undefined,
-        doStream: async () => {
-          modelCalled.resolve(undefined);
-          return level1TextStep("the answer");
-        },
+        doStream: async () => answer(),
       });
       await harness.publish({ ...request, requestDeliveryId, text: "question" });
-      await modelCalled.promise;
+      await taken.promise;
       await harness.runner.waitForIdle();
-      if (options.untilEnd) await ended.promise;
       return {
         attempted,
+        published: events.map(({ type }) => type),
         finalTexts: events.flatMap(({ finalText }) => (finalText === undefined ? [] : [finalText])),
         ends: events.flatMap(({ state }) =>
           state === "resolved" || state === "failed" || state === "cancelled" ? [state] : [],
@@ -984,71 +1162,93 @@ describe("durable accepted runner recovery", () => {
       };
     }
 
-    const once = <T>(matches: (event: T) => boolean) => {
-      let refused = false;
-      return (event: T) => {
-        if (refused || !matches(event)) return false;
-        refused = true;
-        return true;
-      };
+    const times = (count: number, matches: (event: PublishedEvent) => boolean) => {
+      let left = count;
+      return (event: PublishedEvent) => (matches(event) && left-- > 0 ? outage() : undefined);
     };
+    const isEnd = ({ state }: PublishedEvent) => state === "resolved" || state === "failed";
+    const isFinalText = ({ finalText }: PublishedEvent) => finalText !== undefined;
 
-    it("sends the answer and then the end that was refused", async () => {
-      expect(await answerWhile(once(({ state }) => state === "resolved"))).toMatchObject({
+    it.each([
+      { name: "its end", matches: isEnd },
+      { name: "its answer", matches: isFinalText },
+      {
+        name: "the start of its reply",
+        matches: ({ type }: PublishedEvent) => type === lilacEventTypes.EvtRequestReply,
+      },
+      {
+        name: "its start",
+        matches: ({ state }: PublishedEvent) => state === "running",
+      },
+    ])("sends $name again until Redis takes it", async ({ matches }) => {
+      expect(await answerWhile(times(2, matches))).toMatchObject({
+        published: expect.arrayContaining([lilacEventTypes.EvtRequestReply]),
         finalTexts: ["the answer"],
         ends: ["resolved"],
         delivery: "terminal",
       });
     });
 
+    it("sends the error of a failed run again until Redis takes it", async () => {
+      const failing = (): never => {
+        throw new Error("synthetic model failure");
+      };
+      const sent = await answerWhile(
+        times(3, (event) => isEnd(event) || isFinalText(event)),
+        failing,
+      );
+      expect(sent.finalTexts).toEqual([expect.stringContaining("synthetic model failure")]);
+      expect(sent).toMatchObject({ ends: ["failed"], delivery: "terminal" });
+    });
+
+    it("ends a run whose text cannot be taken back", async () => {
+      let resets = 0;
+      const refuses = ({ type }: PublishedEvent) => {
+        if (type !== lilacEventTypes.EvtAgentOutputTextReset) return undefined;
+        resets += 1;
+        return refusal();
+      };
+      expect(await answerWhile(refuses, () => level1TextStep("NO_REPLY"))).toMatchObject({
+        ends: ["resolved"],
+        delivery: "terminal",
+      });
+      expect(resets).toBeGreaterThan(0);
+    });
+
     it("sends the answer when no end can be sent", async () => {
-      const refusesEnds = ({ state }: { state?: string }) =>
-        state === "resolved" || state === "failed";
-      expect(await answerWhile(refusesEnds)).toMatchObject({
+      expect(await answerWhile((event) => (isEnd(event) ? refusal() : undefined))).toMatchObject({
         finalTexts: ["the answer"],
         ends: [],
         delivery: "terminal",
       });
     });
 
-    it("sends the end later when the bus takes it again", async () => {
-      let refusals = 2;
-      const refusesTwice = ({ state }: { state?: string }) =>
-        state === "resolved" && refusals-- > 0;
-      expect(await answerWhile(refusesTwice, { untilEnd: true })).toMatchObject({
-        finalTexts: ["the answer"],
-        ends: ["resolved"],
-        delivery: "terminal",
-      });
-    });
-
-    it("sends the answer again and not an error when it was refused", async () => {
-      expect(await answerWhile(once(({ finalText }) => finalText !== undefined))).toMatchObject({
-        finalTexts: ["the answer"],
-        ends: ["resolved"],
-        delivery: "terminal",
-      });
-    });
-
     it("keeps the request for the next start when the answer cannot be sent", async () => {
-      expect(await answerWhile(({ finalText }) => finalText !== undefined)).toMatchObject({
-        attempted: ["the answer", "the answer"],
+      const refuses = (event: PublishedEvent) => (isFinalText(event) ? refusal() : undefined);
+      expect(await answerWhile(refuses)).toMatchObject({
+        attempted: ["the answer"],
         finalTexts: [],
         delivery: "accepted",
       });
     });
 
-    it("sends the refused end when the answer cannot be sent", async () => {
-      let refusals = 3;
-      const refusesUntilTheBusIsBack = ({ state, finalText }: Partial<Record<string, string>>) =>
-        (state === "resolved" || finalText !== undefined) && refusals-- > 0;
-      expect(await answerWhile(refusesUntilTheBusIsBack)).toMatchObject({
-        attempted: ["the answer", "the answer"],
-        finalTexts: [],
-        ends: ["resolved"],
-        delivery: "accepted",
-      });
-    });
+    it.each([
+      { name: "answer", matches: isFinalText },
+      {
+        name: "first event",
+        matches: ({ state }: PublishedEvent) => state === "running",
+      },
+    ])(
+      "keeps the request for the next start when Core stops before its $name is sent",
+      async ({ matches }) => {
+        const sent = await answerWhile((event, stop) => {
+          if (!matches(event)) return undefined;
+          stop();
+          return outage();
+        });
+        expect(sent).toMatchObject({ finalTexts: [], delivery: "accepted" });
+      },
+    );
   });
 
   describe("when a checkpoint that holds a steer cannot be loaded", () => {
@@ -1104,7 +1304,7 @@ describe("durable accepted runner recovery", () => {
         ],
         raw: { requiresActive: true },
         inputHandles: attachment ? [attachment.handle] : [],
-        createdAt: 2,
+        createdAt: firstDeliveryAt + 1,
       });
       await requestDelivery.handleDelivery(ownerId, "1-0");
       await requestDelivery.handleDelivery(steerId, "2-0");
@@ -1190,6 +1390,318 @@ describe("durable accepted runner recovery", () => {
       expect(recovered.notices).toHaveLength(1);
       expect(recovered).toMatchObject({ owner: "terminal", steer: "terminal" });
     });
+  });
+
+  it("ends a native steer first delivered after its target expired", async () => {
+    using delivery = openRequestDelivery();
+    const { store, requestDelivery } = delivery;
+    const native = nativeFixture(undefined, false, (id) =>
+      store.state(id).map(nativeDeliveryState),
+    );
+    const prepare = async () => {
+      (await native.execution.kick(native.thread.id)).unwrap();
+      const envelope = corePreparedRequestEnvelopeSchema.parse(native.published.at(-1));
+      const request = native.request();
+      store
+        .prepare({
+          requestDeliveryId: request.requestDeliveryId,
+          requestId: request.requestId,
+          envelope,
+          inputHandles: [],
+          createdAt: Date.now(),
+        })
+        .unwrap();
+      return request;
+    };
+    try {
+      native.submit("first");
+      const first = await prepare();
+      await requestDelivery.handleDelivery(first.requestDeliveryId);
+      const input = native.submit("only while running", "steer");
+      const late = await prepare();
+      (
+        await requestDelivery.terminalize({
+          requestDeliveryId: first.requestDeliveryId,
+          outcome: { kind: "failed", code: "interactive-expired" },
+          transportCommitRequired: false,
+        })
+      ).unwrap();
+      (await native.execution.runnerLifecycle.settled(first, "failed")).unwrap();
+      await using harness = await startScriptedRunner({
+        requestDelivery,
+        nativeExecution: native.execution.runnerLifecycle,
+      });
+      await harness.publish({
+        ...late,
+        queue: "steer",
+        requestClient: "native",
+        text: "only while running",
+      });
+      await harness.runner.waitForIdle();
+      (await native.execution.kick()).unwrap();
+      expect(store.state(late.requestDeliveryId).unwrap()).toMatchObject({
+        state: "terminal",
+        outcome: { kind: "abandoned", code: "target-expired" },
+      });
+      expect(native.store.getInput(input.inputId).unwrap()).toMatchObject({
+        state: "target-ended",
+        mode: "steer",
+        deliveryId: late.requestDeliveryId,
+      });
+      expect(native.published).toHaveLength(2);
+    } finally {
+      native.close();
+    }
+  });
+
+  it("ends a redelivered control of an expired target without starting a model turn", async () => {
+    using delivery = openRequestDelivery();
+    const { store, requestDelivery } = delivery;
+    const sessionId = "expired-target";
+    const target = { requestId: `github:${sessionId}:target`, sessionId };
+    const prompt = { ...target, requestDeliveryId: crypto.randomUUID() };
+    const steer = { ...target, requestDeliveryId: crypto.randomUUID(), queue: "steer" as const };
+    const independent = {
+      requestId: `github:${sessionId}:next`,
+      requestDeliveryId: crypto.randomUUID(),
+      sessionId,
+    };
+    for (const input of [prompt, steer, independent]) {
+      prepareGithubRequest(store, {
+        ...input,
+        createdAt: Date.now(),
+        messages: [{ role: "user", content: input.requestId }],
+      });
+      await requestDelivery.handleDelivery(input.requestDeliveryId);
+    }
+    (
+      await requestDelivery.terminalize({
+        requestDeliveryId: prompt.requestDeliveryId,
+        outcome: { kind: "failed", code: "interactive-expired" },
+        transportCommitRequired: false,
+      })
+    ).unwrap();
+    const prompts: string[] = [];
+    await using harness = await startScriptedRunner({
+      requestDelivery,
+      startPaused: true,
+      doStream: async ({ prompt }) => {
+        prompts.push(JSON.stringify(prompt));
+        return level1TextStep("done");
+      },
+    });
+    for (const { requestDeliveryId } of [steer, independent]) {
+      const record = requestDelivery.loadAccepted(requestDeliveryId).unwrap()!;
+      (await harness.runner.resumeAcceptedDelivery(record)).unwrap();
+    }
+    harness.runner.activate();
+    await harness.runner.waitForIdle();
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(independent.requestId);
+    expect(store.load(steer.requestDeliveryId).unwrap()).toMatchObject({
+      state: "terminal",
+      outcome: { kind: "abandoned", code: "target-expired" },
+    });
+  });
+
+  it("waits for an active-only cancel still in transit before resuming a run", async () => {
+    using delivery = openRequestDelivery();
+    const { store, requestDelivery } = delivery;
+    const sessionId = "cancel-in-transit";
+    const request = { requestId: `github:${sessionId}:one`, sessionId };
+    const prompt = { ...request, requestDeliveryId: crypto.randomUUID() };
+    const cancel = {
+      ...request,
+      requestDeliveryId: crypto.randomUUID(),
+      queue: "interrupt" as const,
+      raw: { cancel: true, requiresActive: true },
+    };
+    prepareGithubRequest(store, {
+      ...prompt,
+      messages: [{ role: "user", content: "first" }],
+      createdAt: Date.now(),
+    });
+    await requestDelivery.handleDelivery(prompt.requestDeliveryId);
+    const accepted = requestDelivery.loadAccepted(prompt.requestDeliveryId).unwrap()!;
+    prepareGithubRequest(store, { ...cancel, messages: [], createdAt: Date.now() });
+    let calls = 0;
+    await using harness = await startScriptedRunner({
+      requestDelivery,
+      startPaused: true,
+      doStream: async () => {
+        calls++;
+        return level1TextStep("unexpected");
+      },
+    });
+    const lifecycle = await harness.observe(request.requestId);
+    (
+      await harness.runner.resumeAcceptedDelivery(accepted, activeRecoveryHead(accepted, 1, {}))
+    ).unwrap();
+    harness.runner.activate();
+    await harness.publish({ ...cancel, text: "" });
+    await lifecycle.terminal;
+    await harness.runner.waitForIdle();
+    expect(calls).toBe(0);
+    expect(store.load(prompt.requestDeliveryId).unwrap()).toMatchObject({
+      state: "terminal",
+      outcome: { kind: "cancelled" },
+    });
+    expect(store.load(cancel.requestDeliveryId).unwrap()).toMatchObject({
+      state: "terminal",
+      outcome: { kind: "completed" },
+    });
+  });
+
+  it("honors a cancel delivered before Redis reclaims the older prompt", async () => {
+    using delivery = openRequestDelivery();
+    const { store, requestDelivery } = delivery;
+    const sessionId = "reclaimed-after-cancel";
+    const request = { requestId: `github:${sessionId}:one`, sessionId };
+    const prompt = { ...request, requestDeliveryId: crypto.randomUUID() };
+    const cancel = {
+      ...request,
+      requestDeliveryId: crypto.randomUUID(),
+      queue: "interrupt" as const,
+      raw: { cancel: true, cancelQueued: true },
+    };
+    prepareGithubRequest(store, {
+      ...prompt,
+      messages: [{ role: "user", content: "first" }],
+      createdAt: Date.now(),
+    });
+    prepareGithubRequest(store, { ...cancel, messages: [], createdAt: Date.now() });
+    let calls = 0;
+    await using harness = await startScriptedRunner({
+      requestDelivery,
+      doStream: async () => {
+        calls++;
+        return level1TextStep("unexpected");
+      },
+    });
+    const lifecycle = await harness.observe(request.requestId);
+    await harness.publish({ ...cancel, text: "" });
+    await harness.publish({ ...prompt, text: "first" });
+    await lifecycle.terminal;
+    await harness.runner.waitForIdle();
+    expect(calls).toBe(0);
+    expect(store.load(prompt.requestDeliveryId).unwrap()).toMatchObject({
+      state: "terminal",
+      outcome: { kind: "cancelled" },
+    });
+    expect(store.load(cancel.requestDeliveryId).unwrap()).toMatchObject({
+      state: "terminal",
+      outcome: { kind: "completed" },
+    });
+  });
+
+  it("ends what a resumed run had taken when a cancel takes it out of the queue", async () => {
+    using delivery = openRequestDelivery();
+    const { store, requestDelivery } = delivery;
+    const sessionId = "cancelled-resumed-run";
+    const working = { requestId: `github:${sessionId}:working`, sessionId };
+    const waiting = { requestId: `github:${sessionId}:waiting`, sessionId };
+    const workingId = crypto.randomUUID();
+    const waitingId = crypto.randomUUID();
+    const steerId = crypto.randomUUID();
+    const cancelId = crypto.randomUUID();
+    const messages: StoredMessageV1[] = [{ role: "user", content: "request" }];
+    const inputs = [
+      { ...working, requestDeliveryId: workingId, messages },
+      { ...waiting, requestDeliveryId: waitingId, messages },
+      {
+        ...waiting,
+        requestDeliveryId: steerId,
+        queue: "steer" as const,
+        messages,
+        raw: { requiresActive: true },
+      },
+    ];
+    for (const [index, input] of inputs.entries()) {
+      prepareGithubRequest(store, { ...input, createdAt: firstDeliveryAt + index });
+      await requestDelivery.handleDelivery(input.requestDeliveryId, `${index + 1}-0`);
+    }
+    const cancel = {
+      ...waiting,
+      requestDeliveryId: cancelId,
+      queue: "interrupt" as const,
+      messages: [],
+      raw: { cancel: true, cancelQueued: true },
+    };
+    prepareGithubRequest(store, { ...cancel, createdAt: firstDeliveryAt + 3 });
+    const removed: string[] = [];
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await using harness = await startScriptedRunner({
+      startPaused: true,
+      requestDelivery,
+      agentRunJournal: testJournal({
+        removeReconciled: (runId) => {
+          removed.push(runId);
+          return Result.ok(undefined);
+        },
+      }),
+      doStream: async () => {
+        started.resolve();
+        await release.promise;
+        return level1TextStep("done");
+      },
+    });
+    const accepted = (id: string) => requestDelivery.loadAccepted(id).unwrap()!;
+    const resume = async (id: string, retainedIds: readonly string[]) => {
+      const record = accepted(id);
+      const head = activeRecoveryHead(record, 1, {
+        checkpoint: {
+          version: 1,
+          messages,
+          retainedRequestDeliveries: retainedIds.map((requestDeliveryId) => ({
+            requestDeliveryId,
+            outcome: { kind: "completed" as const, code: "active-input-applied" },
+          })),
+        },
+      });
+      (await harness.runner.resumeAcceptedDelivery(record, head)).unwrap();
+    };
+    await resume(workingId, []);
+    await resume(waitingId, [steerId]);
+    harness.runner.activate();
+    await started.promise;
+    await harness.publish({ ...cancel, text: "" });
+    release.resolve();
+    await harness.runner.waitForIdle();
+    const endOf = (id: string) => {
+      const record = store.load(id).unwrap();
+      return record.state === "terminal" ? record.outcome : record.state;
+    };
+    expect(endOf(waitingId)).toEqual({ kind: "cancelled", code: "cancelled-while-queued" });
+    expect(endOf(steerId)).toEqual({ kind: "completed", code: "active-input-applied" });
+    expect(removed).toContain(waitingId);
+  });
+
+  it("stores when the prompt of the request was put together", async () => {
+    using delivery = openRequestDelivery();
+    using transcripts = new TemporaryTranscriptStore();
+    const request = {
+      requestDeliveryId: crypto.randomUUID(),
+      requestId: "github:prompt-composed:request",
+      sessionId: "prompt-composed",
+    };
+    prepareGithubRequest(delivery.store, {
+      ...request,
+      messages: [{ role: "user", content: "what is the answer?" }],
+    });
+    const { createdAt } = delivery.store.load(request.requestDeliveryId).unwrap();
+    await using harness = await startScriptedRunner({
+      requestDelivery: delivery.requestDelivery,
+      transcriptStore: transcripts,
+      doStream: async () => level1TextStep("the answer"),
+    });
+    const lifecycle = await harness.observe(request.requestId);
+    await harness.publish({ ...request, text: "what is the answer?" });
+    expect(await lifecycle.terminal).toBe("resolved");
+    await harness.runner.waitForIdle();
+
+    const saved = transcripts.getRequestTranscript(request).unwrap();
+    expect(saved?.promptComposedTs).toBe(createdAt);
   });
 
   it("marks the terminal journal head before a blocked live-parent cleanup", async () => {
@@ -1304,7 +1816,7 @@ describe("durable accepted runner recovery", () => {
       prepareGithubRequest(store, {
         ...request,
         messages: [{ role: "user", content: text }],
-        createdAt: index + 1,
+        createdAt: firstDeliveryAt + index,
       });
     }
     for (const request of requests) {
@@ -1347,6 +1859,134 @@ describe("durable accepted runner recovery", () => {
     expect(calls).toMatchObject({ model: 2, open: 5, checkpoint: 2, reset: 1, terminal: 2 });
   });
 
+  it.each(["accepted", "legacy", "current"] as const)(
+    "keeps the %s progress time when checkpointing before the first resumed call",
+    async (kind) => {
+      const checkpoints: AgentRunCheckpointV1[] = [];
+      await using harness = await startScriptedRunner({
+        startPaused: true,
+        agentRunJournal: testJournal({
+          writeCheckpoint: (handle, checkpoint) => {
+            checkpoints.push(checkpoint);
+            return advanceJournal(handle);
+          },
+        }),
+        doStream: async () => level1TextStep("done"),
+      });
+      const messages: StoredMessageV1[] = [{ role: "user", content: "continue" }];
+      const now = Date.now();
+      const accepted = {
+        ...acceptedRunnerDelivery({
+          requestDeliveryId: crypto.randomUUID(),
+          requestId: "github:progress:1",
+          sessionId: "progress",
+          queue: "prompt",
+          messages,
+        }),
+        createdAt: now - (kind === "accepted" ? 60_000 : 26 * 60 * 60_000),
+        acceptedAt: now - (kind === "accepted" ? 50_000 : 25 * 60 * 60_000),
+      };
+      const lastProgressAt = now - 30_000;
+      const head = {
+        ...activeRecoveryHead(accepted, 2, {
+          checkpoint: {
+            version: 1,
+            messages,
+            ...(kind === "current" ? { lastProgressAt } : {}),
+            retainedRequestDeliveries: [],
+          },
+        }),
+        updatedAt: now - 10_000,
+      };
+      const expected = {
+        accepted: accepted.createdAt,
+        legacy: head.updatedAt,
+        current: lastProgressAt,
+      };
+      (
+        await harness.runner.resumeAcceptedDelivery(
+          accepted,
+          kind === "accepted" ? undefined : head,
+        )
+      ).unwrap();
+      harness.runner.activate();
+      await harness.runner.waitForIdle();
+      expect(checkpoints[0]?.lastProgressAt).toBe(expected[kind]);
+      expect(checkpoints.at(-1)?.lastProgressAt).toBeGreaterThanOrEqual(now);
+    },
+  );
+
+  it.each(["rewritten checkpoint", "missing input attachment"])(
+    "interrupts a stale request before retrying its %s",
+    async (kind) => {
+      const lastProgressAt = Date.now() - 25 * 60 * 60_000;
+      let now = lastProgressAt - 1_000;
+      using delivery = openRequestDelivery(TEST_BLOB_STORE, () => now);
+      const { store, requestDelivery } = delivery;
+      const requestDeliveryId = crypto.randomUUID();
+      const requestId = "github:progress:expired";
+      const sessionId = "progress";
+      const messages: StoredMessageV1[] = [{ role: "user", content: "continue" }];
+      prepareGithubRequest(store, {
+        requestDeliveryId,
+        requestId,
+        sessionId,
+        messages,
+        createdAt: now,
+      });
+      await requestDelivery.handleDelivery(requestDeliveryId);
+      const accepted = requestDelivery.loadAccepted(requestDeliveryId).unwrap()!;
+      now = Date.now();
+      if (kind === "missing input attachment") {
+        accepted.work.data.messages = [
+          {
+            role: "user",
+            content: [
+              {
+                type: "blob",
+                blob: {
+                  version: 1,
+                  objectId: `b1_${"11".repeat(16)}`,
+                  sha256: "22".repeat(32),
+                  byteLength: 1,
+                },
+                mediaType: "image/png",
+                filename: "missing.png",
+              },
+            ],
+          },
+        ];
+      }
+      const head =
+        kind === "missing input attachment"
+          ? undefined
+          : {
+              ...activeRecoveryHead(accepted, 2, {
+                checkpoint: { version: 1, messages, lastProgressAt, retainedRequestDeliveries: [] },
+              }),
+              updatedAt: now,
+            };
+      let calls = 0;
+      await using harness = await startScriptedRunner({
+        requestDelivery,
+        startPaused: true,
+        doStream: async () => {
+          calls += 1;
+          return level1TextStep("unexpected");
+        },
+      });
+      (await harness.runner.resumeAcceptedDelivery(accepted, head)).unwrap();
+      harness.runner.activate();
+      await harness.runner.waitForIdle();
+      expect(calls).toBe(0);
+      expect(store.load(requestDeliveryId).unwrap()).toMatchObject({
+        state: "terminal",
+        outcome: { kind: "failed", code: "interactive-expired" },
+      });
+      expect(harness.runner.isSessionBusy(sessionId)).toBe(false);
+    },
+  );
+
   it("reconstructs original and checkpointed work across sessions and skips terminal heads", async () => {
     const observedModelPrompts: string[] = [];
     const bothCalled = Promise.withResolvers<void>();
@@ -1386,8 +2026,8 @@ describe("durable accepted runner recovery", () => {
       },
       state: "terminal",
       terminalOutcome: { kind: "completed" },
-      createdAt: 1,
-      updatedAt: 3,
+      createdAt: terminal.createdAt,
+      updatedAt: terminal.acceptedAt,
     };
 
     (await runner.resumeAcceptedDelivery(original)).unwrap();
@@ -1725,6 +2365,7 @@ describe("durable accepted runner recovery", () => {
         transcriptStore: store,
         agentRunJournal: journal,
         requestDelivery: {
+          replaceAcceptedWork: () => Result.ok(undefined),
           handleDelivery: async () => ({ disposition: "accepted", record: accepted }),
           terminalize: async () => Result.ok(undefined),
         } as unknown as BusAgentRunnerRequestDelivery,
@@ -1961,7 +2602,10 @@ describe("durable accepted runner recovery", () => {
 
   async function recoverDiscordWork(input: {
     provenMessageId: string;
+    savedMode?: "trusted" | "restricted" | "missing";
+    currentMode?: "trusted" | "restricted";
     currentTurnUserId?: string;
+    queue?: "prompt" | "steer";
   }) {
     const sessionId = "recovered-authority-session";
     const requestId = `discord:${sessionId}:accepted-message`;
@@ -1969,10 +2613,19 @@ describe("durable accepted runner recovery", () => {
     let issuedSafetyMode: string | undefined;
     let issuedOrigin: AuthenticatedSurfaceOrigin | undefined;
     let cachedOriginAtIssue: ReturnType<typeof requestMessageCache.getOrigin>;
+    let turnMessageRef: MsgRef | undefined;
     await using harness = await startScriptedRunner({
+      config: scriptedModelConfig({
+        surface: {
+          router: { sessionModes: { [sessionId]: { safetyMode: input.currentMode ?? "trusted" } } },
+        },
+      }),
       startPaused: true,
       reportFatalPanic: () => undefined,
       requestMessageCache,
+      pluginManager: corePrimaryTestPluginManager((requestContext) => {
+        turnMessageRef = requestContext?.currentTurnMessageRef;
+      }),
       resolveDiscordSessionContext: () => ({ parentChannelId: null, guildId: null }),
       issueControlCapability: (issued) => {
         issuedSafetyMode = issued.safetyMode;
@@ -1988,10 +2641,11 @@ describe("durable accepted runner recovery", () => {
       requestId,
       sessionId,
       requestClient: "discord",
-      queue: "prompt",
+      queue: input.queue ?? "prompt",
       messages: [{ role: "user", content: "recover authority" }],
       raw: originRaw("discord", "recovered-authority-user", sessionId, input.provenMessageId),
     });
+    if (input.savedMode !== "missing") accepted.work.safetyMode = input.savedMode ?? "trusted";
     const activeHead = activeRecoveryHead(accepted, 2, {
       checkpoint: {
         version: 1,
@@ -2006,8 +2660,122 @@ describe("durable accepted runner recovery", () => {
     await expect(lifecycle.terminal).resolves.toBe("resolved");
     await runner.waitForIdle();
     expect(requestMessageCache.getOrigin(requestId)).toBeUndefined();
-    return { sessionId, requestId, issuedSafetyMode, issuedOrigin, cachedOriginAtIssue };
+    return {
+      sessionId,
+      requestId,
+      issuedSafetyMode,
+      issuedOrigin,
+      cachedOriginAtIssue,
+      turnMessageRef,
+    };
   }
+
+  it("does not take what a repeated subagent stored itself for an earlier conversation", async () => {
+    await using transcripts = await temporaryTranscriptStore();
+    const sessionId = "sub:channel:repeated";
+    const requestId = "sub:repeated-request";
+    const save = (savedId: string, text: string) =>
+      transcripts.store
+        .saveRequestTranscript({
+          requestId: savedId,
+          sessionId,
+          requestClient: "github",
+          messages: [{ role: "assistant", content: text }],
+          finalText: text,
+        })
+        .unwrap();
+    save("sub:earlier-request", "earlier answer");
+    save(requestId, "own answer");
+    const prompts: string[] = [];
+    await using harness = await startScriptedRunner({
+      startPaused: true,
+      transcriptStore: transcripts.store,
+      doStream: async ({ prompt }) => {
+        prompts.push(JSON.stringify(prompt));
+        return level1TextStep("again");
+      },
+    });
+    const accepted = acceptedRunnerDelivery({
+      requestDeliveryId: crypto.randomUUID(),
+      requestId,
+      sessionId,
+      queue: "prompt",
+      messages: [{ role: "user", content: "task" }],
+      raw: { subagent: { profile: "explore", depth: 1 } },
+    });
+    const lifecycle = await harness.observe(requestId);
+    (await harness.runner.resumeAcceptedDelivery(accepted)).unwrap();
+    harness.runner.activate();
+    await lifecycle.terminal;
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("earlier answer");
+    expect(prompts[0]).not.toContain("own answer");
+  });
+
+  it.each([
+    ["with its run", true],
+    ["without its run", false],
+  ])("ends a steer resumed %s when a follow-up has it", async (_, hasRun) => {
+    const outcomes = new Map<string, unknown>();
+    const prompts: string[] = [];
+    const followUps: unknown[] = [];
+    const run = { runId: "run", revisionId: "revision", completionTarget: { kind: "deferred" } };
+    await using harness = await startScriptedRunner({
+      startPaused: true,
+      requestDelivery: {
+        replaceAcceptedWork: () => Result.ok(undefined),
+        terminalize: async (input: { requestDeliveryId: string; outcome: unknown }) => {
+          outcomes.set(input.requestDeliveryId, input.outcome);
+          return Result.ok(undefined);
+        },
+      } as unknown as BusAgentRunnerRequestDelivery,
+      durableWorkflowStore: {
+        getOperationByRequestId: () => Result.ok({ runId: "run" }),
+        getRun: () => Result.ok(run),
+        getRevision: () => Result.ok({}),
+        getWorkflowRequestDispatchPolicy: () => Result.ok(null),
+      } as unknown as RunnerParams["durableWorkflowStore"],
+      workflowSubagentDispatcher: {
+        hasContinued: () => Result.ok(hasRun),
+        reportUndelivered: (input: unknown) => {
+          followUps.push(input);
+          return Result.ok("continued");
+        },
+      } as unknown as RunnerParams["workflowSubagentDispatcher"],
+      doStream: async ({ prompt }) => {
+        prompts.push(JSON.stringify(prompt));
+        return level1TextStep("done");
+      },
+    });
+    const sessionId = "sub:channel:resumed";
+    const requestId = "sub:resumed-request";
+    const deliver = (requestDeliveryId: string, queue: "prompt" | "steer", raw: object) =>
+      harness.runner.resumeAcceptedDelivery(
+        acceptedRunnerDelivery({
+          requestDeliveryId,
+          requestId,
+          sessionId,
+          queue,
+          messages: [{ role: "user", content: `text of ${requestDeliveryId}` }],
+          raw: { ...raw, subagent: { profile: "explore", depth: 1 } },
+        }),
+      );
+    const lifecycle = await harness.observe(requestId);
+    if (hasRun) (await deliver("task", "prompt", {})).unwrap();
+    (
+      await deliver("note", "steer", {
+        requiresActive: true,
+        autoFollowUp: { parentRequestId: "parent", parentToolCallId: "call" },
+      })
+    ).unwrap();
+    harness.runner.activate();
+    if (hasRun) await lifecycle.terminal;
+    await harness.runner.waitForIdle();
+    expect(outcomes.get("note")).toEqual({ kind: "completed", code: "continued-as-follow-up" });
+    expect(followUps).toHaveLength(hasRun ? 0 : 1);
+    expect(prompts).toHaveLength(hasRun ? 1 : 0);
+    expect(prompts.join()).not.toContain("text of note");
+  });
 
   it("restores trusted Discord authority and its live cache owner from durable accepted work", async () => {
     const recovered = await recoverDiscordWork({
@@ -2026,13 +2794,87 @@ describe("durable accepted runner recovery", () => {
     expect(recovered.cachedOriginAtIssue).toEqual(
       expect.objectContaining({ requestId, sessionId }),
     );
+    expect(recovered.turnMessageRef).toEqual({
+      platform: "discord",
+      channelId: sessionId,
+      messageId: "accepted-message",
+    });
   });
+
+  it("trusts recovered Discord work that another message has joined", async () => {
+    const recovered = await recoverDiscordWork({ provenMessageId: "joining", queue: "steer" });
+
+    expect(recovered.issuedSafetyMode).toBe("trusted");
+    expect(recovered.issuedOrigin?.messageRef?.messageId).toBe("joining");
+  });
+
+  it.each([true, false])(
+    "persists safety mode before model work, storage available: %s",
+    async (available) => {
+      let persisted = false;
+      let modelCalls = 0;
+      const requestId = "discord:safety-session:safety-message";
+      await using harness = await startScriptedRunner({
+        startPaused: true,
+        requestDelivery: {
+          replaceAcceptedWork: ({ work }: { work: { safetyMode?: string } }) => {
+            expect(work.safetyMode).toBe("restricted");
+            persisted = available;
+            return available ? Result.ok(undefined) : Result.err(new Error("database is full"));
+          },
+          terminalize: async () => Result.ok(undefined),
+        } as unknown as BusAgentRunnerRequestDelivery,
+        resolveDiscordSessionContext: () => ({ parentChannelId: null, guildId: null }),
+        doStream: async () => {
+          expect(persisted).toBe(true);
+          modelCalls += 1;
+          return level1TextStep("finished");
+        },
+      });
+      const accepted = acceptedRunnerDelivery({
+        requestDeliveryId: crypto.randomUUID(),
+        requestId,
+        sessionId: "safety-session",
+        requestClient: "discord",
+        queue: "prompt",
+        messages: [{ role: "user", content: "task" }],
+        raw: originRaw("discord", "user", "safety-session", "safety-message"),
+      });
+      accepted.work.safetyMode = "restricted";
+      const lifecycle = await harness.observe(requestId);
+      (await harness.runner.resumeAcceptedDelivery(accepted)).unwrap();
+      harness.runner.activate();
+      await lifecycle.terminal;
+      await harness.runner.waitForIdle();
+      expect(modelCalls).toBe(available ? 1 : 0);
+    },
+  );
+
+  it.each(["restricted", "missing"] as const)(
+    "does not grant current trusted mode to recovered %s work",
+    async (savedMode) => {
+      const recovered = await recoverDiscordWork({
+        provenMessageId: "accepted-message",
+        savedMode,
+      });
+      expect(recovered.issuedSafetyMode).toBe("restricted");
+    },
+  );
 
   it("keeps recovered Discord work restricted when its durable message proof is invalid", async () => {
     const recovered = await recoverDiscordWork({ provenMessageId: "different-message" });
 
     expect(recovered.issuedSafetyMode).toBe("restricted");
     expect(recovered.issuedOrigin).toBeUndefined();
+  });
+
+  it("retains the original trusted mode when the channel becomes restricted during downtime", async () => {
+    const recovered = await recoverDiscordWork({
+      provenMessageId: "accepted-message",
+      savedMode: "trusted",
+      currentMode: "restricted",
+    });
+    expect(recovered.issuedSafetyMode).toBe("trusted");
   });
 
   it("recovers a Core-primary Claude WAL checkpoint without resuming the crash-left native attempt", async () => {
@@ -2544,9 +3386,13 @@ describe("restart after a finished answer", () => {
     sessionId?: string;
     steer?: string;
     jobs?: RunnerParams["jobs"];
+    workflowLiveParentBridge?: RunnerParams["workflowLiveParentBridge"];
     config?: RunnerParams["config"];
+    answers?: RunnerParams["answers"];
+    retryClock?: RunnerParams["retryClock"];
   }) {
     const prompts: string[] = [];
+    const outputRuns = new Set<number | undefined>();
     const finalTexts: string[] = [];
     const publishedTexts: Array<{ delta: string } | { reset: string }> = [];
     const nativeEvents: NativeOutputEvent[] = [];
@@ -2557,6 +3403,11 @@ describe("restart after a finished answer", () => {
       startPaused: true,
       transcriptStore: transcripts,
       jobs: input.jobs,
+      ...(input.workflowLiveParentBridge
+        ? { workflowLiveParentBridge: input.workflowLiveParentBridge }
+        : {}),
+      answers: input.answers,
+      retryClock: input.retryClock,
       ...(input.config ? { config: input.config } : {}),
       issueHeartbeatCapability: () => "heartbeat-capability",
       agentRunJournal: testJournal({
@@ -2591,6 +3442,7 @@ describe("restart after a finished answer", () => {
         outReqTopic(input.requestId),
         { mode: "tail", offset: { type: "now" } },
         async (message) => {
+          if ("run" in message.data) outputRuns.add(message.data.run);
           if (message.type === lilacEventTypes.EvtAgentOutputResponseText)
             finalTexts.push(message.data.finalText);
           if (message.type === lilacEventTypes.EvtAgentOutputDeltaText)
@@ -2612,6 +3464,7 @@ describe("restart after a finished answer", () => {
       queue: "prompt",
       messages: [question],
     });
+    accepted.work.safetyMode = "trusted";
     const head = activeRecoveryHead(accepted, 2, { checkpoint: input.checkpoint });
     const lifecycle = await harness.observe(input.requestId);
     (await harness.runner.resumeAcceptedDelivery(accepted, head)).unwrap();
@@ -2630,9 +3483,11 @@ describe("restart after a finished answer", () => {
     await replies.stop();
     const saved = transcripts.getRequestTranscript({ requestId: input.requestId }).unwrap();
     return {
+      createdAt: accepted.createdAt,
       prompts,
       finalTexts,
       publishedTexts,
+      outputRuns: [...outputRuns],
       recoveredTexts,
       nativeTexts: nativeEvents.flatMap(({ payload }) =>
         payload.type === "text" ? [payload.text] : [],
@@ -2681,6 +3536,7 @@ describe("restart after a finished answer", () => {
     expect(resumed.prompts).toHaveLength(1);
     expect(resumed.prompts[0]).toContain("and why?");
     expect(resumed.prompts[0]).not.toContain("the server restarted");
+    expect(resumed.prompts[0]).toContain("after a confirmed answer");
     expect(resumed.finalTexts).toEqual(["first answer\n\nsecond answer"]);
     expect(resumed.nativeTexts).toEqual(["second answer"]);
   });
@@ -2756,14 +3612,16 @@ describe("restart after a finished answer", () => {
     expect(resumed.finalTexts).toEqual(["first answer\n\nsecond answer"]);
     expect(resumed.nativeTexts).toEqual([]);
     expect(resumed.saved?.messages).toEqual(steered.saved?.messages);
+    expect(generatedMessageMetadata(resumed.saved!.messages[2]!)?.kind).toBe("restart_notice");
     expect(resumed.saved?.messages.map(({ role }) => role)).toEqual([
       "assistant",
+      "user",
       "user",
       "assistant",
     ]);
   });
 
-  it("saves only the reply when a compaction shortened the conversation before it", async () => {
+  it("saves the whole conversation when a compaction shortened it before the restart", async () => {
     const requestId = "github:restarted:compacted";
     const config = scriptedModelConfig();
     config.models.capability = {
@@ -2802,9 +3660,69 @@ describe("restart after a finished answer", () => {
 
     expect(resumed.prompts).toEqual([]);
     expect(resumed.finalTexts).toEqual(["Checking first.\n\nDone."]);
+    expect(resumed.saved?.messages).toEqual(checkpoint.messages);
+    expect(JSON.stringify(resumed.saved?.messages[0])).toContain("## Summary");
+    expect(resumed.saved?.contextMeta?.type).toBe("compaction");
+    expect(resumed.saved?.promptComposedTs).toBe(resumed.createdAt);
+  });
+
+  it("saves the work from before the restart when the lineage does not say where it began", async () => {
+    const requestId = "github:restarted:early-work";
+    const finishing = Promise.withResolvers<void>();
+    let step = 0;
+    const checkpoint = await lastCheckpointOf({
+      requestId,
+      messages: [
+        { role: "user", content: "earlier question" },
+        { role: "assistant", content: "earlier answer" },
+        { role: "user", content: "what is the answer?" },
+      ],
+      doStream: async () => {
+        step += 1;
+        if (step === 1)
+          return level1TextAndToolCallStep("Checking first.", {
+            toolCallId: "check",
+            toolName: "builtin",
+          });
+        finishing.resolve(undefined);
+        return await new Promise<never>(() => {});
+      },
+      modelStarted: finishing.promise,
+    });
+    expect(generatedMessageMetadata(checkpoint.messages[3]!)?.kind).toBe("restart_notice");
+    expect(checkpoint.response).toEqual({ start: 4, compactionCount: 0 });
+    const resumed = await resume({ requestId, checkpoint });
+
+    expect(resumed.prompts).toHaveLength(1);
     expect(resumed.saved?.messages.map(({ role }) => role)).toEqual([
       "assistant",
       "tool",
+      "user",
+      "assistant",
+    ]);
+  });
+
+  it("shows the model the text that the restart interrupted, and stores it once", async () => {
+    const resumed = await resume({
+      requestId: "github:restarted:interrupted-text",
+      checkpoint: {
+        version: 1,
+        messages: [question, ...calledTool(said("Checking first."))],
+        publishedText: "Checking first.\n\nThe answer is",
+        response: { start: 1, compactionCount: 0 },
+        retainedRequestDeliveries: [],
+      },
+    });
+
+    expect(resumed.prompts).toHaveLength(1);
+    expect(resumed.prompts[0]?.split("Checking first.")).toHaveLength(2);
+    expect(resumed.prompts[0]?.split("The answer is")).toHaveLength(2);
+    expect(resumed.finalTexts).toEqual(["Checking first.\n\nThe answer is\n\nsecond answer"]);
+    expect(resumed.saved?.messages.map(({ role }) => role)).toEqual([
+      "assistant",
+      "tool",
+      "assistant",
+      "user",
       "assistant",
     ]);
   });
@@ -2887,8 +3805,10 @@ describe("restart after a finished answer", () => {
       expect(resumed.prompts).toHaveLength(1);
       expect(resumed.prompts[0]).toContain("heartbeat");
       expect(resumed.finalTexts).toEqual(["first answer\n\nsecond answer"]);
+      expect(generatedMessageMetadata(resumed.saved!.messages[3]!)?.kind).toBe("restart_notice");
       expect(resumed.saved?.messages.map(({ role }) => role)).toEqual([
         "assistant",
+        "user",
         "user",
         "user",
         "assistant",
@@ -2933,6 +3853,7 @@ describe("restart after a finished answer", () => {
       pendingEvents: async () => [{ job: { jobId: "job-1", status: "exited", exitCode: 0 } }],
       acknowledgeEvents: (jobIds: readonly string[]) => {
         if (jobIds.length > 0) pending = false;
+        return true;
       },
     });
     const resumed = await resume({
@@ -2945,14 +3866,289 @@ describe("restart after a finished answer", () => {
     });
 
     expect(resumed.finalTexts).toEqual(["Looking.\n\nan answer\n\nsecond answer"]);
+    expect(generatedMessageMetadata(resumed.saved!.messages[3]!)?.kind).toBe("restart_notice");
     expect(resumed.saved?.messages.map(({ role }) => role)).toEqual([
       "assistant",
       "tool",
       "assistant",
       "user",
+      "user",
       "assistant",
     ]);
   });
+
+  it("asks nothing more about a job and a report that it had answered before the restart", async () => {
+    const event = {
+      job: { jobId: "job-1", label: "build", status: "exited", exitCode: 0 },
+      outputTail: "built",
+      outputTailTruncated: false,
+    } as unknown as JobEvent;
+    const completion = {
+      runId: "run-1",
+      parentToolCallId: "delegate",
+      childRequestId: "child",
+      profile: "explore",
+      sessionName: "audit",
+      status: "resolved" as const,
+      ok: true,
+      finalText: "audited",
+    };
+    const acknowledged: string[] = [];
+    const read = new Set<string>();
+    const isUnread = () => !read.has(completion.runId);
+    const resumed = await resume({
+      requestId: "github:restarted:told",
+      checkpoint: finishedCheckpoint(
+        projectStoredMessagesV1([
+          { role: "user", content: "what is the answer?" },
+          buildJobEventMessage(event),
+          ...buildDeferredSubagentResultMessages(completion),
+          { role: "assistant", content: "an answer" },
+        ]).unwrap(),
+        { start: 3, text: "an answer" },
+      ),
+      jobs: idleJobs({
+        hasPendingEvents: (_sessionId: string, reader: JobEventReader) => !reader.read.has("job-1"),
+        pendingEvents: async () => [event],
+        acknowledgeEvents: (jobIds: readonly string[]) => {
+          acknowledged.push(...jobIds);
+          return true;
+        },
+      }),
+      workflowLiveParentBridge: {
+        registerParent: () => ({
+          ready: Promise.resolve(),
+          snapshot: () => ({
+            signalVersion: 0,
+            hasPendingCompletions: isUnread(),
+            hasOutstandingRuns: false,
+          }),
+          waitForSignalSince: async () => undefined,
+          listUnreadIdentities: () => (isUnread() ? [completion] : []),
+          listPendingSettledAsync: async () => (isUnread() ? [{ loaded: true, completion }] : []),
+          isPending: isUnread,
+          clearMaterializationFailure: () => undefined,
+          read: async (runIds: readonly string[]) => {
+            for (const runId of runIds) read.add(runId);
+          },
+          listRead: () => [...read],
+          acknowledge: (runIds: readonly string[]) => {
+            acknowledged.push(...runIds);
+          },
+          cancelAll: async () => undefined,
+          close: async () => undefined,
+        }),
+      } as unknown as NonNullable<RunnerParams["workflowLiveParentBridge"]>,
+    });
+
+    expect(resumed.prompts).toEqual([]);
+    expect(resumed.finalTexts).toEqual(["an answer"]);
+    expect(acknowledged.sort()).toEqual(["job-1", "run-1"]);
+  });
+
+  it.each([
+    { stored: "each checkpoint", expected: ["checkpoint", "acknowledged", "end"] },
+    { stored: "only the end", expected: ["end", "acknowledged"] },
+    { stored: "nothing", expected: ["end"] },
+  ])(
+    "acknowledges the end of a job with the conversation that has it when Core stores $stored",
+    async ({ stored: writes, expected }) => {
+      const order: string[] = [];
+      const note = (what: string) => {
+        if (!order.includes(what)) order.push(what);
+      };
+      const event = {
+        job: { jobId: "job-1", label: "build", status: "exited", exitCode: 0 },
+        outputTail: "built",
+        outputTailTruncated: false,
+      };
+      let modelCalls = 0;
+      await using harness = await startScriptedRunner({
+        pluginManager: corePrimaryTestPluginManager(undefined, level1TestToolset()),
+        jobs: idleJobs({
+          hasPendingEvents: (_sessionId: string, reader: JobEventReader) =>
+            !reader.read.has("job-1"),
+          pendingEvents: async () => [event],
+          acknowledgeEvents: (jobIds: readonly string[]) => {
+            if (jobIds.length > 0) note("acknowledged");
+            return true;
+          },
+        }),
+        requestDelivery: {
+          replaceAcceptedWork: () => Result.ok(undefined),
+          terminalize: async () => {
+            note("end");
+            return writes === "nothing"
+              ? Result.err(new Error("disk I/O error"))
+              : Result.ok(undefined);
+          },
+        } as unknown as BusAgentRunnerRequestDelivery,
+        agentRunJournal: testJournal({
+          writeCheckpoint: (handle, checkpoint) => {
+            if (writes !== "each checkpoint")
+              return Result.err(
+                new AgentRunJournalSqliteFailure({
+                  code: "SQLITE_IOERR",
+                  message: "disk I/O error",
+                }),
+              );
+            const stored = JSON.stringify(checkpoint.messages);
+            if (stored.includes("job-1") && stored.includes("check-1")) note("checkpoint");
+            return advanceJournal(handle);
+          },
+        }),
+        doStream: async () => {
+          modelCalls += 1;
+          if (modelCalls > 2) return level1TextStep("done");
+          return level1ToolCallStep([
+            { toolCallId: `check-${modelCalls}`, toolName: "builtin", input: "{}" },
+          ]);
+        },
+      });
+      (
+        await harness.runner.resumeAcceptedDelivery(
+          acceptedRunnerDelivery({
+            requestDeliveryId: crypto.randomUUID(),
+            requestId: "github:told",
+            sessionId: "told",
+            queue: "prompt",
+            messages: [question],
+          }),
+        )
+      ).unwrap();
+      await harness.runner.waitForIdle();
+
+      expect(order).toEqual([...expected]);
+    },
+  );
+
+  it.each([
+    {
+      name: "cancels the subagents of a failed run once its end is stored",
+      isEndStored: true,
+      expected: ["end", "parent run failed: the model is gone"],
+    },
+    {
+      name: "keeps the subagents of a failed run whose end cannot be stored",
+      isEndStored: false,
+      expected: ["end"],
+    },
+  ])("$name", async ({ isEndStored, expected }) => {
+    const order: string[] = [];
+    await using harness = await startScriptedRunner({
+      requestDelivery: {
+        replaceAcceptedWork: () => Result.ok(undefined),
+        terminalize: async () => {
+          order.push("end");
+          return isEndStored ? Result.ok(undefined) : Result.err(new Error("disk I/O error"));
+        },
+      } as unknown as BusAgentRunnerRequestDelivery,
+      agentRunJournal: testJournal(),
+      workflowLiveParentBridge: idleLiveParentBridge(
+        async () => undefined,
+        async (detail) => {
+          order.push(detail);
+        },
+      ),
+      doStream: async () => {
+        throw new Error("the model is gone");
+      },
+    });
+    (
+      await harness.runner.resumeAcceptedDelivery(
+        acceptedRunnerDelivery({
+          requestDeliveryId: crypto.randomUUID(),
+          requestId: "github:failed-parent",
+          sessionId: "failed-parent",
+          queue: "prompt",
+          messages: [question],
+        }),
+      )
+    ).unwrap();
+    await harness.runner.waitForIdle();
+
+    expect(order).toEqual([...expected]);
+  });
+
+  it("retains the interruption when recovery fails before a model step completes", async () => {
+    const { answers, database } = createTestAnswers();
+    try {
+      await using harness = await startScriptedRunner({
+        answers,
+        agentRunJournal: testJournal(),
+        createAgent: () => {
+          throw new Error("saved model unavailable");
+        },
+      });
+      const requestId = "github:restarted:unavailable";
+      const accepted = acceptedRunnerDelivery({
+        requestDeliveryId: crypto.randomUUID(),
+        requestId,
+        sessionId: "restarted",
+        queue: "prompt",
+        messages: [question],
+      });
+      (await harness.runner.resumeAcceptedDelivery(accepted)).unwrap();
+      await harness.runner.waitForIdle();
+      const pending = answers.pendingDisruptions("restarted").unwrap();
+      expect(pending).toHaveLength(1);
+      expect(pending[0]?.text).toContain(requestId);
+      expect(pending[0]?.text).toContain("Verify");
+    } finally {
+      database.close();
+    }
+  });
+
+  for (const stage of ["start publication", "module import"]) {
+    it(`does not execute a custom command that expires during its ${stage}`, async () => {
+      await using temporary = await temporaryDirectory();
+      const customCommands = await panicCommand(temporary.dataDir);
+      const loaded = path.join(temporary.dataDir, "loaded");
+      const executed = path.join(temporary.dataDir, "executed");
+      await Bun.write(
+        customCommands.get("panic")!.entrypointPath,
+        `
+      await Bun.write(${JSON.stringify(loaded)}, "loaded");
+      export async function execute() {
+        await Bun.write(${JSON.stringify(executed)}, "executed");
+        return { type: "json", value: null };
+      }
+    `,
+      );
+      const start = Date.now();
+      let published = false;
+      using _clock = spyOn(Date, "now").mockImplementation(() =>
+        (stage === "start publication" ? published : existsSync(loaded))
+          ? start + 25 * 3_600_000
+          : start,
+      );
+      const bus = createLilacBus(
+        createInMemoryRawBus({
+          onPublish: (type) => {
+            if (type === lilacEventTypes.EvtAgentOutputToolCall) published = true;
+          },
+        }),
+      );
+      await using harness = await startScriptedRunner({
+        bus,
+        customCommands,
+        agentRunJournal: testJournal(),
+      });
+      const accepted = acceptedRunnerDelivery({
+        requestDeliveryId: crypto.randomUUID(),
+        requestId: "github:restarted:command",
+        sessionId: "restarted",
+        queue: "prompt",
+        messages: [question],
+        raw: { customCommand: { name: "panic", args: [], text: "/lilac:panic", source: "text" } },
+      });
+      (await harness.runner.resumeAcceptedDelivery(accepted)).unwrap();
+      await harness.runner.waitForIdle();
+      expect(published).toBe(true);
+      expect(existsSync(loaded)).toBe(stage === "module import");
+      expect(existsSync(executed)).toBe(false);
+    });
+  }
 
   it("continues an answer that a stop interrupted", async () => {
     const requestId = "github:restarted:interrupted";
@@ -2978,6 +4174,9 @@ describe("restart after a finished answer", () => {
     expect(resumed.prompts).toHaveLength(1);
     expect(resumed.recoveredTexts).toBeUndefined();
     expect(resumed.prompts[0]).toContain("the server restarted");
+    expect(
+      resumed.checkpoint?.messages.map((one) => generatedMessageMetadata(one)?.kind),
+    ).toContain("restart_notice");
     expect(resumed.finalTexts).toEqual(["first half\n\nsecond answer"]);
     expect(resumed.publishedTexts).toEqual([
       { reset: "first half" },
@@ -3017,6 +4216,180 @@ describe("restart after a finished answer", () => {
       { delta: "\n\nsecond answer" },
     ]);
     expect(resumed.finalTexts).toEqual(["Checking first.\n\nsecond answer"]);
+  });
+
+  it("numbers its output unless the ended process could not take text back", async () => {
+    const store = new SqliteRequestDeliveryStore({
+      dbPath: ":memory:",
+      codecs: coreRequestDeliveryCodecs,
+    });
+    const resumeFrom = (publishedText: string | undefined) =>
+      resume({
+        requestId: "github:restarted:numbered",
+        checkpoint: {
+          version: 1,
+          messages: [question],
+          ...(publishedText === undefined ? {} : { publishedText }),
+          retainedRequestDeliveries: [],
+        },
+        answers: store.answers,
+      });
+
+    // The store does not know the run before the restart.
+    expect((await resumeFrom("")).outputRuns).toEqual([2]);
+    expect((await resumeFrom("")).outputRuns).toEqual([3]);
+    expect(store.answers.get("github:restarted:numbered").unwrap()).toMatchObject({
+      run: 3,
+      firstRun: 1,
+    });
+    expect((await resumeFrom(undefined)).outputRuns).toEqual([]);
+    store.close();
+  });
+
+  it("numbers a recovered run that the answer store could not take", async () => {
+    const { answers, beginRun } = createTestAnswers();
+    const requestId = "github:restarted:unstored";
+    beginRun({ requestId });
+    const resumed = await resume({
+      requestId,
+      checkpoint: {
+        version: 1,
+        messages: [question],
+        publishedText: "",
+        retainedRequestDeliveries: [],
+      },
+      answers: {
+        get: (id) => answers.get(id),
+        beginRun: () =>
+          Result.err(new AnswerStoreFailed({ code: "SQLITE_FULL", message: "The disk is full" })),
+        numberUnstoredRun: (input) => answers.numberUnstoredRun(input),
+        beginUnstoredRun: (input) => answers.beginUnstoredRun(input),
+      },
+    });
+
+    expect(resumed.outputRuns).toEqual([2]);
+  });
+
+  function passingClock(): NonNullable<RunnerParams["retryClock"]> {
+    let now = 0;
+    return {
+      now: () => now,
+      sleep: async (durationMs) => {
+        now += durationMs;
+      },
+    };
+  }
+
+  it.each(["during retry", "after retry"] as const)(
+    "resumes without a false end when the disk takes accepted work %s",
+    async (recovered) => {
+      const accepted = acceptedRunnerDelivery({
+        requestDeliveryId: crypto.randomUUID(),
+        requestId: "github:restarted:disk-full",
+        sessionId: "disk-full",
+        queue: "prompt",
+        messages: [question],
+      });
+      let writes = 0;
+      let full = true;
+      let modelCalls = 0;
+      const ends: string[] = [];
+      const clock = passingClock();
+      await using harness = await startScriptedRunner({
+        retryClock: clock,
+        requestDelivery: {
+          replaceAcceptedWork: () => {
+            writes++;
+            if (!full) return Result.ok(undefined);
+            if (recovered === "during retry") full = false;
+            return Result.err(
+              new RequestDeliverySqliteFailure({ code: "SQLITE_FULL", message: "disk full" }),
+            );
+          },
+          terminalize: async ({ outcome }: { outcome: { kind: string } }) => {
+            ends.push(outcome.kind);
+            return Result.ok(undefined);
+          },
+        } as unknown as BusAgentRunnerRequestDelivery,
+        doStream: async () => {
+          modelCalls++;
+          return level1TextStep("recovered");
+        },
+      });
+      const { runner } = harness;
+      const lifecycle = await harness.observe(accepted.requestId);
+      (await runner.resumeAcceptedDelivery(accepted)).unwrap();
+      await runner.waitForIdle();
+      expect(lifecycle.states).not.toContain("failed");
+      expect(writes).toBeGreaterThan(1);
+      if (recovered === "after retry") {
+        expect(clock.now()).toBe(15_000);
+        expect(modelCalls).toBe(0);
+        expect(ends).toEqual([]);
+        expect(runner.unheldDeliveries([accepted.work])).toEqual([accepted.requestDeliveryId]);
+        full = false;
+        (await runner.resumeAcceptedDelivery(accepted)).unwrap();
+        await runner.waitForIdle();
+      }
+      expect(modelCalls).toBe(1);
+      expect(ends).toEqual(["completed"]);
+      expect(lifecycle.states).toContain("resolved");
+    },
+  );
+
+  it("numbers the last text of a run when the store takes its number only after the start", async () => {
+    const { answers, beginRun } = createTestAnswers();
+    const requestId = "github:restarted:numbered-late";
+    beginRun({ requestId });
+    let refusals = 3;
+    const isRefused = () => refusals > 0 && refusals-- > 0;
+    const refusal = () =>
+      Result.err(new AnswerStoreFailed({ code: "SQLITE_IOERR_WRITE", message: "disk I/O error" }));
+    const resumed = await resume({
+      requestId,
+      checkpoint: {
+        version: 1,
+        messages: [question],
+        publishedText: "",
+        retainedRequestDeliveries: [],
+      },
+      retryClock: passingClock(),
+      answers: {
+        get: (id) => answers.get(id),
+        beginRun: (input) => (isRefused() ? refusal() : answers.beginRun(input)),
+        numberUnstoredRun: (input) => (isRefused() ? refusal() : answers.numberUnstoredRun(input)),
+        beginUnstoredRun: (input) => answers.beginUnstoredRun(input),
+      },
+    });
+
+    expect(resumed.finalTexts).toEqual(["second answer"]);
+    expect(resumed.outputRuns).toEqual([2]);
+    expect(answers.get(requestId).unwrap()).toMatchObject({ run: 2, firstRun: 1 });
+  });
+
+  it("stores an answer before its request ends when the store could not take it at first", async () => {
+    const { answers } = createTestAnswers();
+    const requestId = "github:restarted:stored-late";
+    const refuse = () =>
+      Result.err(new AnswerStoreFailed({ code: "SQLITE_FULL", message: "The disk is full" }));
+    await resume({
+      requestId,
+      checkpoint: {
+        version: 1,
+        messages: [question],
+        publishedText: "",
+        retainedRequestDeliveries: [],
+      },
+      retryClock: passingClock(),
+      answers: {
+        get: refuse,
+        beginRun: refuse,
+        numberUnstoredRun: refuse,
+        beginUnstoredRun: (input) => answers.beginUnstoredRun(input),
+      },
+    });
+
+    expect(answers.get(requestId).unwrap()).toMatchObject({ run: 1, settledRun: 0 });
   });
 
   it("leaves the output as it is when the checkpoint does not tell what was published", async () => {

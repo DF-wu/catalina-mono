@@ -333,11 +333,16 @@ async function realTelegramLifecycle(input: { token?: string; failRouterStart?: 
     },
     startIngress: () => adapter.startIngress(),
     stop: async () => {
-      await stopSurfaceAdapterIngress({ registry, handles: ingress, runCleanup, graceful: false });
+      await stopSurfaceAdapterIngress({ registry, handles: ingress, runCleanup });
       await stopSurfaceOutputs({ registry, requestIngress, relays, runCleanup });
       await waitResolver.stop();
       await actions?.stop();
-      await disconnectSurfaceAdapters({ registry, connected, runCleanup });
+      await disconnectSurfaceAdapters({
+        registry,
+        connected,
+        runCleanup,
+        deadlineAtMs: Date.now() + 1000,
+      });
       await bus.close();
       store.close();
       await server.close();
@@ -643,11 +648,16 @@ describe("Telegram runtime lifecycle", () => {
         result: { platform: "telegram", messageId: "11", text: "lilac continue" },
       });
     } finally {
-      await stopSurfaceAdapterIngress({ registry, handles: ingress, runCleanup, graceful: false });
+      await stopSurfaceAdapterIngress({ registry, handles: ingress, runCleanup });
       await stopSurfaceOutputs({ registry, requestIngress, relays, runCleanup });
       await waitResolver.stop();
       await actions?.stop();
-      await disconnectSurfaceAdapters({ registry, connected, runCleanup });
+      await disconnectSurfaceAdapters({
+        registry,
+        connected,
+        runCleanup,
+        deadlineAtMs: Date.now() + 1000,
+      });
       await bus.close();
       store.close();
     }

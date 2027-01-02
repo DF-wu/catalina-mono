@@ -1,0 +1,13 @@
+scenario: native
+cases: 600
+parameters: extra=subagents
+The page of a subagent does not hear of the end of its run. `page-of-a-subagent-is-true` must notice.
+
+diff --git a/packages/surface-native/src/subagents.ts b/packages/surface-native/src/subagents.ts
+--- a/packages/surface-native/src/subagents.ts
++++ b/packages/surface-native/src/subagents.ts
+@@ -573,3 +573,3 @@
+       return Result.ok(undefined);
+-    return this.options.native.settleAgentStream(stream, states[run.state]);
++    return Result.ok(undefined);
+   }

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import type { BootstrapReply } from "@stanley2058/lilac-client-protocol";
+import { SESSION_REQUIRED_ERROR, type BootstrapReply } from "@stanley2058/lilac-client-protocol";
 import {
   establishWebSession,
   exchangeSession,
@@ -12,6 +12,8 @@ import {
   openNativeSocket,
   resourceUrl,
   UPLOAD_ALREADY_ACTIVE_ERROR,
+  UPLOAD_FORBIDDEN_ERROR,
+  UPLOAD_REFUSED_ERROR,
   displayImageUrl,
 } from "../src/http";
 
@@ -147,9 +149,19 @@ describe("native web HTTP", () => {
     [403, "FORBIDDEN"],
     [503, "SERVICE_UNAVAILABLE"],
   ] as const)("bootstrap preserves HTTP %s as an oRPC %s failure", async (status, code) => {
-    spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status }));
+    spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ error: SESSION_REQUIRED_ERROR }, { status }),
+    );
     await expect(readBootstrap({})).rejects.toMatchObject({ code });
   });
+
+  test.each(["<h1>401 Authorization Required</h1>", JSON.stringify({ error: "Unauthorized" }), ""])(
+    "a 401 of a proxy (%p) says nothing about the session",
+    async (body) => {
+      spyOn(globalThis, "fetch").mockResolvedValue(new Response(body, { status: 401 }));
+      await expect(readBootstrap({})).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    },
+  );
 
   test("bootstrap invalid JSON and incompatible output become reload errors", async () => {
     const fetcher = spyOn(globalThis, "fetch").mockResolvedValue(new Response("{"));
@@ -256,11 +268,19 @@ describe("native web HTTP", () => {
     UploadRequest.instances
       .at(-1)!
       .complete(409, JSON.stringify({ error: "Upload is no longer writable" }));
-    await expect(genericConflict).rejects.toThrow("Upload failed. Retry this file.");
+    await expect(genericConflict).rejects.toThrow(UPLOAD_REFUSED_ERROR);
 
     const malformedConflict = uploadResource("resource", file, progress);
     UploadRequest.instances.at(-1)!.complete(409, "not-json");
     await expect(malformedConflict).rejects.toThrow("Upload failed. Retry this file.");
+
+    const deleted = uploadResource("resource", file, progress);
+    UploadRequest.instances.at(-1)!.complete(404);
+    await expect(deleted).rejects.toThrow(UPLOAD_REFUSED_ERROR);
+
+    const forbidden = uploadResource("resource", file, progress);
+    UploadRequest.instances.at(-1)!.complete(403);
+    await expect(forbidden).rejects.toThrow(UPLOAD_FORBIDDEN_ERROR);
   });
 
   test("socket uses the same origin without query credentials and resource IDs stay opaque", () => {

@@ -200,7 +200,9 @@ export async function buildWorkflowProgressViewResult(input: {
         workflowProgressViewFailure(`Workflow revision not found: ${run.revisionId}`),
       );
     }
-    const operationSummaries = input.store.summarizeMeaningfulOperations(run.runId);
+    const operationSummaries = yield* input.store
+      .summarizeMeaningfulOperations(run.runId)
+      .mapError((error) => workflowProgressViewFailure(error.message));
     const recentOperations = yield* input.store
       .listRecentMeaningfulOperations(run.runId, 5)
       .mapError((error) => workflowProgressViewFailure(error.message));
@@ -256,8 +258,10 @@ export async function buildWorkflowProgressViewResult(input: {
     }));
     const agentSummaries = operationSummaries.filter((summary) => summary.kind === "agent");
     const end = run.terminalAt ?? input.now ?? Date.now();
-    const manualReconciliationRequired =
-      input.store.getManualReconciliationDetail(run.runId) !== null;
+    const reconciliation = yield* input.store
+      .getManualReconciliationDetail(run.runId)
+      .mapError((error) => workflowProgressViewFailure(error.message));
+    const manualReconciliationRequired = reconciliation !== null;
     return Result.ok({
       run,
       revision,
@@ -420,6 +424,24 @@ function renderResult(result: JsonValue): { text: string; truncated: boolean } {
   return renderTextBlock(JSON.stringify(result, null, 2), 1_200, "json");
 }
 
+/** Begins the card of a run, whatever its state. */
+const NEXT_RUN = "Next run: ";
+
+export function workflowProgressHeading({ revision }: WorkflowProgressView): string {
+  return `## ${revision.name}\n${oneLine(revision.metadata.description, 240)}`;
+}
+
+/** Whether both show the same end of a run. The time of the next run changes later. */
+export function showsSameEnd(left: string, right: string): boolean {
+  const end = (text: string) =>
+    text
+      .split("\n")
+      .filter((line) => !line.startsWith(NEXT_RUN))
+      .join("\n")
+      .trimEnd();
+  return end(left) === end(right);
+}
+
 export function renderWorkflowProgressView(input: {
   view: WorkflowProgressView;
   platform: SurfacePlatform;
@@ -428,8 +450,7 @@ export function renderWorkflowProgressView(input: {
   const view = input.view;
   const terminal = ["succeeded", "failed", "cancelled"].includes(view.run.state);
   const lines = [
-    `## ${view.revision.name}`,
-    oneLine(view.revision.metadata.description, 240),
+    workflowProgressHeading(view),
     "",
     `**${presentationState(view)}** · ${formatDuration(view.elapsedMs)}`,
   ];
@@ -525,7 +546,7 @@ export function renderWorkflowProgressView(input: {
     lines.push("", `Agents: ${agentParts.join(" · ")}`);
   }
   if (view.nextTriggerAt !== null) {
-    lines.push(`Next run: ${formatTimestamp(input.platform, view.nextTriggerAt)}`);
+    lines.push(`${NEXT_RUN}${formatTimestamp(input.platform, view.nextTriggerAt)}`);
   }
 
   return {

@@ -1,9 +1,14 @@
-import { expect, it } from "bun:test";
+import { expect, it, jest } from "bun:test";
 import { resolveAttachmentIds } from "../src/uploads";
 import type { Attachment } from "../src/types";
 import { canUseStagedUpload, readyUploadReference } from "../src/attachment-reference";
 import { UploadPool } from "../src/uploads";
-import { UPLOAD_ALREADY_ACTIVE_ERROR, UPLOAD_INTERRUPTED_ERROR } from "../src/http";
+import {
+  UPLOAD_ALREADY_ACTIVE_ERROR,
+  UPLOAD_FORBIDDEN_ERROR,
+  UPLOAD_INTERRUPTED_ERROR,
+  UPLOAD_REFUSED_ERROR,
+} from "../src/http";
 import type { NativeRpcOutputs } from "@stanley2058/lilac-client-protocol";
 
 type Reservation = NativeRpcOutputs["resources"]["reserve"];
@@ -468,5 +473,182 @@ it("preserves reconnect eligibility when Send retries a queued transfer into an 
   stop();
   stopReady();
   stopConnection();
+  pool.dispose();
+});
+
+function sentFile(transfer: (attempt: number) => Promise<void>) {
+  let attempts = 0;
+  const pool = new UploadPool(
+    { rpc: { resources: { reserve: async () => resource() } } },
+    async () => {
+      attempts++;
+      await transfer(attempts);
+    },
+  );
+  const key = pool.add("thread", new File(["x"], "x.txt"));
+  const until = (isDone: () => boolean) =>
+    new Promise<void>((resolve) => {
+      const check = () => {
+        if (!isDone()) return;
+        stop();
+        resolve();
+      };
+      const stop = pool.subscribe("thread", check);
+      check();
+    });
+  return { pool, key, until, attempts: () => attempts };
+}
+
+it("tries the file of a sent message again until Core has it", async () => {
+  jest.useFakeTimers();
+  try {
+    const f = sentFile(async (attempt) => {
+      if (attempt < 4) throw new Error("Upload failed. Retry this file.");
+    });
+    const failed = () => f.pool.get("thread")[0]?.state === "failed";
+    await f.until(failed);
+    expect(f.attempts()).toBe(1);
+
+    f.pool.release("thread", f.key);
+    await f.until(failed);
+    expect(f.attempts()).toBe(2);
+    jest.advanceTimersByTime(2_000);
+    await f.until(failed);
+    expect(f.attempts()).toBe(3);
+    jest.advanceTimersByTime(2_000);
+    expect(f.attempts()).toBe(3);
+    jest.advanceTimersByTime(2_000);
+    await f.until(() => f.pool.get("thread").length === 0);
+
+    expect(f.attempts()).toBe(4);
+    f.pool.dispose();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it("tries a file in the field again while Core still has a transfer that broke off", async () => {
+  jest.useFakeTimers();
+  try {
+    // The connection of the page stays up, so nothing else makes it try.
+    const f = sentFile(async (attempt) => {
+      if (attempt === 1) throw new Error(UPLOAD_INTERRUPTED_ERROR);
+      if (attempt < 5) throw new Error(UPLOAD_ALREADY_ACTIVE_ERROR);
+    });
+    const item = () => f.pool.get("thread")[0];
+    const tried = (count: number) =>
+      f.until(() => f.attempts() === count && item()?.state === "failed");
+    await tried(1);
+    jest.advanceTimersByTime(10 * 60_000);
+    expect(f.attempts()).toBe(1);
+
+    f.pool.retry("thread", f.key);
+    await tried(2);
+    jest.advanceTimersByTime(2_000);
+    await tried(3);
+    jest.advanceTimersByTime(4_000);
+    await tried(4);
+    jest.advanceTimersByTime(8_000);
+    await f.until(() => item()?.state === "ready");
+
+    expect(f.attempts()).toBe(5);
+    f.pool.dispose();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it("does not try a removed file again", async () => {
+  jest.useFakeTimers();
+  try {
+    const f = sentFile(async () => {
+      throw new Error(UPLOAD_ALREADY_ACTIVE_ERROR);
+    });
+    await f.until(() => f.pool.get("thread")[0]?.state === "failed");
+    f.pool.remove("thread", f.key);
+    jest.advanceTimersByTime(10 * 60_000);
+    expect(f.attempts()).toBe(1);
+    f.pool.dispose();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it.each([UPLOAD_REFUSED_ERROR, UPLOAD_FORBIDDEN_ERROR])(
+  "keeps the file of a sent message that Core refused (%s), and stops trying",
+  async (refusal) => {
+    jest.useFakeTimers();
+    try {
+      const f = sentFile(async (attempt) => {
+        throw new Error(attempt === 1 ? "Upload failed. Retry this file." : refusal);
+      });
+      await f.until(() => f.pool.get("thread")[0]?.state === "failed");
+      f.pool.release("thread", f.key);
+      await f.until(() => f.pool.get("thread")[0]?.error === refusal);
+      jest.advanceTimersByTime(10 * 60_000);
+
+      expect(f.attempts()).toBe(2);
+      expect(f.pool.get("thread")[0]).toMatchObject({ key: f.key, state: "failed" });
+      f.pool.dispose();
+    } finally {
+      jest.useRealTimers();
+    }
+  },
+);
+
+it("reserves a new upload when Core takes no more bytes for the old one", async () => {
+  const ids: string[] = [];
+  const pool = new UploadPool(
+    {
+      rpc: {
+        resources: { reserve: async () => ({ ...resource(), id: `resource-${ids.length}` }) },
+      },
+    },
+    async (id) => {
+      ids.push(id);
+      if (ids.length === 1) throw new Error(UPLOAD_REFUSED_ERROR);
+    },
+  );
+  const key = pool.add("thread", new File(["x"], "x.txt"));
+  const failed = Promise.withResolvers<void>();
+  const stop = pool.subscribe("thread", () => {
+    if (pool.get("thread")[0]?.state === "failed") failed.resolve();
+  });
+  await failed.promise;
+  stop();
+
+  pool.retry("thread", key);
+
+  expect(await pool.get("thread")[0]!.reservation).toBe("resource-1");
+  expect(ids).toEqual(["resource-0", "resource-1"]);
+  pool.dispose();
+});
+
+it("stops the uploads of a conversation that is gone, and no others", async () => {
+  const signals: AbortSignal[] = [];
+  const pool = new UploadPool(
+    { rpc: { resources: { reserve: async () => resource() } } },
+    async (_id, _file, _progress, signal) => {
+      signals.push(signal!);
+      await new Promise(() => {});
+    },
+  );
+  const add = async (threadId: string) => {
+    const uploading = Promise.withResolvers<void>();
+    const stop = pool.subscribe(threadId, () => {
+      if (pool.get(threadId)[0]?.state === "uploading") uploading.resolve();
+    });
+    pool.add(threadId, new File(["x"], "x.txt"));
+    await uploading.promise;
+    stop();
+  };
+  await add("gone");
+  await add("kept");
+
+  pool.removeThread("gone");
+
+  expect(pool.get("gone")).toEqual([]);
+  expect(pool.get("kept")).toHaveLength(1);
+  expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
   pool.dispose();
 });

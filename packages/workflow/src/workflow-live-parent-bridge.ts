@@ -50,6 +50,8 @@ export type WorkflowLiveParentCompletion = {
   ok: boolean;
   finalText: string;
   detail?: string;
+  /** The parent waits for it in the tool call, whose result then tells it of the end. */
+  isAwaited?: true;
 };
 
 export type WorkflowLiveParentCompletionIdentity = Omit<WorkflowLiveParentCompletion, "finalText">;
@@ -66,8 +68,6 @@ type ParentSignal = {
 };
 
 const CHILD_OUTPUT_START_RETRY_MS = 500;
-/** Covers the rest of Core's start, which comes before the restored parents run. */
-const PARENT_PROTECTION_MS = 120_000;
 
 type LiveParentTarget = Extract<WorkflowRun["completionTarget"], { kind: "live_parent" }>;
 type ChildOutputMessage = DecodedLilacMessageForTopic<OutReqTopic>;
@@ -226,6 +226,12 @@ function isTerminalRun(run: WorkflowRun): boolean {
   return ["succeeded", "failed", "rejected", "cancelled"].includes(run.state);
 }
 
+function isAwaitedRun(run: WorkflowRun): boolean {
+  return (
+    run.completionTarget.kind === "live_parent" && run.completionTarget.deferredDelivery === false
+  );
+}
+
 function toCompletionStatus(
   state: WorkflowRun["state"],
   timedOut: boolean,
@@ -270,6 +276,7 @@ function toCompletionIdentity(
     status,
     ok: status === "resolved",
     ...(run.terminalDetail ? { detail: run.terminalDetail } : {}),
+    ...(isAwaitedRun(run) ? { isAwaited: true as const } : {}),
   };
 }
 
@@ -318,7 +325,6 @@ async function toCompletion(
 export class WorkflowLiveParentBridge {
   private readonly logger = createLogger({ module: "workflow-live-parent-bridge" });
   private readonly parents = new Map<string, ParentSignal>();
-  private readonly protectedParents = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly childActivitySubscriptions = new Map<string, ChildActivityForwarding>();
   private subscription: ResultSubscription | null = null;
   private orphanHandlingEnabled = false;
@@ -330,6 +336,8 @@ export class WorkflowLiveParentBridge {
       subscriptionId: string;
       blobStore: BlobStore;
       toolResultArtifacts?: ToolResultArtifactStore;
+      /** The requests whose end is not stored. Each of them can still run and ask for its results. */
+      unfinishedRequestIds: () => ResultType<readonly string[], Error>;
       now?: () => number;
       reportFatalError?: (error: Error) => void;
     },
@@ -371,8 +379,6 @@ export class WorkflowLiveParentBridge {
     if (subscription) requireSubscriptionStop(await subscription.stop());
     for (const signal of this.parents.values()) this.notify(signal);
     this.parents.clear();
-    for (const timer of this.protectedParents.values()) clearTimeout(timer);
-    this.protectedParents.clear();
     await Promise.all(
       [...this.childActivitySubscriptions.values()].map(async (forwarding) =>
         this.stopChildActivity(forwarding),
@@ -381,40 +387,22 @@ export class WorkflowLiveParentBridge {
     this.childActivitySubscriptions.clear();
   }
 
-  async enableOrphanHandling(options?: {
-    protectedParentRequestIds?: readonly string[];
-  }): Promise<void> {
+  async enableOrphanHandling(): Promise<void> {
     this.orphanHandlingEnabled = true;
-    for (const parentRequestId of options?.protectedParentRequestIds ?? []) {
-      if (this.parents.has(parentRequestId) || this.protectedParents.has(parentRequestId)) continue;
-      const timer = setTimeout(() => {
-        this.protectedParents.delete(parentRequestId);
-        void (async () => {
-          const [settled] = await Promise.allSettled([this.reconcileOrphans()]);
-          if (settled.status === "rejected") {
-            if (isPanic(settled.reason)) preserveToolPanic(settled.reason);
-            const error =
-              settled.reason instanceof Error
-                ? settled.reason
-                : new Error("Opaque live-parent orphan reconciliation failure");
-            this.logger.error(
-              "live-parent orphan reconciliation failed after parent protection expired",
-              { parentRequestId, ...formatWorkflowErrorForLog(error) },
-            );
-          }
-        })();
-      }, PARENT_PROTECTION_MS);
-      timer.unref?.();
-      this.protectedParents.set(parentRequestId, timer);
-    }
     await this.reconcileOrphans();
+  }
+
+  /** Finds the subagents of a parent whose end was stored without an event of theirs after it. */
+  async maintain(): Promise<ResultType<void, WorkflowLiveParentDeliveryError>> {
+    if (!this.orphanHandlingEnabled) return Result.ok(undefined);
+    return await captureRunEvent(() => this.reconcileOrphans());
   }
 
   registerParent(input: {
     parentRequestId: string;
+    interruptedCall?: (toolCallId: string) => boolean;
     onActivity?: () => void;
     publishToolStatus?: ParentSignal["publishToolStatus"];
-    recoverSynchronousDeliveries?: boolean;
   }) {
     const existing = this.parents.get(input.parentRequestId);
     if (existing)
@@ -432,20 +420,25 @@ export class WorkflowLiveParentBridge {
     for (const run of active) {
       runsById.set(run.runId, run);
     }
-    const listPendingRuns = () =>
+    const readRunIds = new Set<string>();
+    const listUnreadRuns = () =>
       adaptToolResultToHost(
-        this.input.store.listPendingLiveParentCompletions(
-          input.parentRequestId,
-          1_000,
-          input.recoverSynchronousDeliveries,
-        ),
-      );
-    for (const run of listPendingRuns()) {
+        this.input.store.listPendingLiveParentCompletions(input.parentRequestId, 1_000, true),
+      ).filter((run) => !readRunIds.has(run.runId));
+    for (const run of listUnreadRuns()) {
       runsById.set(run.runId, run);
     }
-    const protection = this.protectedParents.get(input.parentRequestId);
-    if (protection) clearTimeout(protection);
-    this.protectedParents.delete(input.parentRequestId);
+    // This run of the parent has made no tool call yet, so an earlier one has waited for these.
+    const awaitedEarlier = new Set(
+      [...runsById.values()].filter(isAwaitedRun).map((run) => run.runId),
+    );
+    const listPendingRuns = () =>
+      listUnreadRuns().filter((run) => {
+        if (!isAwaitedRun(run) || awaitedEarlier.has(run.runId)) return true;
+        // An interrupted synchronous call no longer carries its child's result.
+        const target = run.completionTarget;
+        return target.kind === "live_parent" && input.interruptedCall?.(target.parentToolCallId);
+      });
     this.parents.set(input.parentRequestId, signal);
     let closed = false;
     const close = async (): Promise<void> => {
@@ -502,13 +495,10 @@ export class WorkflowLiveParentBridge {
     return {
       ready,
       snapshot: () => {
-        const durable = this.input.store.getLiveParentDeliverySnapshot(
-          input.parentRequestId,
-          input.recoverSynchronousDeliveries,
-        );
+        const durable = this.input.store.getLiveParentDeliverySnapshot(input.parentRequestId);
         return {
           signalVersion: signal.version,
-          hasPendingCompletions: durable.pendingCompletionCount > 0,
+          hasPendingCompletions: listPendingRuns().length > 0,
           hasOutstandingRuns: durable.outstandingRunCount > 0,
         };
       },
@@ -543,6 +533,7 @@ export class WorkflowLiveParentBridge {
             ok: status === "resolved",
             finalText,
             ...(run.terminalDetail ? { detail: run.terminalDetail } : {}),
+            ...(isAwaitedRun(run) ? { isAwaited: true as const } : {}),
           };
         });
       },
@@ -560,12 +551,11 @@ export class WorkflowLiveParentBridge {
           ),
         );
       },
-      listPendingIdentities: (): WorkflowLiveParentCompletionIdentity[] => {
-        const runs = listPendingRuns();
-        return runs.map((run) => toCompletionIdentity(run, this.input.store));
-      },
+      /** Also the results that tool calls of this run return. */
+      listUnreadIdentities: (): WorkflowLiveParentCompletionIdentity[] =>
+        listUnreadRuns().map((run) => toCompletionIdentity(run, this.input.store)),
       isPending: (runId: string): boolean =>
-        this.input.store.getLiveParentDeliveryState(runId) === "pending",
+        !readRunIds.has(runId) && this.input.store.getLiveParentDeliveryState(runId) === "pending",
       listPendingSettledAsync: async (): Promise<
         Array<
           | { loaded: true; completion: WorkflowLiveParentCompletion }
@@ -594,11 +584,18 @@ export class WorkflowLiveParentBridge {
           }),
         );
       },
-      acknowledge: async (runIds: readonly string[]) => {
+      /** The model has read them. A later run reads them again unless they are acknowledged. */
+      read: async (runIds: readonly string[]) => {
+        for (const runId of runIds) readRunIds.add(runId);
+        for (const runId of runIds) await this.stopChildActivityForRun(runId);
+      },
+      listRead: (): readonly string[] => [...readRunIds],
+      /** Call it once the conversation that contains them is stored. */
+      acknowledge: (runIds: readonly string[]): void => {
         const now = this.now();
         for (const runId of runIds) {
           this.input.store.markLiveParentCompletionDelivered(runId, now);
-          await this.stopChildActivityForRun(runId);
+          readRunIds.delete(runId);
         }
       },
       recordMaterializationFailure: (runId: string, error: string): number | null =>
@@ -689,12 +686,7 @@ export class WorkflowLiveParentBridge {
       }
       return Result.ok(undefined);
     }
-    if (
-      this.orphanHandlingEnabled &&
-      !this.protectedParents.has(run.completionTarget.parentRequestId)
-    ) {
-      await this.reconcileOrphans();
-    }
+    if (this.orphanHandlingEnabled) await this.reconcileOrphans();
     return Result.ok(undefined);
   }
 
@@ -1062,7 +1054,11 @@ export class WorkflowLiveParentBridge {
       const terminalState = run.state === "succeeded" ? "resolved" : run.state;
       const fallbackDisplay = this.buildFallbackDisplay(run.runId, target, terminalState);
 
-      if (this.parents.get(target.parentRequestId) === signal) {
+      // A replayed progress update would reopen the tool that the recovered parent already ended.
+      if (
+        this.parents.get(target.parentRequestId) === signal &&
+        this.input.store.getLiveParentDeliveryState(run.runId) !== "delivered"
+      ) {
         await this.publishParentDisplay(forwarding, target, fallbackDisplay, true);
       }
       return { status: "return", value: Result.ok(undefined) } as const;
@@ -1169,9 +1165,16 @@ export class WorkflowLiveParentBridge {
   }
 
   private async reconcileOrphans(): Promise<void> {
-    const resolvableParentRequestIds = [...this.parents.keys(), ...this.protectedParents.keys()];
+    const unfinished = this.input.unfinishedRequestIds();
+    if (unfinished.isErr()) {
+      this.logger.warn("live-parent orphan reconciliation deferred", {
+        errorTag: unfinished.error.name,
+        errorMessage: unfinished.error.message,
+      });
+      return;
+    }
     const orphaned = this.input.store.reconcileOrphanedLiveParentRuns({
-      resolvableParentRequestIds,
+      resolvableParentRequestIds: [...new Set([...this.parents.keys(), ...unfinished.value])],
       now: this.now(),
       detail: "Orphaned subagent: parent request could not be restored",
     });

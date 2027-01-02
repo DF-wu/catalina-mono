@@ -1,5 +1,5 @@
 import type { ModelMessage } from "ai";
-import { Panic, Result } from "better-result";
+import { Panic, Result, type Result as ResultType } from "better-result";
 import type { AgentInputQueueId } from "@stanley2058/lilac-agent";
 import type { NativeOutputFrontier } from "@stanley2058/lilac-event-bus";
 import type { createLogger } from "@stanley2058/lilac-utils";
@@ -9,7 +9,10 @@ import {
   materializeMcpImageCheckpoint,
 } from "@stanley2058/lilac-request-delivery/image-checkpoint";
 import { captureError } from "@stanley2058/lilac-utils/error-capture";
-import type { StoredMessageIdentityProjectionV1 } from "@stanley2058/lilac-transcript/stored-message-materialization";
+import {
+  isTemporaryMaterializationFailure,
+  type StoredMessageIdentityProjectionV1,
+} from "@stanley2058/lilac-transcript/stored-message-materialization";
 import {
   AgentRunCheckpointOwnershipRollbackFailed,
   AgentRunCheckpointPreparationFailed,
@@ -17,9 +20,11 @@ import {
 } from "@stanley2058/lilac-request-delivery/agent-run-checkpoint-persistence";
 import {
   AgentRunJournalConflict,
+  AgentRunJournalSqliteFailure,
   type AgentRunCheckpointV1,
   type AgentRunJournalHandle,
   type FinishedReply,
+  type RunResponse,
 } from "@stanley2058/lilac-request-delivery/agent-run-journal";
 import { formatBridgeTaggedErrorForLog } from "@stanley2058/lilac-surface-contracts/bridge-log";
 import type { startBusAgentRunner } from "../bus-agent-runner";
@@ -33,6 +38,15 @@ type RunCheckpointWriterParams = Pick<
   "agentRunJournal" | "blobStore" | "transcriptStore"
 >;
 
+/** A checkpoint keeps the user of its turn only, so the message is known when that user sent the request. */
+export function restoredTurnMessageRef(
+  origin: Enqueued["authenticatedOrigin"],
+  checkpoint: Pick<AgentRunCheckpointV1, "currentTurnUserId"> | undefined,
+): Enqueued["currentTurnMessageRef"] {
+  const userId = checkpoint?.currentTurnUserId;
+  return userId === undefined || userId === origin?.userId ? origin?.messageRef : undefined;
+}
+
 /** Checkpoints are written in a serialized latest-pending-wins worker. */
 export function createRunCheckpointWriter(context: {
   readonly params: RunCheckpointWriterParams;
@@ -41,15 +55,15 @@ export function createRunCheckpointWriter(context: {
   readonly reportFatalPanic: (panic: Panic) => void;
 }) {
   const { params, logger, bySession, reportFatalPanic } = context;
-  let activeAgentRunJournal = params.agentRunJournal ?? null;
+  const agentRunJournal = params.agentRunJournal ?? null;
 
-  const logJournalReset = (input: {
+  const logJournalFailure = (input: {
     readonly requestDeliveryId: string;
     readonly requestId: string;
     readonly sessionId: string;
     readonly error: Error;
   }): void => {
-    logger.warn("agent run journal reset", {
+    logger.warn("agent run journal write failed", {
       requestDeliveryId: input.requestDeliveryId,
       requestId: input.requestId,
       sessionId: input.sessionId,
@@ -77,12 +91,11 @@ export function createRunCheckpointWriter(context: {
     readonly requestId: string;
     readonly sessionId: string;
   }): boolean => {
-    const journal = activeAgentRunJournal;
+    const journal = agentRunJournal;
     if (!journal) return false;
     const reset = journal.resetRun(input.requestDeliveryId);
     if (reset.isErr()) {
-      logJournalReset({ ...input, error: reset.error });
-      activeAgentRunJournal = null;
+      logJournalFailure({ ...input, error: reset.error });
       return false;
     }
     releaseRunCheckpointBlobs(input);
@@ -94,17 +107,16 @@ export function createRunCheckpointWriter(context: {
     readonly requestId: string;
     readonly sessionId: string;
   }): AgentRunJournalHandle | null => {
-    const journal = activeAgentRunJournal;
+    const journal = agentRunJournal;
     if (!journal) return null;
     const opened = journal.openRun(input);
     if (opened.isErr()) {
-      logJournalReset({ ...input, error: opened.error });
-      if (!resetRunJournal(input)) return null;
+      logJournalFailure({ ...input, error: opened.error });
+      if (AgentRunJournalSqliteFailure.is(opened.error) || !resetRunJournal(input)) return null;
       return journal.openRun(input).match({
         ok: (handle) => handle,
         err: (error) => {
-          logJournalReset({ ...input, error });
-          activeAgentRunJournal = null;
+          logJournalFailure({ ...input, error });
           return null;
         },
       });
@@ -118,13 +130,15 @@ export function createRunCheckpointWriter(context: {
     canonicalInputIds: readonly AgentInputQueueId[],
     identityProjection: StoredMessageIdentityProjectionV1,
     publishedText: string,
+    lastProgressAt: number,
+    response: RunResponse,
     nativeOutputFrontier?: NativeOutputFrontier,
     anthropicThinkingRepaired?: boolean,
     finishedReply?: FinishedReply,
-  ): Promise<"written" | "kept-previous"> => {
-    const journal = activeAgentRunJournal;
+  ): Promise<"written" | "unavailable" | "kept-previous"> => {
+    const journal = agentRunJournal;
     const requestDeliveryId = run.requestDeliveryId;
-    if (!journal || !requestDeliveryId || run.checkpointWriter.disabled) return "written";
+    if (!journal || !requestDeliveryId || run.checkpointWriter.disabled) return "unavailable";
     const nextCheckpointedRetainedRequestDeliveryIds = new Set(
       run.checkpointedRetainedRequestDeliveryIds,
     );
@@ -139,7 +153,7 @@ export function createRunCheckpointWriter(context: {
       sessionId: run.sessionId,
     };
     const handle = run.journalHandle ?? openRunJournal(owner);
-    if (!handle) return activeAgentRunJournal ? "kept-previous" : "written";
+    if (!handle) return "kept-previous";
     const persisted = await persistBlobBackedAgentRunCheckpoint({
       mcpImages: run.mcpImages,
       nativeOutput: nativeOutputFrontier,
@@ -162,6 +176,8 @@ export function createRunCheckpointWriter(context: {
       anthropicThinkingRepaired,
       finishedReply,
       publishedText,
+      lastProgressAt,
+      response,
       questionResultIds: run.questionContinuation.checkpoint(messages),
       ...(run.currentTurnUserId ? { currentTurnUserId: run.currentTurnUserId } : {}),
       retainedRequestDeliveries: [...run.retainedRequestDeliveries]
@@ -237,24 +253,26 @@ export function createRunCheckpointWriter(context: {
     messages: readonly ModelMessage[],
     canonicalInputIds: readonly AgentInputQueueId[],
     identityProjection: StoredMessageIdentityProjectionV1,
+    response: RunResponse,
   ): void => {
     if (
       run.checkpointWriter.closed ||
       run.checkpointWriter.disabled ||
-      !activeAgentRunJournal ||
+      !agentRunJournal ||
       !run.requestDeliveryId
     ) {
       return;
     }
-    // Until the model reads them, a checkpoint would record these controls as applied.
-    if (run.unreadRecoveredControls.length > 0 || run.nativeOutput?.hasPendingText()) {
-      for (const inputId of canonicalInputIds) run.checkpointWriter.retryInputIds.add(inputId);
-      return;
-    }
+    const { deferredInputIds } = run.checkpointWriter;
+    for (const inputId of canonicalInputIds) deferredInputIds.add(inputId);
+    // Until the model reads it, a checkpoint would record this input as applied.
+    const hasUnreadInput = run.unreadControls.length > 0 || run.unreadJoinedDeliveryIds.size > 0;
+    if (hasUnreadInput || run.nativeOutput?.hasPendingText()) return;
     const nativeCheckpoint = run.nativeOutput?.captureCheckpoint();
     const nativeOutputBarrier = nativeCheckpoint?.barrier;
     const pendingInputIds = new Set(run.checkpointWriter.pending?.canonicalInputIds ?? []);
-    for (const inputId of canonicalInputIds) pendingInputIds.add(inputId);
+    for (const inputId of deferredInputIds) pendingInputIds.add(inputId);
+    deferredInputIds.clear();
     run.checkpointWriter.pending = {
       messages,
       canonicalInputIds: pendingInputIds,
@@ -264,6 +282,9 @@ export function createRunCheckpointWriter(context: {
       anthropicThinkingRepaired: run.anthropicThinkingRepaired,
       finishedReply: messages.at(-1)?.role === "assistant" ? run.finishedReply : undefined,
       publishedText: run.partialText,
+      lastProgressAt: run.lastProgressAt,
+      acknowledgeNews: run.news.capture(),
+      response,
     };
     startRunCheckpointWriter(run);
   };
@@ -343,6 +364,8 @@ export function createRunCheckpointWriter(context: {
         [...canonicalInputIds],
         pending.identityProjection,
         pending.publishedText,
+        pending.lastProgressAt,
+        pending.response,
         pending.nativeOutputFrontier,
         pending.anthropicThinkingRepaired,
         pending.finishedReply,
@@ -353,6 +376,7 @@ export function createRunCheckpointWriter(context: {
         continue;
       }
       for (const inputId of canonicalInputIds) run.checkpointWriter.retryInputIds.delete(inputId);
+      if (outcome === "written") pending.acknowledgeNews();
     }
   }
 
@@ -386,24 +410,27 @@ export function createRunCheckpointWriter(context: {
   const restorePreviousRunCheckpoint = async (input: {
     readonly entry: Enqueued;
     readonly checkpoint: AgentRunCheckpointV1;
-  }): Promise<AgentRunJournalHandle | null> => {
-    const journal = activeAgentRunJournal;
+  }): Promise<ResultType<AgentRunJournalHandle | null, AgentRunJournalSqliteFailure>> => {
+    const journal = agentRunJournal;
     const requestDeliveryId = input.entry.requestDeliveryId;
-    if (!journal || !requestDeliveryId || !journal.promotePreviousCheckpoint) return null;
+    if (!journal || !requestDeliveryId || !journal.promotePreviousCheckpoint)
+      return Result.ok(null);
     const owner = {
       requestDeliveryId,
       requestId: input.entry.requestId,
       sessionId: input.entry.sessionId,
     };
     const currentHandle = input.entry.journalHandle;
-    if (!currentHandle) return null;
+    if (!currentHandle) return Result.ok(null);
     const promoted = journal.promotePreviousCheckpoint(currentHandle, input.checkpoint);
     if (promoted.isErr()) {
       logger.warn(
         "agent run previous checkpoint restore failed",
         formatBridgeTaggedErrorForLog(promoted.error, owner),
       );
-      return null;
+      return AgentRunJournalSqliteFailure.is(promoted.error)
+        ? Result.err(promoted.error)
+        : Result.ok(null);
     }
     const cleanupError = params.transcriptStore?.replaceAgentRunCheckpointBlobs
       ?.call(params.transcriptStore, {
@@ -417,7 +444,7 @@ export function createRunCheckpointWriter(context: {
         formatBridgeTaggedErrorForLog(cleanupError, owner),
       );
     }
-    return promoted.value;
+    return Result.ok(promoted.value);
   };
 
   const materializePreviousRunCheckpoint = async (input: {
@@ -432,6 +459,8 @@ export function createRunCheckpointWriter(context: {
         readonly handle: AgentRunJournalHandle;
       }
     | { readonly kind: "unavailable" }
+    /** Another attempt can still restore it. */
+    | { readonly kind: "unread"; readonly error: Error }
   > => {
     const checkpoint = input.entry.previousRecoveryCheckpoint;
     if (!checkpoint) return { kind: "unavailable" };
@@ -451,12 +480,13 @@ export function createRunCheckpointWriter(context: {
           sessionId: input.entry.sessionId,
         }),
       );
-      return { kind: "unavailable" };
+      return isTemporaryMaterializationFailure(materialized.error)
+        ? { kind: "unread", error: materialized.error }
+        : { kind: "unavailable" };
     }
-    const handle = await restorePreviousRunCheckpoint({
-      entry: input.entry,
-      checkpoint,
-    });
+    const restored = await restorePreviousRunCheckpoint({ entry: input.entry, checkpoint });
+    if (restored.isErr()) return { kind: "unread", error: restored.error };
+    const handle = restored.value;
     return handle
       ? { kind: "restored", checkpoint, messages: materialized.value, handle }
       : { kind: "unavailable" };
@@ -474,11 +504,14 @@ export function createRunCheckpointWriter(context: {
       requestId: input.entry.requestId,
       sessionId: input.entry.sessionId,
     });
+    input.entry.lastProgressAt =
+      input.checkpoint.lastProgressAt ?? input.entry.previousRecoveryCheckpointAt;
     input.recovery.checkpointMessages = input.messages;
     input.recovery.nativeOutputFrontier = input.checkpoint.nativeOutput;
     input.recovery.anthropicThinkingRepaired = input.checkpoint.anthropicThinkingRepaired;
     input.recovery.finishedReply = input.checkpoint.finishedReply;
     input.recovery.partialText = input.checkpoint.publishedText;
+    input.recovery.response = input.checkpoint.response;
     input.entry.questionResultIds = input.checkpoint.questionResultIds;
     input.entry.storedRecoveryCheckpoint = [...input.checkpoint.messages];
     input.entry.recoveryMcpImages = input.checkpoint.mcpImages;
@@ -493,10 +526,12 @@ export function createRunCheckpointWriter(context: {
     }
     input.entry.currentTurnUserId =
       input.checkpoint.currentTurnUserId ?? input.entry.acceptedCurrentTurnUserId;
-    input.entry.currentTurnMessageRef = input.checkpoint.currentTurnUserId
-      ? undefined
-      : input.entry.authenticatedOrigin?.messageRef;
+    input.entry.currentTurnMessageRef = restoredTurnMessageRef(
+      input.entry.authenticatedOrigin,
+      input.checkpoint,
+    );
     delete input.entry.previousRecoveryCheckpoint;
+    delete input.entry.previousRecoveryCheckpointAt;
   };
 
   const fallBackRunCheckpointToAcceptedWork = (input: {
@@ -519,9 +554,11 @@ export function createRunCheckpointWriter(context: {
       });
     }
     delete input.entry.recovery;
+    delete input.entry.lastProgressAt;
     delete input.entry.storedRecoveryCheckpoint;
     delete input.entry.recoveryMcpImages;
     delete input.entry.previousRecoveryCheckpoint;
+    delete input.entry.previousRecoveryCheckpointAt;
     delete input.entry.retainedRequestDeliveries;
     delete input.entry.journalHandle;
     delete input.entry.loadedCatalogIds;
@@ -535,7 +572,7 @@ export function createRunCheckpointWriter(context: {
     outcome: RequestDeliveryTerminalOutcome,
     finalReplayDeadline: number | undefined,
   ): void => {
-    const journal = activeAgentRunJournal;
+    const journal = agentRunJournal;
     const requestDeliveryId = run.requestDeliveryId;
     if (!journal || !requestDeliveryId) return;
     const owner = {
@@ -554,7 +591,8 @@ export function createRunCheckpointWriter(context: {
         run.journalHandle = nextHandle;
       },
       err: (error) => {
-        logJournalReset({ ...owner, error });
+        logJournalFailure({ ...owner, error });
+        if (AgentRunJournalSqliteFailure.is(error)) return;
         resetRunJournal(owner);
         run.journalHandle = null;
       },
@@ -562,7 +600,7 @@ export function createRunCheckpointWriter(context: {
   };
 
   return {
-    journal: () => activeAgentRunJournal,
+    journal: () => agentRunJournal,
     releaseRunCheckpointBlobs,
     openRunJournal,
     enqueueRunCheckpoint,

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { StoredMessageV1 } from "@stanley2058/lilac-event-bus";
 import { mergeProjectedSurfaceMessages } from "@stanley2058/lilac-transcript/surface-projection-messages";
-import { discordInputKeys, withoutDiscordInput } from "../src/discord-input";
+import { discordInputKeys, discordInputTime, withoutDiscordInput } from "../src/discord-input";
 import { formatDiscordAttributionHeader } from "../src/request-composition/normalization";
 
 type UserContent = Extract<StoredMessageV1, { role: "user" }>["content"];
@@ -26,6 +26,18 @@ const second = user(textOf("2", "second"));
 const file = withFile("3", "file", "resource://r1_a");
 
 describe("Discord messages in user input", () => {
+  it("dates a merged request from its origin and leaves legacy inputs undated", () => {
+    const time = Date.UTC(2026, 0, 1, 12, 0, 0, 123);
+    const at = (messageId: string, messageTs: number) =>
+      user(
+        `${formatDiscordAttributionHeader({ authorId: "u", authorName: "user", messageId, messageTs })}\nhello`,
+      );
+    const merged = mergeProjectedSurfaceMessages([at("a", time - 1000), at("b", time), file]);
+    expect(discordInputTime(merged, "b")).toBe(time);
+    expect(discordInputTime(merged, "3")).toBeUndefined();
+    expect(discordInputTime(merged, "absent")).toBeUndefined();
+  });
+
   it("takes held messages out of a merged one, and keeps the others whole", () => {
     const merged = mergeProjectedSurfaceMessages([first, second]);
     expect(withoutDiscordInput(merged, discordInputKeys([second]))).toEqual([first]);
@@ -49,6 +61,28 @@ describe("Discord messages in user input", () => {
       user(textOf("3", "file")),
     ];
     expect(withoutDiscordInput(changed, held)).toEqual(changed);
+  });
+
+  it.each([
+    ["a reaction", { reactions: ["🎉"] }],
+    ["another name of its user", { authorName: "renamed" }],
+    ["an alias of its user", { userAlias: "alias" }],
+  ])("takes a message for the held one that has since got %s", (_, changed) => {
+    const now = (body: string) =>
+      user(
+        `${formatDiscordAttributionHeader({ authorId: "u", authorName: "user", messageId: "1", ...changed })}\n${body}`,
+      );
+    const before = user(textOf("1", "check this"));
+    expect(withoutDiscordInput([now("check this")], discordInputKeys([before]))).toEqual([]);
+    expect(withoutDiscordInput([before], discordInputKeys([now("check this")]))).toEqual([]);
+    const edited = [now("check that")];
+    expect(withoutDiscordInput(edited, discordInputKeys([before]))).toEqual(edited);
+  });
+
+  it("does not take a message for the held one that has the same text", () => {
+    const other = [user(textOf("2", "check this"))];
+    const held = discordInputKeys([user(textOf("1", "check this"))]);
+    expect(withoutDiscordInput(other, held)).toEqual(other);
   });
 
   it.each([

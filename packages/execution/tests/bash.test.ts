@@ -359,13 +359,13 @@ rmdir "$media_dir"`,
     // test-wait-justification: verifies the explicit wall deadline while raw output remains active
     const res = await executeBash({
       command: "while true; do printf tick; sleep 0.01; done",
-      timeoutMs: 50,
+      timeoutMs: 1_000,
     });
 
     expect(res.executionError).toBeDefined();
     expect(res.executionError?.type).toBe("timeout");
     if (res.executionError?.type === "timeout") {
-      expect(res.executionError.timeoutMs).toBe(50);
+      expect(res.executionError.timeoutMs).toBe(1_000);
       expect(res.executionError.timeoutKind).toBe("wall_clock");
       expect(res.executionError.signal.length).toBeGreaterThan(0);
     }
@@ -992,15 +992,16 @@ describe("executeRestrictedBash", () => {
     expect(JSON.parse(stdout)).toMatchObject({ stdout: "inputoutput", stderr: "", exitCode: 0 });
   });
 
-  it("preserves writable primary-profile behavior through the Bash tool", async () => {
+  it("discards restricted primary workspace changes through the Bash tool", async () => {
     const workspace = await fs.mkdtemp(
       path.join(await fs.realpath(tmpdir()), "lilac-restricted-primary-workspace-"),
     );
     const sessionId = "restricted-primary-profile";
+    await fs.writeFile(path.join(workspace, "existing.txt"), "original");
     try {
       const result = await executeTool(
         bashToolWithCwd(workspace, { environmentProvider }).bash,
-        { command: "printf written > primary.txt" },
+        { command: "printf written > primary.txt; rm existing.txt; cat primary.txt" },
         {
           requestId: "restricted-primary-profile",
           sessionId,
@@ -1009,8 +1010,9 @@ describe("executeRestrictedBash", () => {
         },
       );
 
-      expect(result).toMatchObject({ exitCode: 0 });
-      expect(await fs.readFile(path.join(workspace, "primary.txt"), "utf8")).toBe("written");
+      expect(result).toMatchObject({ exitCode: 0, stdout: "written" });
+      expect(await fs.exists(path.join(workspace, "primary.txt"))).toBe(false);
+      expect(await fs.readFile(path.join(workspace, "existing.txt"), "utf8")).toBe("original");
     } finally {
       await fs.rm(workspace, { recursive: true, force: true });
       await fs.rm(resolveRestrictedSessionTmpDir(sessionId), { recursive: true, force: true });
@@ -1522,7 +1524,7 @@ describe("executeRestrictedBash", () => {
     // test-wait-justification: verifies nested requests preserve the restricted wall deadline
     const execution = tools.run(
       "tools --list",
-      cancels ? { abortSignal: controller.signal } : { timeoutMs: 20 },
+      cancels ? { abortSignal: controller.signal } : { timeoutMs: 1_000 },
     );
     await started.promise;
     if (cancels) controller.abort();
@@ -1531,7 +1533,9 @@ describe("executeRestrictedBash", () => {
     expect(result.stdout).toBe("");
     expect(result.exitCode).toBe(serverToolExitCode[trigger]);
     expect(result.executionError).toMatchObject(
-      cancels ? { type: "aborted" } : { type: "timeout", timeoutMs: 20, timeoutKind: "wall_clock" },
+      cancels
+        ? { type: "aborted" }
+        : { type: "timeout", timeoutMs: 1_000, timeoutKind: "wall_clock" },
     );
     expect(JSON.parse(result.stderr)).toMatchObject({
       status: "error",

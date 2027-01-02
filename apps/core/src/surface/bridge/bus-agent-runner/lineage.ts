@@ -90,7 +90,10 @@ export function verifyCorePrimaryLineageReferences(input: {
   return { ...freshOnly, verifiedHistory: verifyCompleteHistory(lineage, input.transcriptStore) };
 }
 
-function verifyCompleteHistory(lineage: CoreLineageManifestV2, transcriptStore: TranscriptStore) {
+export function verifyCompleteHistory(
+  lineage: CoreLineageManifestV2,
+  transcriptStore: TranscriptStore,
+) {
   // A deferred batch can hold replies after the current start, and the saved provider state
   // describes those too.
   const historicalEnd = lineage.segments.at(-1)?.canonicalEnd ?? 0;
@@ -99,6 +102,7 @@ function verifyCompleteHistory(lineage: CoreLineageManifestV2, transcriptStore: 
       (targetFamily) =>
         !shouldReplayCorePrimaryHistory({
           lineage,
+          canonicalMessages: [],
           historicalEnd,
           store: transcriptStore,
           targetFamily,
@@ -121,7 +125,11 @@ export function recoverCorePrimaryLineage(input: {
   lineage: RunCorePrimaryLineage | undefined;
   checkpoint: readonly StoredMessageV1[];
 }): RunCorePrimaryLineage {
-  const degraded = degradeCorePrimaryLineageForMutation("restart-recovery-checkpoint");
+  // A complete lineage counts from the input it began with, and its checkpoint may lack that.
+  const degraded = degradeCorePrimaryLineageForMutation(
+    "restart-recovery-checkpoint",
+    input.lineage?.state === "fresh-only" ? input.lineage.currentCanonicalStart : 0,
+  );
   const inputEnd = corePrimaryLineageInputEnd(input.lineage);
   if (inputEnd === undefined) return degraded;
   return decodeCorePrimaryLineageV2(input.lineage, input.checkpoint.slice(0, inputEnd)).unwrapOr(
@@ -200,7 +208,7 @@ export function appendGeneratedContextLineage(input: {
   /** Stored form: the lineage cannot align with messages whose attachments are loaded as files. */
   canonicalMessages: readonly StoredMessageV1[];
   injectedMessages: readonly ModelMessage[];
-  source?: "conversation-thread-auto-inject" | "heartbeat-context";
+  source?: "conversation-thread-auto-inject" | "heartbeat-context" | "restart-context";
 }): RunCorePrimaryLineage {
   if (input.lineage?.state === "fresh-only") {
     return { ...input.lineage, reason: "synthetic-thread-search-insertion" };

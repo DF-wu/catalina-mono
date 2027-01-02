@@ -356,6 +356,7 @@ export const BLOB_STORAGE_ARCHITECTURE_POLICY: BlobStorageArchitecturePolicy = {
   ].map(locateModule),
   closeOwnerModules: [
     "apps/core/src/runtime/main.ts",
+    "apps/core/src/runtime/request-pipeline-stop.ts",
     "apps/core/scripts/bench-blob-storage.ts",
   ].map(locateModule),
   materializationModules: [
@@ -693,13 +694,13 @@ const UTILS_SQLITE_TRANSACTION_ADAPTER_IDENTITY = {
 const CORE_SQLITE_TRANSACTION_CONSUMERS = symbolsByModule({
   "packages/native-store/src/store.ts": ["nativeStoreTransaction"],
   "packages/conversation-memory/src/thread-store.ts": ["ConversationThreadStore.upsertSummary"],
+  "packages/request-delivery/src/answer-store.ts": ["transaction"],
   "packages/request-delivery/src/sqlite-store.ts": ["transaction"],
   "packages/request-delivery/src/agent-run-journal/index.ts": ["transaction"],
   "packages/request-delivery/src/question-store.ts": [
     "SqliteQuestionStore.create",
-    "SqliteQuestionStore.replaceTokens",
     "SqliteQuestionStore.applyAnswer",
-    "SqliteQuestionStore.interruptPending",
+    "SqliteQuestionStore.restoreTokens",
   ],
   "packages/transcript/src/transcript-store.ts": [
     "SqliteTranscriptStore.saveRequestTranscript",
@@ -734,6 +735,10 @@ const CORE_SQLITE_TRANSACTION_CONSUMERS = symbolsByModule({
     "SqliteJobStore.finish",
     "SqliteJobStore.claimWake",
   ],
+  "packages/workflow/src/schedules/schedule-store.ts": [
+    "SqliteScheduleStore.insert",
+    "SqliteScheduleStore.change",
+  ],
 }).map((identity): SqliteTransactionConsumerRegistration => ({
   identity,
   adapter: UTILS_SQLITE_TRANSACTION_ADAPTER_IDENTITY,
@@ -750,7 +755,6 @@ const CORE_EVENT_DELIVERY_CONSUMERS = (
           "startHeartbeatServiceResult.startHeartbeatLifecycleResult",
         ],
         "apps/core/src/surface/bridge/bus-agent-runner.ts": ["startBusAgentRunner"],
-        "packages/surface-discord/src/discord-request-router.ts": ["startDiscordRequestRouter"],
         "apps/core/src/surface/telegram/telegram-request-router.ts": ["startTelegramRequestRouter"],
         "packages/workflow/src/workflow-action-resolver.ts": [
           "startWorkflowActionResolver.startWorkflowActionSubscriptionResult",
@@ -776,6 +780,7 @@ const CORE_EVENT_DELIVERY_CONSUMERS = (
       {
         "apps/core/src/surface/bridge/subscribe-from-bus.ts": ["bridgeBusToAdapter"],
         "packages/request-delivery/src/durable-request-bus.ts": ["createDurableCoreRequestBus"],
+        "packages/surface-discord/src/discord-request-router.ts": ["startDiscordRequestRouter"],
         "packages/workflow/src/workflow-engine.ts": ["WorkflowEngine.waitForAgentRequest"],
       },
     ],

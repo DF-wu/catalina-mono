@@ -65,13 +65,20 @@ import {
   type NativeTurnUsage,
 } from "@stanley2058/lilac-client-protocol";
 import { rewindRestrictionReason, rewindTooltipText } from "../rewind-policy";
-import { aroundTurnGap, isTurnLeadIn, splitTurnLeadIn, unloadedPlace } from "../turn-gap";
+import {
+  aroundTurnGap,
+  hasScheduleCard,
+  isTurnLeadIn,
+  splitTurnLeadIn,
+  unloadedPlace,
+} from "../turn-gap";
 import { IconButton, attempt } from "./ui";
 import { WorkVerb, useSettledWorkVerb } from "./WorkVerb";
 import { ResourceAttachment } from "./ResourceAttachment";
 import { ActorAvatar, type ActorIdentity } from "./ActorAvatar";
 import { MessageIdentityContext } from "./message-identity";
 import { MessageResourcesContext } from "./message-resources";
+import { UploadsEndedContext } from "../upload-context";
 import { HtmlPreviewMessageContext } from "./HtmlPreview";
 import { Bubble, BubbleContent } from "./ui/bubble";
 import { Markdown } from "./Markdown";
@@ -80,6 +87,7 @@ import { messageTargetStore } from "../message-target-store";
 import { useStore } from "zustand";
 import { WorkflowCard } from "./WorkflowCard";
 import { QuestionCard } from "./QuestionCard";
+import { ScheduledRunCard } from "./ScheduledRunCard";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { readMotionDuration } from "../theme/motion";
 import { Button } from "./ui/button";
@@ -144,9 +152,20 @@ export function WorkflowTurn({
   );
 }
 
+/** The message that Core gave up on because its file never arrived. */
+function messageWithoutFile({ state, messages }: ReadyTurnSlot): DisplayMessage | undefined {
+  const [message] = messages;
+  if (state !== "failed" || messages.length !== 1 || message?.role !== "user") return undefined;
+  const isMissing = message.parts.some(
+    (part) => part.type === "data-resource" && part.data.state !== "ready",
+  );
+  return isMissing ? message : undefined;
+}
+
 export function AgentTurn(props: TurnProps) {
   const { onRewind, onLoadMore } = props;
-  const { canEdit } = useMessageServices();
+  const { canEdit, onResend } = useMessageServices();
+  const [resent, setResent] = useState(false);
   const { slot } = props;
   const [expandedSegments, setExpandedSegments] = useState<ReadonlySet<string>>(() => new Set());
   const toggleSegment = (key: string, open: boolean) => {
@@ -162,6 +181,7 @@ export function AgentTurn(props: TurnProps) {
   const {
     prompt: firstUser,
     incoming: incomingMessage,
+    scheduled: scheduledMessage,
     response: rawRemaining,
   } = useMemo(() => splitTurnLeadIn(messages), [messages]);
   const settled = slot.state === "complete" || slot.state === "failed" || slot.state === "canceled";
@@ -171,7 +191,10 @@ export function AgentTurn(props: TurnProps) {
   recordActivityTimes(times, messages);
   const identities = useContext(MessageIdentityContext);
   const startedAt =
-    slot.startedAt ?? firstUser?.metadata?.createdAt ?? incomingMessage?.metadata?.createdAt;
+    slot.startedAt ??
+    firstUser?.metadata?.createdAt ??
+    incomingMessage?.metadata?.createdAt ??
+    scheduledMessage?.metadata?.createdAt;
   const duration =
     startedAt !== undefined && slot.settledAt !== undefined
       ? Math.max(0, slot.settledAt - startedAt)
@@ -238,7 +261,7 @@ export function AgentTurn(props: TurnProps) {
   const firstRemaining = completed ? completedSegments?.[0]?.messages[0] : remaining[0];
   const incomingContinues = sameMessageAuthor(incomingMessage, firstRemaining);
   const incomingSpacing = incomingContinues ? "mb-2" : "mb-4";
-  const hasLeadIn = !!firstUser || !!incomingMessage;
+  const hasLeadIn = !!firstUser || !!incomingMessage || !!scheduledMessage;
   const displayStream = useContext(DisplayStreamContext);
   const timelineThreadId = useContext(TimelineContext)?.threadId;
   const activitySource = useMemo(() => {
@@ -266,6 +289,13 @@ export function AgentTurn(props: TurnProps) {
           run: () => onRewind(slot.turnId),
         }
       : undefined;
+  const unsent = messageWithoutFile(slot);
+  const resend =
+    unsent && canEdit && onResend && unsent.metadata?.authorId === identities.viewerId
+      ? () => onResend(unsent)
+      : undefined;
+  const failure = unsent ? "A file did not finish uploading" : "Run failed";
+  const statusLabel = slot.state === "failed" ? failure : "Stopped";
   const gap = slot.partsCursor ? unloadedPlace(slot.messages) : undefined;
   // Visible replies keep their DOM when the preceding activity collapses at completion.
   const responseRows = completedSegments
@@ -340,16 +370,18 @@ export function AgentTurn(props: TurnProps) {
       {gap === "top" ? loadMore : null}
       {firstUser ? (
         <div className={`user-turn ${active || hasRemaining ? "mb-10" : ""}`}>
-          <MessageBody
-            live={props.animateArrivals ?? true}
-            message={firstUser}
-            showAvatar={!props.joinedBefore}
-            showControls={!(props.joinedAfter && !hasRemaining)}
-            rewind={rewind}
-            renderKey={props.userRenderKey}
-            optimistic={props.optimistic}
-            controls={rewind ? <RewindButton {...rewind} /> : null}
-          />
+          <UploadsEndedContext value={settled}>
+            <MessageBody
+              live={props.animateArrivals ?? true}
+              message={firstUser}
+              showAvatar={!props.joinedBefore}
+              showControls={!(props.joinedAfter && !hasRemaining)}
+              rewind={rewind}
+              renderKey={props.userRenderKey}
+              optimistic={props.optimistic}
+              controls={rewind ? <RewindButton {...rewind} /> : null}
+            />
+          </UploadsEndedContext>
         </div>
       ) : null}
       {incomingMessage ? (
@@ -359,6 +391,16 @@ export function AgentTurn(props: TurnProps) {
             live={props.animateArrivals ?? true}
             showAvatar={!props.joinedBefore}
             showControls={!incomingContinues && !(props.joinedAfter && !hasRemaining)}
+          />
+        </div>
+      ) : null}
+      {scheduledMessage ? (
+        <div className="mb-4">
+          <MessageBody
+            message={scheduledMessage}
+            live={props.animateArrivals ?? true}
+            showAvatar={false}
+            showControls={false}
           />
         </div>
       ) : null}
@@ -373,19 +415,35 @@ export function AgentTurn(props: TurnProps) {
         </ActivitySourceContext>
       </RequestActiveContext>
       {slot.state === "failed" || slot.state === "canceled" ? (
-        <p
-          data-ui="turn-status"
-          data-state={slot.state}
-          className="inline-flex min-h-[var(--ui-control-compact)] items-center gap-1.5 rounded-full bg-muted px-2.5 text-xs font-medium text-muted-foreground ring-1 ring-border ring-inset data-[state=failed]:bg-danger/10 data-[state=failed]:text-danger data-[state=failed]:ring-danger/30 [&_svg]:size-3.5"
-        >
-          {slot.state === "failed" ? (
-            <CircleAlert aria-hidden="true" />
-          ) : (
-            <CircleSlash aria-hidden="true" />
-          )}
-          {slot.state === "failed" ? "Run failed" : "Stopped"}
-          {usage && !finalReply ? <TokenUsageButton usage={usage} /> : null}
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <p
+            data-ui="turn-status"
+            data-state={slot.state}
+            className="inline-flex min-h-[var(--ui-control-compact)] items-center gap-1.5 rounded-full bg-muted px-2.5 text-xs font-medium text-muted-foreground ring-1 ring-border ring-inset data-[state=failed]:bg-danger/10 data-[state=failed]:text-danger data-[state=failed]:ring-danger/30 [&_svg]:size-3.5"
+          >
+            {slot.state === "failed" ? (
+              <CircleAlert aria-hidden="true" />
+            ) : (
+              <CircleSlash aria-hidden="true" />
+            )}
+            {statusLabel}
+            {usage && !finalReply ? <TokenUsageButton usage={usage} /> : null}
+          </p>
+          {resend ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              disabled={resent}
+              onClick={async () => {
+                setResent(true);
+                setResent(await resend());
+              }}
+            >
+              <RotateCcw /> Retry
+            </Button>
+          ) : null}
+        </div>
       ) : null}
       {gap === "end" ? loadMore : null}
     </article>
@@ -718,7 +776,9 @@ function renderTurnMessages({
   const rows: ReactNode[] = [];
   for (const [index, message] of messages.entries()) {
     const showAvatar =
-      (message.role === "user" && !sameMessageAuthor(messages[index - 1], message)) ||
+      (message.role === "user" &&
+        !hasScheduleCard(message) &&
+        !sameMessageAuthor(messages[index - 1], message)) ||
       (message.role === "assistant" &&
         (nextAssistantAvatar || (index > 0 && !sameMessageAuthor(messages[index - 1], message))));
     if (message.role === "user") nextAssistantAvatar = true;
@@ -1319,6 +1379,8 @@ export const MessageBody = memo(function MessageBody(
                       );
                     case "data-question":
                       return <QuestionCard key={part.id} question={part.data} />;
+                    case "data-schedule":
+                      return <ScheduledRunCard key={part.id} run={part.data} />;
                     case "data-secret-request":
                       return <SecretRequestCard key={part.id} request={part.data} />;
                     case "data-reactions":

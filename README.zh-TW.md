@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/DF-wu/catalina-mono/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/DF-wu/catalina-mono/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/stanley2058/lilac-mono"><img alt="Upstream" src="https://img.shields.io/badge/upstream-stanley2058%2Flilac--mono-6f42c1"></a>
-  <a href="./package.json"><img alt="Bun 1.4.5" src="https://img.shields.io/badge/Bun-1.4.5-14151a?logo=bun&logoColor=white"></a>
+  <a href="./package.json"><img alt="Bun 1.5.0" src="https://img.shields.io/badge/Bun-1.5.0-14151a?logo=bun&logoColor=white"></a>
   <a href="./LICENSE"><img alt="License: MIT + MITNC-1.1" src="https://img.shields.io/badge/license-MIT%20%2B%20MITNC--1.1-2ea44f"></a>
 </p>
 
@@ -40,6 +40,10 @@ Catalina 提供 Telegram、Native 排隊草稿復原、回覆用量、朗讀與 
 
 ### Core request flow
 
+[同步 189](./docs/fork-differences.zh-TW.md#上游同步-189) 涵蓋排程、心跳與升級注意事項。
+請參閱[提示快取期限](./docs/core-config.md#openai-prompt-cache-lifetime)及映像內建的
+[T3 執行緒與工作流程監看](./examples/plugins/t3-completion/README.md)。工作流程監看需要在 Labs 啟用 Workflows。
+
 ```mermaid
 flowchart LR
     Discord[Discord] --> Bus[Typed Redis Streams bus]
@@ -55,6 +59,10 @@ flowchart LR
     Output --> Discord
     Output --> Telegram
     Output --> GitHub
+    Native[Native Web] --> Request
+    Output --> Native
+    Schedule[Schedules and heartbeat] --> Request
+    Jobs[Background jobs] --> Request
     Workflow[Durable workflow engine] <--> Request
 ```
 
@@ -80,12 +88,12 @@ Git conflict 仍由 fork review PR 交由人工解決。這次對齊 upstream �
 
 ### Core：Docker Compose
 
-需求：Docker Compose 2.30 以上、Bun 1.4.5，以及至少一組符合 `models.main` 設定的 model provider credential。只有啟用 Discord 時才需要有效的 `DISCORD_TOKEN`；各 surface 的 allowlist 依然採 fail-closed 設計。
+需求：Docker Compose 2.30 以上、Bun 1.5.0，以及至少一組符合 `models.main` 設定的 model provider credential。只有啟用 Discord 時才需要有效的 `DISCORD_TOKEN`；各 surface 的 allowlist 依然採 fail-closed 設計。
 
 ```bash
 git clone https://github.com/DF-wu/catalina-mono.git
 cd catalina-mono
-bun install
+bun install --frozen-lockfile
 
 cp .env.example .env
 chmod 600 .env
@@ -109,7 +117,7 @@ YAML
 docker compose up -d --build --wait --wait-timeout 120
 bun run docker:verify
 docker compose ps
-curl -fsS http://localhost:8080/readyz
+curl -fsS http://127.0.0.1:8080/readyz
 ```
 
 `compose.yaml` 同時啟動 Redis，並把 `./data` 掛載到 `/data`。正式部署、operator token、UID、持久化與診斷方式見 [`docs/docker-deployment.md`](./docs/docker-deployment.md)。
@@ -117,15 +125,16 @@ curl -fsS http://localhost:8080/readyz
 引導式安裝程式、provider 認證、terminal-only 存取與 native Web 登入見 [`docs/installation.md`](./docs/installation.md)。臨時的 operator TUI 可用 `docker compose exec --user root lilac lilac-tui` 開啟；啟用 native Web 後請開啟 `http://localhost:8789`。
 
 > [!WARNING]
+> Compose 預設僅將 8080 綁定至主機迴路位址。跨主機請使用 SSH 通道。
 > Core tool server 沒有一般用途的 public HTTP authentication。請將 `8080` 保留在可信任的主機或網路邊界，不要直接暴露到公網。
 
 ### Core：從 source 執行
 
-先安裝相依套件，用 Cargo [建置工作流程解析器](./DEVELOPMENT.md#workflow-parser)，並準備可連線的 Redis：
+先安裝相依套件，用 Cargo [建置工作流程解析器及遠端執行器](./DEVELOPMENT.md#workflow-parser)，並準備可連線的 Redis：
 
 ```bash
-bun install
-bun run build:workflow-parser
+bun install --frozen-lockfile
+bun run build:native
 docker run --rm -d --name lilac-source-redis -p 127.0.0.1:6380:6379 redis:7-alpine
 
 export REDIS_URL=redis://127.0.0.1:6380
@@ -160,7 +169,7 @@ Telegram 支援完整對話路徑、workflow cards 與同 surface tools，其 re
 
 Core 將 agent 能力分成三層：
 
-1. **Level 1**：`bash`、檔案讀寫、search、patch、batch、subagent delegation 等 run-local tools。
+1. **Level 1**：`bash`、檔案讀寫、search、patch、`job`、`schedule`、`find_tools`、`request_secret`、subagent delegation 等 run-local tools。
 2. **Level 2**：由 HTTP tool server 提供的 web、surface、workflow、MCP、attachments、generation、SSH 等 callables。
 3. **Level 3**：從磁碟探索、按需載入的 `SKILL.md` bundles。
 
@@ -176,7 +185,7 @@ bun run build
 連到其他 backend：
 
 ```bash
-TOOL_SERVER_BACKEND_URL=http://host:8080 ./apps/tool-bridge/dist/index.js --list
+TOOL_SERVER_BACKEND_URL=http://127.0.0.1:8080 ./apps/tool-bridge/dist/index.js --list
 ```
 
 外部 plugins 放在 `DATA_DIR/plugins/<plugin-id>/`。它們與 Core 在同一 process 中執行，具有 Core process 的權限；開發前請閱讀 [`PLUGIN_AUTHORING.md`](./PLUGIN_AUTHORING.md)。
@@ -186,7 +195,7 @@ TOOL_SERVER_BACKEND_URL=http://host:8080 ./apps/tool-bridge/dist/index.js --list
 ### 啟用 Telegram
 
 ```yaml
-configVersion: 2
+configVersion: 3
 
 surface:
   telegram:
@@ -231,7 +240,7 @@ Script 契約、provider 對照表、gateway recipe 與注意事項，以及如�
 ### 透過 OpenAI 搜尋網頁
 
 ```yaml
-configVersion: 2
+configVersion: 3
 
 tools:
   web:
@@ -279,7 +288,7 @@ docker compose exec -T lilac /usr/local/bin/tools --operator --help custom-media
 本 repo 使用 Bun workspaces：
 
 ```bash
-bun install
+bun install --frozen-lockfile
 bun run ci
 ```
 

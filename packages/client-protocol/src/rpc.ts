@@ -33,6 +33,8 @@ import {
   nativeDeploymentDocumentSchema,
   subagentSummarySchema,
   workflowRunSummarySchema,
+  scheduleDetailSchema,
+  scheduleSummarySchema,
   catalogReplySchema,
   agentIdentitySchema,
   catalogIdentifierSchema,
@@ -71,6 +73,7 @@ export const nativeErrorMap = {
 };
 const procedure = oc.errors(nativeErrorMap);
 const threadIdInput = z.strictObject({ threadId: identitySchema });
+const scheduleIdInput = z.strictObject({ scheduleId: identitySchema });
 /** Without a thread, file calls use the caller's own file access. */
 const fileAccessInput = threadIdInput.partial();
 const mutationInput = threadIdInput.extend({
@@ -106,6 +109,8 @@ export const bootstrapInputSchema = z.strictObject({
   checkpoint: replayCheckpointSchema.optional(),
   catalogRevision: identitySchema.optional(),
 });
+/** What Core answers over HTTP to a request without a session. A proxy answers something else. */
+export const SESSION_REQUIRED_ERROR = "Authentication required";
 export const bootstrapReplySchema = z.strictObject({
   installationId: identitySchema,
   transport: nativeTransportSchema.optional(),
@@ -668,6 +673,15 @@ export const nativeContract = {
         }),
       )
       .output(workflowRunSummarySchema),
+  },
+  schedules: {
+    list: procedure
+      .input(z.strictObject({}))
+      .output(z.strictObject({ items: z.array(scheduleSummarySchema) })),
+    get: procedure.input(scheduleIdInput).output(scheduleDetailSchema),
+    update: procedure.input(scheduleIdInput.extend({ enabled: z.boolean() })).output(successSchema),
+    run: procedure.input(scheduleIdInput).output(successSchema),
+    delete: procedure.input(scheduleIdInput).output(successSchema),
   },
   external: {
     list: procedure.input(pageInputSchema).output(

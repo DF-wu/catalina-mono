@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import fs from "node:fs/promises";
@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { Panic, Result, type Result as ResultType } from "better-result";
+import { HEARTBEAT_SESSION_ID } from "@stanley2058/lilac-surface-contracts/heartbeat-session";
 import {
   buildCoreLineageManifestV2,
   computeCoreLineagePrefixDigestV2,
@@ -612,6 +613,31 @@ describe("SqliteTranscriptStore", () => {
     expect(latest).not.toBeNull();
     expect(latest?.requestId).toBe("r2");
     expect(latest?.finalText).toBe("second");
+    expect(
+      store
+        .getLatestTranscriptBySession({ sessionId: "sub:s:1:r1", excludeRequestId: "r2" })
+        .unwrap()?.requestId,
+    ).toBe("r1");
+  });
+
+  it("leaves a request out of the latest named transcript", async () => {
+    await using temp = await temporaryTranscripts();
+    const store = temp.openStore();
+    const named = { requestClient: "discord", sessionId: "sub:s:named:audit" } as const;
+    for (const requestId of ["earlier", "own"]) {
+      saveTranscript(store, requestId, named.sessionId, assistantReply(requestId), {
+        stableNamedRequestClient: named.requestClient,
+      });
+    }
+    const latest = (excludeRequestId?: string) =>
+      store
+        .getLatestCompleteNamedTranscript({
+          ...named,
+          ...(excludeRequestId ? { excludeRequestId } : {}),
+        })
+        .unwrap()?.requestId;
+    expect(latest()).toBe("own");
+    expect(latest("own")).toBe("earlier");
   });
 
   it("lists linked surface messages by request in creation order", async () => {
@@ -1006,6 +1032,47 @@ describe("SqliteTranscriptStore", () => {
     );
   });
 
+  it("keeps one transcript of a session that holds its whole history in the newest", async () => {
+    await using temp = await temporaryTranscripts();
+    const store = temp.openStore();
+    const read = (requestId: string) => store.getRequestTranscript({ requestId }).unwrap();
+    saveTranscript(store, "elsewhere", "chan", assistantReply("other"));
+    for (const requestId of ["wake-1", "wake-2", "held"])
+      saveTranscript(store, requestId, "heartbeat", assistantReply(requestId));
+    linkDiscordOutputs(store, "wake-1", "chan", "sent");
+    const raw = temp.openRaw();
+    raw.run("PRAGMA foreign_keys = OFF");
+    raw.run(
+      "INSERT INTO core_lineage_request_refs VALUES ('elsewhere', 0, 0, 'request', 'held', 'digest')",
+    );
+
+    saveTranscript(store, "handoff", "chan", assistantReply("sent"));
+    const sent = discordRef("chan", "sent");
+    store.linkSurfaceMessagesToRequest({
+      requestId: "handoff",
+      created: [sent],
+      last: sent,
+      fromRequestId: "wake-1",
+    });
+    saveTranscript(store, "wake-3", "heartbeat", assistantReply("wake-3"), {
+      replacesSessionHistory: true,
+    });
+
+    expect([read("wake-1"), read("wake-2")]).toEqual([null, null]);
+    for (const requestId of ["elsewhere", "held", "handoff", "wake-3"])
+      expect(read(requestId)?.requestId).toBe(requestId);
+    expect(store.getTranscriptBySurfaceMessage(sent).unwrap()?.requestId).toBe("handoff");
+
+    // Only the request that has a link can give it away.
+    store.linkSurfaceMessagesToRequest({
+      requestId: "wake-3",
+      created: [sent],
+      last: sent,
+      fromRequestId: "wake-2",
+    });
+    expect(store.getTranscriptBySurfaceMessage(sent).unwrap()?.requestId).toBe("handoff");
+  });
+
   it("emits save and lineage diagnostics only after their transaction outcome is fixed", async () => {
     await using temp = await temporaryTranscripts();
     const store = temp.openStore(undefined, (diagnostic) => {
@@ -1282,6 +1349,43 @@ describe("SqliteTranscriptStore", () => {
     expect(raw.query("SELECT message_id FROM surface_message_to_request").all()).toEqual([]);
   });
 
+  it.each(["age", "count"])(
+    "keeps the heartbeat's latest row past the limit of %s",
+    async (limit) => {
+      await using temp = await temporaryTranscripts();
+      const unlimited = { kind: "unlimited" } as const;
+      const store = temp.openStore(undefined, undefined, {
+        retention: {
+          maxAgeMs: limit === "age" ? { kind: "bounded", value: 1_000 } : unlimited,
+          maxRequests: limit === "count" ? { kind: "bounded", value: 1 } : unlimited,
+        },
+      });
+      const raw = temp.openRaw();
+      const age = () => raw.run("UPDATE request_transcripts SET updated_ts = updated_ts - 10000");
+      for (const requestId of ["older-wake", "latest-wake"]) {
+        saveTranscript(store, requestId, HEARTBEAT_SESSION_ID, assistantReply(requestId));
+        age();
+      }
+      saveTranscript(store, "elsewhere", "chan", assistantReply("other"));
+
+      expect(
+        raw.query("SELECT request_id FROM request_transcripts ORDER BY request_id").all(),
+      ).toEqual([{ request_id: "elsewhere" }, { request_id: "latest-wake" }]);
+    },
+  );
+
+  it("preserves another answer's mapping when a stale relay discards its reference", async () => {
+    await using temp = await temporaryTranscripts();
+    const store = temp.openStore();
+    saveTranscript(store, "owner", "chan", assistantReply("retained"), {
+      contextMeta: compactionMeta,
+    });
+    linkDiscordOutputs(store, "owner", "chan", "shared");
+    const ref = discordRef("chan", "shared");
+    store.unlinkSurfaceMessage({ ...ref, requestId: "stale" }).unwrap();
+    expect(store.getTranscriptBySurfaceMessage(ref).unwrap()?.requestId).toBe("owner");
+  });
+
   it("preserves split-output checkpoints until the final mapping is unlinked", async () => {
     await using temp = await temporaryTranscripts();
     const store = temp.openStore();
@@ -1305,6 +1409,21 @@ describe("SqliteTranscriptStore", () => {
       checkpointDeleted: false,
     });
     expect(store.getLatestTranscriptBySession({ sessionId: "chan" }).unwrap()).toBeNull();
+  });
+
+  it("reads the row that was stored before the one of a request", async () => {
+    await using temp = await temporaryTranscripts();
+    const store = temp.openStore();
+    const before = (beforeRequestId?: string) =>
+      store.getLatestTranscriptBySession({ sessionId: "chan", beforeRequestId }).unwrap()
+        ?.requestId;
+    saveTranscript(store, "first", "chan", assistantReply("first"));
+    saveTranscript(store, "elsewhere", "other", assistantReply("elsewhere"));
+    saveTranscript(store, "second", "chan", assistantReply("second"));
+
+    expect(before()).toBe("second");
+    expect(before("second")).toBe("first");
+    expect(before("first")).toBeUndefined();
   });
 
   it("does not delete ordinary transcripts when their final mapping is unlinked", async () => {
@@ -1821,6 +1940,146 @@ describe("SqliteTranscriptStore", () => {
 
     expect(ids()).toEqual(["older-build", "later-run", "first-run"]);
     expect(ids(true)).toEqual(["older-build", "first-run"]);
+  });
+
+  it("lists the messages that a request had at an earlier time", async () => {
+    await using temp = await temporaryTranscripts();
+    const store = temp.openStore();
+    const linkAt = (at: number, messageId: string) => {
+      setSystemTime(at);
+      linkDiscordOutputs(store, "request", "chan", messageId);
+    };
+    linkAt(1_000, "preview");
+    linkAt(3_000, "answer");
+    store.unlinkSurfaceMessage(discordRef("chan", "preview")).unwrap();
+    setSystemTime();
+    const ids = (linkedAt?: number) =>
+      store
+        .listSurfaceMessagesForRequest({ requestId: "request", linkedAt })
+        .map((ref) => ref.messageId);
+
+    expect(ids(500)).toEqual([]);
+    expect(ids(2_000)).toEqual(["preview"]);
+    expect(ids(4_000)).toEqual(["answer"]);
+    expect(ids()).toEqual(["answer"]);
+  });
+
+  it("keeps the time of a result that a repeated run stores again", async () => {
+    await using temp = await temporaryTranscripts();
+    const store = temp.openStore();
+    const saveAt = (at: number, text: string, extra: Parameters<typeof saveTranscript>[4] = {}) => {
+      setSystemTime(at);
+      saveTranscript(store, "request", "chan", assistantReply(text), {
+        finalText: "Cancelled.",
+        promptComposedTs: 500,
+        ...extra,
+      }).unwrap();
+      setSystemTime();
+      return store.getRequestTranscript({ requestId: "request" }).unwrap()?.updatedTs;
+    };
+
+    expect(saveAt(1_000, "answer")).toBe(1_000);
+    expect(saveAt(2_000, "answer")).toBe(1_000);
+    expect(saveAt(3_000, "longer answer")).toBe(3_000);
+    expect(saveAt(4_000, "longer answer", { finalText: "Done." })).toBe(4_000);
+    expect(saveAt(5_000, "longer answer", { finalText: "Done.", promptComposedTs: 4_500 })).toBe(
+      5_000,
+    );
+  });
+
+  it("keeps when a prompt was put together, also in a file from before the column", async () => {
+    await using temp = await temporaryTranscripts();
+    const created = temp.openStore();
+    saveTranscript(created, "older-build", "chan", assistantReply("answer")).unwrap();
+    created.close();
+    temp.runRaw("ALTER TABLE request_transcripts DROP COLUMN prompt_composed_ts");
+
+    const store = temp.openStore();
+    const save = (promptComposedTs?: number) =>
+      store
+        .saveRequestTranscript({
+          requestId: "request",
+          sessionId: "chan",
+          requestClient: "discord",
+          messages: assistantReply("answer"),
+          promptComposedTs,
+        })
+        .unwrap();
+    const composedAt = (requestId: string) =>
+      store.getRequestTranscript({ requestId }).unwrap()?.promptComposedTs;
+
+    save(5);
+    expect(composedAt("request")).toBe(5);
+    save();
+    expect(composedAt("request")).toBeUndefined();
+    expect(composedAt("older-build")).toBeUndefined();
+  });
+
+  it("keeps which messages a prompt covered, also in a file from before the column", async () => {
+    await using temp = await temporaryTranscripts();
+    const created = temp.openStore();
+    saveTranscript(created, "older-build", "chan", assistantReply("answer")).unwrap();
+    created.close();
+    temp.runRaw("ALTER TABLE request_transcripts DROP COLUMN prompt_message_ids_json");
+
+    const store = temp.openStore();
+    const save = (promptMessageIds?: readonly string[]) =>
+      store
+        .saveRequestTranscript({
+          requestId: "request",
+          sessionId: "chan",
+          requestClient: "discord",
+          messages: assistantReply("answer"),
+          promptMessageIds,
+        })
+        .unwrap();
+    const covered = (requestId: string) =>
+      store.getRequestTranscript({ requestId }).unwrap()?.promptMessageIds;
+
+    save(["1", "2"]);
+    expect(covered("request")).toEqual(["1", "2"]);
+    save([]);
+    expect(covered("request")).toEqual([]);
+    save();
+    expect(covered("request")).toBeUndefined();
+    expect(covered("older-build")).toBeUndefined();
+  });
+
+  it("returns the failure of an owned blob that SQLite refuses", async () => {
+    await using temp = await temporaryTranscripts();
+    const store = temp.openStore();
+    temp.runRaw(
+      "CREATE TRIGGER refuse BEFORE INSERT ON core_owned_blobs BEGIN SELECT RAISE(ABORT, 'database is full'); END",
+    );
+    expect(
+      store.putCoreOwnedBlob({
+        blob: durableBlob("refused", "refused"),
+        mediaType: "text/plain",
+        filename: "refused.txt",
+      }),
+    ).toMatchObject({
+      status: "error",
+      error: { _tag: "TranscriptStoreSqliteDriverFailure", operation: "put-core-owned-blob" },
+    });
+  });
+
+  it("returns the failure of an owned blob that cannot be read", async () => {
+    await using temp = await temporaryTranscripts();
+    const store = temp.openStore();
+    temp.runRaw("PRAGMA foreign_keys = OFF");
+    temp.runRaw("ALTER TABLE core_owned_blobs RENAME TO unreadable");
+    const blob = durableBlob("unread", "unread");
+    const read = Result.gen(function* () {
+      return Result.ok(yield* store.readCoreOwnedBlob(blob.objectId));
+    });
+    const failure = {
+      status: "error",
+      error: { _tag: "TranscriptStoreSqliteDriverFailure" },
+    };
+    expect(read).toMatchObject(failure);
+    expect(
+      store.putCoreOwnedBlob({ blob, mediaType: "text/plain", filename: "unread.txt" }),
+    ).toMatchObject(failure);
   });
 
   it("keeps the first admitted surface projection and its owned blob immutable", async () => {
@@ -2354,6 +2613,17 @@ describe("SqliteTranscriptStore", () => {
         })
         .unwrap(),
     ).toBe("transformed-request-lineage");
+    temp.runRaw("ALTER TABLE surface_message_to_request RENAME TO unreadable");
+    expect(
+      store.validateCorePrimaryLineageReferences({
+        manifest: manifestFor([atom], transformedMetadataMessages, [requestAlias]),
+        ...sessionScope,
+      }),
+    ).toMatchObject({
+      status: "error",
+      error: { _tag: "TranscriptStoreSqliteDriverFailure" },
+    });
+    temp.runRaw("ALTER TABLE unreadable RENAME TO surface_message_to_request");
     const constrained = temp.openRaw();
     constrained.run("PRAGMA foreign_keys = ON");
     expect(() =>

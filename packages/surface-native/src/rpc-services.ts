@@ -9,6 +9,7 @@ import { resolveLinkPreview } from "./link-preview";
 import type { NativeLiveFileService } from "./resources-live";
 import type { NativeSubagents } from "./subagents";
 import type { NativeWorkflows } from "./workflows";
+import type { NativeSchedules } from "./schedules";
 import { randomUUID } from "node:crypto";
 import type {
   BootstrapReply,
@@ -80,6 +81,7 @@ export type NativeRpcServiceOptions = {
   files?: Pick<NativeLiveFileService, "resolve" | "tree" | "document" | "saveDocument">;
   subagents?: Pick<NativeSubagents, "list" | "read" | "stream">;
   workflows?: Pick<NativeWorkflows, "list" | "get">;
+  schedules?: Pick<NativeSchedules, "list" | "get" | "update" | "run" | "delete" | "endThread">;
   store: NativeStore;
   auth: NativeAuthenticator;
   installationId: string;
@@ -132,9 +134,14 @@ function summarySignature(thread: NativeThread): string {
     thread.displayStatus,
     thread.waitingOn,
     thread.hasActiveWorkflow,
+    thread.hasActiveSchedule,
     thread.workingSince,
     thread.preview,
   ]);
+}
+
+function noSchedule() {
+  return Result.err(nativeFailure("not-found", "Schedule not found"));
 }
 
 function offsetCursor(cursor?: string): Result<number, Error> {
@@ -565,27 +572,22 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
     let catalogChanged = false;
     const pending = new Set<string>();
     const visible = new Map<string, string>();
-    const track = (threadId: string, signature: string) => {
-      visible.set(threadId, signature);
-      if (visible.size <= 1000) return;
-      const oldest = visible.keys().next().value;
-      if (oldest !== undefined) visible.delete(oldest);
+    const trackReadable = () => {
+      // A client keeps conversations that its list leaves out, and it has to learn when those end too.
+      for (const threadId of store.listReadableThreadIds(principal.userId).unwrapOr([]))
+        if (!visible.has(threadId)) visible.set(threadId, "");
+      const listed = store.listThreads(principal.userId, { limit: 100, excludeSettled: true });
+      for (const thread of listed.unwrapOr([]))
+        visible.set(thread.id, catalogThreadSignature(thread));
     };
-    const trackListed = () =>
-      store.listThreads(principal.userId, { limit: 100, excludeSettled: true }).match({
-        ok: (threads) => {
-          for (const thread of threads) track(thread.id, catalogThreadSignature(thread));
-        },
-        err: () => undefined,
-      });
-    trackListed();
+    trackReadable();
     /** The client can load a thread before its change reaches the stream, so it counts from here. */
     const follow = (threadId: string): boolean => {
       if (visible.has(threadId)) return true;
       const authorized = store
         .authorizeThread(principal.userId, threadId)
         .match({ ok: () => true, err: () => false });
-      if (authorized) track(threadId, "");
+      if (authorized) visible.set(threadId, "");
       return authorized;
     };
     const isWithdrawn = (threadId: string): boolean =>
@@ -638,7 +640,7 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
           yield { kind: "removed", threadId, cursor: catalogCursor };
         }
         // The client now loads the list again, so later changes count from what it finds there.
-        trackListed();
+        trackReadable();
         yield { kind: "resync", cursor: catalogCursor };
         continue;
       }
@@ -674,7 +676,7 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
         }
         if (!thread) {
           // The client can now load a state of this thread that is not known here.
-          track(threadId, "");
+          visible.set(threadId, "");
           yield { kind: "resync", cursor: catalogCursor };
           continue;
         }
@@ -684,7 +686,7 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
         const settled = store.isSidebarThreadSettled(principal.userId, threadId).unwrapOr(false);
         const current = settled ? `settled_${signature}` : signature;
         if (known === current) continue;
-        track(threadId, current);
+        visible.set(threadId, current);
         if (settled) {
           yield { kind: "resync", cursor: catalogCursor };
           continue;
@@ -920,6 +922,7 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
           });
           if (input.archived === true) {
             void options.jobs?.stopSession(nativeSessionId(input.threadId), "thread_archived");
+            options.schedules?.endThread(input.threadId);
           }
           return Result.ok(updated);
         });
@@ -927,6 +930,7 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
       async delete(principal, input) {
         return Result.gen(async function* () {
           yield* Result.await(execution.deleteThread(principal.userId, input));
+          options.schedules?.endThread(input.threadId);
           return Result.ok(success());
         });
       },
@@ -1320,6 +1324,17 @@ export function createNativeRpcServices(options: NativeRpcServiceOptions): Nativ
       get: (principal, input) =>
         options.workflows?.get(principal.userId, input) ??
         Result.err(nativeFailure("not-found", "Workflow not found")),
+    },
+    schedules: {
+      list: (principal) => options.schedules?.list(principal.userId) ?? Result.ok({ items: [] }),
+      get: (principal, input) =>
+        options.schedules?.get(principal.userId, input.scheduleId) ?? noSchedule(),
+      update: (principal, input) =>
+        options.schedules?.update(principal.userId, input) ?? noSchedule(),
+      run: (principal, input) =>
+        options.schedules?.run(principal.userId, input.scheduleId) ?? noSchedule(),
+      delete: (principal, input) =>
+        options.schedules?.delete(principal.userId, input.scheduleId) ?? noSchedule(),
     },
     external: {
       list(principal, input) {

@@ -1,3 +1,4 @@
+import { scheduledWakeSchema } from "@stanley2058/lilac-surface-contracts/events";
 import {
   modelReasoningSchema,
   nativeDeploymentSettingsSchema,
@@ -7,6 +8,7 @@ import {
   displayPartSchema,
   liveUpdateSchema,
   readyTurnSlotSchema,
+  scheduledRunCardSchema,
 } from "@stanley2058/lilac-client-protocol/replay";
 import {
   CorruptPersistedFields,
@@ -95,8 +97,14 @@ export const nativeInputRecordSchema = z.strictObject({
   canonicalHistoryStartRequestId: id.optional(),
   attemptId: id.optional(),
   previousAttemptId: id.optional(),
+  /** Number of starts of the output, and the newest of them that the turn has output of. */
+  outputRun: revision.optional(),
+  projectedRun: revision.optional(),
   resolvedModelRequest: workflowResolvedModelRequestSchema.optional(),
   pinnedToolMode: z.enum(["restricted", "full"]).optional(),
+  sentFromQueue: z.literal(true).optional(),
+  scheduledRun: scheduledRunCardSchema.optional(),
+  scheduledWake: scheduledWakeSchema.optional(),
 });
 export const nativeUploadRecordSchema = z.strictObject({
   id,
@@ -112,6 +120,7 @@ export const nativeUploadRecordSchema = z.strictObject({
   attempt: revision,
   revision,
   published: z.boolean(),
+  pendingOutput: z.strictObject({ turnId: id, run: revision }).optional(),
 });
 export const nativeHtmlPreviewRecordSchema = z.strictObject({
   id,
@@ -150,6 +159,9 @@ export const nativeAgentStreamRecordSchema = z.strictObject({
   turnId: id,
   attemptId: id.optional(),
   previousAttemptId: id.optional(),
+  /** Number of starts of the output, and the newest of them that the turn has output of. */
+  outputRun: revision.optional(),
+  projectedRun: revision.optional(),
   historyGeneration: revision,
   revision,
   updatedAt: revision,

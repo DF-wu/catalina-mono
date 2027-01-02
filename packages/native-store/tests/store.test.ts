@@ -1,6 +1,11 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { type DisplayMessage, nativeThreadSchema } from "@stanley2058/lilac-client-protocol";
+import { createHash } from "node:crypto";
+import {
+  type DisplayMessage,
+  type NativeThread,
+  nativeThreadSchema,
+} from "@stanley2058/lilac-client-protocol";
 import { Result } from "better-result";
 import { NativeStore, WINDOW_BYTES, type NativeStoreResult } from "../src/store";
 import { NativeSearchStore } from "../src/store-search";
@@ -95,8 +100,11 @@ describe("native store authority and admission", () => {
     ]);
 
     expect(finish(local).state).toBe("ready");
+    expect(store.prepareInput(affected.inputId).unwrap()).toBeNull();
     expect(store.getInput(affected.inputId).unwrap().state).toBe("failed");
-    expect(store.getInput(independent.inputId).unwrap().state).toBe("queued");
+    expect(store.listQueuedInputs("alice", thread.id, true).unwrap()).toMatchObject([
+      { inputId: independent.inputId, canSendNow: true },
+    ]);
     store.close();
   });
 
@@ -468,6 +476,37 @@ describe("native store authority and admission", () => {
     apply().unwrap();
     expect(store.getThreadRecord(thread.id).unwrap().revision).toBe(before + 1);
   });
+  test("late output of an earlier run stays out, also before the newer runs have any", () => {
+    const { store } = fixture();
+    const thread = store.createThread("alice", { commandId: "new" }).unwrap();
+    const receipt = store.acceptInput("alice", prompt(thread.id, "send")).unwrap();
+    const { requestId } = store.prepareInput(receipt.inputId).unwrap()!;
+    store.settleInput(receipt.inputId, "admitted").unwrap();
+    const begin = () => store.beginOutputAttempt(requestId).unwrap();
+    const project = (attempt: ReturnType<typeof begin>, eventId: string) => {
+      const revision = () => store.getThreadRecord(thread.id).unwrap().revision;
+      const before = revision();
+      store
+        .projectTurn(
+          thread.id,
+          0,
+          eventId,
+          attempt.turnId,
+          (slot) => Result.ok({ slot, changes: [] }),
+          { requestId, attemptId: attempt.attemptId, run: attempt.run },
+        )
+        .unwrap();
+      return revision() > before;
+    };
+    const ended = begin();
+    const successor = begin();
+    // Both have started, but the bus has no output of them yet.
+    const [, newest] = [begin(), begin()];
+    expect(project(successor, "successor")).toBe(true);
+    expect(project(ended, "late")).toBe(false);
+    expect(project(newest, "newest")).toBe(true);
+    expect(project(successor, "late-successor")).toBe(false);
+  });
   test("rewind removes suffix, preserves prefix canonical pointer, fences late output", () => {
     const { store } = fixture();
     const thread = store.createThread("alice", { commandId: "new" }).unwrap();
@@ -791,6 +830,89 @@ describe("native store replay durability", () => {
     reopened.close();
     return Bun.file(path).delete();
   });
+});
+
+test("a refused write returns an error and stores nothing of its command", () => {
+  const { store, db } = fixture();
+  const thread = store.createThread("owner", { commandId: "new" }).unwrap();
+  const records = () => db.query("SELECT kind, id, data_json FROM native_records").all();
+  const before = records();
+  db.run(
+    "CREATE TRIGGER refuse BEFORE INSERT ON native_records WHEN NEW.kind='input' BEGIN SELECT RAISE(ABORT, 'database is full'); END",
+  );
+  expect(store.acceptInput("owner", prompt(thread.id, "input"))).toMatchObject({
+    status: "error",
+    error: { code: "sqlite" },
+  });
+  expect(records()).toEqual(before);
+  db.run("DROP TRIGGER refuse");
+  expect(store.acceptInput("owner", prompt(thread.id, "input")).isOk()).toBe(true);
+  db.close();
+});
+
+type Read = (store: NativeStore, threadId: string) => Result<unknown, unknown>;
+// `getUser` and `getThreadRecord` come first where access is checked, and only the grant is read after them.
+const READS: readonly [method: string, table: string, read: Read][] = [
+  ["findAgentStream", "native_records", (store) => store.findAgentStream("run")],
+  ["agentStreamMessages", "native_records", (store) => store.agentStreamMessages("run")],
+  ["getDisplayThread", "native_records", (store, id) => store.getDisplayThread(id)],
+  ["hasCommand", "native_records", (store) => store.hasCommand("owner", "new")],
+  ["getTitleGeneration", "native_records", (store, id) => store.getTitleGeneration(id)],
+  ["authorizeThread", "native_grants", (store, id) => store.authorizeThread("owner", id)],
+  ["notificationOrigin", "native_grants", (store, id) => store.notificationOrigin("owner", id)],
+  [
+    "notificationContent",
+    "native_records",
+    (store, id) => {
+      spyOn(store, "getThread").mockReturnValue(Result.ok({ id } as NativeThread));
+      return store.notificationContent("owner", id);
+    },
+  ],
+  ["listPendingQuestions", "native_grants", (store, id) => store.listPendingQuestions("owner", id)],
+  [
+    "authorizeQuestionReply",
+    "native_grants",
+    (store, id) =>
+      store.authorizeQuestionReply("owner", id, 0, { messageId: "question", token: "a" }),
+  ],
+  [
+    "readPendingSecretRequest",
+    "native_grants",
+    (store, id) => store.readPendingSecretRequest("owner", id, "secret"),
+  ],
+];
+
+test.each(READS)("a failed read of %s returns an error", (_method, table, read) => {
+  const { store, db } = fixture();
+  const thread = store.createThread("owner", { commandId: "new" }).unwrap();
+  db.run(`ALTER TABLE ${table} RENAME TO unreadable`);
+  const caller = Result.gen(function* () {
+    return Result.ok(yield* read(store, thread.id));
+  });
+  expect(caller).toMatchObject({ status: "error", error: { code: "sqlite" } });
+  db.close();
+});
+
+test("only a failure that can pass is temporary", () => {
+  const { store, db } = fixture();
+  const thread = store.createThread("owner", { commandId: "new" }).unwrap();
+  const input = { ...prompt(thread.id, "input"), text: "x".repeat(50_000) };
+  db.run("PRAGMA max_page_count = 1");
+  expect(store.acceptInput("owner", input)).toMatchObject({
+    status: "error",
+    error: { code: "sqlite", temporary: true },
+  });
+  db.run("PRAGMA max_page_count = 100000");
+  db.run(
+    "CREATE TRIGGER refuse BEFORE INSERT ON native_records BEGIN SELECT RAISE(ABORT, 'refused'); END",
+  );
+  expect(store.acceptInput("owner", input)).toMatchObject({
+    status: "error",
+    error: { code: "sqlite", temporary: false },
+  });
+  db.run("DROP TRIGGER refuse");
+  expect(store.acceptInput("owner", input).isOk()).toBe(true);
+  db.close();
 });
 
 test("completed deletion removes native payloads while keeping fencing and idempotency receipts", () => {
@@ -1386,4 +1508,20 @@ test("agent discovery lists archived threads and the actor's own DM", () => {
   expect(ids("alice", true)).toEqual([open.id, archived.id, dm.id].sort());
   expect(ids("owner", true)).toEqual([open.id, archived.id].sort());
   expect(ids("owner", true)).not.toContain(bobDm.id);
+});
+
+test("a send that an earlier build accepted is known by all of its fields", () => {
+  const { store, db } = fixture();
+  const input = prompt(store.createThread("owner", { commandId: "new" }).unwrap().id, "earlier");
+  const receipt = store.acceptInput("owner", input).unwrap();
+  const hash = createHash("sha256")
+    .update(JSON.stringify({ operation: "input", ...input }))
+    .digest("hex");
+  db.run(
+    "UPDATE native_records SET data_json=json_set(data_json,'$.value.fingerprint',?) WHERE kind='command' AND json_extract(data_json,'$.value.id')='earlier'",
+    [hash],
+  );
+  expect(store.acceptInput("owner", input).unwrap()).toEqual(receipt);
+  expect(store.lookupInputReceipt("owner", input).unwrap()).toEqual(receipt);
+  expect(store.acceptInput("owner", { ...input, mode: "followup" }).isErr()).toBe(true);
 });

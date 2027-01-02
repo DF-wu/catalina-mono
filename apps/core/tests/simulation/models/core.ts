@@ -1,0 +1,356 @@
+import type { CoreAcceptedRequestWork } from "@stanley2058/lilac-request-delivery";
+import type { BlobStore } from "@stanley2058/lilac-blob-storage";
+import type { CoreConfig } from "@stanley2058/lilac-utils";
+import type { SurfaceAdapter } from "@stanley2058/lilac-surface-contracts/adapter";
+import type { SurfaceRuntimeRegistry } from "@stanley2058/lilac-surface-contracts/runtime-descriptor";
+import type { Logger } from "@stanley2058/simple-module-logger";
+import type { RequestPipelineParts } from "../../../src/runtime/request-pipeline-start";
+import type { Generation, Simulation } from "../engine/simulation";
+import type { CoreProduction, Production, WorkflowProduction } from "../production";
+import { agentSelection } from "./agent-selection";
+import {
+  openCoreBase,
+  ROUTER_SUBSCRIPTION,
+  RUNNER_SUBSCRIPTION,
+  type SimulatedCore,
+} from "./core-base";
+import { createChatAdapter, type SimulatedChat } from "./chat";
+import type { keepLogs } from "./logs";
+import type { ExtendCore } from "./core-extension";
+import { CoreSettings } from "./core-settings";
+import { fileSender } from "./file-sender";
+import type { SimulatedModel } from "./language-model";
+import type { SimulatedRedis } from "./redis";
+
+export type { SimulatedCore } from "./core-base";
+/** How long a stopping Core waits for its runs and its last writes to the chat. */
+
+type RunnerInput = Parameters<CoreProduction["runner"]["startBusAgentRunner"]>[0];
+type Gate = NonNullable<
+  Parameters<CoreProduction["router"]["startDiscordRequestRouter"]>[0]["routerGate"]
+>;
+export type GateInput = Parameters<Gate>[0];
+
+export const REQUEST_DB = "request-delivery.db";
+export const WORKFLOW_DB = "workflow.db";
+export const TRANSCRIPT_DB = "transcripts.db";
+
+/**
+ * One life of Core: its Discord router, request delivery, agent runner, journal, output relay and workflows over
+ * their real SQLite files. The chat platform, the model, its tool and Redis are services of the simulation.
+ *
+ * `request-pipeline-start.ts` and `request-pipeline-stop.ts` of production start and stop it. An optional part of
+ * the pipeline that is not simulated is left out of `parts`. To add one, name it there, and give what it leaves
+ * open to `releases`.
+ */
+export async function startSimulatedCore(input: {
+  readonly generation: Generation;
+  readonly simulation: Simulation;
+  readonly production: Production;
+  readonly core: CoreProduction;
+  readonly workflow: WorkflowProduction;
+  readonly directory: string;
+  readonly blobStore: BlobStore;
+  readonly redis: SimulatedRedis;
+  readonly redisOutages: boolean;
+  readonly chat: SimulatedChat;
+  /** What its configuration file says, or the file itself if somebody edits it. */
+  readonly settings: object | CoreSettings;
+  readonly model: SimulatedModel;
+  readonly workflowSource: string;
+  readonly fatal: (error: Error) => void;
+  readonly logs: (generation: Generation) => Logger;
+  readonly onDeaf: (topic: string, mode: string) => void;
+  /** Keeps the warnings and errors of the chat adapter, which has a logger of its own. */
+  readonly keepLog?: ReturnType<typeof keepLogs>;
+  readonly onRecover?: (work: CoreAcceptedRequestWork) => void;
+  /** Core exists and is about to start. From now on it can be stopped. */
+  readonly onCreated?: (core: SimulatedCore) => void;
+  /** The entries that Redis no longer delivers, because each attempt outlived its lease or its Core. */
+  readonly interrupted: Set<string>;
+  readonly extend?: ExtendCore;
+  /** Decides for the small model that production asks which messages are for the bot. */
+  readonly gate?: (
+    generation: Generation,
+    input: GateInput,
+    isStopping: () => boolean,
+  ) => ReturnType<Gate>;
+  /** The router drops what the gate has refused. */
+  readonly onGateObeyed?: (sessionId: string) => void;
+  /** Another message has taken the batch along while the gate thought about it. */
+  readonly onGateSuperseded?: (sessionId: string) => void;
+}): Promise<SimulatedCore> {
+  const { generation, production, core, workflow, directory, blobStore, fatal, model } = input;
+  const { Result } = production;
+  const logger = input.logs(generation);
+  const base = openCoreBase({
+    generation,
+    production,
+    core,
+    workflow,
+    directory,
+    databases: { requests: REQUEST_DB, transcripts: TRANSCRIPT_DB, workflows: WORKFLOW_DB },
+    blobStore,
+    redis: input.redis,
+    redisOutages: input.redisOutages,
+    logger,
+    fatal,
+    named: (text) => input.chat.named(text),
+    onDeaf: input.onDeaf,
+    onDeadLetter({ reason, source }) {
+      if (reason.kind !== "attempts-exhausted") return;
+      if (reason.finalFailure.kind === "lease-expired") input.interrupted.add(source.cursor);
+    },
+  });
+  const { pipeline, coordinator, transcripts, workflows, publisher, publications, bus } = base;
+
+  const settings = input.settings instanceof CoreSettings ? input.settings : undefined;
+  const config = settings
+    ? await settings.reload()
+    : core.config.parseCoreConfigV2ToUniversal(input.settings);
+  const getConfig = (): Promise<CoreConfig> => settings?.read() ?? Promise.resolve(config);
+  const fixed = settings ? {} : { config };
+  const { adapter, searchStore, startIndexer } = createChatAdapter({
+    generation,
+    chat: input.chat,
+    core,
+    config,
+    getConfig,
+    directory,
+    fatal,
+    keepLog: input.keepLog,
+    cancelMessage: (message) => pipeline.router?.cancelMessage(message),
+  });
+  const eventSource = core.guard.createDescriptorBoundSurfaceEventSource("discord", adapter);
+  const own = { bus, store: workflows };
+  const extension =
+    (await input.extend?.({
+      generation,
+      production: core,
+      pipeline,
+      bus,
+      publications,
+      redis: base.redis,
+      workflows,
+      transcripts,
+      blobStore,
+      config,
+      fixedConfig: fixed.config,
+      adapter,
+      searchStore,
+      coordinator,
+      requests: base.store,
+      directory,
+      logger,
+      fatal,
+      closing: base.closing,
+      isFullyStarted: base.isFullyStarted,
+      isRouterHealthy: base.isRouterHealthy,
+    })) ?? {};
+  const decision = (message: string, context?: Record<string, unknown>): void => {
+    if (message !== "router.route.decision") return;
+    const { messageId = "a batch", decision: chosen, reason } = context ?? {};
+    generation.note(`routes ${input.chat.named(String(messageId))}: ${chosen}, ${reason}`);
+    if (String(reason).endsWith("_gate:refuse")) input.onGateObeyed?.(String(context?.sessionId));
+    if (reason === "active_batch_superseded") input.onGateSuperseded?.(String(context?.sessionId));
+  };
+  const routerLogger = { ...logger, info: decision, debug: decision } as unknown as Logger;
+  const chatSurface = core.discord.createDiscordSurfaceRuntimeDescriptor({
+    adapter,
+    questionAnswers: adapter,
+    getConfig,
+    messageRelay: adapter,
+    router: {
+      activeRequest: (sessionId) => pipeline.router?.activeRequest(sessionId),
+      relayAdmission: (relay) =>
+        pipeline.router?.relayAdmission(relay) ?? { kind: "starts", queued: false },
+    },
+    projectDisplayMessages: core.subagentView.subagentMessages,
+    transcriptStore: () => transcripts,
+    adapterIngress: {
+      async start() {
+        const ingress = await core.ingress.bridgeAdapterToBus({
+          eventSource,
+          platform: "discord",
+          bus,
+          transcriptStore: transcripts,
+        });
+        return { platform: "discord", stop: () => ingress.stop() };
+      },
+    },
+    createRelay(guarded) {
+      const policy = core.discord.createDiscordRelayPolicy(guarded);
+      const start = () =>
+        core.relay.bridgeBusToAdapter({
+          adapter: guarded,
+          blobStore,
+          bus,
+          platform: "discord",
+          policy,
+          subscriptionId: "relay",
+          transcriptStore: transcripts,
+          answers: base.parts.requestDelivery.store.answers,
+          reportFatalError: fatal,
+        });
+      return { ...policy, lifecycle: { platform: "discord", start } };
+    },
+  });
+  const guardedAdapter = (surfaces: SurfaceRuntimeRegistry): SurfaceAdapter =>
+    surfaces.adapterResolver().resolve("discord")!.adapter;
+
+  const parts: RequestPipelineParts = {
+    ...base.parts,
+    createResources: () =>
+      new core.resources.CoreResourceService({
+        store: transcripts,
+        blobStore,
+        originAdapters: new core.resources.ResourceOriginAdapterRegistry([
+          core.resourceOrigin.createDiscordResourceOriginAdapter(adapter),
+        ]),
+        fetch: (url, { signal }) => input.chat.cdn.fetch(generation, url, signal ?? undefined),
+        logger,
+      }),
+    composeSurfaces() {
+      const others = pipeline.native ? [pipeline.native.descriptor] : [];
+      return Result.ok(
+        core.surfaces.SurfaceRuntimeRegistry.create([chatSurface, ...others]).unwrap(),
+      );
+    },
+    async startSearch() {
+      pipeline.searchIndexer = await startIndexer();
+    },
+    createTriggers: () =>
+      new workflow.triggers.WorkflowTriggerScheduler({
+        ...own,
+        reportFatalPanic: fatal,
+        progressCards: pipeline.workflowProgress ?? undefined,
+      }),
+    startRouter: async (surfaces) =>
+      core.router.adaptDiscordRequestRouterStartOutcomeToHost(
+        await core.router.startDiscordRequestRouter({
+          adapter: guardedAdapter(surfaces),
+          bus,
+          blobStore,
+          ...fixed,
+          transcriptStore: transcripts,
+          messageCache: searchStore,
+          relayOutputs: adapter,
+          deadLetters: base.eventDeadLetters,
+          subscriptionId: ROUTER_SUBSCRIPTION,
+          resourceRegistry: pipeline.resources!,
+          ...(input.gate
+            ? { routerGate: (batch: GateInput) => input.gate!(generation, batch, base.isStopping) }
+            : {}),
+          shouldSuppressAdapterEvent: async ({ evt }) =>
+            core.suppression.shouldSuppressRouterForWorkflowReply({ store: workflows, event: evt }),
+          requestDelivery: core.publish.createDiscordRequestDelivery({
+            store: base.store,
+            publisher,
+            coordinator: {
+              prepareAndPublish(request, by) {
+                publications.set(request.requestDeliveryId, input.chat.named(request.requestId));
+                return coordinator.prepareAndPublish(request, by);
+              },
+            },
+          }),
+          logger: routerLogger,
+        }),
+        (router) => core.order.stop.retainResidualRouter(pipeline, router),
+        () => {},
+      ),
+    async startAgentRunner({ surfaces, journal: recovered }) {
+      const tools = model.toolSet(
+        generation,
+        fileSender({
+          core,
+          bus,
+          blobStore,
+          coordinator,
+          directory,
+          Result,
+          nativeOutput: pipeline.native?.attachmentOutput,
+        }),
+      );
+      const runner = await core.runner.startBusAgentRunner({
+        bus,
+        blobStore,
+        requestDelivery: coordinator,
+        answers: base.parts.requestDelivery.store.answers,
+        resubmitMissedInput: async (missed) =>
+          (await pipeline.router?.resubmitMissedInput(missed)) ?? "deferred",
+        resubmitMissedScheduledRun: async (missed) =>
+          (await pipeline.router?.resubmitMissedScheduledRun(missed)) ?? "deferred",
+        ...(recovered ? { agentRunJournal: recovered } : {}),
+        transcriptStore: transcripts,
+        durableWorkflowStore: workflows,
+        workflowLiveParentBridge: pipeline.liveParents!,
+        ...(pipeline.jobs ? { jobs: pipeline.jobs } : {}),
+        ...(pipeline.questions ? { questions: pipeline.questions } : {}),
+        subscriptionId: RUNNER_SUBSCRIPTION,
+        startPaused: true,
+        ...fixed,
+        resourceAccess: pipeline.resources!,
+        pluginManager: model.pluginManager(tools, Result),
+        cwd: directory,
+        resolveDiscordSessionContext: sessionContexts(adapter),
+        surfaceProtocolResolver: surfaces.protocolResolver(),
+        issueControlCapability: ({ authenticatedOrigin = null }) => ({
+          capability: "simulated",
+          principal: null,
+          authenticatedOrigin,
+        }),
+        issueHeartbeatCapability: () => "simulated",
+        createAgent: model.createAgent(generation, core.agent.AiSdkPiAgent),
+        reportFatalPanic: fatal,
+        ...extension.equip?.(tools),
+      });
+      const resume = runner.resumeAcceptedDelivery;
+      return {
+        ...runner,
+        resumeAcceptedDelivery(record, head) {
+          input.onRecover?.(record.work);
+          return resume(record, head);
+        },
+      };
+    },
+    createEngine: () =>
+      new workflow.engine.WorkflowEngine({
+        ...own,
+        bus: base.engineBus,
+        dataDir: directory,
+        blobStore,
+        subscriptionId: "engine",
+        recordDisruption: (sessionId, key, text) =>
+          base.store.answers.recordDisruption(sessionId, key, text),
+        loadSnapshot: async (revision) =>
+          (await extension.loadSnapshot?.(revision)) ?? input.workflowSource,
+        reportFatalError: fatal,
+        ...agentSelection(core, getConfig),
+      }),
+    ...extension.parts,
+  };
+  return base.start({
+    parts,
+    releases: { ...base.releases, ...extension.releases },
+    ...(extension.prepare ? { prepare: () => extension.prepare!() } : {}),
+    ...(input.onCreated ? { onCreated: input.onCreated } : {}),
+  });
+}
+
+/** As create-core-runtime.ts asks the adapter. A session that it does not know is restricted. */
+function sessionContexts(
+  adapter: SurfaceAdapter,
+): NonNullable<RunnerInput["resolveDiscordSessionContext"]> {
+  const sessions = Reflect.get(adapter, "store") as {
+    getSession(id: string): {
+      readonly parent_channel_id: string | null;
+      readonly guild_id: string | null;
+    } | null;
+  };
+  return (sessionId) => {
+    const session = sessions.getSession(sessionId);
+    return session
+      ? { parentChannelId: session.parent_channel_id, guildId: session.guild_id }
+      : undefined;
+  };
+}

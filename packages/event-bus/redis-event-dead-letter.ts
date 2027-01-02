@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 
 import type Redis from "ioredis";
+import type { RawMessageDecodeOutcome } from "./types";
 import SuperJSON from "superjson";
 import { Panic, Result, TaggedError, type Result as ResultType } from "better-result";
 import { settleSyncResult } from "@stanley2058/lilac-utils";
@@ -17,6 +18,7 @@ import {
 import {
   captureDeadLetterAcceptance,
   createManagedEventDeadLetterRecord,
+  EventDeadLetterNotReady,
   type EventDeadLetter,
   type EventDeadLetterAcceptance,
   type EventDeadLetterAcceptFailed,
@@ -761,6 +763,15 @@ export function decryptRedisEventDeadLetterRecord(options: {
   return Result.ok(record.value);
 }
 
+/** The same evidence can be stored later, unless the blob store refuses what it was asked for. */
+function evidenceUploadFailure(error: BlobUploadStartError | BlobWriteError): Error {
+  if (error._tag === "BlobInvalidInput" || error._tag === "BlobInvalidRetention") return error;
+  return new EventDeadLetterNotReady({
+    cause: error,
+    message: `Dead-letter evidence could not be stored: ${error.message}`,
+  });
+}
+
 /** Redis adapter that durably accepts an encrypted v3 record before source acknowledgement. */
 export class RedisEventDeadLetter implements EventDeadLetter {
   private readonly redis: Redis;
@@ -820,7 +831,10 @@ export class RedisEventDeadLetter implements EventDeadLetter {
     return decoded.value.seconds * 1000 + Math.floor(decoded.value.microseconds / 1000);
   }
 
-  async prepare(record: EventDeadLetterRecord): Promise<PreparedRedisEventDeadLetter> {
+  async prepare(
+    record: EventDeadLetterRecord,
+    _entry?: RawMessageDecodeOutcome,
+  ): Promise<PreparedRedisEventDeadLetter> {
     const decodedRecord = decodeEventDeadLetterRecord(record);
     if (decodedRecord.status === "error") throw new Error(decodedRecord.message);
     record = decodedRecord.value;
@@ -880,13 +894,13 @@ export class RedisEventDeadLetter implements EventDeadLetter {
         ok: (value) => value,
         err: (error) => error,
       });
-      if (TaggedError.is(upload)) throw upload;
+      if (TaggedError.is(upload)) throw evidenceUploadFailure(upload);
       const completed = await upload.completion;
       const evidenceRef = completed.match<BlobRefV1 | BlobWriteError>({
         ok: (value) => value,
         err: (error) => error,
       });
-      if (TaggedError.is(evidenceRef)) throw evidenceRef;
+      if (TaggedError.is(evidenceRef)) throw evidenceUploadFailure(evidenceRef);
       persistedRecord = {
         ...record,
         evidence: {

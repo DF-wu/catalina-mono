@@ -1,0 +1,149 @@
+import { MODELS } from "../../models/core-settings";
+import { isInFull } from "../../models/model-summaries";
+import type { ModelCall } from "../../models/language-model";
+import { isToldLost, owesAnswer } from "./answers";
+import type { Check, CoreState, Request } from "./state";
+import type { Talk } from "./talk";
+
+const [, OTHER_MODEL] = MODELS;
+
+/** What people asked for, besides an answer: another model, a file of theirs that is read, and an end. */
+export function talkChecks(state: CoreState, talk: Talk): Check {
+  const { simulation, model, requests, chat } = state;
+  let calls = 0;
+  const seen = new Set<string>();
+  /** The files that a run had to begin without. It keeps its first prompt, also after a crash. */
+  const missed = new Set<string>();
+
+  const complain = (invariant: string, operation: string, detail: string): never =>
+    simulation.violation({ invariant, operation, detail });
+
+  /** All that belongs to one run, with what joined it. */
+  const runOf = (call: ModelCall): readonly Request[] => {
+    const own = requests.get(call.deliveryId)?.requestId;
+    return [...requests.values()].filter(({ requestId }) => requestId === own);
+  };
+
+  /** A run has the model that one of its messages asks for, and otherwise the one of the configuration. */
+  const requireModel = (call: ModelCall): void => {
+    const asked = runOf(call).flatMap(({ inputs }) => inputs);
+    // An agent asks for the model of its subagent, which the checks of subagents judge.
+    if (asked.length === 0 && state.parameters.extra === "subagents") return;
+    if (call.model === OTHER_MODEL && !asked.some((name) => talk.overrides.has(name)))
+      complain(
+        "model-is-as-asked",
+        "other",
+        `Nobody asked ${OTHER_MODEL} to answer ${asked.join(" ")}`,
+      );
+    const { queue, inputs = [] } = requests.get(call.deliveryId) ?? {};
+    if (queue !== "prompt" || !talk.overrides.has(inputs.at(-1) ?? "")) return;
+    if (call.model !== OTHER_MODEL)
+      complain(
+        "model-is-as-asked",
+        "main",
+        `${inputs.at(-1)} asked for ${OTHER_MODEL}, but ${call.model} answers`,
+      );
+  };
+
+  /** A prompt has the content of a file, or says why it does not. */
+  const requireFiles = (call: ModelCall): void => {
+    for (const name of call.inputs) {
+      const file = talk.files.get(name);
+      if (file === undefined || call.files.includes(file)) continue;
+      if (call.isCompacted && !isInFull(call.texts, name)) continue;
+      const marker = call.texts.findIndex((text) =>
+        text.includes(`filename="${file.replaceAll("/", "-")}.pdf"`),
+      );
+      if (marker < 0)
+        complain(
+          "file-reaches-the-model",
+          "marker",
+          `A prompt has ${name} without a word on its file`,
+        );
+      const id = name.split("/")[1]!;
+      const isGone = chat.cdn.failed.has(file) || chat.server.get(id)?.deleted;
+      const isSteady = simulation.disturbedUntil < simulation.now && chat.server.unsteadyAt < 0;
+      const place = `${call.deliveryId} ${file}`;
+      if (!isGone && isSteady && !missed.has(place))
+        complain("file-reaches-the-model", "content", `A prompt does not have ${file}`);
+      missed.add(place);
+      if (!call.texts.some((text) => text.includes("resource_inline_error")))
+        complain("file-reaches-the-model", "reason", `A prompt does not say why it lacks ${file}`);
+    }
+  };
+
+  /** The user was told that the request of this message is cancelled, before there was one. */
+  const requireNoRequest = (request: Request): void => {
+    const cancel = talk.cancels.find(
+      ({ channel, message, isWaiting, at }) =>
+        isWaiting && request.inputs.includes(`${channel}/${message}`) && at < request.recordedAt,
+    );
+    if (!cancel || !cancel.core.alive || simulation.disturbedUntil >= cancel.at) return;
+    complain(
+      "cancelled-message-gets-no-request",
+      request.queue,
+      `${cancel.message} gets a request after its cancel`,
+    );
+  };
+
+  return {
+    check() {
+      for (const request of requests.values()) {
+        if (seen.has(request.id)) continue;
+        seen.add(request.id);
+        requireNoRequest(request);
+      }
+      for (const call of model.calls.slice(calls)) {
+        calls += 1;
+        requireModel(call);
+        requireFiles(call);
+      }
+    },
+  };
+}
+
+function requestsIn({ requests }: CoreState, channel: string): readonly string[] {
+  const inChannel = [...requests.values()].filter((request) => request.channel === channel);
+  return [...new Set(inChannel.map(({ requestId }) => requestId))];
+}
+
+/** The files that a request has sent and that its answer does not have, or has too often. */
+export function missingFiles(state: CoreState, talk: Talk): readonly string[] {
+  const { requests, model } = state;
+  return [...requests.values()].flatMap((request) => {
+    if (!request.inputs.some((name) => talk.wanted.has(name))) return [];
+    if (!owesAnswer(state, request) || request.outcome!.code) return [];
+    return request.inputs.flatMap((name) => {
+      const file = talk.wanted.get(name);
+      if (file === undefined) return [];
+      const isSent = model.sentFiles.includes(file);
+      const limit = model.begunFiles.filter((other) => other === file).length;
+      return faultOfFile({ state, channel: request.channel, file, isSent, limit }).map(
+        (fault) => `${name} ${fault}`,
+      );
+    });
+  });
+}
+
+/** What is wrong with a file that the agent has sent to the channel, or has tried to send at most `limit` times. */
+export function faultOfFile({
+  state,
+  channel,
+  file,
+  isSent,
+  limit,
+}: {
+  readonly state: CoreState;
+  readonly channel: string;
+  readonly file: string;
+  readonly isSent: boolean;
+  readonly limit: number;
+}): readonly string[] {
+  const { chat } = state;
+  const count = chat.filesIn(channel).filter((other) => other === file).length;
+  if (isSent && count === 0) {
+    const isTold = requestsIn(state, channel).some((id) => isToldLost(state, id, file));
+    return isTold ? [] : ["has no file in its answer"];
+  }
+  return count > limit ? [`has its file ${count} times`] : [];
+}

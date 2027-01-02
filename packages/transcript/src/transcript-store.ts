@@ -54,6 +54,7 @@ import type {
   ResourceUnretainedFinalization,
 } from "./resource/store";
 import { mergeProjectedSurfaceMessages } from "./surface-projection-messages";
+import { HEARTBEAT_SESSION_ID } from "@stanley2058/lilac-surface-contracts/heartbeat-session";
 import { SURFACE_REF_PLATFORMS, type MsgRef } from "@stanley2058/lilac-surface-contracts/types";
 import { projectBuiltinSurfaceMessageRef } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
 import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
@@ -333,6 +334,13 @@ export type TranscriptSnapshot = {
   canonicalHashVersion?: typeof CORE_TRANSCRIPT_DIGEST_VERSION;
   transcriptDigest?: string;
   loadedCatalogIds?: string[];
+  /** When the prompt of the request was put together. Unknown for a row of an older version. */
+  promptComposedTs?: number;
+  /**
+   * The messages in the chat that a row with a summary covers, from the oldest on. Unknown for a row of an older
+   * version, and when the prompt began with such a row.
+   */
+  promptMessageIds?: string[];
 };
 
 export type CoreOwnedBlobReference = {
@@ -775,6 +783,10 @@ export type TranscriptStore = {
     stableNamedRequestClient?: AdapterPlatform;
     corePrimaryLineage?: CoreLineageManifestV2;
     loadedCatalogIds?: readonly string[];
+    promptComposedTs?: number;
+    promptMessageIds?: readonly string[];
+    /** Deletes the other rows of the session in the same transaction, because this one has all they had. */
+    replacesSessionHistory?: boolean;
   }): ResultType<void, TranscriptStoreWriteError>;
 
   reconcileNativeTranscriptReferences?(input: {
@@ -786,7 +798,7 @@ export type TranscriptStore = {
     blob: BlobRefV1;
     mediaType: string;
     filename: string;
-  }): ResultType<CoreOwnedBlob, CoreOwnedBlobIntegrityError>;
+  }): ResultType<CoreOwnedBlob, CoreOwnedBlobIntegrityError | TranscriptStoreSqliteDriverFailure>;
 
   deleteCoreOwnedBlobIfUnreferenced?(input: { ownerId: string }): BlobRefV1 | null;
 
@@ -810,7 +822,7 @@ export type TranscriptStore = {
 
   reconcileAgentRunCheckpointBlobs?(input: {
     readonly checkpoints: readonly AgentRunCheckpointBlobOwner[];
-  }): ResultType<void, AgentRunCheckpointBlobReferenceError>;
+  }): ResultType<readonly string[], TranscriptStoreSqliteDriverFailure>;
 
   admitCoreSurfaceProjection?(
     input: AdmitCoreSurfaceProjection,
@@ -862,6 +874,8 @@ export type TranscriptStore = {
     last: MsgRef;
     /** Cursor of the final answer before the run that posted the messages. Absent for the first run. */
     outputStart?: string;
+    /** Takes over the links that this request has. Without it, a linked message keeps its request. */
+    fromRequestId?: string;
   }): void;
 
   getTranscriptBySurfaceMessage(input: {
@@ -883,6 +897,7 @@ export type TranscriptStore = {
   }): ResultType<{ readonly finalText: string | null } | null, TranscriptStoreReadError>;
 
   unlinkSurfaceMessage?(input: {
+    requestId?: string;
     platform: AdapterPlatform;
     channelId: string;
     messageId: string;
@@ -894,6 +909,10 @@ export type TranscriptStore = {
 
   getLatestTranscriptBySession?(input: {
     sessionId: string;
+    /** A request that starts over leaves out what it stored itself. */
+    excludeRequestId?: string;
+    /** Only looks at the rows that were stored before the one of this request. */
+    beforeRequestId?: string;
   }): ResultType<TranscriptSnapshot | null, TranscriptStoreReadError>;
 
   getRequestTranscript?(input: {
@@ -903,6 +922,7 @@ export type TranscriptStore = {
   getLatestCompleteNamedTranscript?(input: {
     requestClient: AdapterPlatform;
     sessionId: string;
+    excludeRequestId?: string;
   }): ResultType<TranscriptSnapshot | null, TranscriptStoreReadError>;
 
   getCoreNamedClaudeSessionBinding?(input: {
@@ -979,7 +999,12 @@ export type TranscriptStore = {
     attemptIndex: number;
   }): ResultType<boolean, CoreClaudeAttemptMutationError>;
 
-  listSurfaceMessagesForRequest?(input: { requestId: string; firstRunOnly?: boolean }): MsgRef[];
+  listSurfaceMessagesForRequest?(input: {
+    requestId: string;
+    firstRunOnly?: boolean;
+    /** Lists the messages of that time, also those that were deleted since. */
+    linkedAt?: number;
+  }): MsgRef[];
 
   listRecentAgentWrites?(input?: {
     limit?: number;
@@ -993,6 +1018,12 @@ export type TranscriptStore = {
 
   close(): void;
 };
+
+/** This row has the whole history of the heartbeat, which nothing can rebuild, so retention keeps it. */
+const LATEST_HEARTBEAT_REQUEST = `(
+  SELECT request_id FROM request_transcripts WHERE session_id = '${HEARTBEAT_SESSION_ID}'
+  ORDER BY updated_ts DESC, rowid DESC LIMIT 1
+)`;
 
 export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
   private readonly db: Database;
@@ -1158,6 +1189,10 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     stableNamedRequestClient?: AdapterPlatform;
     corePrimaryLineage?: CoreLineageManifestV2;
     loadedCatalogIds?: readonly string[];
+    promptComposedTs?: number;
+    promptMessageIds?: readonly string[];
+    /** Deletes the other rows of the session in the same transaction, because this one has all they had. */
+    replacesSessionHistory?: boolean;
   }): ResultType<void, TranscriptStoreWriteError> {
     const now = Date.now();
     const preparedMessages = Result.gen(function* () {
@@ -1233,12 +1268,20 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
         INSERT INTO request_transcripts (
           request_id, session_id, request_client, created_ts, updated_ts, model_label, final_text,
           messages_json, context_meta_json, provider_state_json, stable_named_request_client,
-          transcript_digest, loaded_catalog_ids_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          transcript_digest, loaded_catalog_ids_json, prompt_composed_ts,
+          prompt_message_ids_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(request_id) DO UPDATE SET
           session_id=excluded.session_id,
           request_client=excluded.request_client,
-          updated_ts=excluded.updated_ts,
+          -- A run that a crash repeats can store its result again. That does not make the result newer than a prompt
+          -- that already has it.
+          updated_ts=CASE
+            WHEN transcript_digest IS excluded.transcript_digest
+              AND final_text IS excluded.final_text
+              AND prompt_composed_ts IS excluded.prompt_composed_ts
+            THEN updated_ts ELSE excluded.updated_ts
+          END,
           model_label=excluded.model_label,
           final_text=excluded.final_text,
           messages_json=excluded.messages_json,
@@ -1246,7 +1289,9 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
           provider_state_json=excluded.provider_state_json,
           stable_named_request_client=excluded.stable_named_request_client,
           transcript_digest=excluded.transcript_digest,
-          loaded_catalog_ids_json=excluded.loaded_catalog_ids_json;
+          loaded_catalog_ids_json=excluded.loaded_catalog_ids_json,
+          prompt_composed_ts=excluded.prompt_composed_ts,
+          prompt_message_ids_json=excluded.prompt_message_ids_json;
         `,
             [
               input.requestId,
@@ -1262,6 +1307,8 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
               stableNamedRequestClient,
               transcriptDigest,
               loadedCatalogIdsJson,
+              input.promptComposedTs ?? null,
+              input.promptMessageIds ? JSON.stringify(input.promptMessageIds) : null,
             ],
           );
           if (input.requestClient === "native") {
@@ -1282,6 +1329,8 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
             const lineage = this.saveCorePrimaryLineageManifestInTransaction(preparedLineage);
             if (lineage.isErr()) return Result.err(lineage.error);
           }
+          if (input.replacesSessionHistory)
+            this.deleteOtherTranscriptsOfSession(input.sessionId, input.requestId);
           return Result.ok([]);
         };
 
@@ -1302,7 +1351,8 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
           .query<PersistedTranscriptRow, [string]>(
             `SELECT request_id, session_id, request_client, created_ts, updated_ts, model_label,
                     final_text, messages_json, context_meta_json, provider_state_json,
-                    stable_named_request_client, transcript_digest, loaded_catalog_ids_json
+                    stable_named_request_client, transcript_digest, loaded_catalog_ids_json, prompt_composed_ts,
+                    prompt_message_ids_json
            FROM request_transcripts WHERE request_id = ?`,
           )
           .get(input.requestId);
@@ -1875,11 +1925,15 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     blob: BlobRefV1;
     mediaType: string;
     filename: string;
-  }): ResultType<CoreOwnedBlob, CoreOwnedBlobIntegrityError> {
+  }): ResultType<CoreOwnedBlob, CoreOwnedBlobIntegrityError | TranscriptStoreSqliteDriverFailure> {
     return Result.gen(function* (this: SqliteTranscriptStore) {
       const input = inputValue;
       const ownerId = input.blob.objectId;
-      if (this.isCoreOwnedBlobDeletionClaimed(ownerId)) {
+      const isClaimed = () =>
+        this.readFromSqlite("read-core-owned-blob-claim", () =>
+          this.isCoreOwnedBlobDeletionClaimed(ownerId),
+        );
+      if (yield* isClaimed()) {
         return Result.err(
           new CoreOwnedBlobIntegrityError(`Owned blob '${ownerId}' is pending deletion`),
         );
@@ -1896,21 +1950,23 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
       }
 
       const createdAt = Date.now();
-      this.db.run(
-        `INSERT OR IGNORE INTO core_owned_blobs (
-         owner_id, blob_ref_json, media_type, filename, byte_length, created_ts
-       ) VALUES (?, ?, ?, ?, ?, ?)`,
-        [
-          ownerId,
-          JSON.stringify(input.blob),
-          input.mediaType,
-          input.filename,
-          input.blob.byteLength,
-          createdAt,
-        ],
+      yield* this.readFromSqlite("put-core-owned-blob", () =>
+        this.db.run(
+          `INSERT OR IGNORE INTO core_owned_blobs (
+           owner_id, blob_ref_json, media_type, filename, byte_length, created_ts
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            ownerId,
+            JSON.stringify(input.blob),
+            input.mediaType,
+            input.filename,
+            input.blob.byteLength,
+            createdAt,
+          ],
+        ),
       );
       const stored = yield* this.readCoreOwnedBlob(ownerId);
-      if (this.isCoreOwnedBlobDeletionClaimed(ownerId)) {
+      if (yield* isClaimed()) {
         return Result.err(
           new CoreOwnedBlobIntegrityError(`Owned blob '${ownerId}' is pending deletion`),
         );
@@ -2107,38 +2163,25 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     });
   }
 
+  /** Returns the request deliveries whose checkpoints name blobs that cannot be used. */
   reconcileAgentRunCheckpointBlobs(input: {
     readonly checkpoints: readonly AgentRunCheckpointBlobOwner[];
-  }): ResultType<void, AgentRunCheckpointBlobReferenceError> {
-    return runBunSqliteTransaction<
-      void,
-      CoreOwnedBlobIntegrityError,
-      TranscriptStoreSqliteDriverFailure
-    >(
+  }): ResultType<readonly string[], TranscriptStoreSqliteDriverFailure> {
+    return runBunSqliteTransaction<readonly string[], never, TranscriptStoreSqliteDriverFailure>(
       this.db,
-      () =>
-        Result.gen(function* (this: SqliteTranscriptStore) {
-          const prepared: Array<{
-            readonly requestDeliveryId: string;
-            readonly references: readonly CoreOwnedBlobReference[];
-          }> = [];
-          for (const checkpoint of input.checkpoints) {
-            const references = yield* collectStoredBlobReferences(checkpoint.messages);
-            for (const reference of references) yield* this.ensureTranscriptOwnedBlob(reference);
-            prepared.push({
-              requestDeliveryId: checkpoint.requestDeliveryId,
-              references,
-            });
+      () => {
+        const unusable: string[] = [];
+        this.db.run("DELETE FROM core_agent_run_checkpoint_blobs");
+        for (const { requestDeliveryId, messages } of input.checkpoints) {
+          const owned = this.ownCheckpointBlobs(messages);
+          if (owned.isErr()) {
+            unusable.push(requestDeliveryId);
+            continue;
           }
-          this.db.run("DELETE FROM core_agent_run_checkpoint_blobs");
-          for (const checkpoint of prepared) {
-            this.replaceAgentRunCheckpointBlobReferences(
-              checkpoint.requestDeliveryId,
-              checkpoint.references,
-            );
-          }
-          return Result.ok(undefined);
-        }, this),
+          this.replaceAgentRunCheckpointBlobReferences(requestDeliveryId, owned.value);
+        }
+        return Result.ok(unusable);
+      },
       (cause) =>
         classifyTranscriptSqliteDriverFailure("reconcile-agent-run-checkpoint-blobs", cause),
     );
@@ -2475,7 +2518,8 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
           .query<PersistedTranscriptRow, [string]>(
             `SELECT request_id, session_id, request_client, created_ts, updated_ts, model_label,
                   final_text, messages_json, context_meta_json, provider_state_json,
-                  stable_named_request_client, transcript_digest, loaded_catalog_ids_json
+                  stable_named_request_client, transcript_digest, loaded_catalog_ids_json, prompt_composed_ts,
+                  prompt_message_ids_json
            FROM request_transcripts WHERE request_id = ?`,
           )
           .get(requestId),
@@ -2785,12 +2829,14 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
           projectionFormatVersion: CORE_SURFACE_PROJECTION_FORMAT_VERSION,
         });
         if (!projection) return Result.ok(true);
-        const mapping = this.db
-          .query<{ request_id: string }, [string, string, string]>(
-            `SELECT request_id FROM surface_message_to_request
+        const mapping = yield* this.readFromSqlite("read-request-alias", () =>
+          this.db
+            .query<{ request_id: string }, [string, string, string]>(
+              `SELECT request_id FROM surface_message_to_request
                  WHERE platform = ? AND channel_id = ? AND message_id = ?`,
-          )
-          .get(alias.requestClient, alias.sessionId, alias.messageId);
+            )
+            .get(alias.requestClient, alias.sessionId, alias.messageId),
+        );
         if (mapping?.request_id !== requestId) return Result.ok(true);
       }
       return Result.ok(false);
@@ -2876,13 +2922,15 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
             if (transcript.contextMeta?.type !== "compaction") {
               return Result.ok("stale-checkpoint-lineage");
             }
-            const linkedOutput = this.db
-              .query(
-                `SELECT 1 FROM surface_message_to_request
+            const linkedOutput = yield* this.readFromSqlite("read-checkpoint-output", () =>
+              this.db
+                .query(
+                  `SELECT 1 FROM surface_message_to_request
                WHERE request_id = ? AND platform = ? AND channel_id = ? AND deleted_ts IS NULL
                LIMIT 1`,
-              )
-              .get(atom.requestId, input.requestClient, input.sessionId);
+                )
+                .get(atom.requestId, input.requestClient, input.sessionId),
+            );
             if (!linkedOutput) return Result.ok("stale-checkpoint-lineage");
           }
         }
@@ -2976,12 +3024,17 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
 
   readCoreOwnedBlob(
     ownerId: string,
-  ): ResultType<CoreOwnedBlob | null, CoreOwnedBlobIntegrityError> {
-    const row = this.db
-      .query<CoreOwnedBlobRow, [string]>("SELECT * FROM core_owned_blobs WHERE owner_id = ?")
-      .get(ownerId);
-    if (!row) return Result.ok(null);
-    return decodeCoreOwnedBlobRow(row);
+  ): ResultType<
+    CoreOwnedBlob | null,
+    CoreOwnedBlobIntegrityError | TranscriptStoreSqliteDriverFailure
+  > {
+    const row = this.readFromSqlite("read-core-owned-blob", () =>
+      this.db
+        .query<CoreOwnedBlobRow, [string]>("SELECT * FROM core_owned_blobs WHERE owner_id = ?")
+        .get(ownerId),
+    );
+    if (row.isErr()) return Result.err(row.error);
+    return row.value ? decodeCoreOwnedBlobRow(row.value) : Result.ok(null);
   }
 
   private isCoreOwnedBlobDeletionClaimed(ownerId: string): boolean {
@@ -2991,6 +3044,16 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
       )
       .get(ownerId);
     return row?.deletion_claim_ts !== null && row?.deletion_claim_ts !== undefined;
+  }
+
+  private ownCheckpointBlobs(
+    messages: readonly StoredMessageV1[],
+  ): ResultType<readonly CoreOwnedBlobReference[], CoreOwnedBlobIntegrityError> {
+    return Result.gen(function* (this: SqliteTranscriptStore) {
+      const references = yield* collectStoredBlobReferences(messages);
+      for (const reference of references) yield* this.ensureTranscriptOwnedBlob(reference);
+      return Result.ok(references);
+    }, this);
   }
 
   private ensureTranscriptOwnedBlob(
@@ -3199,6 +3262,7 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
   }
 
   unlinkSurfaceMessage(input: {
+    requestId?: string;
     platform: AdapterPlatform;
     channelId: string;
     messageId: string;
@@ -3215,7 +3279,8 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
             "SELECT request_id FROM surface_message_to_request WHERE platform = ? AND channel_id = ? AND message_id = ? AND deleted_ts IS NULL",
           )
           .get(input.platform, input.channelId, input.messageId);
-        if (!mapping) return Result.ok({ checkpointDeleted: false });
+        if (!mapping || (input.requestId !== undefined && input.requestId !== mapping.request_id))
+          return Result.ok({ checkpointDeleted: false });
 
         this.db.run(
           "UPDATE surface_message_to_request SET deleted_ts = ? WHERE platform = ? AND channel_id = ? AND message_id = ?",
@@ -3322,6 +3387,7 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     created: readonly MsgRef[];
     last: MsgRef;
     outputStart?: string;
+    fromRequestId?: string;
   }): void {
     const now = Date.now();
     const all = [...input.created];
@@ -3342,7 +3408,8 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
         INSERT INTO surface_message_to_request (
           platform, channel_id, message_id, request_id, created_ts, output_start
         ) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(platform, channel_id, message_id) DO NOTHING;
+        ON CONFLICT(platform, channel_id, message_id) DO UPDATE SET request_id = excluded.request_id
+          WHERE surface_message_to_request.request_id = ?;
         `,
         [
           ref.platform,
@@ -3351,6 +3418,7 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
           input.requestId,
           now,
           input.outputStart ?? null,
+          input.fromRequestId ?? null,
         ],
       );
     }
@@ -3375,7 +3443,8 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
           `
         SELECT request_id, session_id, request_client, created_ts, updated_ts, model_label, final_text,
                messages_json, context_meta_json, provider_state_json, stable_named_request_client,
-               transcript_digest, loaded_catalog_ids_json
+               transcript_digest, loaded_catalog_ids_json, prompt_composed_ts,
+               prompt_message_ids_json
         FROM request_transcripts
         WHERE request_id = ?
         `,
@@ -3418,21 +3487,32 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
 
   getLatestTranscriptBySession(input: {
     sessionId: string;
+    excludeRequestId?: string;
+    beforeRequestId?: string;
   }): ResultType<TranscriptSnapshot | null, TranscriptStoreReadError> {
     const read = this.readFromSqlite("get-latest-transcript-by-session", () =>
       this.db
-        .query<PersistedTranscriptRow, [string]>(
+        .query<PersistedTranscriptRow, [string, string, string | null, string | null]>(
           `
         SELECT request_id, session_id, request_client, created_ts, updated_ts, model_label, final_text,
                messages_json, context_meta_json, provider_state_json, stable_named_request_client,
-               transcript_digest, loaded_catalog_ids_json
+               transcript_digest, loaded_catalog_ids_json, prompt_composed_ts,
+               prompt_message_ids_json
         FROM request_transcripts
-        WHERE session_id = ?
+        WHERE session_id = ? AND request_id != ?
+          AND (? IS NULL OR (updated_ts, created_ts, rowid) < (
+            SELECT updated_ts, created_ts, rowid FROM request_transcripts WHERE request_id = ?
+          ))
         ORDER BY updated_ts DESC, created_ts DESC, rowid DESC
         LIMIT 1
         `,
         )
-        .get(input.sessionId),
+        .get(
+          input.sessionId,
+          input.excludeRequestId ?? "",
+          input.beforeRequestId ?? null,
+          input.beforeRequestId ?? null,
+        ),
     );
     return this.finalizeTranscriptRead(read);
   }
@@ -3468,7 +3548,8 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
         .query<PersistedTranscriptRow, [string]>(
           `SELECT request_id, session_id, request_client, created_ts, updated_ts, model_label,
                 final_text, messages_json, context_meta_json, provider_state_json,
-                 stable_named_request_client, transcript_digest, loaded_catalog_ids_json
+                 stable_named_request_client, transcript_digest, loaded_catalog_ids_json, prompt_composed_ts,
+                 prompt_message_ids_json
          FROM request_transcripts WHERE request_id = ?`,
         )
         .get(input.requestId),
@@ -3479,19 +3560,21 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
   getLatestCompleteNamedTranscript(input: {
     requestClient: AdapterPlatform;
     sessionId: string;
+    excludeRequestId?: string;
   }): ResultType<TranscriptSnapshot | null, TranscriptStoreReadError> {
     const ownerClient = input.requestClient;
     const read = this.readFromSqlite("get-latest-complete-named-transcript", () =>
       this.db
-        .query<PersistedTranscriptRow, [string, AdapterPlatform]>(
+        .query<PersistedTranscriptRow, [string, AdapterPlatform, string]>(
           `SELECT request_id, session_id, request_client, created_ts, updated_ts, model_label,
                 final_text, messages_json, context_meta_json, provider_state_json,
-                 stable_named_request_client, transcript_digest, loaded_catalog_ids_json
+                 stable_named_request_client, transcript_digest, loaded_catalog_ids_json, prompt_composed_ts,
+                 prompt_message_ids_json
          FROM request_transcripts
-         WHERE session_id = ? AND stable_named_request_client = ?
+         WHERE session_id = ? AND stable_named_request_client = ? AND request_id != ?
          ORDER BY updated_ts DESC, created_ts DESC, rowid DESC LIMIT 1`,
         )
-        .get(input.sessionId, ownerClient),
+        .get(input.sessionId, ownerClient, input.excludeRequestId ?? ""),
     );
     return this.finalizeTranscriptRead(read);
   }
@@ -4163,19 +4246,26 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     );
   }
 
-  listSurfaceMessagesForRequest(input: { requestId: string; firstRunOnly?: boolean }): MsgRef[] {
+  listSurfaceMessagesForRequest(input: {
+    requestId: string;
+    firstRunOnly?: boolean;
+    linkedAt?: number;
+  }): MsgRef[] {
+    const linkedAt = input.linkedAt ?? null;
     const rows = this.db
-      .query<PersistedSurfaceMessageLinkRow, [string, number, string, string, string, string]>(
+      .query<
+        PersistedSurfaceMessageLinkRow,
+        [string, number, number | null, string, string, string, string]
+      >(
         `
         SELECT request_id, platform, channel_id, message_id
         FROM surface_message_to_request
-        WHERE request_id = ?1
-          AND platform IN (${surfaceRefPlatformPlaceholders(3)})
-          AND deleted_ts IS NULL AND (?2 = 0 OR output_start IS NULL)
+        WHERE request_id = ?1 AND platform IN (${surfaceRefPlatformPlaceholders(4)}) AND (?2 = 0 OR output_start IS NULL)
+          AND (deleted_ts IS NULL OR deleted_ts >= ?3) AND (?3 IS NULL OR created_ts <= ?3)
         ORDER BY created_ts ASC, rowid ASC
         `,
       )
-      .all(input.requestId, input.firstRunOnly ? 1 : 0, ...SURFACE_REF_PLATFORMS);
+      .all(input.requestId, input.firstRunOnly ? 1 : 0, linkedAt, ...SURFACE_REF_PLATFORMS);
 
     const refs: MsgRef[] = [];
     for (const row of rows) {
@@ -5132,6 +5222,22 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     return Result.ok(decoded.value.value);
   }
 
+  private deleteOtherTranscriptsOfSession(sessionId: string, requestId: string): void {
+    this.db.run(
+      `DELETE FROM request_transcripts
+       WHERE session_id = ? AND request_id != ?
+         AND NOT EXISTS (
+           SELECT 1 FROM core_lineage_request_refs lineage_ref
+           WHERE lineage_ref.referenced_request_id = request_transcripts.request_id
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM core_lineage_request_alias_refs alias_ref
+           WHERE alias_ref.referenced_request_id = request_transcripts.request_id
+         )`,
+      [sessionId, requestId],
+    );
+  }
+
   private pruneRetention(
     now: number,
     directSessionIds: readonly string[],
@@ -5208,6 +5314,7 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
       const deleteExpired = this.db.query<unknown, [number, number, string]>(
         `DELETE FROM request_transcripts
          WHERE updated_ts < ?
+           AND request_id IS NOT ${LATEST_HEARTBEAT_REQUEST}
            AND NOT EXISTS (
              SELECT 1 FROM core_lineage_request_refs lineage_ref
              WHERE lineage_ref.referenced_request_id = request_transcripts.request_id
@@ -5240,7 +5347,8 @@ export class SqliteTranscriptStore implements TranscriptStore, ResourceStore {
     // Referenced rows cannot be deleted, so counting them would push out every other request.
     const selectVictims = this.db.query<{ request_id: string }, [number]>(
       `SELECT request_id FROM request_transcripts
-       WHERE NOT EXISTS (
+       WHERE request_id IS NOT ${LATEST_HEARTBEAT_REQUEST}
+       AND NOT EXISTS (
          SELECT 1 FROM core_lineage_request_refs lineage_ref
          WHERE lineage_ref.referenced_request_id = request_transcripts.request_id
        ) AND NOT EXISTS (

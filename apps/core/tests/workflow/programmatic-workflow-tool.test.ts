@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -509,6 +510,110 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
     }
   });
 
+  it("refuses a past timestamp but returns the trigger of a repeated call", async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), "lilac-workflow-past-trigger-"));
+    const workspaceRoot = path.join(root, "workspace");
+    const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.sqlite")));
+    await fs.mkdir(workspaceRoot);
+    let now = 1_000;
+    const tool = new ProgrammaticWorkflow({
+      blobStore,
+      dataDir: path.join(root, "data"),
+      store,
+      now: () => now,
+    });
+    const context = {
+      requestId: "request-1",
+      cwd: workspaceRoot,
+      safetyMode: "trusted" as const,
+      toolCallId: "bash-call-1",
+    } satisfies RequestContext;
+    const definition = { scope: "project", name: "audit-routes" };
+    const schedule = (at: number) =>
+      tool.call(
+        "workflow.trigger.create",
+        { ...definition, args: { directory: "src" }, schedule: { kind: "timestamp", at } },
+        { context },
+      );
+    await tool.init();
+    try {
+      await callValue(
+        tool,
+        "workflow.definition.save",
+        { ...definition, source: source() },
+        { context },
+      );
+      expect(await schedule(1_000)).toMatchObject({
+        status: "error",
+        error: { kind: "usage", message: expect.stringContaining("is in the past") },
+      });
+      expect(await schedule(2_000)).toMatchObject({ status: "ok", value: { created: true } });
+      now = 3_000;
+      expect(await schedule(2_000)).toMatchObject({ status: "ok", value: { created: false } });
+      expect(store.listTriggers().unwrap()).toHaveLength(1);
+    } finally {
+      await tool.destroy();
+      store.close();
+    }
+  });
+
+  it("returns the failure of a trigger cancel, a pause and a resume that SQLite refuses", async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), "lilac-workflow-refused-write-"));
+    const workspaceRoot = path.join(root, "workspace");
+    const dbPath = migratedWorkflowDb(path.join(root, "workflow.sqlite"));
+    const store = new DurableWorkflowStore(dbPath);
+    const db = new Database(dbPath);
+    await fs.mkdir(workspaceRoot);
+    const tool = new ProgrammaticWorkflow({ blobStore, dataDir: path.join(root, "data"), store });
+    const context = {
+      requestId: "request-1",
+      cwd: workspaceRoot,
+      safetyMode: "trusted" as const,
+      toolCallId: "bash-call-1",
+    } satisfies RequestContext;
+    const definition = { scope: "project", name: "audit-routes" };
+    const invocation = { ...definition, args: { directory: "src" } };
+    const refusedThenDone = async (callable: string, input: Record<string, unknown>) => {
+      for (const table of ["workflow_triggers", "workflow_runs"])
+        db.run(
+          `CREATE TRIGGER refuse_${table} BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT, 'database is full'); END`,
+        );
+      expect(await tool.call(callable, input, { context })).toMatchObject({
+        status: "error",
+        error: { kind: "unavailable" },
+      });
+      for (const table of ["workflow_triggers", "workflow_runs"])
+        db.run(`DROP TRIGGER refuse_${table}`);
+      expect(await callValue(tool, callable, input, { context })).toMatchObject({ changed: true });
+    };
+    await tool.init();
+    try {
+      await callValue(
+        tool,
+        "workflow.definition.save",
+        { ...definition, source: source() },
+        { context },
+      );
+      await callValue(
+        tool,
+        "workflow.trigger.create",
+        { ...invocation, schedule: { kind: "timestamp", at: Date.now() + 60_000 } },
+        { context },
+      );
+      const { runId } = invocationSchema.parse(
+        await callValue(tool, "workflow.run.trigger", invocation, { context }),
+      );
+      const [trigger] = store.listTriggers().unwrap();
+      await refusedThenDone("workflow.trigger.cancel", { triggerId: trigger!.triggerId });
+      await refusedThenDone("workflow.run.pause", { runId });
+      await refusedThenDone("workflow.run.resume", { runId });
+    } finally {
+      await tool.destroy();
+      db.close();
+      store.close();
+    }
+  });
+
   it("preserves Panic from post-commit progress projection", async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), "lilac-workflow-projection-panic-"));
     const workspaceRoot = path.join(root, "workspace");
@@ -898,7 +1003,7 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
               scope: "project",
               name: "audit-routes",
               args: { directory: "src" },
-              schedule: { kind: "timestamp", at: 1_000 },
+              schedule: { kind: "timestamp", at: Date.now() + 60_000 },
             },
             { context },
           ),
@@ -918,6 +1023,21 @@ describe("ProgrammaticWorkflow trusted auto-run", () => {
           },
         ),
       ).toMatchObject({ trigger: { triggerId: created.trigger.triggerId } });
+
+      const cancelAs = (requestInitiator: RequestContext["requestInitiator"]) =>
+        tool.call(
+          "workflow.trigger.cancel",
+          { triggerId: created.trigger.triggerId },
+          { context: { ...context, requestInitiator } },
+        );
+      expect(await cancelAs({ platform: "discord", userId: "other-user" })).toMatchObject({
+        status: "error",
+        error: { kind: "denied" },
+      });
+      expect(await cancelAs({ platform: "discord", userId: "owner-1" })).toMatchObject({
+        status: "ok",
+        value: { changed: true, trigger: { state: "cancelled" } },
+      });
     } finally {
       await tool.destroy();
     }

@@ -78,7 +78,7 @@ async function observe<T extends LilacTopic>(f: Fixture, topic: T, count: number
   };
 }
 
-function deliveryPort(f: Fixture): DiscordRequestDeliveryPort {
+function deliveryPort(f: Fixture): Pick<DiscordRequestDeliveryPort, "prepareAndPublish"> {
   return {
     async prepareAndPublish(input) {
       return (await f.coordinator.prepareAndPublish(input, f.publisher))
@@ -493,6 +493,30 @@ describe("surface production contracts over Redis", () => {
     expect(adapter.parts).toContainEqual(
       expect.objectContaining({ type: "text.set", text: "Error: model unavailable" }),
     );
+  });
+
+  it("reads a request that came before the first subscription of the relay", async () => {
+    const f = await fixture();
+    const early = (
+      await f.bus.publish(
+        lilacEventTypes.CmdRequestMessage,
+        {
+          requestDeliveryId: crypto.randomUUID(),
+          queue: "interrupt",
+          messages: [],
+          raw: { cancel: true },
+        },
+        {
+          headers: {
+            request_id: "discord:channel:message",
+            session_id: "channel",
+            request_client: "discord",
+          },
+        },
+      )
+    ).unwrap();
+    await relay(f, new RecordingAdapter());
+    await f.waitForCommit(early.cursor, "cmd.request");
   });
 
   it("delivers an ingress cancellation to an active output relay", async () => {

@@ -29,6 +29,7 @@ import {
   createDurableCoreRequestBus,
   createLilacBusRequestDeliveryPublisher,
   createRequestDeliveryPostCommitObserver,
+  readDamagedCoreRequest,
   type CorePreparedRequestEnvelope,
   type CoreRequestOutputMetadata,
   type CoreAcceptedRequestWork,
@@ -854,13 +855,13 @@ describe("durable request delivery", () => {
         disposition: "commit",
         reason: terminalBeforeReceipt ? "already-terminal" : "already-accepted",
       });
-      expect(
-        store.recordPublication({
-          requestDeliveryId,
-          streamId: "different-stream",
-          recordedAt: 3,
-        }).status,
-      ).toBe("error");
+      // Redis lost the recorded entry, and has the request under another one.
+      const replaced = store
+        .recordPublication({ requestDeliveryId, streamId: "2-0", recordedAt: 3 })
+        .unwrap();
+      expect(replaced.publication?.streamId).toBe("2-0");
+      delivery.observeTransportCommit(requestDeliveryId, "3-0").unwrap();
+      expect(store.load(requestDeliveryId).unwrap().publication?.streamId).toBe("3-0");
       await close(store, blobs);
     }
   });
@@ -1273,8 +1274,10 @@ describe("durable request delivery", () => {
     expect(terminal.state).toBe("terminal");
     if (terminal.state === "terminal") {
       expect(terminal.outcome.kind).toBe("upload-timeout");
-      expect(terminal.inputCleanupPending).toEqual([]);
+      expect(terminal.inputCleanupPending).toHaveLength(1);
     }
+    expect((await delivery.maintain()).unwrap()).toMatchObject({ inputObjectsDeleted: 1 });
+    expect(store.load(requestDeliveryId).unwrap()).toMatchObject({ inputCleanupPending: [] });
     expect(errors).toEqual([
       {
         message: "request canceled after input blob upload failed",
@@ -1288,6 +1291,31 @@ describe("durable request delivery", () => {
         },
       },
     ]);
+    store.close();
+  });
+
+  test("ends a request although its storage does not answer", async () => {
+    const store = createStore();
+    const requestDeliveryId = crypto.randomUUID();
+    const handle = { version: 1, objectId: "b1_33333333333333333333333333333333" } as const;
+    prepareRequest(store, {
+      requestDeliveryId,
+      requestId: "request-silent-storage",
+      handle,
+      inputHandles: [handle],
+    });
+    const delivery = coordinator({
+      store,
+      blobStore: {
+        resolve: async () => Result.err(new BlobResolveTimeout({ message: "controlled timeout" })),
+        delete: () => new Promise(() => {}),
+        open: () => new Promise(() => {}),
+      },
+      now: () => 2,
+    });
+    expect(await delivery.handleDelivery(requestDeliveryId)).toMatchObject({
+      reason: "terminalized",
+    });
     store.close();
   });
 
@@ -1414,6 +1442,12 @@ describe("durable request delivery", () => {
     expect(retained).toMatchObject({ tombstonesDeleted: 0, receiptsDeleted: 0 });
     expect(reopened.hasReceipt(requestDeliveryId).unwrap()).toBe(true);
     expect(reopened.state(requestDeliveryId).unwrap().state).toBe("terminal");
+    const kept = await restarted.maintain({
+      now: 4 + REQUEST_DELIVERY_RECEIPT_RETENTION_MS,
+      keepExpired: true,
+    });
+    expect(kept.unwrap()).toMatchObject({ tombstonesDeleted: 0, receiptsDeleted: 0 });
+    expect(reopened.hasReceipt(requestDeliveryId).unwrap()).toBe(true);
     const expired = (
       await restarted.maintain({ now: 4 + REQUEST_DELIVERY_RECEIPT_RETENTION_MS })
     ).unwrap();
@@ -1422,6 +1456,181 @@ describe("durable request delivery", () => {
     expect(reopened.hasReceipt(requestDeliveryId).unwrap()).toBe(false);
     await close(reopened, blobs);
     rmSync(directory, { recursive: true, force: true });
+  });
+
+  test("knows which request a message came too late for", async () => {
+    const store = createStore();
+    const blobs = await memoryBlobStore();
+    const prepare = (
+      requestId: string,
+      takesOver?: Parameters<typeof store.prepare>[0]["takesOver"],
+    ): string => {
+      const requestDeliveryId = crypto.randomUUID();
+      store
+        .prepare({
+          requestDeliveryId,
+          requestId,
+          envelope: envelope({ requestDeliveryId, requestId }),
+          inputHandles: [],
+          inputMessageKeys: ["m1"],
+          takesOver,
+          createdAt: 1,
+        })
+        .unwrap();
+      return requestDeliveryId;
+    };
+    const missed = prepare("ended");
+    await coordinator({ store, blobStore: blobs }).handleDelivery(missed);
+    expect(store.findInputMessage("m1").unwrap()).not.toHaveProperty("missedRequestId");
+
+    prepare("asked-again", {
+      requestDeliveryId: missed,
+      outcome: { kind: "abandoned", code: "target-ended" },
+    });
+    expect(store.findInputMessage("m1").unwrap()).toMatchObject({
+      requestId: "asked-again",
+      missedRequestId: "ended",
+    });
+    await close(store, blobs);
+  });
+
+  test("knows which request answers a message for as long as it keeps the request", async () => {
+    const store = createStore();
+    const blobs = await memoryBlobStore();
+    const requestDeliveryId = crypto.randomUUID();
+    const requestId = "batch";
+    store
+      .prepare({
+        requestDeliveryId,
+        requestId,
+        envelope: envelope({ requestDeliveryId, requestId }),
+        inputHandles: [],
+        inputMessageKeys: ["m1", "m2"],
+        createdAt: 1,
+      })
+      .unwrap();
+    store.withdrawInputMessage({ messageKey: "m3", withdrawnAt: 1 }).unwrap();
+
+    expect(store.findInputMessage("m2").unwrap()).toEqual({
+      kind: "request",
+      requestDeliveryId,
+      requestId,
+      hasEnded: false,
+      isUnread: true,
+    });
+    expect(store.findInputMessage("m3").unwrap()).toEqual({ kind: "withdrawn" });
+    expect(store.findInputMessage("m4").unwrap()).toBeNull();
+
+    const delivery = coordinator({ store, blobStore: blobs, now: () => 3 });
+    store.recordPublication({ requestDeliveryId, streamId: "1-0", recordedAt: 2 }).unwrap();
+    await delivery.terminalize({
+      requestDeliveryId,
+      outcome: { kind: "completed" },
+      transportCommitRequired: false,
+    });
+    expect(store.findInputMessage("m1").unwrap()).toMatchObject({ requestId, hasEnded: true });
+
+    (await delivery.maintain({ now: 4 + REQUEST_DELIVERY_RECEIPT_RETENTION_MS })).unwrap();
+    expect(store.findInputMessage("m1").unwrap()).toBeNull();
+    expect(store.findInputMessage("m3").unwrap()).toBeNull();
+    await close(store, blobs);
+  });
+
+  test.each([
+    ["was answered", { kind: "completed", code: "active-input-applied" }, false],
+    ["was in a run that failed", { kind: "failed" }, false],
+    ["joined a run that failed", { kind: "failed", code: "coalesced-into-active-run" }, false],
+    ["had a damaged record", { kind: "failed", code: "record-damaged" }, true],
+    ["was cancelled before its run", { kind: "cancelled", code: "cancelled-while-queued" }, true],
+    ["came too late for its run", { kind: "abandoned", code: "target-ended" }, true],
+  ] as const)("knows whether a run has a message that %s", async (_, outcome, isUnread) => {
+    const store = createStore();
+    const blobs = await memoryBlobStore();
+    const requestDeliveryId = crypto.randomUUID();
+    store
+      .prepare({
+        requestDeliveryId,
+        requestId: "request",
+        envelope: envelope({ requestDeliveryId, requestId: "request" }),
+        inputHandles: [],
+        inputMessageKeys: ["m1"],
+        createdAt: 1,
+      })
+      .unwrap();
+    store.recordPublication({ requestDeliveryId, streamId: "1-0", recordedAt: 2 }).unwrap();
+    const delivery = coordinator({ store, blobStore: blobs });
+    await delivery.handleDelivery(requestDeliveryId, "1-0");
+    expect(delivery.loadAccepted(requestDeliveryId).unwrap()).not.toBeNull();
+    expect(store.findInputMessage("m1").unwrap()).toMatchObject({ isUnread: true });
+    await delivery.terminalize({
+      requestDeliveryId,
+      outcome,
+      transportCommitRequired: false,
+    });
+
+    expect(store.findInputMessage("m1").unwrap()).toMatchObject({ hasEnded: true, isUnread });
+    await close(store, blobs);
+  });
+
+  test("prepares no request for messages that were all withdrawn", async () => {
+    const store = createStore();
+    const blobs = await memoryBlobStore();
+    const prepare = (requestId: string, inputMessageKeys: readonly string[]) => {
+      const requestDeliveryId = crypto.randomUUID();
+      return store.prepare({
+        requestDeliveryId,
+        requestId,
+        envelope: envelope({ requestDeliveryId, requestId }),
+        inputHandles: [],
+        inputMessageKeys,
+        createdAt: 2,
+      });
+    };
+    store.withdrawInputMessage({ messageKey: "m1", withdrawnAt: 1 }).unwrap();
+
+    expect(prepare("single", ["m1"]).isErr()).toBe(true);
+    expect(store.hasUnfinishedRequest("single").unwrap()).toBe(false);
+    prepare("batch", ["m1", "m2"]).unwrap();
+    expect(store.hasUnfinishedRequest("batch").unwrap()).toBe(true);
+    expect(store.findInputMessage("m1").unwrap()).toEqual({ kind: "withdrawn" });
+    await close(store, blobs);
+  });
+
+  test("gives a message no second request while its first one is open", async () => {
+    const store = createStore();
+    const blobs = await memoryBlobStore();
+    const prepare = (requestId: string, inputMessageKeys: readonly string[]) => {
+      const requestDeliveryId = crypto.randomUUID();
+      return store
+        .prepare({
+          requestDeliveryId,
+          requestId,
+          envelope: envelope({ requestDeliveryId, requestId }),
+          inputHandles: [],
+          inputMessageKeys,
+          createdAt: 2,
+        })
+        .map(() => requestDeliveryId);
+    };
+    const requestOf = (messageKey: string) => store.findInputMessage(messageKey).unwrap();
+    const first = prepare("single", ["m1"]).unwrap();
+
+    prepare("mention", ["m2", "m1"]).unwrap();
+    expect(requestOf("m1")).toMatchObject({ requestId: "single" });
+    expect(requestOf("m2")).toMatchObject({ requestId: "mention" });
+    const refused = prepare("batch", ["m1", "m2"]);
+    expect(refused.match({ ok: () => null, err: ({ _tag }) => _tag })).toBe(
+      "RequestDeliveryConflict",
+    );
+
+    await coordinator({ store, blobStore: blobs }).terminalize({
+      requestDeliveryId: first,
+      outcome: { kind: "cancelled" },
+      transportCommitRequired: false,
+    });
+    prepare("again", ["m1"]).unwrap();
+    expect(requestOf("m1")).toMatchObject({ requestId: "again" });
+    await close(store, blobs);
   });
 
   test("publishes nothing when an ended request is sent again after maintenance", async () => {
@@ -1943,6 +2152,56 @@ describe("durable request delivery", () => {
       inspect.close();
       expect(row?.state).toBe("accepted");
     } finally {
+      await close(store, blobs);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("lists the unfinished requests that do not decode, and ends them", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "request-delivery-damaged-"));
+    const dbPath = path.join(directory, "deliveries.db");
+    const store = createStore(dbPath);
+    const blobs = await memoryBlobStore();
+    const delivery = coordinator({ store, blobStore: blobs, now: () => 2 });
+    const [whole, prepared, accepted] = [
+      crypto.randomUUID(),
+      crypto.randomUUID(),
+      crypto.randomUUID(),
+    ];
+    const database = new Database(dbPath);
+    try {
+      for (const requestDeliveryId of [whole, prepared, accepted])
+        prepareRequest(store, { requestDeliveryId, requestId: `request ${requestDeliveryId}` });
+      await delivery.handleDelivery(accepted);
+      const damage = (column: string, value: string, id: string) =>
+        database.run(
+          `UPDATE request_delivery_records SET ${column} = ? WHERE request_delivery_id = ?`,
+          [value, id],
+        );
+      damage("envelope_json", "{", prepared);
+      damage("input_handles_json", "{", prepared);
+      damage("input_references_json", "{", accepted);
+
+      const damaged = store.listDamaged().unwrap();
+      expect(
+        damaged.map((request) => ({
+          requestDeliveryId: request.requestDeliveryId,
+          requestId: request.requestId,
+          route: readDamagedCoreRequest(request)?.headers.session_id,
+        })),
+      ).toEqual([
+        { requestDeliveryId: prepared, requestId: `request ${prepared}`, route: undefined },
+        { requestDeliveryId: accepted, requestId: `request ${accepted}`, route: "session-1" },
+      ]);
+
+      const outcome = { kind: "failed", code: "intake-failed" } as const;
+      for (const { requestDeliveryId } of damaged) {
+        (await delivery.terminalize({ requestDeliveryId, outcome })).unwrap();
+        expect(store.state(requestDeliveryId).unwrap()).toEqual({ state: "terminal", outcome });
+      }
+      expect(store.listDamaged().unwrap()).toEqual([]);
+    } finally {
+      database.close();
       await close(store, blobs);
       rmSync(directory, { recursive: true, force: true });
     }

@@ -18,7 +18,7 @@ import {
   signalAgentStateHost,
   signalExternalToolCallHost,
   hasInlineToolResult,
-  lengthRecoveryContinueMessage,
+  LengthRecovery,
   type TurnErrorPhase,
 } from "../../agent-runtime-support";
 import { normalizeModelMessagesToolCallIds } from "../../tool-call-id-normalization";
@@ -33,6 +33,7 @@ export class AiSdkAgentAdapter<TOOLS extends ToolSet = ToolSet> implements Agent
   private readonly prepareModelCall: PrepareModelCall | undefined;
   private readonly download: DownloadFunction | undefined;
   private readonly sendTools: boolean;
+  private readonly beforeProviderDispatch: AiSdkPiAgentOptions["beforeProviderDispatch"];
   private readonly maxRetries: number | undefined;
   constructor(
     options: AiSdkPiAgentOptions<TOOLS>,
@@ -43,6 +44,7 @@ export class AiSdkAgentAdapter<TOOLS extends ToolSet = ToolSet> implements Agent
     this.prepareModelCall = options.prepareModelCall;
     this.download = options.experimentalDownload;
     this.sendTools = options.sendToolsToModel !== false;
+    this.beforeProviderDispatch = options.beforeProviderDispatch;
     this.maxRetries = options.streamTextMaxRetries;
   }
   createExecution(
@@ -142,7 +144,7 @@ export class AiSdkAgentAdapter<TOOLS extends ToolSet = ToolSet> implements Agent
       reportedUsage: LanguageModelUsage | undefined,
     ) => void,
   ): Promise<void> {
-    let lengthRecoveryAttempted = false;
+    const lengthRecovery = new LengthRecovery();
     let providerExecutedTool = false;
     let activePersistentAttemptIdentity: string | undefined;
     host.recordExecutionTransport?.("ai-sdk");
@@ -214,7 +216,6 @@ export class AiSdkAgentAdapter<TOOLS extends ToolSet = ToolSet> implements Agent
             adapterTransport: "ai-sdk",
           });
           phase = "model-call";
-          host.publish({ type: "model_request_sent" });
           const turn = await this.executeModelCall({
             model: runtime.model,
             system: prepared.system,
@@ -223,6 +224,7 @@ export class AiSdkAgentAdapter<TOOLS extends ToolSet = ToolSet> implements Agent
             reasoning: state.reasoning,
             providerOptions: state.providerOptions,
             download: this.download,
+            beforeProviderDispatch: this.beforeProviderDispatch,
             maxRetries: runtime.streamTextMaxRetries ?? this.maxRetries,
             abortSignal: host.signal(),
             host: {
@@ -264,14 +266,12 @@ export class AiSdkAgentAdapter<TOOLS extends ToolSet = ToolSet> implements Agent
               )
             : Result.ok(0);
           if (execution.isErr()) return signalExternalToolCallHost(execution.error);
-          const recoverFromLength = turn.finishReason === "length" && !lengthRecoveryAttempted;
-          if (recoverFromLength) lengthRecoveryAttempted = true;
           return await host.finishBoundary({
             finishReason: turn.finishReason,
             modelInputMessages: turn.modelInputMessages,
             executedToolCallCount: execution.value,
             naturallyRequiresContinuation: hasLocalTools || hasCompletedToolExchange,
-            ...(recoverFromLength ? { continuationMessage: lengthRecoveryContinueMessage() } : {}),
+            ...lengthRecovery.after(turn.finishReason),
           });
         }),
       );

@@ -1,6 +1,7 @@
 import type { OperationAndCleanupFailed } from "@stanley2058/lilac-utils/error-capture";
 import type { BlobHandleV1, BlobRefV1, BlobResolveError } from "@stanley2058/lilac-blob-storage";
 import { TaggedError, type Result } from "better-result";
+import type { AnswerStoreFailed } from "./answer-store";
 
 export const REQUEST_DELIVERY_RESOLVE_TIMEOUT_MS = 60_000 as const;
 
@@ -87,6 +88,20 @@ export type RequestDeliveryState =
   | { readonly state: "prepared" | "accepted" }
   | { readonly state: "terminal"; readonly outcome: RequestDeliveryTerminalOutcome };
 
+/** What became of a message of a user. A withdrawn one gets no request. */
+export type RequestDeliveryInputMessage =
+  | {
+      readonly kind: "request";
+      readonly requestDeliveryId: string;
+      readonly requestId: string;
+      readonly hasEnded: boolean;
+      /** Whether nothing stored says that a run of the request had the message. It can wait, or have ended before that. */
+      readonly isUnread: boolean;
+      /** The message was for this request before, but came too late for it. */
+      readonly missedRequestId?: string;
+    }
+  | { readonly kind: "withdrawn" };
+
 export type RequestOutputLifecycle<TMetadata> = {
   readonly requestDeliveryId: string;
   readonly requestId: string;
@@ -159,6 +174,7 @@ export type RequestDeliveryStoreError =
   | RequestDeliveryConflict
   | RequestDeliveryNotFound
   | RequestDeliveryInvalidTransition
+  | AnswerStoreFailed
   | OperationAndCleanupFailed;
 
 export type RequestDeliveryPrepareResult<TEnvelope> = {

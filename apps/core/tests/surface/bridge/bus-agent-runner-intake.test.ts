@@ -3,10 +3,19 @@ import {
   createNativeOutputPublisher,
   NativeOutputPublishFailed,
 } from "@stanley2058/lilac-surface-native/output";
-import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import {
+  DurableWorkflowSqliteDriverFailure,
+  DurableWorkflowStore,
+} from "@stanley2058/lilac-workflow/durable-workflow-store";
 import { WorkflowLiveParentBridge } from "@stanley2058/lilac-workflow/workflow-live-parent-bridge";
 import { WorkflowSubagentDispatcher } from "@stanley2058/lilac-workflow/workflow-subagent-dispatcher";
-import { WorkflowEngine } from "@stanley2058/lilac-workflow/workflow-engine";
+import {
+  captureWorkflowIdleCancellationPublication,
+  WorkflowEngine,
+} from "@stanley2058/lilac-workflow/workflow-engine";
+import { createTestAnswers } from "../../../../../packages/request-delivery/tests/helpers/answer-store";
+import { AnswerStoreFailed } from "@stanley2058/lilac-request-delivery/answer-store";
+import { createTargetFixture } from "../../tools/agent-target-fixture";
 import { subagentTools } from "../../../src/tools/subagent";
 import { describe, expect, it, jest, spyOn } from "bun:test";
 import path from "node:path";
@@ -15,15 +24,24 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
   createLilacBus,
+  repeatPublications,
+  EventDeliveryTransportFailed,
   EventPublishTransportFailed,
+  type EventDeliveryDoneError,
   lilacEventTypes,
   outReqTopic,
   type NativeOutputEvent,
 } from "@stanley2058/lilac-event-bus";
-import { parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
+import { CorruptPersistedFields, parseCoreConfigV2ToUniversal } from "@stanley2058/lilac-utils";
 import { APICallError, jsonSchema, tool, type ModelMessage, type ToolSet } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { Result } from "better-result";
+import { Result, type Result as ResultType } from "better-result";
+import {
+  RequestDeliveryCodecFailure,
+  RequestDeliverySqliteFailure,
+  coreAcceptedRequestWorkSchema,
+  type CoreAcceptedRequestWork,
+} from "@stanley2058/lilac-request-delivery";
 import { AiSdkPiAgent } from "@stanley2058/lilac-agent";
 import { createToolResultArtifactStore } from "@stanley2058/lilac-tool-results/core-artifact-store";
 import type { CoreToolPluginManager } from "../../../src/plugins";
@@ -35,6 +53,7 @@ import {
 } from "../../../../../packages/event-bus/tests/helpers/result-raw-bus";
 import type { BusAgentRunnerRequestDelivery } from "../../../src/surface/bridge/bus-agent-runner";
 import { nativeFailure } from "@stanley2058/lilac-native-store/errors";
+import type { NativeRunnerLifecycle } from "@stanley2058/lilac-surface-native/runner-port";
 import {
   acceptedRunnerDelivery,
   fictionalModelConfig,
@@ -43,6 +62,7 @@ import {
   originRaw,
   scriptedModelConfig,
   startScriptedRunner,
+  temporaryTranscriptStore,
   throwPanic,
   FICTIONAL_OPENAI_MODELS,
   TEST_BLOB_STORE,
@@ -80,6 +100,7 @@ describe("startBusAgentRunner production path", () => {
         blobStore: TEST_BLOB_STORE,
         store,
         subscriptionId: "heartbeat-parent",
+        unfinishedRequestIds: () => Result.ok([]),
       });
       await bridge.start();
       const dispatcher = WorkflowSubagentDispatcher.create({
@@ -1261,10 +1282,12 @@ describe("storage errors at intake", () => {
 
   function failingDelivery(failures: (requestDeliveryId: string, attempt: number) => boolean) {
     const attempts = new Map<string, number>();
+    const ended = new Set<string>();
     const outcomes: unknown[] = [];
     const streamIds: (string | undefined)[] = [];
     const accepted = new Map<string, Parameters<typeof acceptedRunnerDelivery>[0]>();
     const requestDelivery = {
+      replaceAcceptedWork: () => Result.ok(undefined),
       handleDelivery: async (requestDeliveryId: string, streamId?: string) => {
         streamIds.push(streamId);
         const attempt = (attempts.get(requestDeliveryId) ?? 0) + 1;
@@ -1275,10 +1298,12 @@ describe("storage errors at intake", () => {
         }
         return { disposition: "accepted", record: acceptedRunnerDelivery(record) };
       },
-      terminalize: async ({ outcome }: { outcome: unknown }) => {
-        outcomes.push(outcome);
+      terminalize: async (end: { requestDeliveryId: string; outcome: unknown }) => {
+        ended.add(end.requestDeliveryId);
+        outcomes.push(end.outcome);
         return Result.ok(undefined);
       },
+      hasEnded: (requestDeliveryId: string) => Result.ok(ended.has(requestDeliveryId)),
     } as unknown as BusAgentRunnerRequestDelivery;
     return { accepted, attempts, outcomes, requestDelivery, streamIds };
   }
@@ -1406,6 +1431,296 @@ describe("storage errors at intake", () => {
     expect(storage.outcomes).toEqual([{ kind: "failed", code: "intake-failed" }]);
   });
 
+  const storedRequest = (headers: Readonly<Record<string, string>>) =>
+    JSON.stringify({ json: { headers, data: { queue: "a mode of another version" } } });
+
+  it("shares a single numbered failure between damaged recovery and the last bus attempt", async () => {
+    const storage = failingDelivery(() => true);
+    const { answers } = createTestAnswers();
+    const record = deadLetteredRecord("discord:channel:question", "channel");
+    await using harness = await startScriptedRunner({
+      answers,
+      requestDelivery: storage.requestDelivery,
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const output = await observeOutput(harness.bus, record.requestId);
+    const damaged = harness.runner.endDamagedRequest({
+      requestDeliveryId: record.requestDeliveryId,
+      requestId: record.requestId,
+      storedJson: "{",
+      error: new RequestDeliveryCodecFailure({ message: "Synthetic damage" }),
+    });
+    const last = harness.runner.endDeadLetteredRequest(record, "1-0");
+    for (const result of await Promise.all([damaged, last])) result.unwrap();
+    expect(answers.get(record.requestId).unwrap()?.run).toBe(1);
+    expect(output).toEqual([
+      {
+        type: lilacEventTypes.EvtAgentOutputResponseText,
+        data: { run: 1, finalText: `Error: ${failureText}` },
+      },
+    ]);
+    expect(storage.outcomes).toEqual([{ kind: "failed", code: "record-damaged" }]);
+  });
+
+  it("stores the failure's number before publishing even if the first write fails", async () => {
+    const storage = failingDelivery(() => true);
+    const { answers } = createTestAnswers();
+    const record = deadLetteredRecord("discord:channel:question", "channel");
+    await using harness = await startScriptedRunner({
+      answers,
+      requestDelivery: storage.requestDelivery,
+      retryClock: { now: () => 0, sleep: async () => undefined },
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const output = await observeOutput(harness.bus, record.requestId);
+    spyOn(answers, "beginRun").mockReturnValueOnce(
+      Result.err(new AnswerStoreFailed({ code: "SQLITE_FULL", message: "database is full" })),
+    );
+    (await harness.runner.endDeadLetteredRequest(record, "1-0")).unwrap();
+    expect(output).toEqual([
+      {
+        type: lilacEventTypes.EvtAgentOutputResponseText,
+        data: { run: 1, finalText: `Error: ${failureText}` },
+      },
+    ]);
+  });
+
+  it("leaves intake uncommitted during shutdown and retains its notice number on redelivery", async () => {
+    const storage = failingDelivery(() => true);
+    const { answers } = createTestAnswers();
+    const record = deadLetteredRecord("discord:channel:question", "channel");
+    const retry = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const params = {
+      answers,
+      requestDelivery: storage.requestDelivery,
+      doStream: async () => level1TextStep("must not run"),
+    };
+    await using harness = await startScriptedRunner({
+      ...params,
+      retryClock: {
+        now: () => 0,
+        sleep: async () => {
+          retry.resolve();
+          await release.promise;
+        },
+      },
+    });
+    spyOn(storage.requestDelivery, "terminalize").mockResolvedValueOnce(
+      Result.err(
+        new RequestDeliverySqliteFailure({ code: "SQLITE_FULL", message: "database is full" }),
+      ),
+    );
+    const first = harness.runner.endDeadLetteredRequest(record, "1-0");
+    await retry.promise;
+    const repeated = harness.runner.endDeadLetteredRequest(record, "1-0");
+    await harness.runner.stop();
+    release.resolve();
+    for (const result of await Promise.all([first, repeated])) expect(result.isErr()).toBe(true);
+    expect(storage.outcomes).toEqual([]);
+    await using restarted = await startScriptedRunner(params);
+    (await restarted.runner.endDeadLetteredRequest(record, "1-0")).unwrap();
+    expect(answers.get(record.requestId).unwrap()?.run).toBe(1);
+    expect(storage.outcomes).toEqual([{ kind: "failed", code: "intake-failed" }]);
+  });
+
+  it("keeps a settled failure after a transient answer lookup error", async () => {
+    const storage = failingDelivery(() => true);
+    const { answers, beginRun } = createTestAnswers();
+    const record = deadLetteredRecord("discord:channel:question", "channel");
+    const { requestId, requestDeliveryId } = record;
+    const { run } = beginRun({ requestId, delivery: requestDeliveryId });
+    answers.settle({ requestId, run }).unwrap();
+    await using harness = await startScriptedRunner({
+      answers,
+      requestDelivery: storage.requestDelivery,
+      retryClock: { now: () => 0, sleep: async () => undefined },
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const output = await observeOutput(harness.bus, requestId);
+    spyOn(answers, "get").mockReturnValueOnce(
+      Result.err(new AnswerStoreFailed({ code: "SQLITE_BUSY", message: "database is locked" })),
+    );
+    (await harness.runner.endDeadLetteredRequest(record, "1-0")).unwrap();
+    expect(answers.get(requestId).unwrap()).toMatchObject({ run, settledRun: run });
+    expect(output).toEqual([]);
+    expect(storage.outcomes).toEqual([{ kind: "failed", code: "intake-failed" }]);
+  });
+
+  it("retries a failed end lookup before announcing a request that already ended", async () => {
+    const storage = failingDelivery(() => true);
+    const record = deadLetteredRecord("discord:channel:question", "channel");
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      retryClock: { now: () => 0, sleep: async () => undefined },
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const output = await observeOutput(harness.bus, record.requestId);
+    spyOn(storage.requestDelivery, "hasEnded")
+      .mockReturnValueOnce(
+        Result.err(
+          new RequestDeliverySqliteFailure({ code: "SQLITE_BUSY", message: "database is locked" }),
+        ),
+      )
+      .mockReturnValue(Result.ok(true));
+    (await harness.runner.endDeadLetteredRequest(record, "1-0")).unwrap();
+    expect(output).toEqual([]);
+    expect(storage.outcomes).toEqual([]);
+  });
+
+  it.each([
+    {
+      name: "its Discord wake record names",
+      requestId: "discord:channel:message:wake:scheduled",
+      storedJson: storedRequest({
+        request_id: "discord:channel:message:wake:scheduled",
+        session_id: "channel",
+        request_client: "discord",
+      }),
+      route: { session_id: "channel", request_client: "discord" },
+    },
+    {
+      name: "its record names",
+      requestId: "req:damaged",
+      storedJson: storedRequest({
+        request_id: "req:damaged",
+        session_id: "session of the record",
+        request_client: "discord",
+      }),
+      route: { session_id: "session of the record", request_client: "discord" },
+    },
+    {
+      name: "its Discord ID names",
+      requestId: "queued:discord:channel:message",
+      storedJson: "{",
+      route: { session_id: "channel", request_client: "discord" },
+    },
+    {
+      name: "its GitHub ID names",
+      requestId: "github:owner/repo#7:12",
+      storedJson: null,
+      route: { session_id: "owner/repo#7", request_client: "github" },
+    },
+  ])("ends a damaged request and tells the user whom $name", async (request) => {
+    const storage = failingDelivery(() => true);
+    const bus = createLilacBus(createInMemoryRawBus());
+    await using harness = await startScriptedRunner({
+      bus,
+      requestDelivery: storage.requestDelivery,
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const { requestId, storedJson } = request;
+    const lifecycle = await harness.observe(requestId);
+    const output = await observeOutput(bus, requestId);
+    const publish = spyOn(bus, "publish");
+    const ended = await harness.runner.endDamagedRequest({
+      requestDeliveryId: crypto.randomUUID(),
+      requestId,
+      storedJson,
+      error: new RequestDeliveryCodecFailure({ message: "Synthetic damage" }),
+    });
+    const routes = publish.mock.calls.map(([, , options]) => options?.headers);
+    publish.mockRestore();
+
+    expect(ended.isOk()).toBe(true);
+    await expect(lifecycle.terminal).resolves.toBe("failed");
+    expect(output).toEqual([
+      {
+        type: lilacEventTypes.EvtAgentOutputResponseText,
+        data: { finalText: `Error: ${failureText}` },
+      },
+    ]);
+    expect(routes.length).toBeGreaterThan(0);
+    for (const headers of routes)
+      expect(headers).toMatchObject({ ...request.route, request_id: requestId });
+    expect(storage.outcomes).toEqual([{ kind: "failed", code: "record-damaged" }]);
+  });
+
+  it.each([
+    {
+      name: "replies to its message",
+      storedJson: JSON.stringify({
+        json: {
+          headers: {
+            request_id: "discord:channel:question",
+            session_id: "channel",
+            request_client: "discord",
+          },
+          data: { raw: originRaw("discord", "user", "channel", "steer") },
+        },
+      }),
+      noticeId: () => "discord:channel:steer",
+    },
+    {
+      name: "replies to none when nothing names its message",
+      storedJson: "{",
+      noticeId: (requestDeliveryId: string) => `req:${requestDeliveryId}`,
+    },
+  ])(
+    "tells of a damaged steer beside the answer that has its ID, and $name",
+    async ({ storedJson, noticeId }) => {
+      const { answers, beginRun } = createTestAnswers();
+      const requestId = "discord:channel:question";
+      beginRun({ requestId, delivery: "answered" });
+      const bus = createLilacBus(createInMemoryRawBus());
+      await using harness = await startScriptedRunner({
+        bus,
+        answers,
+        requestDelivery: failingDelivery(() => true).requestDelivery,
+        doStream: async () => level1TextStep("must not run"),
+      });
+      const requestDeliveryId = crypto.randomUUID();
+      const answer = await observeOutput(bus, requestId);
+      const notice = await observeOutput(bus, noticeId(requestDeliveryId));
+      const ended = await harness.runner.endDamagedRequest({
+        requestDeliveryId,
+        requestId,
+        storedJson,
+        error: new RequestDeliveryCodecFailure({ message: "Synthetic damage" }),
+      });
+
+      expect(ended.isOk()).toBe(true);
+      expect(notice).toEqual([
+        {
+          type: lilacEventTypes.EvtAgentOutputResponseText,
+          data: { run: 1, finalText: `Error: ${failureText}` },
+        },
+      ]);
+      expect(answer).toEqual([]);
+      expect(answers.get(requestId).unwrap()).toMatchObject({
+        run: 1,
+        requestDeliveryId: "answered",
+      });
+    },
+  );
+
+  it("ends a damaged request that names no user, and lets its web thread go on", async () => {
+    const storage = failingDelivery(() => true);
+    const rejected: string[] = [];
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      nativeExecution: {
+        validate: () => Result.ok({ safetyMode: "trusted" as const }),
+        settled: async () => Result.ok(undefined),
+        rejected: async (requestDeliveryId) => {
+          rejected.push(requestDeliveryId);
+          return Result.ok(undefined);
+        },
+      },
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const requestDeliveryId = crypto.randomUUID();
+    const ended = await harness.runner.endDamagedRequest({
+      requestDeliveryId,
+      requestId: "req:damaged",
+      storedJson: "{",
+      error: new RequestDeliveryCodecFailure({ message: "Synthetic damage" }),
+    });
+    expect(ended.isOk()).toBe(true);
+    expect(storage.outcomes).toEqual([{ kind: "failed", code: "record-damaged" }]);
+    expect(rejected).toEqual([requestDeliveryId]);
+  });
+
   it.each([
     { name: "repeats", cause: "Connection is closed.", published: "failed" },
     { name: "gives up", cause: "WRONGTYPE Operation against a key", published: undefined },
@@ -1413,7 +1728,7 @@ describe("storage errors at intake", () => {
     const storage = failingDelivery(() => true);
     const bus = createLilacBus(createInMemoryRawBus());
     await using harness = await startScriptedRunner({
-      bus,
+      bus: repeatPublications(bus, new AbortController().signal),
       requestDelivery: storage.requestDelivery,
       doStream: async () => level1TextStep("must not run"),
     });
@@ -1437,6 +1752,65 @@ describe("storage errors at intake", () => {
     if (published) await lifecycle.terminal;
     expect(lifecycle.states.at(-1)).toBe(published);
     expect(storage.outcomes).toEqual([{ kind: "failed", code: "intake-failed" }]);
+  });
+
+  it("leaves a dead-lettered request to the next start when Core stops during an outage", async () => {
+    const storage = failingDelivery(() => true);
+    const publications = new AbortController();
+    const raw = createInMemoryRawBus({
+      onPublish: () => {
+        publications.abort();
+        throw new Error("Connection is closed.");
+      },
+    });
+    await using harness = await startScriptedRunner({
+      bus: repeatPublications(createLilacBus(raw), publications.signal),
+      requestDelivery: storage.requestDelivery,
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const ended = await harness.runner.endDeadLetteredRequest(
+      deadLetteredRecord("discord:dead-lettered-stop:input", "dead-lettered-stop"),
+      "1-0",
+    );
+    expect(ended.match({ ok: () => null, err: ({ _tag }) => _tag })).toBe(
+      "BusAgentRunnerRecoveryStopped",
+    );
+    expect(storage.outcomes).toEqual([]);
+  });
+
+  it("reports the end of its request subscription as fatal, but not its own stop", async () => {
+    const reports: string[] = [];
+    const told = Promise.withResolvers<void>();
+    const end = Promise.withResolvers<ResultType<void, EventDeliveryDoneError>>();
+    const raw = createInMemoryRawBus();
+    const subscribe = raw.subscribe.bind(raw);
+    raw.subscribe = async (topic, ...rest) => {
+      const started = await subscribe(topic, ...rest);
+      return started.map((subscription) => ({ ...subscription, done: end.promise }));
+    };
+    const reportFatalPanic = (panic: Error): void => {
+      reports.push(panic.message);
+      told.resolve();
+    };
+    const harness = await startScriptedRunner({ bus: createLilacBus(raw), reportFatalPanic });
+    end.resolve(
+      Result.err(
+        new EventDeliveryTransportFailed({
+          cause: new Error("WRONGTYPE Operation against a key"),
+          operation: "read",
+          message: "Redis delivery read failed",
+        }),
+      ),
+    );
+    await told.promise;
+    expect(reports).toEqual(["The request subscription of the agent runner has ended"]);
+    await harness.close().catch(() => undefined);
+
+    const other = await startScriptedRunner({
+      reportFatalPanic: ({ message }) => reports.push(message),
+    });
+    await other.close();
+    expect(reports).toHaveLength(1);
   });
 
   it("keeps a dead-lettered native request for the next start when its text is not published", async () => {
@@ -1537,6 +1911,57 @@ describe("storage errors at intake", () => {
     return runId;
   }
 
+  it("records a workflow receipt when a cancel arrives before the queued agent starts", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "workflow-queued-cancel-"));
+    const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let calls = 0;
+    await using harness = await startScriptedRunner({
+      durableWorkflowStore: store,
+      doStream: async () => {
+        calls++;
+        started.resolve();
+        await release.promise;
+        return level1TextStep("done");
+      },
+    });
+    const engine = delegatingEngine(harness.bus, store, root);
+    const sessionId = "sub:channel:named:audit";
+    try {
+      await harness.publish({ requestId: "first", sessionId, text: "hold this session" });
+      await started.promise;
+      await engine.start();
+      const runId = await delegateToAgent(store, root);
+      const operation = () => store.listOperations(runId).unwrap()[0];
+      await waitFor(() => operation()?.state === "dispatched");
+      const requestId = operation()!.requestId!;
+      const { dispatchEpoch } = store.getWorkflowRequestDispatchPolicy(requestId).unwrap()!;
+      const lifecycle = await harness.observe(requestId);
+      (
+        await captureWorkflowIdleCancellationPublication(harness.bus, {
+          requestId,
+          sessionId,
+          dispatchEpoch,
+        })
+      ).unwrap();
+      await waitFor(() => lifecycle.states.includes("cancelled"));
+      expect(store.getWorkflowRequestTerminalReceipt(requestId).unwrap()).toMatchObject({
+        requestId,
+        dispatchEpoch,
+        state: "cancelled",
+        detail: "cancelled while queued",
+      });
+      expect(calls).toBe(1);
+    } finally {
+      release.resolve();
+      await harness.runner.waitForIdle();
+      await engine.stop();
+      store.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("fails the agent operation of a workflow whose request cannot be stored", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "workflow-intake-failed-"));
     const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
@@ -1557,6 +1982,337 @@ describe("storage errors at intake", () => {
       expect(store.listOperations(runId).unwrap()).toEqual([
         expect.objectContaining({ kind: "agent", state: "failed", error: failureText }),
       ]);
+    } finally {
+      await engine.stop();
+      store.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { name: "the prompt, which says nothing any more", isPrompt: true, storedJson: () => "{" },
+    {
+      name: "the prompt, which still has its headers",
+      isPrompt: true,
+      storedJson: (headers: unknown) => JSON.stringify({ json: { headers } }),
+    },
+    { name: "only a steer", isPrompt: false, storedJson: () => "{" },
+  ])(
+    "tells a workflow that its agent is gone when a restart finds $name damaged",
+    async (damaged) => {
+      const root = await mkdtemp(path.join(tmpdir(), "workflow-damaged-"));
+      const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
+      // The runner does not get the prompt, because only the damaged record is left of it.
+      const bus = createLilacBus(createInMemoryRawBus());
+      const publish = spyOn(bus, "publish");
+      const storage = failingDelivery(() => true);
+      await using harness = await startScriptedRunner({
+        requestDelivery: storage.requestDelivery,
+        durableWorkflowStore: store,
+        doStream: async () => level1TextStep("must not run"),
+      });
+      const engine = delegatingEngine(bus, store, root);
+      try {
+        await engine.start();
+        const runId = await delegateToAgent(store, root);
+        const prompt = () =>
+          publish.mock.calls.find(([type]) => type === lilacEventTypes.CmdRequestMessage);
+        await waitFor(() => prompt() !== undefined);
+        const [, data, options] = prompt()!;
+        const { requestDeliveryId } = data as { requestDeliveryId: string };
+
+        const ended = await harness.runner.endDamagedRequest({
+          requestDeliveryId: damaged.isPrompt ? requestDeliveryId : crypto.randomUUID(),
+          requestId: options!.headers!.request_id!,
+          storedJson: damaged.storedJson(options!.headers),
+          error: new RequestDeliveryCodecFailure({ message: "Synthetic damage" }),
+        });
+        expect(ended.isOk()).toBe(true);
+        expect(storage.outcomes).toHaveLength(1);
+        if (!damaged.isPrompt) {
+          expect(store.listOperations(runId).unwrap()[0]?.state).toBe("dispatched");
+          return;
+        }
+        await waitFor(() => store.getRun(runId).unwrap()?.state === "failed");
+        expect(store.listOperations(runId).unwrap()).toEqual([
+          expect.objectContaining({ kind: "agent", state: "failed", error: failureText }),
+        ]);
+      } finally {
+        await engine.stop();
+        store.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("tells only the parent about an unreadable input to its child", async () => {
+    const fixture = createTargetFixture();
+    const { answers, database } = createTestAnswers();
+    const storage = failingDelivery(() => true);
+    try {
+      const child = fixture.seedRun({ id: "work", subagent: { parentSessionId: "parent" } });
+      await using harness = await startScriptedRunner({
+        answers,
+        requestDelivery: storage.requestDelivery,
+        durableWorkflowStore: fixture.store,
+        doStream: async () => level1TextStep("must not run"),
+      });
+      const damaged = {
+        requestDeliveryId: crypto.randomUUID(),
+        requestId: child.requestId,
+        storedJson: "{",
+        error: new RequestDeliveryCodecFailure({ message: "Synthetic damage" }),
+      };
+      (await harness.runner.endDamagedRequest(damaged)).unwrap();
+      expect(storage.outcomes).toEqual([{ kind: "failed", code: "record-damaged" }]);
+      const [notice] = answers.pendingDisruptions("parent").unwrap();
+      expect(notice?.key).toBe(`child:${damaged.requestDeliveryId}`);
+      expect(notice?.text).toContain(child.runId);
+      expect(notice?.text).toContain("running");
+      expect(notice?.text).toContain("no confirmed result");
+      expect(answers.pendingDisruptions(child.childSessionId).unwrap()).toEqual([]);
+    } finally {
+      fixture.close();
+      database.close();
+    }
+  });
+
+  it.each([
+    {
+      name: "keeps a damaged request while the database refuses to say who waits for it",
+      error: new DurableWorkflowSqliteDriverFailure({
+        code: "SQLITE_BUSY",
+        message: "database is locked",
+      }),
+      outcomes: [],
+    },
+    {
+      name: "ends a damaged request when what it says of who waits is damaged too",
+      error: new CorruptPersistedFields({
+        table: "workflow_request_dispatches",
+        field: "policy_json",
+        version: 1,
+        issueCode: "malformed-json",
+        recordId: "wfr:run:step:0",
+        message: "Synthetic damage",
+      }),
+      outcomes: [{ kind: "failed", code: "record-damaged" }],
+    },
+  ])("$name", async ({ error, outcomes }) => {
+    const root = await mkdtemp(path.join(tmpdir(), "workflow-damaged-unread-"));
+    const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
+    store.getWorkflowRequestDispatchOfPrompt = () => Result.err(error);
+    const storage = failingDelivery(() => true);
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      durableWorkflowStore: store,
+      doStream: async () => level1TextStep("must not run"),
+    });
+    try {
+      const ended = await harness.runner.endDamagedRequest({
+        requestDeliveryId: crypto.randomUUID(),
+        requestId: "wfr:run:step:0",
+        storedJson: "{",
+        error: new RequestDeliveryCodecFailure({ message: "Synthetic damage" }),
+      });
+      expect(ended.isOk()).toBe(outcomes.length > 0);
+      expect(storage.outcomes).toEqual([...outcomes]);
+    } finally {
+      store.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["once", 1],
+    ["for good", Number.POSITIVE_INFINITY],
+  ])(
+    "publishes no end of a workflow agent before its receipt, refused %s",
+    async (_name, refusals) => {
+      const root = await mkdtemp(path.join(tmpdir(), "workflow-receipt-"));
+      const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
+      const record = store.recordWorkflowRequestTerminal.bind(store);
+      let attempts = 0;
+      store.recordWorkflowRequestTerminal = (input) => {
+        attempts += 1;
+        if (attempts <= refusals) throw new Error("disk I/O error");
+        return record(input);
+      };
+      let waited = 0;
+      const answered = Promise.withResolvers<void>();
+      await using harness = await startScriptedRunner({
+        durableWorkflowStore: store,
+        retryClock: {
+          now: () => waited,
+          sleep: async (durationMs) => {
+            waited += durationMs;
+          },
+        },
+        doStream: async () => {
+          answered.resolve(undefined);
+          return level1TextStep("done");
+        },
+      });
+      const engine = delegatingEngine(harness.bus, store, root);
+      try {
+        await engine.start();
+        const runId = await delegateToAgent(store, root);
+        await answered.promise;
+        await harness.runner.waitForIdle();
+
+        if (refusals === 1) {
+          await waitFor(() => store.getRun(runId).unwrap()?.state === "succeeded");
+          expect(attempts).toBe(2);
+          return;
+        }
+        expect(attempts).toBeGreaterThan(2);
+        expect(store.listOperations(runId).unwrap()[0]?.state).toBe("running");
+      } finally {
+        await engine.stop();
+        store.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["resolved", "failed"] as const)(
+    "keeps the transcript of a %s workflow agent whose request is resumed after its receipt",
+    async (state) => {
+      const root = await mkdtemp(path.join(tmpdir(), "workflow-ended-again-"));
+      const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
+      await using transcripts = await temporaryTranscriptStore();
+      let modelCalls = 0;
+      await using harness = await startScriptedRunner({
+        durableWorkflowStore: store,
+        transcriptStore: transcripts.store,
+        doStream: async () => {
+          modelCalls += 1;
+          if (state === "failed") throw new Error("the provider is gone");
+          return level1TextStep("The login flow leaks a token.");
+        },
+      });
+      const prompt = Promise.withResolvers<CoreAcceptedRequestWork>();
+      const subscribed = await harness.bus.subscribeTopic(
+        "cmd.request",
+        { mode: "tail", offset: { type: "begin" } },
+        async (message) => {
+          if (message.type !== lilacEventTypes.CmdRequestMessage) return Result.ok(undefined);
+          const { headers, data } = message;
+          prompt.resolve(
+            coreAcceptedRequestWorkSchema.parse({
+              requestDeliveryId: data.requestDeliveryId,
+              requestId: headers?.request_id,
+              sessionId: headers?.session_id,
+              requestClient: headers?.request_client,
+              headers,
+              data,
+            }),
+          );
+          return Result.ok(undefined);
+        },
+        () => "commit",
+      );
+      const subscription = subscribed.unwrap();
+      const engine = delegatingEngine(harness.bus, store, root);
+      try {
+        await engine.start();
+        await delegateToAgent(store, root);
+        const work = await prompt.promise;
+        const { requestId, requestDeliveryId } = work;
+        const receipt = () => store.getWorkflowRequestTerminalReceipt(requestId).unwrap();
+        await waitFor(() => receipt() !== null);
+        await harness.runner.waitForIdle();
+        const saved = transcripts.store.getRequestTranscript({ requestId }).unwrap();
+        const callsBefore = modelCalls;
+        const lifecycle = await harness.observe(requestId);
+
+        const resumed = await harness.runner.resumeAcceptedDelivery({
+          requestDeliveryId,
+          requestId,
+          state: "accepted",
+          inputReferences: [],
+          createdAt: 1,
+          acceptedAt: 2,
+          work,
+        });
+        resumed.unwrap();
+        await harness.runner.waitForIdle();
+        const ends = () => lifecycle.states.filter((value) => value !== "running");
+        await waitFor(() => ends().length === 2);
+
+        expect(ends()).toEqual([state, state]);
+        expect(saved?.messages.length).toBeGreaterThan(0);
+        expect(transcripts.store.getRequestTranscript({ requestId }).unwrap()).toEqual(saved);
+        expect(receipt()?.state).toBe(state);
+        expect(modelCalls).toBe(callsBefore);
+      } finally {
+        await subscription.stop();
+        await engine.stop();
+        store.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("runs a workflow agent whose claim the database refused once", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "workflow-refused-claim-"));
+    const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
+    const claimed = spyOn(store, "claimWorkflowRequest").mockImplementationOnce(() => {
+      throw new DurableWorkflowSqliteDriverFailure({ code: "SQLITE_FULL", message: "full" });
+    });
+    await using harness = await startScriptedRunner({
+      durableWorkflowStore: store,
+      doStream: async () => level1TextStep("found it"),
+    });
+    const engine = delegatingEngine(harness.bus, store, root);
+    try {
+      await engine.start();
+      const runId = await delegateToAgent(store, root);
+      const run = () => store.getRun(runId).unwrap();
+      await waitFor(() => !["queued", "running"].includes(run()?.state ?? ""));
+
+      expect(run()).toMatchObject({ state: "succeeded", result: "found it" });
+      expect(claimed).toHaveBeenCalledTimes(2);
+    } finally {
+      await engine.stop();
+      store.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { what: "that fails before its claim", refusesIntake: false },
+    { what: "that intake cannot take in while its claim is refused", refusesIntake: true },
+  ])("stores the end of a workflow agent $what", async ({ refusesIntake }) => {
+    const root = await mkdtemp(path.join(tmpdir(), "workflow-unclaimed-end-"));
+    const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
+    spyOn(store, "claimWorkflowRequest").mockImplementationOnce(() => {
+      throw new DurableWorkflowSqliteDriverFailure({ code: "SQLITE_FULL", message: "full" });
+    });
+    await using harness = await startScriptedRunner({
+      durableWorkflowStore: store,
+      doStream: async () => level1TextStep("must not run"),
+      ...(refusesIntake
+        ? { requestDelivery: failingDelivery(() => true).requestDelivery }
+        : {
+            workflowLiveParentBridge: {
+              registerParent: () => {
+                throw new Error("no parent");
+              },
+            } as unknown as WorkflowLiveParentBridge,
+          }),
+    });
+    const engine = delegatingEngine(harness.bus, store, root);
+    try {
+      await engine.start();
+      const runId = await delegateToAgent(store, root);
+      await waitFor(() => store.getRun(runId).unwrap()?.state === "failed");
+
+      const requestId = store.listOperations(runId).unwrap()[0]?.requestId ?? "";
+      expect(store.getWorkflowRequestTerminalReceipt(requestId).unwrap()).toMatchObject({
+        state: "failed",
+        detail: refusesIntake ? failureText : expect.stringContaining("no parent"),
+      });
     } finally {
       await engine.stop();
       store.close();
@@ -1620,6 +2376,69 @@ describe("storage errors at intake", () => {
     }
   });
 
+  it("ends a workflow agent that waits for its subagents when it loses its claim", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "workflow-lost-claim-"));
+    const store = new DurableWorkflowStore(migratedWorkflowDb(path.join(root, "workflow.db")));
+    const waiting = Promise.withResolvers<void>();
+    const beats: (() => void)[] = [];
+    const startInterval = globalThis.setInterval;
+    const intervals = spyOn(globalThis, "setInterval").mockImplementation(((
+      run: () => void,
+      delayMs: number,
+    ) => {
+      if (delayMs === 10_000) beats.push(run);
+      return startInterval(run, delayMs);
+    }) as typeof setInterval);
+    let modelCalls = 0;
+    await using harness = await startScriptedRunner({
+      durableWorkflowStore: store,
+      workflowLiveParentBridge: {
+        registerParent: () => ({
+          ready: Promise.resolve(),
+          snapshot: () => ({
+            signalVersion: 0,
+            hasPendingCompletions: false,
+            hasOutstandingRuns: true,
+          }),
+          waitForSignalSince: async (_version: number, signal: AbortSignal) => {
+            waiting.resolve(undefined);
+            await new Promise<void>((resolve) => {
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+          },
+          listUnreadIdentities: () => [],
+          listRead: () => [],
+          acknowledge: () => undefined,
+          cancelAll: async () => undefined,
+          close: async () => undefined,
+        }),
+      } as unknown as WorkflowLiveParentBridge,
+      doStream: async () => {
+        modelCalls += 1;
+        return level1TextStep("I wait for my subagents.");
+      },
+    });
+    const engine = delegatingEngine(harness.bus, store, root);
+    try {
+      await engine.start();
+      const runId = await delegateToAgent(store, root);
+      await waiting.promise;
+      const requestId = store.listOperations(runId).unwrap()[0]?.requestId ?? "";
+      const lifecycle = await harness.observe(requestId);
+
+      spyOn(store, "refreshWorkflowRequestClaim").mockReturnValue(false);
+      for (const beat of beats) beat();
+
+      await expect(lifecycle.terminal).resolves.toBe("cancelled");
+      expect(modelCalls).toBe(1);
+    } finally {
+      intervals.mockRestore();
+      await engine.stop();
+      store.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the running request when input that joins it cannot be stored", async () => {
     const modelStarted = Promise.withResolvers<void>();
     const releaseModel = Promise.withResolvers<void>();
@@ -1670,6 +2489,67 @@ describe("storage errors at intake", () => {
     }
   });
 
+  it("replies to a Discord steer that cannot be stored while its request runs", async () => {
+    const modelStarted = Promise.withResolvers<void>();
+    const releaseModel = Promise.withResolvers<void>();
+    const activeDeliveryId = crypto.randomUUID();
+    const storage = failingDelivery((requestDeliveryId) => requestDeliveryId !== activeDeliveryId);
+    await using harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      doStream: async () => {
+        modelStarted.resolve(undefined);
+        await releaseModel.promise;
+        return level1TextStep("answer");
+      },
+    });
+    const sessionId = "storage-steer";
+    const requestId = `discord:${sessionId}:question`;
+    storage.accepted.set(activeDeliveryId, {
+      requestDeliveryId: activeDeliveryId,
+      requestId,
+      sessionId,
+      queue: "prompt",
+      messages: [{ role: "user", content: "question" }],
+    });
+    const requestClient = "discord";
+    const lifecycle = await harness.observe(requestId);
+    const answer = await observeOutput(harness.bus, requestId);
+    const notice = await observeOutput(harness.bus, `discord:${sessionId}:steer`);
+    try {
+      await harness.publish({
+        requestId,
+        requestDeliveryId: activeDeliveryId,
+        requestClient,
+        sessionId,
+        text: "question",
+      });
+      await modelStarted.promise;
+      await harness.publish({
+        requestId,
+        requestClient,
+        sessionId,
+        queue: "steer",
+        text: "one more thing",
+        raw: originRaw("discord", "user", sessionId, "steer"),
+      });
+
+      expect(notice).toEqual([
+        {
+          type: lilacEventTypes.EvtAgentOutputResponseText,
+          data: { finalText: `Error: ${failureText}` },
+        },
+      ]);
+      expect(answer).not.toContainEqual(
+        expect.objectContaining({ data: expect.objectContaining({ display: failureText }) }),
+      );
+      expect(lifecycle.states).toEqual(["running"]);
+      releaseModel.resolve(undefined);
+      await expect(lifecycle.terminal).resolves.toBe("resolved");
+    } finally {
+      releaseModel.resolve(undefined);
+    }
+  });
+
   it("writes the failure to a native turn when its store cannot be read", async () => {
     const events: NativeOutputEvent["payload"][] = [];
     const settled: string[] = [];
@@ -1713,12 +2593,156 @@ describe("storage errors at intake", () => {
       text: "question",
     });
 
-    expect(validations).toBe(5);
+    // The last read tells whether its user has stopped it.
+    expect(validations).toBe(6);
     expect(events).toEqual([
       expect.objectContaining({ type: "text", text: `Error: ${failureText}` }),
       expect.objectContaining({ type: "terminal", state: "failed" }),
     ]);
     expect(settled).toEqual(["failed"]);
     expect(storage.outcomes).toEqual([{ kind: "failed", code: "intake-failed" }]);
+  });
+
+  /** Core cannot take in this message, and `validate` tells what its native store says. */
+  async function unreadNative(validate: () => ReturnType<NativeRunnerLifecycle["validate"]>) {
+    const settled: string[] = [];
+    const firstSettled = Promise.withResolvers<void>();
+    const storage = failingDelivery(() => true);
+    const harness = await startScriptedRunner({
+      requestDelivery: storage.requestDelivery,
+      retryClock: { now: () => 0, sleep: async () => undefined },
+      nativeExecution: {
+        validate,
+        settled: async (_, outcome) => {
+          settled.push(outcome);
+          firstSettled.resolve();
+          return Result.ok(undefined);
+        },
+        rejected: async () => {
+          settled.push("cancelled");
+          return Result.ok(undefined);
+        },
+      },
+      doStream: async () => level1TextStep("must not run"),
+    });
+    const requestId = "native:stopped:input";
+    const requestDeliveryId = crypto.randomUUID();
+    const lifecycle = await harness.observe(requestId);
+    const message = {
+      requestId,
+      requestDeliveryId,
+      sessionId: "native:stopped",
+      requestClient: "native" as const,
+      raw: nativeRaw(requestId, requestDeliveryId, "stopped"),
+      text: "question",
+    };
+    const endDeadLetter = () => {
+      const record = deadLetteredRecord(requestId, message.sessionId);
+      const headers = { ...record.envelope.headers, request_client: "native" };
+      const data = { ...record.envelope.data, requestDeliveryId, raw: message.raw };
+      const envelope = { headers, data };
+      return harness.runner.endDeadLetteredRequest(
+        { ...record, requestDeliveryId, envelope },
+        "1-0",
+      );
+    };
+    return {
+      harness,
+      lifecycle,
+      message,
+      settled,
+      firstSettled: firstSettled.promise,
+      storage,
+      endDeadLetter,
+    };
+  }
+
+  it("commits redelivery of completed native work without rejecting it", async () => {
+    const f = await unreadNative(() => Result.err(nativeFailure("stale", "already completed")));
+    await using harness = f.harness;
+    const { requestDeliveryId } = f.message;
+    (
+      await f.storage.requestDelivery.terminalize({
+        requestDeliveryId,
+        outcome: { kind: "completed" },
+        transportCommitRequired: true,
+      })
+    ).unwrap();
+    await harness.publish(f.message);
+    expect(f.storage.outcomes).toEqual([{ kind: "completed" }]);
+    expect(f.settled).toEqual([]);
+  });
+
+  it("cancels a native message that its user stops before intake gives up on its store", async () => {
+    let validations = 0;
+    const f = await unreadNative(() => {
+      validations += 1;
+      return Result.err(nativeFailure("sqlite", "database is locked"));
+    });
+    await using harness = f.harness;
+    const { requestId, requestDeliveryId, sessionId } = f.message;
+    const stopped = [{ requestId, requestDeliveryId }];
+    (await harness.runner.cancelNativeSession(sessionId, stopped)).unwrap();
+    await harness.publish(f.message);
+
+    expect(validations).toBe(0);
+    expect(f.storage.outcomes).toEqual([{ kind: "cancelled", code: "native-admission-rejected" }]);
+    expect(f.lifecycle.states).toEqual([]);
+    expect(f.settled).toEqual(["cancelled"]);
+  });
+
+  it("does not commit an unread native request while a stop still owns its pending end", async () => {
+    const f = await unreadNative(() => Result.err(nativeFailure("sqlite", "database is locked")));
+    await using harness = f.harness;
+    const { requestId, requestDeliveryId, sessionId } = f.message;
+    const { terminalize } = f.storage.requestDelivery;
+    const writing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    f.storage.requestDelivery.terminalize = async (end) => {
+      writing.resolve();
+      await release.promise;
+      return terminalize(end);
+    };
+    const stop = harness.runner.cancelNativeSession(sessionId, [{ requestId, requestDeliveryId }]);
+    await writing.promise;
+    const pending = await f.endDeadLetter();
+    release.resolve();
+    (await stop).unwrap();
+    expect(pending.isErr()).toBe(true);
+    (await f.endDeadLetter()).unwrap();
+    expect(f.storage.outcomes).toEqual([{ kind: "cancelled", code: "native-admission-rejected" }]);
+    expect(f.lifecycle.states).toEqual([]);
+  });
+
+  it("ends a native message only after the end of its request is stored", async () => {
+    const f = await unreadNative(() => Result.err(nativeFailure("sqlite", "database is locked")));
+    await using harness = f.harness;
+    const { terminalize } = f.storage.requestDelivery;
+    const settledAtEnd: number[] = [];
+    let refusals = 1;
+    f.storage.requestDelivery.terminalize = async (end) => {
+      settledAtEnd.push(f.settled.length);
+      if (refusals-- > 0)
+        return Result.err(
+          new RequestDeliverySqliteFailure({ code: "SQLITE_FULL", message: "database is full" }),
+        );
+      return terminalize(end);
+    };
+    (await f.endDeadLetter()).unwrap();
+    await f.firstSettled;
+
+    expect(settledAtEnd).toEqual([0, 0]);
+    expect(f.storage.outcomes).toEqual([{ kind: "failed", code: "intake-failed" }]);
+    expect(f.settled).toEqual(["failed"]);
+  });
+
+  it("cancels a dead-lettered native message that its user has stopped", async () => {
+    const f = await unreadNative(() => Result.err(nativeFailure("stale", "stopped")));
+    await using harness = f.harness;
+    (await f.endDeadLetter()).unwrap();
+
+    expect(f.storage.outcomes).toEqual([{ kind: "cancelled", code: "native-admission-rejected" }]);
+    expect(f.lifecycle.states).toEqual([]);
+    expect(f.settled).toEqual(["cancelled"]);
   });
 });

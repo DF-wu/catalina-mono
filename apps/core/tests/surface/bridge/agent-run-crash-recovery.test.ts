@@ -21,10 +21,10 @@ import {
   type StoredMessageV1,
 } from "@stanley2058/lilac-event-bus";
 import { TemporaryTranscriptStore } from "../../../../../packages/transcript/tests/helpers/migrated-transcript-db";
-import { scriptedModelConfig } from "./bus-agent-runner-test-support";
+import { claudeRun, level1TextStep, scriptedModelConfig } from "./bus-agent-runner-test-support";
 import { jsonSchema, tool, type ModelMessage, type ToolSet } from "ai";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
-import { Result, type Result as ResultType } from "better-result";
+import { Panic, Result, type Result as ResultType } from "better-result";
 
 import { createInMemoryDeliveryBus } from "../../../../../packages/event-bus/tests/helpers/in-memory-delivery-bus";
 import {
@@ -32,10 +32,14 @@ import {
   createAgentRunCheckpoint,
   type AgentRunJournal,
 } from "@stanley2058/lilac-request-delivery/agent-run-journal";
+import type { RetryClock } from "@stanley2058/lilac-utils/retry-temporary";
+import type { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { createUnheldRunRecovery } from "../../../src/runtime/unheld-agent-runs";
 import { startBusAgentRunner } from "../../../src/surface/bridge/bus-agent-runner";
 import type { NativeRunnerLifecycle } from "@stanley2058/lilac-surface-native/runner-port";
 import {
   RequestDeliveryCoordinator,
+  RequestDeliverySqliteFailure,
   SqliteRequestDeliveryStore,
   coreRequestDeliveryCodecs,
   createCoreRequestDeliveryAdmission,
@@ -171,11 +175,14 @@ type AcceptedInput = {
   readonly raw?: unknown;
 };
 
+const firstDeliveryAt = Date.now() - 1_000;
+
 function acceptWork(
   store: SqliteRequestDeliveryStore<unknown, CoreAcceptedRequestWork, unknown>,
   input: AcceptedInput,
-  acceptedAt: number,
+  order: number,
 ): AcceptedRequestDelivery<CoreAcceptedRequestWork> {
+  const acceptedAt = firstDeliveryAt + order;
   const requestDeliveryId = crypto.randomUUID();
   const requestId = input.requestId ?? `github:crash:${input.label}`;
   const sessionId = input.sessionId ?? `session-${input.label}`;
@@ -253,6 +260,7 @@ type RecoveredRun = {
   readonly journal: SqliteAgentRunJournal;
   readonly bus: ReturnType<typeof createLilacBus>;
   readonly manager: CoreToolPluginManager;
+  readonly recoverUnheldRuns: () => Promise<void>;
 };
 
 async function waitForTerminal(
@@ -297,11 +305,27 @@ async function reconstruct(input: {
   readonly dbPath: string;
   readonly blobStore: BlobStore;
   readonly onEffect?: () => void;
+  readonly onModelCall?: () => void;
+  readonly retryClock?: RetryClock;
   readonly transcriptStore?: TranscriptStore;
-  readonly beforeActivate?: (bus: ReturnType<typeof createLilacBus>) => Promise<void>;
+  readonly beforeActivate?: (
+    bus: ReturnType<typeof createLilacBus>,
+    store: RecoveredRun["store"],
+  ) => Promise<void>;
   readonly createAgent?: (options: AiSdkPiAgentOptions<ToolSet>) => AiSdkPiAgent<ToolSet>;
   readonly nativeExecution?: NativeRunnerLifecycle;
+  readonly reportFatalPanic?: (panic: Panic) => void;
+  readonly durableWorkflowStore?: Parameters<typeof startBusAgentRunner>[0]["durableWorkflowStore"];
+  readonly materializeClaudeCodeRun?: Parameters<
+    typeof startBusAgentRunner
+  >[0]["materializeClaudeCodeRun"];
 }): Promise<RecoveredRun> {
+  const config = scriptedModelConfig(
+    input.createAgent || input.materializeClaudeCodeRun
+      ? { agent: { retry: { enabled: false } } }
+      : {},
+  );
+  if (input.materializeClaudeCodeRun) config.models.main = { model: "claude-code/sonnet" };
   const store = new SqliteRequestDeliveryStore({
     dbPath: input.dbPath,
     codecs: coreRequestDeliveryCodecs,
@@ -350,9 +374,14 @@ async function reconstruct(input: {
     requestDelivery: delivery,
     agentRunJournal: journalPort,
     transcriptStore: input.transcriptStore,
+    retryClock: input.retryClock,
+    ...(input.durableWorkflowStore ? { durableWorkflowStore: input.durableWorkflowStore } : {}),
     ...(input.nativeExecution ? { nativeExecution: input.nativeExecution } : {}),
     subscriptionId: `crash-recovery-${crypto.randomUUID()}`,
-    config: scriptedModelConfig(input.createAgent ? { agent: { retry: { enabled: false } } } : {}),
+    config,
+    ...(input.materializeClaudeCodeRun
+      ? { materializeClaudeCodeRun: input.materializeClaudeCodeRun }
+      : {}),
     pluginManager: manager,
     startPaused: true,
     issueControlCapability: () => ({
@@ -360,16 +389,19 @@ async function reconstruct(input: {
       principal: null,
     }),
     reportFatalPanic: (panic) => {
+      if (input.reportFatalPanic) return input.reportFatalPanic(panic);
       throw panic;
     },
     createAgent: (options: AiSdkPiAgentOptions<ToolSet>) => {
       if (input.createAgent) return input.createAgent(options);
+      if (input.materializeClaudeCodeRun) return new AiSdkPiAgent(options);
       let call = 0;
       return new AiSdkPiAgent({
         ...options,
         model: new MockLanguageModelV4({
           modelId: "crash-recovery",
           doStream: async (modelCall) => {
+            input.onModelCall?.();
             const promptKey = JSON.stringify(modelCall.prompt);
             const observed = prompts.get(promptKey) ?? [];
             observed.push(structuredClone(modelCall.prompt));
@@ -418,9 +450,76 @@ async function reconstruct(input: {
     requestDeliveryStore: store,
     journal,
   });
-  await input.beforeActivate?.(bus);
+  await input.beforeActivate?.(bus, store);
   runner.activate();
-  return { prompts, order, runner, store, journal, bus, manager };
+  const recoverUnheldRuns = createUnheldRunRecovery({
+    journal,
+    requestDelivery: { store, coordinator: delivery },
+    runner,
+    transcriptStore: { releaseAgentRunCheckpointBlobs: () => Result.ok(undefined) },
+    logger: { warn: () => undefined, error: () => undefined },
+  });
+  return { prompts, order, runner, store, journal, bus, manager, recoverUnheldRuns };
+}
+
+async function publishSteer(
+  run: RecoveredRun,
+  owner: AcceptedRequestDelivery<CoreAcceptedRequestWork>,
+  text: string,
+): Promise<string> {
+  const requestDeliveryId = crypto.randomUUID();
+  const { headers } = owner.work;
+  const data = {
+    requestDeliveryId,
+    queue: "steer" as const,
+    messages: [{ role: "user" as const, content: text }],
+    raw: { requiresActive: true },
+  };
+  run.store
+    .prepare({
+      requestDeliveryId,
+      requestId: owner.requestId,
+      envelope: { headers, data },
+      inputHandles: [],
+      createdAt: Date.now(),
+    })
+    .unwrap();
+  await resultValue(run.bus.publish(lilacEventTypes.CmdRequestMessage, data, { headers }));
+  return requestDeliveryId;
+}
+
+/** Records the states and the final texts that the user of a request gets. */
+async function recordAnswers(
+  bus: ReturnType<typeof createLilacBus>,
+  requestId: string,
+): Promise<string[]> {
+  const told: string[] = [];
+  const tail = { mode: "tail", offset: { type: "now" } } as const;
+  await resultValue(
+    bus.subscribeTopic(
+      "evt.request",
+      tail,
+      async (message) => {
+        if (message.type === lilacEventTypes.EvtRequestLifecycleChanged)
+          told.push(message.data.state);
+        return Result.ok(undefined);
+      },
+      () => "dead-letter",
+    ),
+  );
+  await resultValue(
+    bus.subscribeTopic(
+      outReqTopic(requestId),
+      tail,
+      async (message) => {
+        if (message.type === lilacEventTypes.EvtAgentOutputResponseText)
+          told.push(message.data.finalText);
+        return Result.ok(undefined);
+      },
+      () => "dead-letter",
+    ),
+  );
+  return told;
 }
 
 async function closeRecovered(run: RecoveredRun): Promise<void> {
@@ -591,90 +690,161 @@ describe("agent run hard-crash recovery", () => {
     },
   );
 
-  it.each(["result", "throw"] as const)(
-    "reports transcript save %s failures as failed durable outcomes",
-    async (failureMode) => {
-      const initial = await fixture();
-      const accepted = acceptWork(initial.store, { label: "transcript-save-failure" }, Date.now());
-      initial.store.close();
-      initial.journal.close();
-      const transcripts = new TemporaryTranscriptStore();
-      const error = new TranscriptStoreSqliteDriverFailure({
-        operation: "save-request-transcript",
-        code: "SQLITE_FULL",
-        message: "Transcript storage is full",
-      });
-      const save = spyOn(transcripts, "saveRequestTranscript").mockImplementation(() => {
-        if (failureMode === "throw") throw error;
-        return Result.err(error);
-      });
-      const states: string[] = [];
-      const finalTexts: string[] = [];
-      const run = await reconstruct({
-        dbPath: initial.dbPath,
-        blobStore: initial.blobStore,
-        transcriptStore: transcripts,
-        beforeActivate: async (bus) => {
-          (
-            await bus.subscribeTopic(
-              "evt.request",
-              { mode: "tail", offset: { type: "now" } },
-              async (message) => {
-                if (message.type === lilacEventTypes.EvtRequestLifecycleChanged)
-                  states.push(message.data.state);
-                return Result.ok(undefined);
-              },
-              () => "dead-letter",
-            )
-          ).unwrap();
-          (
-            await bus.subscribeTopic(
-              outReqTopic(accepted.requestId),
-              { mode: "tail", offset: { type: "now" } },
-              async (message) => {
-                if (message.type === lilacEventTypes.EvtAgentOutputResponseText)
-                  finalTexts.push(message.data.finalText);
-                return Result.ok(undefined);
-              },
-              () => "dead-letter",
-            )
-          ).unwrap();
+  it.each([
+    ["for a moment", 2],
+    ["until the maintenance takes the request up again", Number.POSITIVE_INFINITY],
+  ])("answers once when the storage refuses the transcript %s", async (_name, refusals) => {
+    const initial = await fixture();
+    const accepted = acceptWork(initial.store, { label: "transcript-save-failure" }, 1);
+    initial.store.close();
+    initial.journal.close();
+    const transcripts = new TemporaryTranscriptStore();
+    let isFull = true;
+    let refused = 0;
+    let modelCalls = 0;
+    let waited = 0;
+    const error = new TranscriptStoreSqliteDriverFailure({
+      operation: "save-request-transcript",
+      code: "SQLITE_FULL",
+      message: "Transcript storage is full",
+    });
+    const save = spyOn(transcripts, "saveRequestTranscript").mockImplementation(() => {
+      refused += 1;
+      return refused <= refusals && isFull ? Result.err(error) : Result.ok(undefined);
+    });
+    const states: string[] = [];
+    const finalTexts: string[] = [];
+    const run = await reconstruct({
+      dbPath: initial.dbPath,
+      blobStore: initial.blobStore,
+      transcriptStore: transcripts,
+      retryClock: {
+        now: () => waited,
+        sleep: async (durationMs) => {
+          waited += durationMs;
         },
-      });
-      try {
-        await waitForTerminal(run.store, [accepted.requestDeliveryId]);
-        expect(states).toContain("failed");
-        expect(states).not.toContain("resolved");
-        expect(finalTexts).toHaveLength(1);
-        expect(finalTexts[0]).toContain("Error:");
-        expect(finalTexts[0]).toContain("Transcript storage is full");
-        expect(run.store.load(accepted.requestDeliveryId).unwrap()).toMatchObject({
-          state: "terminal",
-          outcome: { kind: "failed" },
-        });
-        expect(
-          transcripts.getRequestTranscript({ requestId: accepted.requestId }).unwrap(),
-        ).toBeNull();
-      } finally {
-        await closeRecovered(run);
-        save.mockRestore();
-        transcripts.close();
-      }
-    },
-  );
+      },
+      onModelCall: () => {
+        modelCalls += 1;
+      },
+      beforeActivate: async (bus) => {
+        (
+          await bus.subscribeTopic(
+            "evt.request",
+            { mode: "tail", offset: { type: "now" } },
+            async (message) => {
+              if (message.type === lilacEventTypes.EvtRequestLifecycleChanged)
+                states.push(message.data.state);
+              return Result.ok(undefined);
+            },
+            () => "dead-letter",
+          )
+        ).unwrap();
+        (
+          await bus.subscribeTopic(
+            outReqTopic(accepted.requestId),
+            { mode: "tail", offset: { type: "now" } },
+            async (message) => {
+              if (message.type === lilacEventTypes.EvtAgentOutputResponseText)
+                finalTexts.push(message.data.finalText);
+              return Result.ok(undefined);
+            },
+            () => "dead-letter",
+          )
+        ).unwrap();
+      },
+    });
+    try {
+      if (refusals === Number.POSITIVE_INFINITY) {
+        await run.runner.waitForIdle();
+        expect(run.store.load(accepted.requestDeliveryId).unwrap().state).toBe("accepted");
+        expect(states).toEqual(["running"]);
+        expect(finalTexts).toEqual([]);
+        expect(waited).toBeGreaterThan(10_000);
 
-  it("retains exhausted native steering and recovers only input absent from its checkpoint", async () => {
+        isFull = false;
+        await run.recoverUnheldRuns();
+        expect(run.store.load(accepted.requestDeliveryId).unwrap().state).toBe("accepted");
+        await run.recoverUnheldRuns();
+      }
+      await waitForTerminal(run.store, [accepted.requestDeliveryId]);
+      await run.runner.waitForIdle();
+      expect(states.at(-1)).toBe("resolved");
+      expect(states).not.toContain("failed");
+      expect(finalTexts).toEqual(["recovered"]);
+      expect(modelCalls).toBe(1);
+      expect(run.store.load(accepted.requestDeliveryId).unwrap()).toMatchObject({
+        state: "terminal",
+        outcome: { kind: "completed" },
+      });
+    } finally {
+      await closeRecovered(run);
+      save.mockRestore();
+      transcripts.close();
+    }
+  });
+
+  it("keeps a failed request accepted when Core has to end before its user hears of the failure", async () => {
+    const initial = await fixture();
+    const accepted = acceptWork(initial.store, { label: "failure-ends-core" }, 1);
+    initial.store.close();
+    initial.journal.close();
+    const transcripts = new TemporaryTranscriptStore();
+    const panic = new Panic({ message: "transcript commit has an unknown outcome" });
+    const save = spyOn(transcripts, "saveRequestTranscript").mockImplementation(() => {
+      throw panic;
+    });
+    const reported = Promise.withResolvers<Panic>();
+    const run = await reconstruct({
+      dbPath: initial.dbPath,
+      blobStore: initial.blobStore,
+      transcriptStore: transcripts,
+      reportFatalPanic: reported.resolve,
+      createAgent: (options) =>
+        new AiSdkPiAgent({
+          ...options,
+          model: new MockLanguageModelV4({
+            doStream: async () => {
+              throw new Error("the provider refuses");
+            },
+          }),
+        }),
+    });
+    try {
+      expect(await reported.promise).toBe(panic);
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(run.order).toEqual([]);
+      expect(run.store.load(accepted.requestDeliveryId).unwrap().state).toBe("accepted");
+    } finally {
+      await closeRecovered(run).catch((error: unknown) => expect(error).toBe(panic));
+      save.mockRestore();
+      transcripts.close();
+    }
+  });
+
+  it("ends exhausted native steering once, and runs only the input that is absent from its checkpoint", async () => {
     const initial = await fixture();
     const owner = acceptWork(initial.store, { label: "native-recovery-owner" }, 1);
     initial.journal.close();
     initial.store.close();
     const socket = new RecoverySocket();
     let connectionCount = 0;
+    const laterPrompts: string[] = [];
     const failed = await reconstruct({
       dbPath: initial.dbPath,
       blobStore: initial.blobStore,
-      createAgent: (options) =>
-        new AiSdkPiAgent({
+      createAgent: (options) => {
+        if (connectionCount > 0)
+          return new AiSdkPiAgent({
+            ...options,
+            model: new MockLanguageModelV4({
+              doStream: async ({ prompt }) => {
+                laterPrompts.push(JSON.stringify(prompt));
+                return textStep("answer to the correction");
+              },
+            }),
+          });
+        return new AiSdkPiAgent({
           ...options,
           adapterFactory: () =>
             new OpenAIResponsesAgentAdapter({
@@ -685,35 +855,13 @@ describe("agent run hard-crash recovery", () => {
                 return Result.ok(socket);
               },
             }),
-        }),
+        });
+      },
     });
+    const told = await recordAnswers(failed.bus, owner.requestId);
     expect((await socket.outgoing.next()).value).toMatchObject({ type: "response.create" });
     socket.created("native-parent");
-    const publishControl = async (text: string): Promise<string> => {
-      const requestDeliveryId = crypto.randomUUID();
-      const data = {
-        requestDeliveryId,
-        queue: "steer" as const,
-        messages: [{ role: "user" as const, content: text }],
-        raw: { requiresActive: true },
-      };
-      failed.store
-        .prepare({
-          requestDeliveryId,
-          requestId: owner.requestId,
-          envelope: { headers: owner.work.headers, data },
-          inputHandles: [],
-          createdAt: Date.now(),
-        })
-        .unwrap();
-      await resultValue(
-        failed.bus.publish(lilacEventTypes.CmdRequestMessage, data, {
-          headers: owner.work.headers,
-        }),
-      );
-      return requestDeliveryId;
-    };
-    const committedId = await publishControl("native committed correction");
+    const committedId = await publishSteer(failed, owner, "native committed correction");
     expect((await socket.outgoing.next()).value).toMatchObject({ type: "response.steer" });
     socket.emit({
       type: "response.steer.accepted",
@@ -739,7 +887,7 @@ describe("agent run hard-crash recovery", () => {
           ),
         ),
     );
-    const pendingId = await publishControl("native pending correction");
+    const pendingId = await publishSteer(failed, owner, "native pending correction");
     expect((await socket.outgoing.next()).value).toMatchObject({ type: "response.steer" });
     socket.emit({
       type: "response.steer.accepted",
@@ -754,32 +902,220 @@ describe("agent run hard-crash recovery", () => {
         }),
       ),
     );
-    await waitForRecoveryState(() => failed.runner.getActiveLevel1Work().length === 0);
+    await waitForTerminal(failed.store, [owner.requestDeliveryId, committedId, pendingId]);
+    await failed.runner.waitForIdle();
     expect(connectionCount).toBe(1);
-    expect(failed.order).toContain(`surface:${owner.requestId}`);
-    expect(failed.order).not.toContain(`terminal:${owner.requestId}`);
-    for (const id of [owner.requestDeliveryId, committedId, pendingId]) {
-      expect(failed.store.load(id).unwrap().state).toBe("accepted");
-    }
-    const head = failed.journal
-      .loadRecoveryHeads()
-      .unwrap()
-      .heads.find((entry) => entry.handle.runId === owner.requestDeliveryId);
-    expect(head?.state).not.toBe("terminal");
     expect(
-      head?.checkpoint?.retainedRequestDeliveries.map((entry) => entry.requestDeliveryId),
-    ).toEqual([committedId]);
+      [owner.requestDeliveryId, committedId, pendingId].map((id) => {
+        const record = failed.store.load(id).unwrap();
+        return record.state === "terminal" ? record.outcome.kind : record.state;
+      }),
+    ).toEqual(["failed", "completed", "completed"]);
+    expect(told.filter((entry) => entry !== "running")).toEqual([
+      "failed",
+      "Error: WebSocket closed after steering acceptance",
+      "resolved",
+      "answer to the correction",
+    ]);
+    expect(laterPrompts).toHaveLength(1);
+    expect(laterPrompts[0]!.match(/native pending correction/g)).toHaveLength(1);
+    expect(laterPrompts[0]).not.toContain("native committed correction");
+    expect(failed.journal.loadRecoveryHeads().unwrap().heads).toEqual([]);
     await closeRecovered(failed);
-
-    const recovered = await reconstruct({ dbPath: initial.dbPath, blobStore: initial.blobStore });
-    await waitForTerminal(recovered.store, [owner.requestDeliveryId, committedId, pendingId]);
-    const firstPrompt = [...recovered.prompts.values()][0]?.[0];
-    const text = JSON.stringify(firstPrompt);
-    expect(text.match(/native committed correction/g)).toHaveLength(1);
-    expect(text.match(/native pending correction/g)).toHaveLength(1);
-    expect(recovered.prompts.size).toBe(1);
-    await closeRecovered(recovered);
     await resultValue(initial.blobStore.close({ deadlineAtMs: Date.now() + 1_000 }));
+  });
+
+  it("ends a failed Claude run once, and answers the steer that it had not confirmed", async () => {
+    const initial = await fixture();
+    const owner = acceptWork(initial.store, { label: "claude-usage-limit" }, 1);
+    initial.journal.close();
+    initial.store.close();
+    const transcripts = new TemporaryTranscriptStore();
+    const prompts: string[] = [];
+    const started = Promise.withResolvers<void>();
+    const injected = Promise.withResolvers<void>();
+    const limit = Promise.withResolvers<never>();
+    let runs = 0;
+    const run = await reconstruct({
+      dbPath: initial.dbPath,
+      blobStore: initial.blobStore,
+      transcriptStore: transcripts,
+      materializeClaudeCodeRun: async (options) => {
+        const runIndex = runs++;
+        const materialized = claudeRun({
+          options,
+          start: { mode: "fresh", sessionId: crypto.randomUUID() },
+          runIndex,
+          contextTokens: () => 100,
+          doStream: async ({ prompt }) => {
+            prompts.push(JSON.stringify(prompt));
+            if (runIndex > 0) return level1TextStep("late answer");
+            started.resolve();
+            return limit.promise;
+          },
+        });
+        return {
+          ...materialized,
+          control: {
+            ...materialized.control,
+            inject: () => {
+              injected.resolve();
+              return true;
+            },
+          },
+        };
+      },
+    });
+    const told = await recordAnswers(run.bus, owner.requestId);
+    try {
+      await started.promise;
+      const steerId = await publishSteer(run, owner, "and in French");
+      await injected.promise;
+      limit.reject(new Error("usage limit reached"));
+      await run.runner.waitForIdle();
+      expect(run.store.load(owner.requestDeliveryId).unwrap()).toMatchObject({
+        state: "terminal",
+        outcome: { kind: "failed" },
+      });
+      expect(run.store.load(steerId).unwrap()).toMatchObject({
+        state: "terminal",
+        outcome: { kind: "completed" },
+      });
+      await run.recoverUnheldRuns();
+      await run.recoverUnheldRuns();
+      await run.runner.waitForIdle();
+      expect(told.filter((entry) => entry !== "running")).toEqual([
+        "failed",
+        expect.stringMatching(/^Error: /u),
+        "resolved",
+        "late answer",
+      ]);
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]!.match(/and in French/g)).toHaveLength(1);
+    } finally {
+      await closeRecovered(run);
+      transcripts.close();
+      await resultValue(initial.blobStore.close({ deadlineAtMs: Date.now() + 1_000 }));
+    }
+  });
+
+  it.each(["the request", "the input that it had taken"] as const)(
+    "a start finishes the end of an agent with attachments whose workflow was gone, when %s had not ended",
+    async (unended) => {
+      const first = await fixture();
+      const workflow = { runId: "run", operationId: "agent", dispatchEpoch: "dispatch-epoch-1" };
+      const owner = acceptWork(
+        first.store,
+        { label: "workflow-owner", requestId: "wfr:workflow-owner", raw: { workflow } },
+        1,
+      );
+      const steer = acceptWork(
+        first.store,
+        {
+          label: "workflow-steer",
+          requestId: owner.requestId,
+          sessionId: owner.work.sessionId,
+          queue: "steer",
+          raw: { requiresActive: true },
+        },
+        2,
+      );
+      checkpoint(
+        first.journal,
+        owner,
+        [{ role: "user", content: "workflow-owner with workflow-steer" }],
+        [{ requestDeliveryId: steer.requestDeliveryId, outcome: { kind: "completed" } }],
+      );
+      first.store
+        .registerOutputHandle({
+          requestDeliveryId: owner.requestDeliveryId,
+          handle: { version: 1, objectId: "b1_11111111111111111111111111111111" },
+          metadata: { mimeType: "text/plain" },
+          createdAt: firstDeliveryAt + 3,
+        })
+        .unwrap();
+      first.journal.close();
+      first.store.close();
+
+      const unendedId = (unended === "the request" ? owner : steer).requestDeliveryId;
+      const refused = Promise.withResolvers<void>();
+      const run = await reconstruct({
+        dbPath: first.dbPath,
+        blobStore: first.blobStore,
+        // Without its receipt the run ends before its final text, which would have given the deadline.
+        durableWorkflowStore: {
+          takeWorkflowRequest: async () => ({ policy: { ...workflow, originSession: {} } }),
+          claimWorkflowRequest: () => true,
+          recordWorkflowRequestTerminal: () => false,
+          expireWorkflowRequest: () => undefined,
+        } as unknown as DurableWorkflowStore,
+        beforeActivate: async (_bus, store) => {
+          const terminalize = store.terminalize.bind(store);
+          store.terminalize = (input) => {
+            if (input.requestDeliveryId !== unendedId) return terminalize(input);
+            refused.resolve();
+            return Result.err(
+              new RequestDeliverySqliteFailure({ code: "SQLITE_FULL", message: "disk is full" }),
+            );
+          };
+        },
+      });
+      await refused.promise;
+      await closeRecovered(run);
+
+      const next = await reconstruct({ dbPath: first.dbPath, blobStore: first.blobStore });
+      await next.runner.waitForIdle();
+      expect(next.order).toEqual([]);
+      for (const { requestDeliveryId } of [owner, steer])
+        expect(next.store.load(requestDeliveryId).unwrap().state).toBe("terminal");
+      expect(next.journal.loadRecoveryHeads().unwrap().heads).toEqual([]);
+      await closeRecovered(next);
+      await resultValue(first.blobStore.close({ deadlineAtMs: Date.now() + 1_000 }));
+    },
+  );
+
+  it("a start ends what a request had taken when the journal does not know of its end", async () => {
+    const first = await fixture();
+    const owner = acceptWork(first.store, { label: "unmarked-owner" }, 1);
+    const steer = acceptWork(
+      first.store,
+      {
+        label: "unmarked-steer",
+        requestId: owner.requestId,
+        sessionId: owner.work.sessionId,
+        queue: "steer",
+        raw: { requiresActive: true },
+      },
+      2,
+    );
+    checkpoint(
+      first.journal,
+      owner,
+      [{ role: "user", content: "unmarked-owner with unmarked-steer" }],
+      [{ requestDeliveryId: steer.requestDeliveryId, outcome: { kind: "completed" } }],
+    );
+    // A stop follows the first write of the end, for example of a run that was cancelled in the queue.
+    first.store
+      .terminalize({
+        requestDeliveryId: owner.requestDeliveryId,
+        outcome: { kind: "cancelled", code: "cancelled-while-queued" },
+        terminalAt: firstDeliveryAt + 3,
+        transportCommitRequired: false,
+      })
+      .unwrap();
+    first.journal.close();
+    first.store.close();
+
+    const run = await reconstruct({ dbPath: first.dbPath, blobStore: first.blobStore });
+    await run.runner.waitForIdle();
+    expect(run.prompts.size).toBe(0);
+    expect(run.store.load(steer.requestDeliveryId).unwrap()).toMatchObject({
+      state: "terminal",
+      outcome: { kind: "completed" },
+    });
+    expect(run.journal.loadRecoveryHeads().unwrap().heads).toEqual([]);
+    await closeRecovered(run);
+    await resultValue(first.blobStore.close({ deadlineAtMs: Date.now() + 1_000 }));
   });
 
   it.each(["completed", "failed"] as const)(
@@ -1090,16 +1426,16 @@ describe("agent run hard-crash recovery", () => {
       first.journal
         .markTerminal(handle, {
           outcome: { kind: "completed", code: "owner-completed" },
-          finalReplayDeadline: 99,
+          finalReplayDeadline: firstDeliveryAt + 99,
         })
         .unwrap();
       first.store
         .terminalize({
           requestDeliveryId: owner.requestDeliveryId,
           outcome: { kind: "completed", code: "owner-completed" },
-          terminalAt: 20,
+          terminalAt: firstDeliveryAt + 20,
           transportCommitRequired: false,
-          finalReplayDeadline: 99,
+          finalReplayDeadline: firstDeliveryAt + 99,
         })
         .unwrap();
       for (const control of controls.slice(0, terminalizedControlCount)) {
@@ -1107,7 +1443,7 @@ describe("agent run hard-crash recovery", () => {
           .terminalize({
             requestDeliveryId: control.requestDeliveryId,
             outcome: { kind: "completed", code: "retained-control-applied" },
-            terminalAt: 21,
+            terminalAt: firstDeliveryAt + 21,
             transportCommitRequired: false,
           })
           .unwrap();

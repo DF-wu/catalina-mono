@@ -235,6 +235,37 @@ describe("WebNativeCache", () => {
     });
   });
 
+  test("names the threads of its user, stored or not", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    await first.commit(scope, "stored", patch());
+    await first.commit({ ...scope, principalId: "other" }, "of-another", patch());
+    first.close();
+    expect(await cache(factory).threads(scope)).toEqual(["stored"]);
+    const memory = cache(null);
+    await memory.commit(scope, "resident", patch());
+    expect(await memory.threads(scope)).toEqual(["resident"]);
+  });
+
+  test("names a thread that has only a draft", async () => {
+    const factory = new IDBFactory();
+    const first = cache(factory);
+    await first.saveDraft(scope, "drafted", { text: "Offline", skillIds: [] });
+    await first.saveDraft(scope, questionDraftKey("asked", "message", 0), {
+      text: "Answer",
+      skillIds: [],
+    });
+    await first.saveDraft({ ...scope, principalId: "other" }, "of-another", {
+      text: "Theirs",
+      skillIds: [],
+    });
+    first.close();
+    expect([...(await cache(factory).threads(scope))].sort()).toEqual(["asked", "drafted"]);
+    const memory = cache(null);
+    await memory.saveDraft(scope, "unstored", { text: "Only here", skillIds: [] });
+    expect(await memory.threads(scope)).toEqual(["unstored"]);
+  });
+
   test("removing a thread drops its writes that have not started", async () => {
     const factory = new IDBFactory();
     const first = cache(factory);
@@ -1474,6 +1505,46 @@ describe("failed draft storage", () => {
     const reopened = cache(factory);
     expect((await reopened.readDraft(scope, "thread")).text).toBe("Unsent");
     expect(await reopened.read(scope, "thread")).toBeDefined();
+  });
+
+  test("the last text is stored after the browser closed the connection", async () => {
+    const factory = new IDBFactory();
+    await withPage(async (page) => {
+      const first = cache(factory, { draftWriteDelayMs: 60_000 });
+      await first.readDraft(scope, "thread");
+      const db = Reflect.get(first, "database") as IDBDatabase;
+      db.close();
+      db.onclose?.(new Event("close"));
+      await Reflect.get(first, "connection");
+      void first.saveDraft(scope, "thread", { text: "Typed before leaving", skillIds: [] });
+      const commit = spyOn(IDBTransaction.prototype, "commit");
+      page.leave();
+      expect(commit).toHaveBeenCalledTimes(1);
+      commit.mockRestore();
+      first.close();
+    });
+    expect((await cache(factory).readDraft(scope, "thread")).text).toBe("Typed before leaving");
+  });
+
+  test("a sign-out of an unknown user removes the rows of every user", async () => {
+    const factory = new IDBFactory();
+    const other = { ...scope, principalId: "other" };
+    const first = cache(factory);
+    for (const user of [scope, other]) {
+      await first.commit(user, "thread", patch());
+      await first.saveDraft(user, "thread", { text: "Private", skillIds: [] });
+    }
+    first.close();
+    const second = cache(factory);
+    void second.saveDraft(scope, "unsaved", { text: "Private", skillIds: [] });
+    await second.purgeAll();
+    for (const instance of [second, cache(factory)])
+      for (const user of [scope, other]) {
+        expect(await instance.read(user, "thread")).toBeUndefined();
+        expect((await instance.readDraft(user, "thread")).text).toBe("");
+        expect((await instance.readDraft(user, "unsaved")).text).toBe("");
+      }
+    expect(await draftRowKeys(factory)).toEqual([]);
   });
 
   test("a sign-out that cannot delete its rows deletes the database", async () => {

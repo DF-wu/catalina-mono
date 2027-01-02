@@ -9,6 +9,8 @@ import {
   safeRuntimeErrorText,
 } from "@stanley2058/lilac-utils/runtime-error-format";
 
+import { isClosedPartError } from "./closed-part-error";
+
 export type ProcessSignal = "SIGINT" | "SIGTERM";
 
 type ProcessExitFn = (code: number) => never;
@@ -26,11 +28,13 @@ export type ProcessHandlerParams = {
 export type ProcessHandlers = {
   handleSignal(signal: ProcessSignal): Promise<void>;
   reportFatalError(error: Error): void;
+  /** Takes the checks for which the watchdog gives up on this process. */
+  reportUnhealthy(failedChecks: readonly unknown[]): void;
   handleUncaughtException(error: Error): void;
   handleUnhandledRejection(reason: Error, promise: Promise<unknown>): void;
 };
 
-const DEFAULT_EXIT_TIMEOUT_MS = 5_000;
+export const DEFAULT_EXIT_TIMEOUT_MS = 5_000;
 
 export function createProcessHandlers(params: ProcessHandlerParams): ProcessHandlers {
   const exit = params.exit ?? ((code: number) => process.exit(code));
@@ -49,6 +53,12 @@ export function createProcessHandlers(params: ProcessHandlerParams): ProcessHand
 
   function logFailure(message: string, error: Error, context: { trigger?: string } = {}): void {
     params.logger.error(message, { ...context, ...formatRuntimeErrorForLog(error, message) });
+  }
+
+  function logWorkEndedByStop(error: Error): void {
+    params.logger.warn("Work ended during shutdown, because what it uses is closed", {
+      ...formatRuntimeErrorForLog(error, "Opaque closed part error"),
+    });
   }
 
   function clearForceExitTimer() {
@@ -160,7 +170,23 @@ export function createProcessHandlers(params: ProcessHandlerParams): ProcessHand
       await handleSignal(signal);
     },
     reportFatalError(error: Error) {
+      // A stop closes one part after another, and the next start repeats the work that still needed one of them.
+      if (shuttingDown && !fatalShutdownStarted && isClosedPartError(error)) {
+        logWorkEndedByStop(error);
+        return;
+      }
       void handleFatal("fatalReporter", error);
+    },
+    reportUnhealthy(failedChecks) {
+      // A stop has a deadline of its own. To exit before it would only leave out the steps that are left.
+      if (shuttingDown) {
+        params.logger.warn("Runtime unhealthy during shutdown; the shutdown goes on", {
+          checks: failedChecks,
+        });
+        return;
+      }
+      params.logger.error("Runtime unhealthy; exiting", { checks: failedChecks });
+      void superviseFatal("watchdog", new Error("runtime watchdog detected unhealthy state"));
     },
     handleUncaughtException(error: Error) {
       void superviseFatal("uncaughtException", error);

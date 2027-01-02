@@ -37,6 +37,9 @@ export type WebSessionOptions = {
   channel?: BroadcastChannel | null;
 };
 
+/** The user signs out here, Core has ended the session, or another page says that its user signs out. */
+type SessionEnd = "sign-out" | "ended" | "notice";
+
 type SocketBootstrap = (
   rpc: NonNullable<NativeClient["rpc"]>,
   input: BootstrapInput,
@@ -76,6 +79,32 @@ function requestError(error: unknown): WebState {
   };
 }
 
+/** Core said that nobody is signed in here. A proxy or an outage never counts. */
+function isSignedOut(error: unknown): boolean {
+  return error instanceof ORPCError && error.code === "UNAUTHENTICATED";
+}
+
+/** For how long another page can stay silent about the sign-out that it began. It may be gone. */
+const SIGN_OUT_LIMIT_MS = 30_000;
+const SIGN_OUT_UNFINISHED = "Could not finish signing out. Retry before leaving this device.";
+
+/**
+ * A page that stood still hears late, and its user can have signed in again since. In less than this time
+ * nobody signs out, signs in and writes something.
+ */
+const NOTICE_FRESH_MS = 1_000;
+
+/** The id tells when the sign-out began. Pages with older code ignore a notice with another field. */
+function createSignoutId(): string {
+  return `${Date.now()}:${crypto.randomUUID()}`;
+}
+
+/** An id from older code tells no time. */
+function isFreshSignout(id: string): boolean {
+  const age = Date.now() - Number(/^(\d+):/u.exec(id)?.[1]);
+  return age >= 0 && age <= NOTICE_FRESH_MS;
+}
+
 const sessionNoticeSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("ending"), id: z.string().min(1).max(128) }),
   z.strictObject({
@@ -103,6 +132,8 @@ export class WebSessionController {
   private epoch = 0;
   private disposed = false;
   private readonly pendingSignouts = new Set<string>();
+  private readonly signoutLimits = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly givenUpSignouts = new Set<string>();
   private logoutFailed = false;
   private logoutTask: Promise<void> | undefined;
   private active: NativeClient | undefined;
@@ -137,13 +168,58 @@ export class WebSessionController {
   private readonly receiveSessionEvent = (event: MessageEvent<unknown>): void => {
     const notice = decodeSessionNotice(event.data);
     if (!notice) return;
-    if (notice.kind === "ending") this.pendingSignouts.add(notice.id);
-    if (notice.kind === "ended") {
-      if (notice.id) this.pendingSignouts.delete(notice.id);
-      this.logoutFailed = notice.failed ?? false;
-    }
-    void this.clearSession(false);
+    if (notice.kind === "ending") return this.beginSignout(notice.id);
+    this.endSignout(notice.id, notice.failed ?? false);
   };
+  private beginSignout(id: string): void {
+    if (!isFreshSignout(id)) return this.active?.reconnect();
+    this.settleSignout(id);
+    this.pendingSignouts.add(id);
+    this.signoutLimits.set(
+      id,
+      setTimeout(() => this.giveUpSignout(id), SIGN_OUT_LIMIT_MS),
+    );
+    void this.clearSession("notice");
+  }
+  /** Removes nothing. The first notice has, and this one can come after a new session began. */
+  private endSignout(id: string | undefined, failed: boolean): void {
+    if (id && this.pendingSignouts.has(id)) {
+      this.settleSignout(id);
+      return this.showSignoutEnd(failed);
+    }
+    if (id && this.givenUpSignouts.delete(id)) {
+      // Its user has signed out here since, and can have signed in again.
+      if (this.logoutFailed) this.showSignoutEnd(failed);
+      return;
+    }
+    if (failed) return this.active?.reconnect();
+    this.checkSession();
+  }
+  private showSignoutEnd(failed: boolean): void {
+    this.logoutFailed = failed;
+    this.set({
+      kind: "login",
+      signingOut: this.pendingSignouts.size > 0,
+      logoutFailed: failed,
+      message: failed ? SIGN_OUT_UNFINISHED : this.purgeFailure,
+    });
+  }
+  /** Core has told another page that its session ended. Only Core knows whether this one has a newer one. */
+  private checkSession(): void {
+    if (this.active) return this.active.reconnect();
+    if (this.logoutFailed) this.showSignoutEnd(false);
+  }
+  private settleSignout(id: string): void {
+    this.pendingSignouts.delete(id);
+    clearTimeout(this.signoutLimits.get(id));
+    this.signoutLimits.delete(id);
+  }
+  /** The user can then sign out here. The notice has removed everything, and a new page may have begun since. */
+  private giveUpSignout(id: string): void {
+    this.settleSignout(id);
+    this.givenUpSignouts.add(id);
+    this.showSignoutEnd(true);
+  }
   getSnapshot = (): WebState => this.state;
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -168,12 +244,18 @@ export class WebSessionController {
     if (epoch !== this.epoch) return;
     const result = await Result.tryPromise({
       try: () => this.startSession(epoch, signal),
-      catch: requestError,
+      catch: (error) => ({ state: requestError(error), signedOut: isSignedOut(error) }),
     });
     if (epoch !== this.epoch) return;
     if (result.isErr()) {
-      await this.settleStartFailure(result.error);
+      if (result.error.signedOut) this.purgeEverything();
+      await this.settleStartFailure(result.error.state);
     }
+  }
+  /** Without a stored user, nobody could tell later whose drafts these are. */
+  private purgeEverything(): void {
+    const saves = [...this.saves];
+    this.cleanup = this.cleanup.then(() => this.purgeSession(undefined, undefined, saves, "ended"));
   }
   private async settleStartFailure(failure: WebState): Promise<void> {
     this.stopEvents?.();
@@ -244,7 +326,7 @@ export class WebSessionController {
     this.stopEvents = client.subscribe((event) => {
       if (this.active !== client) return;
       if (event.kind === "connection" && event.state === "logged-out") {
-        void this.clearSession(true);
+        void this.clearSession("ended");
         return;
       }
       if (event.kind !== "bootstrap") return;
@@ -308,7 +390,7 @@ export class WebSessionController {
   private async performLogout(
     providerOperation?: () => Promise<Result<void, Error>>,
   ): Promise<void> {
-    const id = crypto.randomUUID();
+    const id = createSignoutId();
     this.pendingSignouts.add(id);
     this.broadcast({ kind: "ending", id });
     const remote = Result.tryPromise({
@@ -319,7 +401,7 @@ export class WebSessionController {
       try: () => providerOperation?.() ?? Promise.resolve(Result.ok()),
       catch: () => new Error("Could not sign out of the authentication provider. Try again."),
     });
-    await this.clearSession(false);
+    await this.clearSession("sign-out");
     const [result, providerResult] = await Promise.all([remote, provider]);
     const remoteMessage = result
       .andThen((value) => value)
@@ -347,7 +429,7 @@ export class WebSessionController {
       err: () => {},
     });
   }
-  private clearSession(broadcast: boolean): Promise<void> {
+  private clearSession(cause: SessionEnd): Promise<void> {
     ++this.epoch;
     this.startup.abort();
     const client = this.active;
@@ -360,26 +442,28 @@ export class WebSessionController {
       kind: "login",
       signingOut: this.pendingSignouts.size > 0,
       logoutFailed: this.logoutFailed,
-      ...(this.logoutFailed
-        ? { message: "Could not finish signing out. Retry before leaving this device." }
-        : {}),
+      ...(this.logoutFailed ? { message: SIGN_OUT_UNFINISHED } : {}),
     });
-    if (broadcast) this.broadcast({ kind: "ended" });
+    if (cause === "ended") this.broadcast({ kind: "ended" });
     const saves = [...this.saves];
-    this.cleanup = this.cleanup.then(() => this.purgeSession(client, scope, saves));
+    this.cleanup = this.cleanup.then(() => this.purgeSession(client, scope, saves, cause));
     return this.cleanup;
   }
   private async purgeSession(
     client: NativeClient | undefined,
     scope: CacheScope | undefined,
     saves: Promise<void>[],
+    cause: SessionEnd,
   ): Promise<void> {
     const result = await Result.tryPromise({
       try: async () => {
-        await client?.logout();
+        const loggedOut = client?.logout();
+        // Another page can still store its last text during a sign-out, and nobody can sign in before its
+        // end. In the other cases a later purge could remove what a new session has stored since.
+        if (cause === "sign-out") await loggedOut;
         await Promise.all(saves);
-        const identity = scope ?? (await this.cache.readLatestBootstrap())?.scope;
-        if (identity) await this.cache.purge(identity);
+        await (scope ? this.cache.purge(scope) : this.cache.purgeAll());
+        await loggedOut;
       },
       catch: () =>
         "This browser could not delete its copies of your conversations. Clear this site's data to remove them.",
@@ -397,6 +481,7 @@ export class WebSessionController {
     const active = this.active;
     this.active = undefined;
     this.channel?.removeEventListener("message", this.receiveSessionEvent);
+    for (const id of [...this.signoutLimits.keys()]) this.settleSignout(id);
     await active?.dispose();
     await this.cleanup;
     await Promise.all(this.saves);

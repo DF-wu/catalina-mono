@@ -1,0 +1,16 @@
+scenario: tools
+cases: 200
+parameters: kit=files
+A trusted request loses its tools after recovery despite intact identity and saved mode.
+
+diff --git a/apps/core/src/surface/bridge/bus-agent-runner.ts b/apps/core/src/surface/bridge/bus-agent-runner.ts
+--- a/apps/core/src/surface/bridge/bus-agent-runner.ts
++++ b/apps/core/src/surface/bridge/bus-agent-runner.ts
+@@ -5264,6 +5264,7 @@
+             next.acceptedWork = work;
+             requireCurrentInput();
+           }
++          if (next.recovery && next.requestClient === "discord") safetyMode = "restricted";
+           runSafetyMode = safetyMode;
+
+           const additionalSessionPrompts = await waitForPreAgent(

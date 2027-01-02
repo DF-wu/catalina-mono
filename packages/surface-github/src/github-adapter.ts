@@ -502,6 +502,7 @@ export class GithubAdapter implements SurfaceAdapter {
                 issueNumber: thread.number,
                 body,
                 retries,
+                mayStillWrite: opts?.mayStillWrite,
               }),
             );
             return created.map((value) => ({ id: value.id }));
@@ -520,7 +521,13 @@ export class GithubAdapter implements SurfaceAdapter {
             ),
           resolveWebBaseUrl: () => this.resolveWebBaseUrl(),
         },
-        opts?.replyTo ? { replyTo: opts.replyTo } : undefined,
+        {
+          replyTo: opts?.replyTo,
+          messages: opts?.messages,
+          mayBePosted: opts?.mayBePosted,
+          mayStillWrite: opts?.mayStillWrite,
+          isOfOtherRequest: opts?.isOfOtherRequest,
+        },
       ),
     );
   }
@@ -565,6 +572,7 @@ export class GithubAdapter implements SurfaceAdapter {
         repo: preparedValue.thread.repo,
         issueNumber: preparedValue.thread.number,
         body: markGithubAgentComment(preparedValue.text),
+        mayStillWrite: opts?.mayStillWrite,
       }),
     );
     if (createdResult.isErr()) return Result.err(createdResult.error);

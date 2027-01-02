@@ -1,0 +1,13 @@
+scenario: core
+cases: 300
+Core does not look for the card of a run that an earlier start can have posted, when Discord has forgotten its nonce.
+The invariant run-has-one-card must notice.
+
+diff --git a/packages/workflow/src/workflow-progress-projector.ts b/packages/workflow/src/workflow-progress-projector.ts
+--- a/packages/workflow/src/workflow-progress-projector.ts
++++ b/packages/workflow/src/workflow-progress-projector.ts
+@@ -905,3 +905,3 @@
+   ): Promise<ResultType<MsgRef | null, WorkflowProgressSurfaceCallFailed>> {
+-    if (!port.findCard) return Result.ok(null);
++    if (port.findCard ?? true) return Result.ok(null);
+     const { store } = this.input;

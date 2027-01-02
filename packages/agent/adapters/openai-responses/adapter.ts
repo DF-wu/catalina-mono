@@ -24,9 +24,10 @@ import {
   isAgentPanic,
   type OpaqueAgentValue,
 } from "../../failure-adapters";
-import { resultOutcome, lengthRecoveryContinueMessage } from "../../agent-runtime-support";
+import { LengthRecovery, resultOutcome } from "../../agent-runtime-support";
 import { snapshotAgentMessage } from "../../message-clone";
 import { reportedModelUsage } from "../../reported-model-usage";
+import { generatedMessageMetadata } from "../../generated-message";
 import { openAIRequestCodec } from "./input";
 import { openAIResponseCodec } from "./output";
 import type {
@@ -155,6 +156,7 @@ class OpenAIResponsesExecution implements AgentExecution {
         prepared: AgentPreparedContext;
         request: OpenAIResponseRequest;
         continuationParentId?: string;
+        continuationNotices?: readonly ModelMessage[];
         answered?: boolean;
       }
     | undefined;
@@ -169,7 +171,7 @@ class OpenAIResponsesExecution implements AgentExecution {
   private interrupted = false;
   private controlDiagnosticFailure: AgentAdapterFailure | undefined;
   private boundaryDeliveryRequired = false;
-  private lengthRecoveryAttempted = false;
+  private readonly lengthRecovery = new LengthRecovery();
   constructor(
     private readonly options: OpenAIResponsesAdapterOptions,
     private readonly context: Parameters<AgentAdapter<AgentExecutionHost>["createExecution"]>[0],
@@ -841,6 +843,7 @@ class OpenAIResponsesExecution implements AgentExecution {
     if (this.responses.has(response.id) || this.retired.has(response.id))
       return Result.err(failure("OpenAI repeated a response creation"));
     const pending = this.submitting;
+    const notices = this.pendingRequest?.continuationNotices ?? [];
     let prepared = this.pendingRequest?.prepared;
     let request = this.pendingRequest?.request;
     if (pending && response.previousResponseId === pending.parentId) {
@@ -857,7 +860,10 @@ class OpenAIResponsesExecution implements AgentExecution {
         signal,
       });
       if (begun.isErr()) return Result.err(begun.error);
-      this.history.push(...pending.input.messages.map(snapshotAgentMessage));
+      this.history.push(
+        ...notices.map(snapshotAgentMessage),
+        ...pending.input.messages.map(snapshotAgentMessage),
+      );
       const accepted = await this.commit([pending.input.id]);
       if (accepted.isErr()) return Result.err(accepted.error);
       this.submitting = undefined;
@@ -865,6 +871,7 @@ class OpenAIResponsesExecution implements AgentExecution {
         ...parent.prepared.messages,
         ...parent.complete!.messages,
         ...(parent.results ?? []).map((result) => result.message),
+        ...notices,
         ...pending.input.messages,
       ];
       prepared = {
@@ -891,6 +898,11 @@ class OpenAIResponsesExecution implements AgentExecution {
         signal,
       });
       if (begun.isErr()) return Result.err(begun.error);
+      if (notices.length) {
+        this.history.push(...notices.map(snapshotAgentMessage));
+        const committed = await this.commit([]);
+        if (committed.isErr()) return Result.err(committed.error);
+      }
     }
     if (!prepared || !request) return Result.err(failure("OpenAI created an unexpected response"));
     this.pendingRequest = undefined;
@@ -1074,21 +1086,44 @@ class OpenAIResponsesExecution implements AgentExecution {
       return Result.err(failure("OpenAI steered response has no owned input"));
     return await this.boundary(parent, signal);
   }
+  private async continuationMessages(
+    parent: ParentResponse,
+    signal: AbortSignal,
+  ): Promise<ResultType<readonly ModelMessage[], AgentAdapterFailure>> {
+    // Without native tool search, the steer still owns the selection made before the tool ran.
+    // Running beforeStep again would apply the new selection to an already accepted request.
+    if (!parent.prepared.nativeToolSearch)
+      return this.context.host.refreshContinuationPayload({
+        scopeId: parent.prepared.scopeId,
+        messages: this.history,
+        signal,
+      });
+    const refreshed = await this.context.host.prepareContinuation({
+      attemptId: this.attemptId,
+      scopeId: parent.prepared.scopeId,
+      signal,
+      projectToolContext: prepareToolLoadingContext,
+    });
+    if (refreshed.isErr()) return Result.err(refreshed.error);
+    this.submitting = { ...this.submitting!, prepared: refreshed.value };
+    return Result.ok(refreshed.value.messages);
+  }
   private async continueTools(
     parent: ParentResponse,
     signal: AbortSignal,
   ): Promise<ResultType<"continue" | "complete", AgentAdapterFailure>> {
-    if (parent.prepared.nativeToolSearch) {
-      const refreshed = await this.context.host.prepareContinuation({
-        attemptId: this.attemptId,
-        scopeId: parent.prepared.scopeId,
-        signal,
-        projectToolContext: prepareToolLoadingContext,
-      });
-      if (refreshed.isErr()) return Result.err(refreshed.error);
-      this.submitting = { ...this.submitting!, prepared: refreshed.value };
-    }
-    const results = (parent.results ?? []).map((result) => result.message);
+    const refreshed = await this.continuationMessages(parent, signal);
+    if (refreshed.isErr()) return Result.err(refreshed.error);
+    // The accepted steer inherits its parent. Notices added during tool execution must travel
+    // with the results, since the provider already has everything before this exchange.
+    const inheritedIds = new Set(
+      parent.prepared.messages.map((message) => generatedMessageMetadata(message)?.id),
+    );
+    const notices = refreshed.value.filter((message) => {
+      const marker = generatedMessageMetadata(message);
+      return marker?.kind === "restart_notice" && !inheritedIds.has(marker.id);
+    });
+    const results = [...(parent.results ?? []).map((result) => result.message), ...notices];
     const encoded = await (this.options.requestCodec ?? openAIRequestCodec).messages(results, {
       nativeToolSearch: parent.prepared.nativeToolSearch,
       outputSchemaToolNames: parent.prepared.tools
@@ -1099,7 +1134,7 @@ class OpenAIResponsesExecution implements AgentExecution {
     const prepared = {
       ...this.submitting!.prepared,
       messages: [...parent.prepared.messages, ...parent.complete!.messages, ...results],
-      canonicalMessages: this.history.map(snapshotAgentMessage),
+      canonicalMessages: [...this.history, ...notices].map(snapshotAgentMessage),
     };
     const state = this.context.host.readState();
     const inherited = await (this.options.requestCodec ?? openAIRequestCodec).request({
@@ -1110,7 +1145,12 @@ class OpenAIResponsesExecution implements AgentExecution {
     });
     if (inherited.isErr()) return Result.err(inherited.error);
     parent.continuationSent = true;
-    this.pendingRequest = { prepared, request: inherited.value, continuationParentId: parent.id };
+    this.pendingRequest = {
+      prepared,
+      request: inherited.value,
+      continuationParentId: parent.id,
+      continuationNotices: notices,
+    };
     this.context.host.recordModelView(
       prepared.messages,
       prepared.step,
@@ -1133,14 +1173,14 @@ class OpenAIResponsesExecution implements AgentExecution {
     parent: ParentResponse,
     signal: AbortSignal,
   ): Promise<ResultType<"continue" | "complete", AgentAdapterFailure>> {
-    if (parent.complete!.finishReason === "length" && !this.lengthRecoveryAttempted) {
-      this.lengthRecoveryAttempted = true;
+    const recovery = this.lengthRecovery.after(parent.complete!.finishReason);
+    if (parent.complete!.finishReason === "length") {
       const action = await this.context.host.finishBoundary({
         finishReason: "length",
         modelInputMessages: parent.prepared.messages,
         executedToolCallCount: 0,
         naturallyRequiresContinuation: false,
-        continuationMessage: lengthRecoveryContinueMessage(),
+        ...recovery,
         signal,
       });
       if (action === "break") return Result.ok("complete");

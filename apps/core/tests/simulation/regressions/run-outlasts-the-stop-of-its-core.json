@@ -1,0 +1,32 @@
+{
+  "simulator": 4,
+  "scenario": "native",
+  "parameters": {
+    "turns": 0,
+    "actions": 8,
+    "redis": "blips",
+    "server": "steady",
+    "stops": "anytime",
+    "clock": "steady",
+    "extra": "none",
+    "conduct": "plain"
+  },
+  "decisions": {
+    "wait:action-1": 1000,
+    "time:core#1>model-1": 1000,
+    "stall:core@core#1>redis/2.xreadgroup(evt.native.output)~5 executed": "<5000",
+    "stop:core@core#1>redis/2.xreadgroup(evt.native.output)~5 executed": 1000,
+    "cpu:core#1@core#1>redis/5.xreadgroup(evt.request)~6 executed": 900,
+    "cpu:core#1@core#1>redis/2 closed here": 60,
+    "cpu:core#1@core#1>redis/4 closed here": 900
+  },
+  "observed": {
+    "revision": "61880dea2551fba1d61ad735101b822c8e273ded",
+    "violation": {
+      "invariant": "core-does-not-panic",
+      "operation": "generator body threw",
+      "detail": "generator body threw: Panic: generator body threw"
+    },
+    "traceHash": "847547939279ab79"
+  }
+}

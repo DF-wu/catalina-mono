@@ -38,6 +38,7 @@ import { SecretRequestDemo } from "../components/SecretRequestDemo";
 import { ConversationWelcome } from "../components/ConversationWelcome";
 import { MessageGroupingDemo } from "../components/MessageGroupingDemo";
 import { DmRewindDemo } from "../components/DmRewindDemo";
+import { MissingFileDemo } from "../components/MissingFileDemo";
 import { TimelineRailDemo } from "../components/TimelineRailDemo";
 import { QueuedMessage, QueuedMessages } from "../components/QueuedMessage";
 import { CodeFallback } from "../components/CodeEditor";
@@ -215,6 +216,9 @@ export function Messages() {
         <Specimen title="DM rewind">
           <DmRewindDemo />
         </Specimen>
+        <Specimen title="Message without its file">
+          <MissingFileDemo />
+        </Specimen>
         <Specimen title="Queued and unsent messages">
           <QueuedMessages className="px-0 pb-0 max-workspace:px-0 max-workspace:pb-0">
             <QueuedMessage
@@ -280,7 +284,7 @@ export function Messages() {
             <QueuedMessage
               text="Summarize the attached report"
               state="failed"
-              error="A file did not finish uploading. Copy the text and attach the file again."
+              error="Send not confirmed. If the conversation does not show it, copy the text and attach the files again."
               onRemove={noop}
             />
             <QueuedMessage

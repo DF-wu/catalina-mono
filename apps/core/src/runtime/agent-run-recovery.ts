@@ -1,20 +1,25 @@
-import { type Result as ResultType } from "better-result";
-import { type StoredMessageV1 } from "@stanley2058/lilac-event-bus";
 import {
   parseRequestControlFromRaw,
+  parseSubagentMetaFromRaw,
+  isJobWakeRequestRaw,
   parseWorkflowRequestHintFromRaw,
   preserveAgentRunnerRaw,
-  requestRawReferencesMessage,
+  getChainMessageIdsFromRaw,
   type AgentRunnerRaw,
 } from "../surface/bridge/bus-agent-runner/raw";
+import { Result, type Result as ResultType } from "better-result";
 import {
-  createCoreRequestDelivery,
-  type CoreAcceptedRequestWork,
+  QuestionStoreFailed,
+  type QuestionCall,
+} from "@stanley2058/lilac-surface-contracts/question-domain";
+import {
+  RequestDeliverySqliteFailure,
+  type createCoreRequestDelivery,
 } from "@stanley2058/lilac-request-delivery";
 import { isHeartbeatSessionId } from "@stanley2058/lilac-surface-contracts/heartbeat-session";
 import {
   type AgentRunJournal,
-  type AgentRunJournalSqliteFailure,
+  type SqliteAgentRunJournal,
   type AgentRunRecoveryHead,
 } from "@stanley2058/lilac-request-delivery/agent-run-journal";
 
@@ -23,6 +28,43 @@ type AgentRunRecoveryJoinLogger = {
 };
 
 type CoreRequestDeliveryStore = ReturnType<typeof createCoreRequestDelivery>["store"];
+
+/** A card may already be visible before the first checkpoint, or outlive a terminal journal entry. */
+export function ownsDeferredQuestion(
+  store: Pick<CoreRequestDeliveryStore, "load">,
+  journal: Pick<SqliteAgentRunJournal, "isTerminal">,
+  call: Pick<QuestionCall, "requestDeliveryId" | "requestId" | "sessionId">,
+): ResultType<boolean, QuestionStoreFailed> {
+  const unread = ({ code, message }: { code: string; message: string }) =>
+    new QuestionStoreFailed({ operation: "read-question-owner", code, message });
+  const delivery = store.load(call.requestDeliveryId);
+  if (delivery.isErr()) {
+    if (RequestDeliverySqliteFailure.is(delivery.error)) return Result.err(unread(delivery.error));
+    return Result.ok(false);
+  }
+  if (delivery.value.state !== "accepted") return Result.ok(false);
+  const { work } = delivery.value;
+  if (
+    work.requestDeliveryId !== call.requestDeliveryId ||
+    work.requestId !== call.requestId ||
+    work.sessionId !== call.sessionId ||
+    work.requestClient !== "discord" ||
+    work.data.queue !== "prompt" ||
+    isHeartbeatSessionId(work.sessionId)
+  )
+    return Result.ok(false);
+  const raw = preserveAgentRunnerRaw({ data: work.data });
+  if (
+    parseWorkflowRequestHintFromRaw(raw) ||
+    isJobWakeRequestRaw(raw) ||
+    parseSubagentMetaFromRaw(raw).profile !== "primary"
+  )
+    return Result.ok(false);
+  return journal
+    .isTerminal(call.requestDeliveryId)
+    .map((terminal) => !terminal)
+    .mapError(unread);
+}
 
 function compareAgentRunRecoveryHeads(
   left: AgentRunRecoveryHead,
@@ -43,10 +85,10 @@ function settleAgentRunRecoveryHeadCleanup(input: {
     | "owner-load-failed"
     | "incompatible-identity"
     | "invalid-retained-delivery"
-    | "duplicate-active-session";
+    | "unusable-checkpoint-blobs";
   readonly journal: Pick<AgentRunJournal, "removeReconciled" | "resetRun">;
   readonly logger: AgentRunRecoveryJoinLogger;
-}): AgentRunJournalSqliteFailure | null {
+}): void {
   const result =
     input.operation === "reconcile"
       ? input.journal.removeReconciled(input.head.handle.runId)
@@ -59,14 +101,13 @@ function settleAgentRunRecoveryHeadCleanup(input: {
       errorTag: result.error.name,
       errorCode: result.error.code,
     });
-    return input.operation === "reset" ? result.error : null;
+    return;
   }
   input.logger.warn("Agent run journal startup progress discarded", {
     requestDeliveryId: input.head.handle.runId,
     operation: input.operation,
     reason: input.reason,
   });
-  return null;
 }
 
 type AgentRunRetainedRecoveryReference = NonNullable<
@@ -80,11 +121,10 @@ type AgentRunRetainedRecoveryOwner = {
   readonly finalReplayDeadline?: number;
 };
 
-type AgentRunRecoveryJoin = {
+export type AgentRunRecoveryJoin = {
   readonly heads: Map<string, AgentRunRecoveryHead>;
   readonly retainedOwners: ReadonlyMap<string, AgentRunRetainedRecoveryOwner>;
   readonly recoverableRootParentRequestIds: readonly string[];
-  readonly journalResetFailure?: AgentRunJournalSqliteFailure;
 };
 
 export function emptyAgentRunRecoveryJoin(): AgentRunRecoveryJoin {
@@ -92,13 +132,6 @@ export function emptyAgentRunRecoveryJoin(): AgentRunRecoveryJoin {
     heads: new Map(),
     retainedOwners: new Map(),
     recoverableRootParentRequestIds: [],
-  };
-}
-
-function failedAgentRunRecoveryJoin(error: AgentRunJournalSqliteFailure): AgentRunRecoveryJoin {
-  return {
-    ...emptyAgentRunRecoveryJoin(),
-    journalResetFailure: error,
   };
 }
 
@@ -111,6 +144,7 @@ function terminalOutcomesMatch(
 
 function resolveRetainedDeliveriesForRecovery(input: {
   readonly head: AgentRunRecoveryHead;
+  readonly hasEnded: boolean;
   readonly ownerRequestId: string;
   readonly ownerSessionId: string;
   readonly ownerRaw: AgentRunnerRaw | undefined;
@@ -138,7 +172,6 @@ function resolveRetainedDeliveriesForRecovery(input: {
           readonly workRequestDeliveryId: string;
           readonly workRequestId: string;
           readonly sessionId: string;
-          readonly queue: CoreAcceptedRequestWork["data"]["queue"];
           readonly raw: AgentRunnerRaw | undefined;
         }
       | {
@@ -166,7 +199,6 @@ function resolveRetainedDeliveriesForRecovery(input: {
               workRequestDeliveryId: record.work.requestDeliveryId,
               workRequestId: record.work.requestId,
               sessionId: record.work.sessionId,
-              queue: record.work.data.queue,
               raw: preserveAgentRunnerRaw({ data: record.work.data }),
             } as const)
           : { kind: "invalid" };
@@ -176,7 +208,7 @@ function resolveRetainedDeliveriesForRecovery(input: {
     if (retainedOwner.kind === "invalid") return null;
 
     if (retainedOwner.kind === "terminal") {
-      if (input.head.state !== "terminal") return null;
+      if (!input.hasEnded) return null;
       const terminalIdentityMatches =
         retainedOwner.requestDeliveryId === reference.requestDeliveryId &&
         retainedOwner.requestId === input.ownerRequestId;
@@ -194,14 +226,15 @@ function resolveRetainedDeliveriesForRecovery(input: {
       retainedOwner.workRequestDeliveryId === retainedOwner.requestDeliveryId &&
       retainedOwner.workRequestId === retainedOwner.requestId &&
       retainedOwner.sessionId === input.ownerSessionId;
-    if (!identityMatches || retainedOwner.queue === "prompt") return null;
+    if (!identityMatches) return null;
 
     const control = parseRequestControlFromRaw(retainedOwner.raw);
     const targetsOwnerRequest = retainedOwner.requestId === input.ownerRequestId;
+    // An older Core also ended a run that only had the message in its conversation.
     const targetsOwnerMessage =
       control.cancel &&
       control.targetMessageId !== null &&
-      requestRawReferencesMessage(input.ownerRaw, control.targetMessageId);
+      getChainMessageIdsFromRaw(input.ownerRaw).includes(control.targetMessageId);
     if (!targetsOwnerRequest && !targetsOwnerMessage) return null;
   }
 
@@ -230,7 +263,6 @@ export function joinAgentRunRecoveryHeads(input: {
   const validatedHeads = new Map<string, AgentRunRecoveryHead>();
   const retainedOwners = new Map<string, AgentRunRetainedRecoveryOwner>();
   const recoverableRootParentRequestIds: string[] = [];
-  const activeSessionOwners = new Set<string>();
   const orderedHeads = [...input.heads].sort(compareAgentRunRecoveryHeads);
   const journalHeadRunIds = new Set(orderedHeads.map((head) => head.handle.runId));
 
@@ -260,7 +292,8 @@ export function joinAgentRunRecoveryHeads(input: {
     >({
       ok: (record) => {
         if (record.state === "terminal") {
-          if (head.state !== "terminal") {
+          // What the request had taken may still have to end, also when the journal does not know of its end.
+          if (head.state !== "terminal" && !head.checkpoint?.retainedRequestDeliveries.length) {
             return { kind: "discard", reason: "owner-terminal" };
           }
           return {
@@ -302,43 +335,41 @@ export function joinAgentRunRecoveryHeads(input: {
       continue;
     }
     if (ownership.kind === "load-failed") {
-      const resetFailure = settleAgentRunRecoveryHeadCleanup({
+      settleAgentRunRecoveryHeadCleanup({
         head,
         operation: "reset",
         reason: "owner-load-failed",
         journal: input.journal,
         logger: input.logger,
       });
-      if (resetFailure) return failedAgentRunRecoveryJoin(resetFailure);
       continue;
     }
     if (ownership.kind === "discard") {
-      const resetFailure = settleAgentRunRecoveryHeadCleanup({
+      settleAgentRunRecoveryHeadCleanup({
         head,
         operation: ownership.reason === "owner-terminal" ? "reconcile" : "reset",
         reason: ownership.reason,
         journal: input.journal,
         logger: input.logger,
       });
-      if (resetFailure) return failedAgentRunRecoveryJoin(resetFailure);
       continue;
     }
 
     if (ownership.kind === "terminal") {
       const terminalIdentityMatches = head.handle.requestId === ownership.requestId;
       const terminalStateMatches =
-        head.terminalOutcome !== undefined &&
-        terminalOutcomesMatch(head.terminalOutcome, ownership.outcome) &&
-        head.finalReplayDeadline === ownership.finalReplayDeadline;
+        head.state !== "terminal" ||
+        (head.terminalOutcome !== undefined &&
+          terminalOutcomesMatch(head.terminalOutcome, ownership.outcome) &&
+          head.finalReplayDeadline === ownership.finalReplayDeadline);
       if (!terminalIdentityMatches || !terminalStateMatches) {
-        const resetFailure = settleAgentRunRecoveryHeadCleanup({
+        settleAgentRunRecoveryHeadCleanup({
           head,
           operation: "reset",
           reason: "incompatible-identity",
           journal: input.journal,
           logger: input.logger,
         });
-        if (resetFailure) return failedAgentRunRecoveryJoin(resetFailure);
         continue;
       }
     }
@@ -349,18 +380,20 @@ export function joinAgentRunRecoveryHeads(input: {
         ownership.workRequestId === ownership.requestId &&
         head.handle.sessionId === ownership.sessionId);
     if (!identityMatches) {
-      const resetFailure = settleAgentRunRecoveryHeadCleanup({
+      settleAgentRunRecoveryHeadCleanup({
         head,
         operation: "reset",
         reason: "incompatible-identity",
         journal: input.journal,
         logger: input.logger,
       });
-      if (resetFailure) return failedAgentRunRecoveryJoin(resetFailure);
       continue;
     }
+    const hasEnded = head.state === "terminal" || ownership.kind === "terminal";
+    const { finalReplayDeadline } = ownership.kind === "terminal" ? ownership : head;
     const retainedReferences = resolveRetainedDeliveriesForRecovery({
       head,
+      hasEnded,
       ownerRequestId: ownership.requestId,
       ownerSessionId: ownership.kind === "terminal" ? head.handle.sessionId : ownership.sessionId,
       ownerRaw: ownership.kind === "terminal" ? undefined : ownership.raw,
@@ -371,29 +404,16 @@ export function joinAgentRunRecoveryHeads(input: {
       retainedReferences === null ||
       retainedReferences.some((reference) => retainedOwners.has(reference.requestDeliveryId))
     ) {
-      const resetFailure = settleAgentRunRecoveryHeadCleanup({
+      settleAgentRunRecoveryHeadCleanup({
         head,
         operation: "reset",
         reason: "invalid-retained-delivery",
         journal: input.journal,
         logger: input.logger,
       });
-      if (resetFailure) return failedAgentRunRecoveryJoin(resetFailure);
       continue;
     }
-    if (head.state === "active" && activeSessionOwners.has(head.handle.sessionId)) {
-      const resetFailure = settleAgentRunRecoveryHeadCleanup({
-        head,
-        operation: "reset",
-        reason: "duplicate-active-session",
-        journal: input.journal,
-        logger: input.logger,
-      });
-      if (resetFailure) return failedAgentRunRecoveryJoin(resetFailure);
-      continue;
-    }
-    if (head.state === "active") {
-      activeSessionOwners.add(head.handle.sessionId);
+    if (!hasEnded) {
       const authorizedWorkflow =
         ownership.kind === "accepted" && ownership.workflowHint
           ? (input.workflowAuthority?.authorizeWorkflowRequest({
@@ -417,11 +437,9 @@ export function joinAgentRunRecoveryHeads(input: {
     for (const reference of retainedReferences) {
       retainedOwners.set(reference.requestDeliveryId, {
         ownerRunId: head.handle.runId,
-        ownerState: head.state,
+        ownerState: hasEnded ? "terminal" : head.state,
         outcome: reference.outcome,
-        ...(head.finalReplayDeadline === undefined
-          ? {}
-          : { finalReplayDeadline: head.finalReplayDeadline }),
+        ...(finalReplayDeadline === undefined ? {} : { finalReplayDeadline }),
       });
     }
   }
@@ -440,13 +458,13 @@ export function removeFullyReconciledAgentRunTerminalHeads(input: {
 }): readonly string[] {
   const removedRunIds: string[] = [];
   for (const [runId, head] of input.heads) {
-    if (head.state !== "terminal" || !head.terminalOutcome) continue;
-    const terminalOutcome = head.terminalOutcome;
+    const { terminalOutcome } = head;
     const ownerIsTerminal = input.requestDeliveryStore.load(runId).match({
       ok: (record) =>
         record.state === "terminal" &&
-        terminalOutcomesMatch(record.outcome, terminalOutcome) &&
-        record.finalReplayDeadline === head.finalReplayDeadline,
+        (terminalOutcome === undefined ||
+          (terminalOutcomesMatch(record.outcome, terminalOutcome) &&
+            record.finalReplayDeadline === head.finalReplayDeadline)),
       err: () => false,
     });
     if (!ownerIsTerminal) continue;
@@ -470,33 +488,8 @@ export function removeFullyReconciledAgentRunTerminalHeads(input: {
   return removedRunIds;
 }
 
-export type AgentRunCheckpointBlobRecoveryDecision =
-  | { readonly kind: "retained" }
-  | {
-      readonly kind: "reset";
-      readonly reconciliationError: Error;
-      readonly cleanupError?: Error;
-    }
-  | {
-      readonly kind: "disabled";
-      readonly reconciliationError: Error;
-      readonly resetError: Error;
-    };
-
-export function recoverAgentRunCheckpointBlobReferences<
-  TReconciliationError extends Error,
-  TResetError extends Error,
->(input: {
-  readonly heads: ReadonlyMap<string, AgentRunRecoveryHead>;
-  readonly reconcile: (checkpoints: {
-    readonly checkpoints: readonly {
-      readonly requestDeliveryId: string;
-      readonly messages: readonly StoredMessageV1[];
-    }[];
-  }) => ResultType<void, TReconciliationError>;
-  readonly resetAll: () => ResultType<void, TResetError>;
-}): AgentRunCheckpointBlobRecoveryDecision {
-  const checkpoints = [...input.heads.values()].flatMap((head) =>
+export function agentRunCheckpointBlobOwners(heads: ReadonlyMap<string, AgentRunRecoveryHead>) {
+  return [...heads.values()].flatMap((head) =>
     head.checkpoint
       ? [
           {
@@ -506,18 +499,19 @@ export function recoverAgentRunCheckpointBlobReferences<
         ]
       : [],
   );
-  const reconciled = input.reconcile({ checkpoints });
-  if (reconciled.isErr()) {
-    const reconciliationError = reconciled.error;
-    const reset = input.resetAll();
-    if (reset.isErr()) return { kind: "disabled", reconciliationError, resetError: reset.error };
+}
 
-    const cleanupError = input
-      .reconcile({ checkpoints: [] })
-      .match({ ok: () => undefined, err: (error) => error });
-    return { kind: "reset", reconciliationError, ...(cleanupError ? { cleanupError } : {}) };
-  }
-  return { kind: "retained" };
+export function discardUnusableCheckpointRun(
+  input: Pick<
+    Parameters<typeof settleAgentRunRecoveryHeadCleanup>[0],
+    "head" | "journal" | "logger"
+  >,
+): void {
+  settleAgentRunRecoveryHeadCleanup({
+    ...input,
+    operation: "reset",
+    reason: "unusable-checkpoint-blobs",
+  });
 }
 
 export type AgentRunAcceptedRecoveryDecision =

@@ -1,0 +1,44 @@
+{
+  "simulator": 4,
+  "scenario": "core",
+  "parameters": {
+    "channels": 1,
+    "mode": "mention",
+    "messages": 1,
+    "workflow": "none",
+    "shutdown": "kill",
+    "redis": "blips",
+    "chat": "steady",
+    "model": "steady",
+    "output": "inline",
+    "extra": "none",
+    "talk": "none",
+    "gate": "off",
+    "stops": "at the end",
+    "users": "patient",
+    "watchdog": "off",
+    "heartbeat": "off",
+    "settings": "fixed",
+    "clock": "steady",
+    "server": "loses",
+    "conduct": "failing",
+    "stored": "whole",
+    "editing": "patch",
+    "lookups": "steady",
+    "safety": "trusted",
+    "host": "local"
+  },
+  "decisions": {
+    "trouble:core#1>model-1": "unauthorized",
+    "redis-restart:core#1>discord/edit(reply-1).request arrives": "the last second"
+  },
+  "observed": {
+    "revision": "8445f585f71260ec8f29d3180f4e26831280c714+changes",
+    "violation": {
+      "invariant": "work-settles-in-one-life",
+      "operation": "reply-N is left over though the answer above it is whole",
+      "detail": "Nothing has disturbed Core for 180000 ms, but reply-2 is left over though the answer above it is whole"
+    },
+    "traceHash": "8cc47d07ef9796fc"
+  }
+}

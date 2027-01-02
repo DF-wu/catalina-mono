@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, setSystemTime } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,6 +10,7 @@ import {
 import { DiscordRequestDeliveryFailed } from "@stanley2058/lilac-surface-discord/discord-request-router/publish";
 import { parseCoreConfigV1ToUniversal } from "@stanley2058/lilac-utils";
 import { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
+import { WORKFLOW_MANUAL_RECONCILIATION_DETAIL } from "@stanley2058/lilac-workflow/workflow-domain";
 import { shouldSuppressRouterForWorkflowReply } from "@stanley2058/lilac-workflow/workflow-router-suppression";
 import { WorkflowWaitResolver } from "@stanley2058/lilac-workflow/workflow-wait-resolver";
 
@@ -19,9 +20,11 @@ import { createTestResourceRegistry } from "../../../../packages/transcript/test
 import { migratedWorkflowDb } from "../../../../packages/workflow/tests/helpers/migrated-workflow-db";
 import { createRunAndWait } from "../../../../packages/workflow/tests/helpers/workflow-wait";
 import { ProductionPathDiscordAdapter } from "../surface/bridge/bus-agent-runner-test-support";
+import { withMessages } from "../../../../packages/surface-discord/tests/helpers/request-delivery";
 
 const roots: string[] = [];
 afterEach(async () => {
+  setSystemTime();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -31,7 +34,9 @@ async function replyWait(deadlineAt: number | null = null) {
   roots.push(root);
   const dbPath = migratedWorkflowDb(path.join(root, "workflow.sqlite"));
   let store = new DurableWorkflowStore(dbPath);
+  // The Discord router checks the age of an unclaimed reply against the wall clock.
   let now = 100;
+  setSystemTime(now);
   createRunAndWait(store, {
     runId: "run",
     operationId: "reply",
@@ -71,7 +76,7 @@ async function replyWait(deadlineAt: number | null = null) {
         bus,
         blobStore: await getTestBlobStore(),
         resourceRegistry: createTestResourceRegistry(),
-        requestDelivery: {
+        requestDelivery: withMessages({
           async prepareAndPublish({ envelope }) {
             routed.push(envelope.headers.request_id!.split(":").at(-1)!);
             return (
@@ -85,7 +90,7 @@ async function replyWait(deadlineAt: number | null = null) {
                   new DiscordRequestDeliveryFailed({ cause, message: "Publication failed" }),
               );
           },
-        },
+        }),
         subscriptionId: "reply-routing-router",
         config: parseCoreConfigV1ToUniversal({}),
         shouldSuppressAdapterEvent: async ({ evt }) =>
@@ -132,6 +137,7 @@ async function replyWait(deadlineAt: number | null = null) {
     wait: () => store.getWait("run", "reply").unwrap(),
     setNow: (value: number) => {
       now = value;
+      setSystemTime(now);
     },
     reopenStore: () => {
       store.close();
@@ -178,18 +184,46 @@ it("keeps a reply that the router read before the run was paused", async () => {
   expect(fixture.routed).toEqual([]);
 });
 
-it("does not answer a resumed wait with a message that was routed during the pause", async () => {
+it("answers the wait of a paused run, which hears of it when it goes on", async () => {
   await using fixture = await replyWait();
   await fixture.startRouter();
-  fixture.store().pauseRunAndChildren({ runId: "run", now: 100, detail: "paused" });
-  await fixture.send("routed");
   const store = fixture.store();
+  store.pauseRunAndChildren({ runId: "run", now: 100, detail: "paused" });
+  await fixture.send("reply");
   expect(store.transitionRun({ runId: "run", from: "paused", to: "queued", now: 101 })).toBe(true);
   store.tryClaimRun({ runId: "run", claimerId: "engine", now: 102 });
   await fixture.startResolver();
 
-  expect(fixture.routed).toEqual(["routed"]);
-  expect(fixture.wait()?.state).toBe("pending");
+  expect(fixture.routed).toEqual([]);
+  expect(fixture.wait()).toMatchObject({ state: "resolved", result: { messageId: "reply" } });
+});
+
+it.each(["cancelled", "in need of a person"])("routes a reply to a run that is %s", async (why) => {
+  await using fixture = await replyWait();
+  await fixture.startRouter();
+  const store = fixture.store();
+  if (why === "cancelled") store.cancelRunAndChildren({ runId: "run", now: 100, detail: why });
+  else
+    store.pauseRunAndChildren({
+      runId: "run",
+      now: 100,
+      detail: WORKFLOW_MANUAL_RECONCILIATION_DETAIL,
+    });
+  await fixture.send("reply");
+
+  expect(fixture.routed).toEqual(["reply"]);
+  expect(fixture.wait()?.state).not.toBe("resolved");
+});
+
+it("lets an open workflow wait consume an eight-day-old reply", async () => {
+  const day = 24 * 60 * 60_000;
+  await using fixture = await replyWait(9 * day);
+  fixture.setNow(100 + 8 * day);
+  await fixture.startRouter();
+  await fixture.send("reply");
+
+  expect(fixture.wait()).toMatchObject({ state: "resolved", result: { messageId: "reply" } });
+  expect(fixture.routed).toEqual([]);
 });
 
 it("does not route a consumed reply that is delivered again after an hour of downtime", async () => {

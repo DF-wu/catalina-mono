@@ -24,6 +24,10 @@ const PROGRESS_HEARTBEAT_MS = 5_000;
 const EMBED_COLOR_COMPLETE = Colors.Blue;
 const EMBED_COLOR_INCOMPLETE = Colors.Yellow;
 
+export const REPLYING_PLACEHOLDER = "*Replying...*";
+const EMPTY_DESCRIPTION = "*<empty_string>*";
+const LOST_REST_NOTE = "*The rest of this answer was lost.*";
+
 const PROGRESS_FIELD_MAX_CHARS = 1024;
 const PROGRESS_FIELD_TITLE_MAX_CHARS = 256;
 const PROGRESS_ACTION_MAX_LINES = 5;
@@ -93,7 +97,7 @@ function buildEmbed(params: {
   isStreaming: boolean;
 }): EmbedBuilder {
   const emb = new EmbedBuilder();
-  emb.setDescription(params.description || "*<empty_string>*");
+  emb.setDescription(params.description || EMPTY_DESCRIPTION);
   emb.setColor(params.color);
 
   if (params.isStreaming && params.progressTitle) {
@@ -135,11 +139,36 @@ function addStreamingIndicator(chunk: string): string {
   return chunk + STREAMING_INDICATOR;
 }
 
+/** What ends a message that an earlier process was still writing, or null when it is not such a message. */
+export function endStreamingEdit(
+  { content, embeds }: Message,
+  end: "complete" | "lost",
+): Pick<MessageEditOptions, "content" | "embeds"> | null {
+  if (content === REPLYING_PLACEHOLDER && end === "lost") return { content: LOST_REST_NOTE };
+  const unfinished = embeds.find(({ color }) => color === EMBED_COLOR_INCOMPLETE);
+  if (!unfinished) return null;
+  const shown = unfinished.description ?? "";
+  const text = shown.endsWith(STREAMING_INDICATOR.trimStart())
+    ? shown.slice(0, -STREAMING_INDICATOR.trimStart().length).trimEnd()
+    : shown;
+  const hasText = text !== "" && text !== EMPTY_DESCRIPTION;
+  const embed = new EmbedBuilder().setColor(EMBED_COLOR_COMPLETE);
+  if (end === "complete") return hasText ? { embeds: [embed.setDescription(text)] } : null;
+  if (!hasText) return { embeds: [embed.setDescription(LOST_REST_NOTE)] };
+  // A field has room below the longest text, and stands outside its code blocks.
+  return { embeds: [embed.setDescription(text).addFields({ name: " ", value: LOST_REST_NOTE })] };
+}
+
 type EmbedPusherParams = {
   createFirst: (emb: EmbedBuilder) => Promise<ResultType<Message, Error>>;
-  createReply: (parent: Message, emb: EmbedBuilder) => Promise<ResultType<Message, Error>>;
+  createReply: (
+    parent: Message,
+    emb: EmbedBuilder,
+    index: number,
+  ) => Promise<ResultType<Message, Error>>;
   /** True when the next create can return the message of an earlier attempt, with its content. */
-  repeatsCreate?: () => boolean;
+  repeatsCreate?: (index: number) => boolean;
+  replaceBeforeEnd?: (message: Message, index: number) => boolean;
   getContent: (isStreaming: boolean) => string;
   getProgressTitle?: () => string | null;
   getReasoningValue?: () => string | null;
@@ -148,6 +177,7 @@ type EmbedPusherParams = {
   getStatsLine?: () => string | null;
   getMaxLength: (isStreaming: boolean) => number;
   streamDone: Promise<void>;
+  startFinished?: boolean;
   editMessage: EditEmbedMessage;
   /** With this, a failure before the stream is done only costs its tick. */
   onFailedTick?: (error: DiscordEmbedSyncFailed) => void;
@@ -161,19 +191,22 @@ type EmbedPusherResult = ResultType<{ lastMsg: Message }, EmbedPusherError>;
 
 export type EmbedPusher = {
   run(): Promise<EmbedPusherResult>;
-  /** Tries once more to show the finished content after `run` has failed. */
-  settle(): Promise<void>;
-  /** Removes the streaming indicator from what is shown, and adds nothing. */
-  freeze(): Promise<void>;
+  /** Tries once more to show the finished content after `run` has failed, and tells whether it is shown. */
+  settle(): Promise<boolean>;
+  /** Removes the streaming indicator from what is shown, adds nothing, and tells whether it is gone. */
+  freeze(): Promise<boolean>;
+  /** How many messages the content takes. The ones after them show content that was withdrawn. */
+  shownMessages(): number;
 };
 
 export function createEmbedPusher(params: EmbedPusherParams): EmbedPusher {
-  let streaming = true;
+  let streaming = !params.startFinished;
   void params.streamDone.then(() => {
     streaming = false;
   });
 
   const chunkMessages: Message[] = [];
+  let shownMessages = 0;
 
   const sentDescriptions: string[] = [];
   const sentColors: number[] = [];
@@ -206,13 +239,18 @@ export function createEmbedPusher(params: EmbedPusherParams): EmbedPusher {
     const actionsLines = params.getActionsLines();
     const statsLine = params.getStatsLine?.() ?? null;
 
-    // Allow progress / stats to render before any text is produced.
+    // Allow progress / stats to render before any text is produced, and after all of it was withdrawn.
     if (
       displayChunks.length === 0 &&
-      (!!progressTitle || !!reasoningValue || actionsLines.length > 0 || !!statsLine)
+      (chunkMessages.length > 0 ||
+        !!progressTitle ||
+        !!reasoningValue ||
+        actionsLines.length > 0 ||
+        !!statsLine)
     ) {
       displayChunks = [""];
     }
+    shownMessages = displayChunks.length;
 
     if (displayChunks.length === 0) return Result.ok(false);
 
@@ -262,11 +300,11 @@ export function createEmbedPusher(params: EmbedPusherParams): EmbedPusher {
         didUpdate = true;
       };
       const createChunkMessage = async (): Promise<ResultType<void, DiscordEmbedSyncFailed>> => {
-        const repeated = params.repeatsCreate?.() ?? false;
+        const repeated = params.repeatsCreate?.(i) ?? false;
         const created =
           i === 0
             ? await params.createFirst(emb)
-            : await params.createReply(chunkMessages[i - 1]!, emb);
+            : await params.createReply(chunkMessages[i - 1]!, emb, i);
         return created
           .map((msg) => {
             chunkMessages[i] = msg;
@@ -282,7 +320,10 @@ export function createEmbedPusher(params: EmbedPusherParams): EmbedPusher {
           );
       };
 
-      if (i >= chunkMessages.length) {
+      if (
+        i >= chunkMessages.length ||
+        (!showStreamIndicator && params.replaceBeforeEnd?.(chunkMessages[i]!, i))
+      ) {
         const created = await createChunkMessage();
         if (created.isErr()) return Result.err(created.error);
         continue;
@@ -384,16 +425,20 @@ export function createEmbedPusher(params: EmbedPusherParams): EmbedPusher {
       });
     },
     settle: async () => {
-      if (chunkMessages.length > 0) await syncToDiscord(params.getContent(false));
+      if (chunkMessages.length === 0) return true;
+      const synced = await syncToDiscord(params.getContent(false));
+      return synced.match({ ok: () => true, err: () => false });
     },
     freeze: async () => {
       const index = sentColors.indexOf(EMBED_COLOR_INCOMPLETE);
       const message = chunkMessages[index];
-      if (!message) return;
+      if (!message) return true;
       const description = sentDescriptions[index]!.slice(0, -STREAMING_INDICATOR.length);
-      await params.editMessage(message, {
+      const edited = await params.editMessage(message, {
         embeds: [buildEmbed({ description, color: EMBED_COLOR_COMPLETE, isStreaming: false })],
       });
+      return edited.kind !== "failed";
     },
+    shownMessages: () => shownMessages,
   };
 }

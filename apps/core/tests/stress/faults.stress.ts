@@ -127,10 +127,43 @@ test("a large provider error", async () => {
   check(id, findings);
 });
 
+test("the reply to the claim on a Discord request is lost", async () => {
+  const id = "lost-claim-reply";
+  const findings = await withDiscord(id, {}, async (lane, discord, findings) => {
+    const { core } = lane;
+    const tag = core.model.script(id, () => ({ text: "Here is the answer." }));
+    const channelId = discord.channel("main");
+    // The harness answers for the model once a case has failed, so the text does not count.
+    const answered = () => discord.botMessages(channelId).some(({ embeds }) => !embeds.length);
+    const observed = await lane.observe({
+      id,
+      payloadBytes: 0,
+      action: async (report) => {
+        // Every reply is still on its way when the claim shows in Redis, so the cut loses the one to it.
+        core.redisProxy.delayReplies(500);
+        discord.userMessage({ channelId, content: `${tag} hello`, mentionBot: true });
+        const claims = () => core.redis.keys("lilac:event-bus:v2:request-publication-claim:*");
+        if (!(await poll(async () => (await claims()).length > 0, 20_000)))
+          throw new Error("Core did not claim the publication of the request");
+        core.redisProxy.disconnect();
+        core.redisProxy.delayReplies(0);
+        core.redisProxy.reconnect();
+        // Longer than the claim lasts, after which another attempt can succeed.
+        if (await poll(answered, 45_000)) return true;
+        report("LOSS", `no answer in 45 s, and ${core.unfinishedRequests()} unfinished requests`);
+        return false;
+      },
+    });
+    findings.push(...observed.findings);
+    if (!(await poll(answered, 30_000))) throw new Error("A restart did not recover the request");
+  });
+  check(id, findings);
+});
+
 test("Discord refuses connections while two sessions work", async () => {
   const id = "discord-outage";
-  const channels = ["main", "other"];
-  const findings = await withDiscord(id, { channels }, async (lane, discord, findings, rest) => {
+  const options = { channels: ["main", "other"], previewsAtOnce: true };
+  const findings = await withDiscord(id, options, async (lane, discord, findings, rest) => {
     const { core } = lane;
     const answers = { main: "The command has ended.", other: `${"A word. ".repeat(200)}The end.` };
     const tag = core.model.script(id, (_request, model) => {
@@ -186,7 +219,11 @@ const withoutSpace = (text: string) => text.replaceAll(/\s/gu, "");
 test("Discord answers some calls with an error while it gets an answer", async () => {
   const id = "discord-errors";
   const answer = WORDS(600);
-  const options = { channels: ["main", "burst"], router: { defaultMode: "active" } } as const;
+  const options = {
+    channels: ["main", "burst"],
+    router: { defaultMode: "active" },
+    previewsAtOnce: true,
+  } as const;
   const findings = await withDiscord(id, options, async (lane, discord, findings, rest) => {
     const { core } = lane;
     const tag = core.model.script(id, (_request, model) => {
@@ -239,7 +276,7 @@ test("Discord answers some calls with an error while it gets an answer", async (
         const told = () =>
           discord.botMessages(burst).find(({ content }) => content.startsWith("I got "))?.content;
         await poll(() => told() !== undefined, 20_000);
-        if (told() !== "I got 8 parts and miss 4.") report("LOSS", `the model said: ${told()}`);
+        if (told() !== "I got 12 parts and miss 0.") report("LOSS", `the model said: ${told()}`);
         const left = await core.unhandled(BOUNDS.idleMs);
         if (left) report("STUCK", left);
         return core.exitCode === null;

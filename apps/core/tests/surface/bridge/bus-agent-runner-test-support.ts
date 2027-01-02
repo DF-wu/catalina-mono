@@ -461,11 +461,13 @@ export function untilAborted(signal: AbortSignal | undefined): Promise<void> {
 export function idleJobs(overrides: { [K in keyof JobService]?: unknown } = {}): JobService {
   return {
     noteUserInput: () => undefined,
+    holdWakes: () => undefined,
     subscribe: () => () => undefined,
     hasPendingEvents: () => false,
     pendingEvents: async () => [],
-    acknowledgeEvents: () => undefined,
+    acknowledgeEvents: () => true,
     hasActiveAwait: () => false,
+    activeAwaitJobs: () => Result.ok([]),
     stopAwaitJobs: async () => undefined,
     onRunSettled: async () => undefined,
     ...overrides,
@@ -957,7 +959,7 @@ export async function publishRunnerRequest(input: {
   text: string;
   messages?: readonly unknown[];
   modelOverride?: string;
-  requestClient?: "discord" | "github" | "native";
+  requestClient?: "discord" | "github" | "native" | "unknown";
   corePrimaryLineage?: CorePrimaryLineageV2;
   raw?: unknown;
   requestDeliveryId?: string;
@@ -987,6 +989,7 @@ export async function publishRunnerRequest(input: {
 }
 
 export function acceptedRunnerDelivery(input: {
+  readonly safetyMode?: CoreAcceptedRequestWork["safetyMode"];
   readonly requestDeliveryId: string;
   readonly requestId: string;
   readonly sessionId: string;
@@ -1003,11 +1006,13 @@ export function acceptedRunnerDelivery(input: {
     session_id: input.sessionId,
     request_client: requestClient,
   };
+  const now = Date.now();
   return {
     state: "accepted",
     requestDeliveryId: input.requestDeliveryId,
     requestId: input.requestId,
     work: {
+      ...(input.safetyMode ? { safetyMode: input.safetyMode } : {}),
       requestDeliveryId: input.requestDeliveryId,
       requestId: input.requestId,
       sessionId: input.sessionId,
@@ -1022,8 +1027,8 @@ export function acceptedRunnerDelivery(input: {
       },
     },
     inputReferences: input.inputReferences ?? [],
-    createdAt: 1,
-    acceptedAt: 2,
+    createdAt: now,
+    acceptedAt: now,
   };
 }
 

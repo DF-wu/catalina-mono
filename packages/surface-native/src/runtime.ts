@@ -1,6 +1,7 @@
+import type { ScheduledWake } from "@stanley2058/lilac-surface-contracts/events";
 import { NATIVE_JOB_WAKE_COMMAND_PREFIX } from "@stanley2058/lilac-native-store/store";
-import type { SqliteRequestDeliveryStore } from "@stanley2058/lilac-request-delivery";
 import type { JobService, JobWakeDelivery } from "@stanley2058/lilac-execution/jobs/job-service";
+import type { ScheduleService } from "@stanley2058/lilac-workflow/schedules/schedule-service";
 import type { ModelReasoningEffort } from "@stanley2058/lilac-utils";
 import { NativeQuestions } from "./questions";
 import { NativeSecretRequests } from "./secret-requests";
@@ -10,6 +11,7 @@ import { NativePush } from "./push";
 import { NativeComputer } from "./computer";
 import { NativeReferences } from "./references";
 import {
+  TURN_ENDS,
   type NativeMessageLink,
   type NativeStoreError,
   type NativeStoreResult,
@@ -21,6 +23,7 @@ import { createNativeTitleGeneration, type NativeTitleGenerator } from "./title-
 import { createNativeVoice } from "./voice";
 import { NativeSubagents, type SubagentReader } from "./subagents";
 import { NativeWorkflows } from "./workflows";
+import { NativeSchedules } from "./schedules";
 import type { DurableWorkflowStore } from "@stanley2058/lilac-workflow/durable-workflow-store";
 import path from "node:path";
 import { Panic, Result, type Result as ResultType } from "better-result";
@@ -28,6 +31,7 @@ import { FileSystem } from "@stanley2058/lilac-fs";
 import {
   DEFAULT_DM_CONTEXT_GAP_MS,
   DEFAULT_DM_TIMESTAMP_GAP_MS,
+  type ScheduledRunCard,
 } from "@stanley2058/lilac-client-protocol";
 import type { BlobStore } from "@stanley2058/lilac-blob-storage";
 import {
@@ -40,6 +44,7 @@ import {
   type NativeOutputFrontier,
   type NativeOutputEvent,
 } from "@stanley2058/lilac-event-bus";
+import { isTemporarySqliteFailure } from "@stanley2058/lilac-utils/persistence";
 import { discoverSkills, type DiscoveredSkill } from "@stanley2058/lilac-utils/skills";
 import {
   modelCatalogCache,
@@ -59,8 +64,16 @@ import { agentIdentity, nativeUserDisplay } from "@stanley2058/lilac-native-stor
 import { NativeCatalogService } from "./catalogs";
 import { NativeConfigService, type NativeConfigFiles } from "./config-service";
 import type { McpOAuthControl } from "@stanley2058/lilac-mcp/oauth-control";
-import { createNativeExecution, type NativeRunnerControl } from "./execution";
-import { nativeFailure } from "@stanley2058/lilac-native-store/errors";
+import {
+  createNativeExecution,
+  type NativeRunnerControl,
+  type ReadNativeDelivery,
+} from "./execution";
+import { nativeFailure, NativeStoreFailure } from "@stanley2058/lilac-native-store/errors";
+import {
+  RequestDeliverySqliteFailure,
+  type RequestDeliveryState,
+} from "@stanley2058/lilac-request-delivery/types";
 import { createNativeGateway } from "./gateway";
 import { captureError } from "@stanley2058/lilac-utils/error-capture";
 import { consumerId } from "@stanley2058/lilac-event-bus/event-bus-consumer";
@@ -76,7 +89,11 @@ import { createNativeOutputPublisher, createNativeBusOutputSink } from "./output
 import { projectNativeOutput } from "./output-projection";
 import { HtmlPreviewReply, NativeHtmlPreviews } from "./html-preview";
 import { NativeResourceService } from "./resources";
-import { NativeLiveFileService, rewriteNativePublishedFileLinks } from "./resources-live";
+import {
+  createOutputFileSnapshots,
+  NativeLiveFileService,
+  rewriteNativePublishedFileLinks,
+} from "./resources-live";
 import { createNativeRpcServices } from "./rpc-services";
 import { createNativeSurfaceRuntimeDescriptor } from "./runtime-descriptor";
 import { createNativeThreadControl } from "./thread-control";
@@ -94,6 +111,7 @@ import {
 } from "./search-external";
 import { hydrateNativeConversationAttachments } from "./conversation-attachments";
 import { NativeSearchStore } from "@stanley2058/lilac-native-store/store-search";
+import { RetryBudget, retryTemporary } from "@stanley2058/lilac-utils/retry-temporary";
 import { NativeSurfaceStore } from "@stanley2058/lilac-native-store/store-surface";
 import { createNativeDiscordMirror } from "./discord-mirror";
 
@@ -124,13 +142,36 @@ function nativeOutputDeliveryPolicy(error: NativeStoreError): DeliveryDispositio
   }
 }
 
+/** An event that is given up is missing from its thread for good, so a full or locked store gets it later. */
+function repeatWhileStoreRefuses<T>(
+  retries: RetryBudget,
+  attempt: () => NativeStoreResult<T>,
+): Promise<NativeStoreResult<T>> {
+  return retryTemporary(
+    retries.fork(),
+    async () => attempt(),
+    (error) => (error._tag === "NativeStoreFailure" && error.temporary ? 0 : null),
+  );
+}
+
 type NativeOutputSubscription = {
   done: Promise<ResultType<void, EventDeliveryDoneError>>;
   stop(): Promise<ResultType<void, EventDeliveryStopFailed>>;
 };
 
+export function nativeDeliveryState(record: RequestDeliveryState) {
+  if (record.state !== "terminal") return "owned" as const;
+  const { kind, code } = record.outcome;
+  if (kind === "failed" && code === "interactive-expired") return "interactive-expired" as const;
+  if (kind === "abandoned" && code === "target-expired") return "target-expired" as const;
+  if (kind === "abandoned" && code === "schedule-expired") return "cancelled" as const;
+  if (kind === "completed" || kind === "cancelled" || kind === "abandoned") return kind;
+  return "failed" as const;
+}
+
 export type NativeRuntimeOptions = {
   jobs?: JobService;
+  schedules?: ScheduleService;
   generateTitle?: NativeTitleGenerator;
   installation: NativeInstallation;
   bus: LilacBus;
@@ -152,10 +193,7 @@ export type NativeRuntimeOptions = {
   workflows: DurableWorkflowStore;
   externalOutputs?: ExternalOutputs;
   externalHistory?: ExternalHistory;
-  deliveryStore: Pick<
-    SqliteRequestDeliveryStore<unknown, unknown, unknown>,
-    "state" | "hasReceipt"
-  >;
+  deliveryState: ReadNativeDelivery;
   reportFatalError: (error: Error) => void;
   warn: (message: string, error: Error) => void;
   publishableKey?: string;
@@ -223,22 +261,6 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     remoteDenyPaths: options.denyPaths,
   });
   const htmlPreviews = new NativeHtmlPreviews({ store, files: liveFiles, resources });
-  function deliveryState(id: string) {
-    return options.deliveryStore
-      .state(id)
-      .map((record) => {
-        if (record.state !== "terminal") return "owned" as const;
-        const kind = record.outcome.kind;
-        if (kind === "completed" || kind === "cancelled" || kind === "abandoned") return kind;
-        return "failed" as const;
-      })
-      .tryRecover((error) =>
-        error._tag === "RequestDeliveryNotFound"
-          ? Result.ok("missing" as const)
-          : Result.err(error),
-      );
-  }
-
   const execution = createNativeExecution({
     ...(options.jobs ? { jobs: options.jobs } : {}),
     expandReferences: (userId, text) =>
@@ -251,13 +273,8 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     runner: options.runner,
     customCommands: options.customCommands,
     validateSkill: (id) => skills.some((skill) => skill.name === id),
-    deliveryState: (id, mode) =>
-      deliveryState(id).andThen((state) => {
-        if (state !== "missing" || mode !== "steer") return Result.ok(state);
-        return options.deliveryStore
-          .hasReceipt(id)
-          .map((sent) => (sent ? ("pruned" as const) : ("missing" as const)));
-      }),
+    deliveryState: options.deliveryState,
+    uploadProgress: (uploadId) => resources.uploadProgress(uploadId),
     getDmContextGapMs: () => deployment().dmContextGapMs,
     getOldMessageSelectionMaxAgeMs: () => deployment().oldMessageSelectionMaxAgeMs ?? undefined,
     warn: options.warn,
@@ -398,6 +415,15 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     surface,
     workflows: options.workflows,
   });
+  const schedules = options.schedules
+    ? new NativeSchedules({
+        native: store,
+        schedules: options.schedules,
+        discordTitles: () => external.discordTitles(),
+        warn: options.warn,
+      })
+    : undefined;
+  const stopScheduleFlags = schedules?.followActive();
   const computer = new NativeComputer(store, options.mcpRegistry);
   const services = createNativeRpcServices({
     ...(options.jobs ? { jobs: options.jobs } : {}),
@@ -411,6 +437,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     files: liveFiles,
     subagents,
     workflows,
+    ...(schedules ? { schedules } : {}),
     store,
     auth,
     installationId: nativeConfig.installationId ?? "operator",
@@ -512,8 +539,10 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   let output: NativeOutputSubscription | undefined;
   let workflowOutput: NativeOutputSubscription | undefined;
   let sendOutput: NativeOutputSubscription | undefined;
+  let stopping = false;
   let outputStopping = false;
   let discordMirror: ReturnType<typeof createNativeDiscordMirror> | undefined;
+  let outputRetries = RetryBudget.none();
   let unsubscribe: (() => void) | undefined;
   let stopModelCatalog: (() => void) | undefined;
   const nativeAdapterForContext: NativeAdapterForContext = (context) => {
@@ -615,7 +644,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
 
   function flushSurfaceSends(threadId?: string) {
     return Result.gen(function* () {
-      yield* reconcileNativeDeferredSends(store, deliveryState);
+      yield* reconcileNativeDeferredSends(store, options.deliveryState);
       const delivered = yield* store.deliverSurfaceSends(threadId);
       for (const requestId of delivered.requestIds)
         yield* skipUnlinkable(requestId, linkProjectedMessages(requestId));
@@ -635,10 +664,29 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     );
   }
 
+  /** A crash can end a request in another way than the output says that is still on its way. */
+  function turnEndOf(requestId: string) {
+    return Result.gen(function* () {
+      const input = yield* store.getInputByRequestId(requestId);
+      if (!input) return Result.ok(undefined);
+      const end = yield* execution.storedEnd(input.deliveryId).mapError(
+        (error) =>
+          new NativeStoreFailure({
+            code: "sqlite",
+            message: "The end of the request could not be read",
+            temporary: RequestDeliverySqliteFailure.is(error) && isTemporarySqliteFailure(error),
+          }),
+      );
+      return Result.ok(end ? TURN_ENDS[end] : undefined);
+    });
+  }
+
   async function startOutput(): Promise<
     ResultType<void, NativeStoreError | EventDeliveryStartFailed | EventDeliveryStopFailed>
   > {
     outputStopping = false;
+    const retries = new RetryBudget(undefined, Number.POSITIVE_INFINITY);
+    outputRetries = retries;
     return Result.gen(async function* () {
       yield* questions.recover();
       yield* linkDeferredSends();
@@ -657,14 +705,24 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
               const canceled = input?.state === "canceled";
               return Result.ok(projectNativeOutput(slot, event, projection, canceled));
             }
-            if (event.payload.type === "resource") {
+            if (event.payload.type === "terminal") {
+              const state = (yield* turnEndOf(event.requestId)) ?? event.payload.state;
+              const payload = { ...event.payload, state };
+              return Result.ok(projectNativeOutput(slot, { ...event, payload }, projection));
+            }
+            if (event.payload.type !== "text" && event.payload.type !== "resource")
+              return Result.ok(projectNativeOutput(slot, event, projection));
+            const uploads =
+              event.payload.type === "resource"
+                ? [event.payload.resourceId]
+                : event.payload.linkedUploadIds;
+            if (uploads?.length) {
               const thread = yield* store.getDisplayThread(event.threadId);
               // projectTurn has already refused the output of discarded turns.
-              yield* store.publishUpload(thread.starterId, event.payload.resourceId, {
-                turnKept: true,
-              });
+              for (const id of uploads)
+                yield* store.publishUpload(thread.starterId, id, { turnKept: true });
             }
-            if (event.payload.type !== "text")
+            if (event.payload.type !== "text" || uploads || !event.payload.text.includes("]("))
               return Result.ok(projectNativeOutput(slot, event, projection));
             const thread = yield* store.getDisplayThread(event.threadId);
             const text = yield* rewriteNativePublishedFileLinks({
@@ -683,6 +741,39 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
               ),
             );
           });
+      const projectOutput = (event: NativeOutputEvent) =>
+        Result.gen(function* () {
+          const projected = store.projectTurn(
+            event.threadId,
+            event.generation,
+            event.eventId,
+            event.turnId,
+            projectOutputEvent(event),
+            {
+              requestId: event.requestId,
+              attemptId: event.attemptId,
+              run: event.run,
+              ...(event.payload.type === "reset"
+                ? { previousAttemptId: event.payload.previousAttemptId }
+                : {}),
+            },
+          );
+          const committedAt = performance.now();
+          const { relink } = yield* projected.tapError(() => {
+            metrics.handoffFailure("projection", event.threadId, event.requestId);
+          });
+          if (relink) yield* linkProjectedMessages(event.requestId);
+          const thread = store.getThreadRecord(event.threadId).unwrapOr(undefined);
+          if (thread)
+            metrics.committed(
+              thread.id,
+              thread.revision,
+              thread.historyGeneration,
+              event.requestId,
+              committedAt,
+            );
+          return Result.ok(undefined);
+        });
       const started = await options.bus.subscribeTopic(
         "evt.native.output",
         {
@@ -692,38 +783,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
           consumerId: consumerId(`${options.subscriptionPrefix}:native-output`),
           ordered: true,
         },
-        async (message) =>
-          Result.gen(function* () {
-            const projected = store.projectTurn(
-              message.data.threadId,
-              message.data.generation,
-              message.data.eventId,
-              message.data.turnId,
-              projectOutputEvent(message.data),
-              {
-                requestId: message.data.requestId,
-                attemptId: message.data.attemptId,
-                ...(message.data.payload.type === "reset"
-                  ? { previousAttemptId: message.data.payload.previousAttemptId }
-                  : {}),
-              },
-            );
-            const committedAt = performance.now();
-            const { relink } = yield* projected.tapError(() => {
-              metrics.handoffFailure("projection", message.data.threadId, message.data.requestId);
-            });
-            if (relink) yield* linkProjectedMessages(message.data.requestId);
-            const thread = store.getThreadRecord(message.data.threadId).unwrapOr(undefined);
-            if (thread)
-              metrics.committed(
-                thread.id,
-                thread.revision,
-                thread.historyGeneration,
-                message.data.requestId,
-                committedAt,
-              );
-            return Result.ok(undefined);
-          }),
+        (message) => repeatWhileStoreRefuses(retries, () => projectOutput(message.data)),
         nativeOutputDeliveryPolicy,
       );
       const handle = yield* started;
@@ -734,9 +794,11 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
         { mode: "tail", offset: { type: "now" } },
         async (message) =>
           message.type === lilacEventTypes.EvtWorkflowRunChanged
-            ? subagents
-                .reconcile(message.data.runId)
-                .andThen(() => workflows.reconcile(message.data.runId))
+            ? repeatWhileStoreRefuses(retries, () =>
+                subagents
+                  .reconcile(message.data.runId)
+                  .andThen(() => workflows.reconcile(message.data.runId)),
+              )
             : Result.ok(undefined),
         () => "retry",
       );
@@ -747,6 +809,7 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
       }
       const workflowHandle = yield* workflowStarted;
       yield* workflows.seedActive();
+      yield* subagents.reconcileUnsettled();
       workflowOutput = workflowHandle;
       observeOutput(workflowHandle);
       const sendStarted = await subscribeNativeDeferredSends({
@@ -774,8 +837,10 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   async function publishDurableOutput(event: NativeOutputEvent) {
     const published = await publishOutput(event);
     // Recovery owns the retained run once publication fences its checkpoint and terminal output.
-    if (published.isErr()) options.reportFatalError(published.error);
-    return published;
+    // The next start is that recovery when Core stops already.
+    return published.tapError((error) => {
+      if (!stopping) options.reportFatalError(error);
+    });
   }
 
   const activeOutputs = new Map<
@@ -879,11 +944,19 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     if (!preparedAttempt) return undefined;
     const attempt = preparedAttempt;
     const mode = deployment().outputStreaming;
+    const snapshotFiles = createOutputFileSnapshots({
+      files: liveFiles,
+      resources,
+      threadId: attempt.parentThreadId,
+      starterId: () => store.getThreadRecord(attempt.parentThreadId).unwrapOr(null)?.starterId,
+      sessionId: input.sessionId,
+      getSafetyMode: input.getSafetyMode,
+    });
     const publisher = createNativeOutputPublisher({
       ...attempt,
       requestId: input.requestId,
       mode,
-      publish: publishDurableOutput,
+      publish: async (event) => publishDurableOutput(await snapshotFiles(event)),
       recoveryFrontier: input.recoveryOutputFrontier,
     });
     const active = {
@@ -973,14 +1046,14 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   }
 
   async function stopIngress() {
-    await discordMirror?.stop();
-    discordMirror = undefined;
+    stopping = true;
     await titles.stop();
     stopAgentIdentity();
     stopModelCatalog?.();
     stopModelCatalog = undefined;
     unsubscribe?.();
     unsubscribe = undefined;
+    stopScheduleFlags?.();
     clearInterval(operatorTimer);
     await operatorMaintenance;
     await operatorGateway?.stop();
@@ -988,10 +1061,14 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     await push.stop();
     const uploads = await resources.stop();
     const publications = await execution.drainPublications();
+    await discordMirror?.stop();
+    discordMirror = undefined;
     nativeRuntimeResultToHost(Result.all([uploads, publications]));
   }
   async function stopOutput() {
     outputStopping = true;
+    outputRetries.cancel();
+    secretRequests.stop();
     const active = output;
     output = undefined;
     const workflowActive = workflowOutput;
@@ -1013,19 +1090,27 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
   }
   async function maintain() {
     return Result.gen(async function* () {
+      const recovered = await execution.recoverMutations();
       // Retries an input whose publication failed before its delivery was stored.
       yield* Result.await(execution.kick());
+      yield* recovered;
+      // A tail reader can fall behind the last event that Redis has trimmed.
+      yield* workflows.seedActive();
+      yield* subagents.reconcileUnsettled();
       const config = options.getConfig();
       const maxAge = (yield* store.getDeployment()).settings.storageRetentionMaxAgeMs;
       if (maxAge !== null) {
         const expired = yield* store.listExpiredThreadIds(Date.now() - maxAge, 10);
-        for (const threadId of expired)
-          yield* Result.await(
-            execution.deleteThread(config.surface.native.auth.ownerId, {
-              threadId,
-              commandId: `retention:${threadId}`,
-            }),
-          );
+        for (const threadId of expired) {
+          const deleted = await execution.deleteThread(config.surface.native.auth.ownerId, {
+            threadId,
+            commandId: `retention:${threadId}`,
+          });
+          deleted.match({
+            ok: () => undefined,
+            err: (error) => options.warn("Native thread retention deferred", error),
+          });
+        }
       }
       yield* flushSurfaceSends();
       yield* resources.reconcileReferences();
@@ -1049,12 +1134,41 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     if (error.code === "not-found" || error.code === "forbidden") return Result.ok("abandon");
     return Result.err(error);
   }
-  /** The turn stays hidden unless the agent writes a reply. */
+  function isThreadClosed(threadId: string): boolean {
+    return store.getThreadRecord(threadId).match({
+      ok: (thread) => thread.deleted || thread.archived,
+      err: (error) => error._tag === "NativeStoreFailure" && error.code === "not-found",
+    });
+  }
+  /** A thread runs with the tool access of its starter, and `userId` must still be able to use it. */
+  function canRunCommands(input: { threadId: string; userId: string | null }): boolean | undefined {
+    return store
+      .getThreadRecord(input.threadId)
+      .andThen((thread) =>
+        store
+          .authorizeThread(input.userId ?? thread.starterId, thread.id, true)
+          .andThen(() => store.getUser(thread.starterId)),
+      )
+      .match({
+        ok: (starter) => starter.toolMode === "full",
+        err: (error) =>
+          error._tag === "NativeStoreFailure" &&
+          (error.code === "not-found" || error.code === "forbidden")
+            ? false
+            : undefined,
+      });
+  }
+  /**
+   * The turn stays hidden unless the agent writes a reply. A scheduled run then also shows its
+   * card.
+   */
   function deliverJobWake(input: {
     readonly wakeId: string;
     readonly threadId: string;
     readonly userId: string | null;
     readonly text: string;
+    readonly scheduledRun?: ScheduledRunCard;
+    readonly scheduledWake?: ScheduledWake;
   }): ResultType<JobWakeDelivery, Error> {
     const found = store.getThreadRecord(input.threadId);
     if (found.isErr()) return wakeLookupFailure(found.error);
@@ -1064,6 +1178,14 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
     const actorId = input.userId ?? thread.starterId;
     const authorized = store.authorizeThread(actorId, thread.id, true);
     if (authorized.isErr()) return wakeLookupFailure(authorized.error);
+    const commandId = `${NATIVE_JOB_WAKE_COMMAND_PREFIX}${input.wakeId}`;
+    // The thread can have changed since, which would make the same wake look like another command.
+    const known = store.hasCommand(actorId, commandId);
+    if (known.isErr()) return Result.err(known.error);
+    if (known.value) {
+      kick(thread.id);
+      return Result.ok("accepted");
+    }
     const model = resolveModel(thread.modelId).unwrapOr(null);
     if (!model) return Result.ok("unavailable");
     return store
@@ -1071,16 +1193,19 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
         actorId,
         {
           threadId: thread.id,
-          commandId: `${NATIVE_JOB_WAKE_COMMAND_PREFIX}${input.wakeId}`,
+          commandId,
           historyGeneration: thread.historyGeneration,
           text: input.text,
           attachmentIds: [],
           skillIds: [],
-          mode: thread.activeRunId ? "followup" : "prompt",
+          // A scheduled run has a time to keep, so it joins a run that is at work.
+          mode: input.scheduledRun ? "steer" : "followup",
         },
         "lilac",
         undefined,
         model,
+        input.scheduledRun,
+        input.scheduledWake,
       )
       .map((): JobWakeDelivery => {
         kick(thread.id);
@@ -1088,8 +1213,37 @@ export async function createNativeRuntime(options: NativeRuntimeOptions) {
       });
   }
 
+  /** Native acceptance creates a command receipt before the input gets its own delivery ID. */
+  function hasJobWake(input: {
+    readonly wakeId: string;
+    readonly threadId: string;
+    readonly userId: string | null;
+  }): ResultType<boolean, Error> {
+    const commandId = `${NATIVE_JOB_WAKE_COMMAND_PREFIX}${input.wakeId}`;
+    if (input.userId !== null) return store.hasCommand(input.userId, commandId);
+    return store
+      .getThreadRecord(input.threadId)
+      .andThen((thread) => store.hasCommand(thread.starterId, commandId));
+  }
+
+  /** The wake of a closed thread is not waited for, so that the next one learns of the closure. */
+  function isJobWakeUnfinished(input: {
+    readonly wakeId: string;
+    readonly threadId: string;
+  }): ResultType<boolean, Error> {
+    if (isThreadClosed(input.threadId)) return Result.ok(false);
+    const commandId = `${NATIVE_JOB_WAKE_COMMAND_PREFIX}${input.wakeId}`;
+    return store
+      .listPendingInputs(input.threadId)
+      .map((inputs) => inputs.some((pending) => pending.commandId === commandId));
+  }
+
   return Result.ok({
     deliverJobWake,
+    hasJobWake,
+    isJobWakeUnfinished,
+    isThreadClosed,
+    canRunCommands,
     descriptor,
     adapter,
     execution,

@@ -1,3 +1,4 @@
+import type { ScheduledWake } from "@stanley2058/lilac-surface-contracts/events";
 import {
   MAX_REPLAY_TEXT_LENGTH,
   OUTLINE_PAGE_TURNS,
@@ -37,6 +38,7 @@ import type {
   ReadyTurnSlot,
   ReplayCheckpoint,
   ReplayReply,
+  ScheduledRunCard,
   TurnSlot,
 } from "@stanley2058/lilac-client-protocol";
 import { isPendingSecretRequest } from "@stanley2058/lilac-client-protocol";
@@ -45,6 +47,7 @@ import {
   CorruptPersistedFields,
   createLogger,
   formatTaggedErrorForLog,
+  isTemporarySqliteFailure,
   MalformedSerialization,
   runBunSqliteTransaction,
   UnsupportedVersion,
@@ -54,7 +57,7 @@ import {
 import { Result, type Result as ResultType } from "better-result";
 import type { NativeOutputProjectionState } from "./output-projection-codec";
 import { configureSqliteConnection, SQL_WHITESPACE } from "@stanley2058/lilac-utils/sqlite";
-import { reviseSurfaceMessageProjection } from "./output-projection";
+import { revisePartProvenance } from "./output-projection";
 import { nativeThreadCapabilities, type NativeThreadGrant } from "./authority";
 import {
   decodeNativeRecord,
@@ -71,7 +74,7 @@ import {
 } from "./codec";
 import { nativeOutputEventId, nativeUserDisplay } from "./identity";
 import { TURN_CREATED_AT, turnCompletedAtSql } from "./turn-timing";
-import { nativeFailure, type NativeStoreFailure } from "./errors";
+import { nativeFailure, NativeStoreFailure } from "./errors";
 import { NATIVE_UPLOAD_STAGING_MS } from "./upload-staging";
 import { wireActivityPart, wireChange, wireMessage } from "./activity-text";
 
@@ -96,6 +99,7 @@ type OutputAttempt = {
   attemptId: string;
   /** The attempt that a reset replaces. */
   previousAttemptId?: string;
+  run?: number;
 };
 type OutputConversation = NativeThreadRecord | NativeAgentStreamRecord;
 type ReplayConversation = Pick<
@@ -126,7 +130,11 @@ export type NativeDisplayCommit = {
 function nativeSqliteFailure(cause: Error): NativeStoreFailure | undefined {
   const classified = classifyBunSqliteError(cause);
   if (!classified) return undefined;
-  return nativeFailure("sqlite", `Native store SQLite failure: ${classified.code}`);
+  return new NativeStoreFailure({
+    code: "sqlite",
+    message: `Native store SQLite failure: ${classified.code}`,
+    temporary: isTemporarySqliteFailure(classified),
+  });
 }
 
 export function nativeStoreTransaction<T>(
@@ -142,6 +150,21 @@ function fingerprint(value: object): string {
 
 function htmlPreviewKey(turnId: string, path: string): string {
   return fingerprint({ kind: "html-preview", turnId, path });
+}
+
+/**
+ * What makes two sends the same message. A page that lost its copy sends the text again, and then the mode,
+ * the model, the device and the history are those of the new moment.
+ */
+function inputPayload(input: NativeInput): object {
+  const ofTheMoment = {
+    mode: undefined,
+    modelId: undefined,
+    reasoning: undefined,
+    deviceId: undefined,
+    historyGeneration: undefined,
+  };
+  return { operation: "input", ...input, ...ofTheMoment };
 }
 
 function commandKey(actorId: string, commandId: string): string {
@@ -181,7 +204,7 @@ function admittedInputMode(
 }
 
 function isWithdrawableFollowup(input: NativeInputRecord): boolean {
-  // Preparation assigns a turn before admission. Requeued steers have cleared their run ID.
+  // Preparation assigns a turn before admission. Only restored Send Now inputs retain their queue run ID.
   return (
     input.mode === "followup" &&
     !!input.runId &&
@@ -245,6 +268,18 @@ export const NATIVE_JOB_WAKE_COMMAND_PREFIX = "job-wake:";
 // thread ID. Casting the first parameter keeps the prepared plan and the column index.
 const THREAD_ID_PARAM = "CAST(?1 AS TEXT)";
 const TURN_VISIBLE = "json_array_length(data_json,'$.value.messages')>0";
+/**
+ * A finished scheduled run whose agent worked but wrote no reply. Nobody has to read it, so the
+ * thread keeps the status of the turn before it.
+ */
+const TURN_IS_QUIET_SCHEDULE = `CASE WHEN json_extract(data_json,'$.value.messages[0].parts[0].type')='data-schedule'
+  AND json_extract(data_json,'$.value.state')='complete'
+  THEN NOT EXISTS (
+    SELECT 1 FROM json_each(data_json,'$.value.messages') m,json_each(m.value,'$.parts') p
+    WHERE json_extract(m.value,'$.role')='assistant'
+      AND COALESCE(json_extract(m.value,'$.metadata.phase'),'final')='final'
+      AND json_extract(p.value,'$.type') IN ('text','data-resource','data-question','data-secret-request'))
+  ELSE 0 END`;
 const PENDING_QUESTIONS = `SELECT DISTINCT r.id,r.thread_id,
     json_extract(p.value,'$.data.respondentId'),json_extract(p.value,'$.data.historyGeneration')
   FROM native_records r,json_each(r.data_json,'$.value.messages') m,json_each(m.value,'$.parts') p
@@ -256,6 +291,19 @@ const PENDING_QUESTIONS = `SELECT DISTINCT r.id,r.thread_id,
 const CANONICAL_INPUT_ATTRIBUTES =
   "json_extract(i.data_json,'$.value.completedAt') IS NOT NULL AND json_extract(i.data_json,'$.value.mode')!='steer' AND json_extract(i.data_json,'$.value.state') IN ('admitted','canceled')";
 const CANONICAL_INPUT_FILTER = `${CANONICAL_INPUT_ATTRIBUTES} AND EXISTS(SELECT 1 FROM native_records t WHERE t.kind='turn' AND t.id=json_extract(i.data_json,'$.value.turnId'))`;
+
+type RequestOutcome = "completed" | "failed" | "cancelled";
+
+/** What a turn is after its request has ended in this way. */
+export const TURN_ENDS: Record<RequestOutcome, "complete" | "failed" | "canceled"> = {
+  completed: "complete",
+  failed: "failed",
+  cancelled: "canceled",
+};
+
+function hasTurnEnded({ state }: ReadyTurnSlot): boolean {
+  return state === "complete" || state === "failed" || state === "canceled";
+}
 
 function notificationBody(thread: NativeThread, preview: string) {
   if (thread.displayStatus === "error") return "Run failed";
@@ -336,6 +384,8 @@ type NativeAcceptInputOptions = {
   readonly resolvedModelRequest?: DurableResolvedModelRequest;
   readonly activeRunId?: string;
   readonly authorId?: string;
+  readonly scheduledRun?: ScheduledRunCard;
+  readonly scheduledWake?: ScheduledWake;
 };
 
 export class NativeStore {
@@ -353,6 +403,7 @@ export class NativeStore {
   // Runner and workflow state: both are re-reported after a restart, so neither is persisted.
   private readonly waitingRuns = new Map<string, string>();
   private readonly activeWorkflows = new Map<string, Set<string>>();
+  private readonly activeSchedules = new Set<string>();
   private readonly reportedUnreadable = new Set<string>();
   constructor(
     private readonly db: Database,
@@ -428,6 +479,21 @@ export class NativeStore {
     else runs.delete(runId);
     if (runs.size) this.activeWorkflows.set(threadId, runs);
     else this.activeWorkflows.delete(threadId);
+    this.notify(threadId);
+  }
+
+  clearEndedWorkflows(active: ReadonlySet<string>): void {
+    for (const [threadId, runs] of this.activeWorkflows) {
+      for (const runId of runs) {
+        if (!active.has(runId)) this.setWorkflowActive(threadId, runId, false);
+      }
+    }
+  }
+
+  setScheduleActive(threadId: string, active: boolean): void {
+    if (active === this.activeSchedules.has(threadId)) return;
+    if (active) this.activeSchedules.add(threadId);
+    else this.activeSchedules.delete(threadId);
     this.notify(threadId);
   }
 
@@ -872,22 +938,40 @@ export class NativeStore {
     );
   }
 
+  unsettledAgentStreams(): NativeStoreResult<NativeAgentStreamRecord[]> {
+    return nativeStoreTransaction(this.db, () =>
+      this.readableRows(
+        `SELECT * FROM native_records AS stream
+         WHERE kind='agent-stream' AND json_valid(data_json) AND json_extract(data_json,'$.value.deleted')=0
+           AND NOT EXISTS (SELECT 1 FROM native_projection_receipts
+             WHERE event_id='agent_state_' || stream.id || '_' || json_extract(stream.data_json,'$.value.state'))`,
+        [],
+      ).map((records) =>
+        records.flatMap((record) => (record.kind === "agent-stream" ? [record.value] : [])),
+      ),
+    );
+  }
+
   findAgentStream(runId: string): NativeStoreResult<NativeAgentStreamRecord | null> {
     const id = `agent_${fingerprint({ runId }).slice(0, 48)}`;
-    return this.readRecord("agent-stream", id).map((record) =>
-      record?.kind === "agent-stream" && !record.value.deleted ? record.value : null,
+    return nativeStoreTransaction(this.db, () =>
+      this.readRecord("agent-stream", id).map((record) =>
+        record?.kind === "agent-stream" && !record.value.deleted ? record.value : null,
+      ),
     );
   }
 
   /** Null when the run has no stream. */
   agentStreamMessages(runId: string): NativeStoreResult<DisplayMessage[] | null> {
-    return Result.gen(function* () {
-      const stream = yield* this.findAgentStream(runId);
-      if (!stream) return Result.ok(null);
-      const turns = yield* this.agentStreamTurns(stream);
-      if (!turns.some((turn) => turn.value.turnId === stream.turnId)) return Result.ok(null);
-      return Result.ok(turns.flatMap((turn) => turn.value.messages));
-    }, this);
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const stream = yield* this.findAgentStream(runId);
+        if (!stream) return Result.ok(null);
+        const turns = yield* this.agentStreamTurns(stream);
+        if (!turns.some((turn) => turn.value.turnId === stream.turnId)) return Result.ok(null);
+        return Result.ok(turns.flatMap((turn) => turn.value.messages));
+      }, this),
+    );
   }
 
   /**
@@ -969,12 +1053,26 @@ export class NativeStore {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
         const turn = yield* this.readRecord("turn", stream.turnId);
-        if (turn?.kind !== "turn" || turn.value.state === state) return Result.ok(undefined);
+        if (turn?.kind !== "turn") return Result.ok(undefined);
+        const eventId = `agent_state_${stream.id}_${state}`;
+        // An agreeing end still confirms that the request no longer owns the stream's state.
+        if (turn.value.state === state) {
+          this.db
+            .query(
+              "INSERT OR IGNORE INTO native_projection_receipts(event_id,thread_id,generation) VALUES(?,?,?)",
+            )
+            .run(eventId, stream.id, stream.historyGeneration);
+          return Result.ok(undefined);
+        }
+        // Older versions let late request output undo a workflow end while keeping its receipt.
+        this.db
+          .query("DELETE FROM native_projection_receipts WHERE event_id=? AND thread_id=?")
+          .run(eventId, stream.id);
         const settledAt = this.now();
         return this.projectTurn(
           stream.id,
           stream.historyGeneration,
-          `agent_state_${stream.id}_${state}`,
+          eventId,
           stream.turnId,
           (slot) =>
             Result.ok({
@@ -1005,6 +1103,7 @@ export class NativeStore {
           requestId,
           attemptId: randomUUID(),
           previousAttemptId: conversation.attemptId,
+          outputRun: (conversation.outputRun ?? 0) + 1,
         };
         this.writeRecord(next.id, { kind: "agent-stream", value: next }, next.parentThreadId);
         return Result.ok({
@@ -1014,6 +1113,7 @@ export class NativeStore {
           generation: next.historyGeneration,
           attemptId: next.attemptId,
           previousAttemptId: next.previousAttemptId,
+          run: next.outputRun,
         });
       }, this),
     );
@@ -1040,10 +1140,12 @@ export class NativeStore {
   }
 
   getDisplayThread(id: string): NativeStoreResult<NativeThreadRecord> {
-    return this.getOutputConversation(id).andThen((conversation) =>
-      "parentThreadId" in conversation
-        ? this.getThreadRecord(conversation.parentThreadId)
-        : Result.ok(conversation),
+    return nativeStoreTransaction(this.db, () =>
+      this.getOutputConversation(id).andThen((conversation) =>
+        "parentThreadId" in conversation
+          ? this.getThreadRecord(conversation.parentThreadId)
+          : Result.ok(conversation),
+      ),
     );
   }
 
@@ -1154,7 +1256,9 @@ export class NativeStore {
     threadId: string,
     edit = false,
   ): NativeStoreResult<NativeThreadRecord> {
-    return this.threadAccess(actorId, threadId, edit).map(({ thread }) => thread);
+    return nativeStoreTransaction(this.db, () =>
+      this.threadAccess(actorId, threadId, edit).map(({ thread }) => thread),
+    );
   }
 
   private threadAccess(actorId: string, threadId: string, edit: boolean, actor?: NativeUser) {
@@ -1201,6 +1305,7 @@ export class NativeStore {
            rowid=(SELECT rowid FROM native_records WHERE kind='turn' AND thread_id=${THREAD_ID_PARAM}
                   ORDER BY position DESC LIMIT 1) AS run_is_visible
          FROM native_records WHERE kind='turn' AND thread_id=${THREAD_ID_PARAM} AND ${TURN_VISIBLE}
+           AND NOT ${TURN_IS_QUIET_SCHEDULE}
          ORDER BY position DESC LIMIT 1`,
       )
       .get(threadId);
@@ -1289,6 +1394,7 @@ export class NativeStore {
         starterAvatarUrl: nativeUserDisplay(starter).avatarUrl,
         ...status,
         ...(this.activeWorkflows.has(thread.id) ? { hasActiveWorkflow: true as const } : {}),
+        ...(this.activeSchedules.has(thread.id) ? { hasActiveSchedule: true as const } : {}),
         archived: thread.archived,
         updatedAt: thread.updatedAt,
         revision: thread.revision,
@@ -1345,52 +1451,64 @@ export class NativeStore {
   }
 
   notificationOrigin(actorId: string, threadId: string) {
-    return Result.gen(function* () {
-      const thread = yield* this.authorizeThread(actorId, threadId);
-      const row = this.db
-        .query<{ turn_id: string; input_id: string | null }, [string]>(
-          `SELECT id AS turn_id,json_extract(data_json,'$.value.messages[0].metadata.inputId') AS input_id FROM native_records WHERE kind='turn' AND thread_id=? AND ${TURN_VISIBLE} ORDER BY position DESC LIMIT 1`,
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const thread = yield* this.authorizeThread(actorId, threadId);
+        const row = this.db
+          .query<{ turn_id: string; input_id: string | null }, [string]>(
+            `SELECT id AS turn_id,json_extract(data_json,'$.value.messages[0].metadata.inputId') AS input_id FROM native_records WHERE kind='turn' AND thread_id=? AND ${TURN_VISIBLE} ORDER BY position DESC LIMIT 1`,
+          )
+          .get(threadId);
+        if (!row?.input_id) return Result.ok(undefined);
+        const input = yield* this.getInput(row.input_id);
+        if (
+          input.threadId !== threadId ||
+          input.turnId !== row.turn_id ||
+          input.historyGeneration !== thread.historyGeneration
         )
-        .get(threadId);
-      if (!row?.input_id) return Result.ok(undefined);
-      const input = yield* this.getInput(row.input_id);
-      if (
-        input.threadId !== threadId ||
-        input.turnId !== row.turn_id ||
-        input.historyGeneration !== thread.historyGeneration
-      )
-        return Result.ok(undefined);
-      return Result.ok({
-        turnId: row.turn_id,
-        generation: thread.historyGeneration,
-        userId: input.initiatingUserId,
-        deviceId: input.deviceId,
-      });
-    }, this);
+          return Result.ok(undefined);
+        return Result.ok({
+          turnId: row.turn_id,
+          generation: thread.historyGeneration,
+          userId: input.initiatingUserId,
+          deviceId: input.deviceId,
+        });
+      }, this),
+    );
   }
 
   notificationContent(actorId: string, threadId: string) {
-    return Result.gen(function* () {
-      const thread = yield* this.getThread(actorId, threadId);
-      const row = this.db
-        .query<{ text: string | null }, [string]>(
-          `SELECT (SELECT group_concat(json_extract(p.value,'$.text'),' ' ORDER BY p.key) FROM json_each(m.value,'$.parts') p WHERE json_extract(p.value,'$.type')='text') AS text FROM (SELECT data_json FROM native_records WHERE kind='turn' AND thread_id=? ORDER BY position DESC LIMIT 1) r,json_each(r.data_json,'$.value.messages') m WHERE json_extract(m.value,'$.role')='assistant' AND COALESCE(json_extract(m.value,'$.metadata.phase'),'final')='final' ORDER BY m.key DESC LIMIT 1`,
-        )
-        .get(threadId);
-      const preview = (row?.text ?? "")
-        .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-        .replace(/[`*_#~]/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      const body = notificationBody(thread, preview);
-      return Result.ok({
-        threadId,
-        title: `Lilac · ${thread.title || "Untitled thread"}`,
-        body: body.slice(0, 200).replace(/[\uD800-\uDBFF]$/, ""),
-        tag: `lilac:${threadId}:${thread.revision}`,
-      });
-    }, this);
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const thread = yield* this.getThread(actorId, threadId);
+        const latest = this.db
+          .query<{ quiet: number }, [string]>(
+            `SELECT ${TURN_IS_QUIET_SCHEDULE} AS quiet FROM native_records WHERE kind='turn' AND thread_id=? ORDER BY position DESC LIMIT 1`,
+          )
+          .get(threadId);
+        // The status falls back to an older unread reply, which was already announced.
+        if (latest?.quiet)
+          return Result.err(nativeFailure("not-found", "The latest run wrote no reply"));
+        const row = this.db
+          .query<{ text: string | null }, [string]>(
+            `SELECT (SELECT group_concat(json_extract(p.value,'$.text'),' ' ORDER BY p.key) FROM json_each(m.value,'$.parts') p WHERE json_extract(p.value,'$.type')='text') AS text FROM (SELECT data_json FROM native_records WHERE kind='turn' AND thread_id=? ORDER BY position DESC LIMIT 1) r,json_each(r.data_json,'$.value.messages') m WHERE json_extract(m.value,'$.role')='assistant' AND COALESCE(json_extract(m.value,'$.metadata.phase'),'final')='final' ORDER BY m.key DESC LIMIT 1`,
+          )
+          .get(threadId);
+        const preview = (row?.text ?? "")
+          .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+          .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+          .replace(/[`*_#~]/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        const body = notificationBody(thread, preview);
+        return Result.ok({
+          threadId,
+          title: `Lilac · ${thread.title || "Untitled thread"}`,
+          body: body.slice(0, 200).replace(/[\uD800-\uDBFF]$/, ""),
+          tag: `lilac:${threadId}:${thread.revision}`,
+        });
+      }, this),
+    );
   }
 
   listThreads(
@@ -1445,6 +1563,21 @@ export class NativeStore {
         );
         return Result.ok(threads.filter((thread) => thread.capabilities.read));
       }, this),
+    );
+  }
+
+  /** Every conversation of this user, also the settled and archived ones that lists leave out. */
+  listReadableThreadIds(actorId: string): NativeStoreResult<string[]> {
+    return nativeStoreTransaction(this.db, () =>
+      this.getUser(actorId).map((user) =>
+        this.db
+          .query<{ id: string }, [string, string, string]>(
+            `SELECT r.id FROM native_records r WHERE r.kind='thread' AND json_extract(r.data_json,'$.value.deleted')=0 AND json_extract(r.data_json,'$.value.ephemeral') IS NULL
+            AND (json_extract(r.data_json,'$.value.starterId')=? OR (json_extract(r.data_json,'$.value.kind') IS NULL AND (?='owner' OR EXISTS(SELECT 1 FROM native_grants g WHERE g.thread_id=r.id AND g.user_id=?))))`,
+          )
+          .all(actorId, user.role, actorId)
+          .map(({ id }) => id),
+      ),
     );
   }
 
@@ -1680,6 +1813,17 @@ export class NativeStore {
           .run(input.section, position, input.section, this.now(), actorId, input.threadId);
         return Result.ok({ ok: true as const });
       }, this),
+    );
+  }
+
+  hasCommand(actorId: string, commandId: string): NativeStoreResult<boolean> {
+    // The command row commits with the mutation. Its replay payload can be unreadable afterward.
+    return nativeStoreTransaction(this.db, () =>
+      Result.ok(
+        this.db
+          .query("SELECT 1 FROM native_records WHERE kind='command' AND id=?")
+          .get(commandKey(actorId, commandId)) !== null,
+      ),
     );
   }
 
@@ -1943,39 +2087,41 @@ export class NativeStore {
     user: string;
     assistant?: string;
   } | null> {
-    return Result.gen(function* () {
-      const agentStream = yield* this.readRecord("agent-stream", threadId);
-      if (agentStream?.kind === "agent-stream") {
-        const stream = agentStream.value;
-        return Result.ok(
-          stream.titlePrompt && !stream.deleted
-            ? { inputId: stream.requestId, phase: "initial" as const, user: stream.titlePrompt }
-            : null,
-        );
-      }
-      const thread = yield* this.getThreadRecord(threadId);
-      const state = thread.titleGeneration;
-      if (
-        !state?.inputId ||
-        thread.deleted ||
-        thread.mutationPending ||
-        thread.historyGeneration !== 0
-      )
-        return Result.ok(null);
-      const input = yield* this.getInput(state.inputId);
-      if (input.state === "canceled" || input.state === "failed") return Result.ok(null);
-      const uploads = yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)));
-      const user = [input.text, ...uploads.map((upload) => `Attachment: ${upload.filename}`)]
-        .join("\n")
-        .slice(0, 8000);
-      if (state.phase === "initial")
-        return Result.ok({ inputId: input.id, phase: state.phase, user });
-      const turn = input.turnId ? yield* this.readRecord("turn", input.turnId) : null;
-      if (turn?.kind !== "turn" || turn.value.state !== "complete") return Result.ok(null);
-      const assistant = finalAssistantText(turn.value.messages).slice(0, 4000);
-      if (!assistant) return Result.ok(null);
-      return Result.ok({ inputId: input.id, phase: state.phase, user, assistant });
-    }, this);
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const agentStream = yield* this.readRecord("agent-stream", threadId);
+        if (agentStream?.kind === "agent-stream") {
+          const stream = agentStream.value;
+          return Result.ok(
+            stream.titlePrompt && !stream.deleted
+              ? { inputId: stream.requestId, phase: "initial" as const, user: stream.titlePrompt }
+              : null,
+          );
+        }
+        const thread = yield* this.getThreadRecord(threadId);
+        const state = thread.titleGeneration;
+        if (
+          !state?.inputId ||
+          thread.deleted ||
+          thread.mutationPending ||
+          thread.historyGeneration !== 0
+        )
+          return Result.ok(null);
+        const input = yield* this.getInput(state.inputId);
+        if (input.state === "canceled" || input.state === "failed") return Result.ok(null);
+        const uploads = yield* Result.all(input.attachmentIds.map((id) => this.getUpload(id)));
+        const user = [input.text, ...uploads.map((upload) => `Attachment: ${upload.filename}`)]
+          .join("\n")
+          .slice(0, 8000);
+        if (state.phase === "initial")
+          return Result.ok({ inputId: input.id, phase: state.phase, user });
+        const turn = input.turnId ? yield* this.readRecord("turn", input.turnId) : null;
+        if (turn?.kind !== "turn" || turn.value.state !== "complete") return Result.ok(null);
+        const assistant = finalAssistantText(turn.value.messages).slice(0, 4000);
+        if (!assistant) return Result.ok(null);
+        return Result.ok({ inputId: input.id, phase: state.phase, user, assistant });
+      }, this),
+    );
   }
 
   getTitleTranscript(threadId: string): NativeStoreResult<{
@@ -2393,7 +2539,7 @@ export class NativeStore {
   private pendingInputOrder(threadId: string): { position: number; opensTurn: number }[] {
     return this.db
       .query<{ position: number; opensTurn: number }, [string]>(
-        "SELECT position,(json_extract(data_json,'$.value.mode') IS NOT 'steer' OR json_extract(data_json,'$.value.state')!='admitted') AS opensTurn FROM native_records INDEXED BY native_pending_inputs WHERE kind='input' AND thread_id=? AND json_extract(data_json,'$.value.state') IN ('uploading','queued','admitted') AND json_extract(data_json,'$.value.completedAt') IS NULL",
+        "SELECT position,(json_extract(data_json,'$.value.mode') IS NOT 'steer' OR json_extract(data_json,'$.value.state')!='admitted' OR json_extract(data_json,'$.value.sentFromQueue')=1) AS opensTurn FROM native_records INDEXED BY native_pending_inputs WHERE kind='input' AND thread_id=? AND json_extract(data_json,'$.value.state') IN ('uploading','queued','admitted') AND json_extract(data_json,'$.value.completedAt') IS NULL",
       )
       .all(threadId);
   }
@@ -2452,6 +2598,76 @@ export class NativeStore {
     };
     this.writeRecord(turnId, { kind: "turn", value: slot }, thread.id, slot.position);
     return { ...input, turnId };
+  }
+
+  /** Shows a steer in the turn of the run that will read it. */
+  private joinActiveTurn(
+    thread: NativeThreadRecord,
+    input: NativeInputRecord,
+    uploads: readonly NativeUploadRecord[],
+  ): NativeStoreResult<NativeInputRecord> {
+    return Result.gen(function* () {
+      const activeInput = yield* this.getInputByRequestId(thread.activeRunId ?? "");
+      const joined: NativeInputRecord = {
+        ...input,
+        mode: "steer",
+        runId: thread.activeRunId,
+        turnId: activeInput?.turnId,
+        resolvedModelRequest: input.sentFromQueue
+          ? input.resolvedModelRequest
+          : activeInput?.resolvedModelRequest,
+      };
+      if (!joined.turnId) return Result.ok(joined);
+      const card = joined.scheduledRun && scheduleCardMessage(joined, joined.scheduledRun);
+      yield* this.appendMessage(thread.id, thread.historyGeneration, joined.turnId, {
+        id: joined.messageId,
+        role: "user",
+        metadata: {
+          ...(card ? {} : { authorId: joined.authorId }),
+          createdAt: joined.createdAt,
+          inputId: joined.id,
+          inputMode: "steer",
+        },
+        parts: card?.parts ?? [
+          ...nativeTextParts(joined.text),
+          ...uploads.map((upload) => ({
+            type: "data-resource" as const,
+            id: upload.id,
+            data: {
+              resourceId: upload.id,
+              name: upload.filename,
+              mediaType: upload.mediaType,
+              size: upload.size,
+              state: upload.state,
+            },
+          })),
+        ],
+      });
+      return Result.ok(joined);
+    }, this);
+  }
+
+  /** A scheduled run that waited behind another input joins that input's run, and does not wait for its end. */
+  joinScheduledRun(inputId: string): NativeStoreResult<void> {
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const input = yield* this.getInput(inputId);
+        const thread = yield* this.getThreadRecord(input.threadId);
+        const canJoin =
+          input.scheduledRun &&
+          input.mode === "prompt" &&
+          input.state === "queued" &&
+          !input.turnId &&
+          thread.activeRunId &&
+          !thread.mutationPending &&
+          input.historyGeneration === thread.historyGeneration;
+        if (!canJoin) return Result.ok(undefined);
+        const joined = yield* this.joinActiveTurn(thread, input, []);
+        this.writeRecord(input.id, { kind: "input", value: joined }, thread.id, input.position);
+        this.bump(yield* this.getThreadRecord(thread.id), "input", input.id, []);
+        return Result.ok(undefined);
+      }, this),
+    );
   }
 
   private acceptInputCommand(
@@ -2543,6 +2759,8 @@ export class NativeStore {
         resolvedModelRequest: options.resolvedModelRequest,
         command: input.command,
         createdAt: this.now(),
+        scheduledRun: options.scheduledRun,
+        scheduledWake: options.scheduledWake,
       };
       if (question) {
         yield* this.updateQuestion(actorId, thread.id, {
@@ -2563,16 +2781,8 @@ export class NativeStore {
       if (effectiveMode === "prompt" && !earlierFull)
         accepted = this.createInputTurn(thread, accepted, uploads);
       if (effectiveMode === "steer") {
-        const activeInput = yield* this.getInputByRequestId(thread.activeRunId ?? "");
-        accepted = {
-          ...accepted,
-          turnId: activeInput?.turnId,
-          resolvedModelRequest: activeInput?.resolvedModelRequest,
-        };
-        if (accepted.turnId) {
-          yield* this.appendSteerMessage(accepted, accepted.turnId, uploads);
-          thread = yield* this.getThreadRecord(thread.id);
-        }
+        accepted = yield* this.joinActiveTurn(thread, accepted, uploads);
+        thread = yield* this.getThreadRecord(thread.id);
       }
       for (const upload of uploads)
         this.writeRecord(
@@ -2603,37 +2813,6 @@ export class NativeStore {
     }, this);
   }
 
-  private appendSteerMessage(
-    input: NativeInputRecord,
-    turnId: string,
-    uploads: readonly NativeUploadRecord[],
-  ): NativeStoreResult<void> {
-    return this.appendMessage(input.threadId, input.historyGeneration, turnId, {
-      id: input.messageId,
-      role: "user",
-      metadata: {
-        authorId: input.authorId,
-        createdAt: input.createdAt,
-        inputId: input.id,
-        inputMode: "steer",
-      },
-      parts: [
-        ...nativeTextParts(input.text),
-        ...uploads.map((upload) => ({
-          type: "data-resource" as const,
-          id: upload.id,
-          data: {
-            resourceId: upload.id,
-            name: upload.filename,
-            mediaType: upload.mediaType,
-            size: upload.size,
-            state: upload.state,
-          },
-        })),
-      ],
-    });
-  }
-
   acceptInput(
     actorId: string,
     input: NativeInput,
@@ -2642,11 +2821,10 @@ export class NativeStore {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
         const thread = yield* this.authorizeThread(actorId, input.threadId, true);
-        const result = yield* this.command(
-          actorId,
-          input.commandId,
-          { operation: "input", ...input },
-          () => this.acceptInputCommand(actorId, input, options, thread),
+        const existing = yield* this.findInputReceipt(actorId, input);
+        if (existing) return Result.ok(existing);
+        const result = yield* this.command(actorId, input.commandId, inputPayload(input), () =>
+          this.acceptInputCommand(actorId, input, options, thread),
         );
         if (!result.inputId)
           return Result.err(nativeFailure("invalid", "Input receipt is missing its identity"));
@@ -2660,16 +2838,16 @@ export class NativeStore {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
         let input = yield* this.getInput(inputId);
-        let thread = yield* nullableAuthority(
+        const thread = yield* nullableAuthority(
           this.authorizeThread(input.initiatingUserId, input.threadId, true),
         );
         if (!thread) {
-          yield* this.settleInput(input.id, "failed");
+          yield* this.failUnsentInput(input.id);
           return Result.ok(null);
         }
         const starter = yield* nullableAuthority(this.getUser(thread.starterId));
         if (!starter) {
-          yield* this.settleInput(input.id, "failed");
+          yield* this.failUnsentInput(input.id);
           return Result.ok(null);
         }
         if (
@@ -2689,46 +2867,108 @@ export class NativeStore {
           return Result.ok(null);
         }
         if (input.state === "admitted") return Result.ok(input);
-        if (input.mode !== "steer" && thread.activeRunId) return Result.ok(null);
-        const uploads = yield* this.findInputUploads(input);
-        if (!uploads) {
-          yield* this.settleInput(input.id, "failed");
+        const uploads = yield* this.inputUploads(input);
+        // A file of another thread goes with that thread.
+        if (uploads.length < input.attachmentIds.length) {
+          yield* this.failUnsentInput(input.id);
           return Result.ok(null);
         }
         if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri))
           return Result.ok(null);
-        // An admitted steer can still return to its original position after the runner lets go.
+        const pending = this.pendingInputOrder(thread.id);
         if (
           input.mode !== "steer" &&
-          this.pendingInputOrder(thread.id).some((item) => item.position < input.position)
+          pending.some((item) => item.opensTurn && item.position < input.position)
         )
           return Result.ok(null);
+        if (input.mode !== "steer" && thread.activeRunId) return Result.ok(null);
+        let pinnedToolMode = starter.toolMode;
+        if (input.mode === "steer" && input.runId) {
+          const activeInput = yield* this.getInputByRequestId(input.runId);
+          if (!activeInput?.pinnedToolMode)
+            return Result.err(nativeFailure("stale", "Active run authority is unavailable"));
+          pinnedToolMode = activeInput.pinnedToolMode;
+        }
         for (const upload of uploads) {
           const origin = yield* nullableAuthority(
             this.authorizeThread(starter.id, upload.threadId),
           );
           if (origin) continue;
-          yield* this.settleInput(input.id, "failed");
+          yield* this.failUnsentInput(input.id);
           return Result.ok(null);
         }
-        let pinnedToolMode = starter.toolMode;
-        if (input.mode === "steer" && input.runId) {
-          const activeInput = yield* this.getInputByRequestId(input.runId);
-          if (!activeInput?.pinnedToolMode || !activeInput.turnId)
-            return Result.err(nativeFailure("stale", "Active run authority is unavailable"));
-          pinnedToolMode = activeInput.pinnedToolMode;
-          if (!input.turnId) yield* this.appendSteerMessage(input, activeInput.turnId, uploads);
-          input = { ...input, turnId: activeInput.turnId };
-        }
-        if (!input.turnId) {
-          input = this.createInputTurn(thread, input, uploads);
-          const turn = yield* this.readRecord("turn", input.turnId ?? "");
-          if (turn?.kind === "turn")
-            this.bump(thread, "turn", turn.value.turnId, [{ kind: "insert", slot: turn.value }]);
-        }
+        if (!input.turnId) input = yield* this.openInputTurn(thread, input, uploads);
         input = { ...input, state: "queued", pinnedToolMode };
         this.writeRecord(input.id, { kind: "input", value: input }, thread.id, input.position);
         return Result.ok(input);
+      }, this),
+    );
+  }
+
+  private openInputTurn(
+    thread: NativeThreadRecord,
+    input: NativeInputRecord,
+    uploads: NativeUploadRecord[],
+  ): NativeStoreResult<NativeInputRecord> {
+    return Result.gen(function* () {
+      const opened = this.createInputTurn(thread, input, uploads);
+      const turn = yield* this.readRecord("turn", opened.turnId ?? "");
+      if (turn?.kind === "turn")
+        this.bump(thread, "turn", turn.value.turnId, [{ kind: "insert", slot: turn.value }]);
+      return Result.ok(opened);
+    }, this);
+  }
+
+  /**
+   * Ends an input that no run will read. Its turn shows the message as failed, because the queue
+   * that showed it until now lists only what still waits. The turn has to come after those of
+   * earlier inputs, so while one of them has no turn yet, the input stays for a later pass.
+   */
+  private failUnsentInput(inputId: string): NativeStoreResult<void> {
+    return Result.gen(function* () {
+      const listed = yield* this.getInput(inputId);
+      const input = (yield* this.requeueMissedSteer(inputId, "unread")) ?? listed;
+      const thread = yield* this.getThreadRecord(input.threadId);
+      const isCurrent =
+        !thread.deleted &&
+        !thread.mutationPending &&
+        input.historyGeneration === thread.historyGeneration;
+      if (!input.turnId && isCurrent) {
+        if (this.hasEarlierWithoutTurn(input)) return Result.ok(undefined);
+        const opened = yield* this.openInputTurn(thread, input, yield* this.inputUploads(input));
+        this.writeRecord(input.id, { kind: "input", value: opened }, thread.id, input.position);
+      }
+      yield* this.settleInput(input.id, "failed");
+      return Result.ok(undefined);
+    }, this);
+  }
+
+  private hasEarlierWithoutTurn(input: NativeInputRecord): boolean {
+    const earlier = this.db
+      .query<{ id: string }, [string, number]>(
+        "SELECT id FROM native_records INDEXED BY native_pending_inputs WHERE kind='input' AND thread_id=? AND position<? AND json_extract(data_json,'$.value.state') IN ('uploading','queued','admitted') AND json_extract(data_json,'$.value.completedAt') IS NULL AND json_extract(data_json,'$.value.turnId') IS NULL LIMIT 1",
+      )
+      .get(input.threadId, input.position);
+    return earlier !== null;
+  }
+
+  /** The files of an input that still exist. */
+  private inputUploads(input: NativeInputRecord): NativeStoreResult<NativeUploadRecord[]> {
+    return Result.all(input.attachmentIds.map((id) => nullableAuthority(this.getUpload(id)))).map(
+      (uploads) => uploads.filter((upload) => upload !== null),
+    );
+  }
+
+  /** Ends an input that waits for a file which nobody uploads any more. */
+  failInputUploads(inputId: string): NativeStoreResult<void> {
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const input = yield* this.getInput(inputId);
+        if (input.state !== "uploading") return Result.ok(undefined);
+        yield* this.failUnsentInput(input.id);
+        const ended = yield* this.getInput(input.id);
+        if (ended.state === "failed") yield* this.releaseInputFiles(ended);
+        return Result.ok(undefined);
       }, this),
     );
   }
@@ -2737,8 +2977,8 @@ export class NativeStore {
    * Turns a steer whose run ended before reading it into a queued follow-up, so the input is
    * answered instead of dropped. The steer's message leaves the ended turn; the follow-up gets its
    * own turn when it is admitted. Callers pass `"any"` only when the runner certainly never read
-   * the steer. With `"unread"`, a steer that was already admitted moves only when an agent sent it
-   * automatically, as a consumed person's steer must not run twice.
+   * the steer. With `"unread"`, a steer that was already admitted moves only when an agent or a
+   * schedule sent it, as a consumed person's steer must not run twice.
    */
   requeueMissedSteer(
     inputId: string,
@@ -2752,7 +2992,8 @@ export class NativeStore {
           input.mode !== "steer" ||
           (scope === "unread" &&
             input.state === "admitted" &&
-            !input.commandId.startsWith(NATIVE_AUTO_STEER_COMMAND_PREFIX)) ||
+            !input.commandId.startsWith(NATIVE_AUTO_STEER_COMMAND_PREFIX) &&
+            !input.scheduledRun) ||
           (input.state !== "uploading" && input.state !== "queued" && input.state !== "admitted") ||
           input.completedAt !== undefined ||
           input.historyGeneration !== thread.historyGeneration ||
@@ -2760,36 +3001,49 @@ export class NativeStore {
           thread.mutationPending
         )
           return Result.ok(null);
-        if (
-          !(yield* nullableAuthority(
-            this.authorizeThread(input.initiatingUserId, input.threadId, true),
-          ))
-        )
-          return Result.ok(null);
         if (input.turnId) {
           const turn = yield* this.readRecord("turn", input.turnId);
           if (turn?.kind === "turn" && turn.value.messages.some((m) => m.id === input.messageId))
-            yield* this.updateSurfaceMessage(
-              input.initiatingUserId,
-              thread.id,
-              input.messageId,
-              null,
-            );
+            yield* this.replaceMessage(input.initiatingUserId, thread, input.messageId, null);
         }
+        const current = yield* this.getThreadRecord(thread.id);
+        // History has the order of the positions, so the follow-up goes behind what ran already.
+        const overtaken = this.hasStartedAfter(input);
         const followUp: NativeInputRecord = {
           ...input,
+          position: overtaken ? current.nextPosition : input.position,
+          sentFromQueue: undefined,
           mode: "followup",
-          runId: undefined,
+          runId: input.sentFromQueue ? input.runId : undefined,
           turnId: undefined,
           state: input.state === "uploading" ? "uploading" : "queued",
           // The steer's delivery already ended, so the follow-up needs its own.
           deliveryId: randomUUID(),
         };
-        this.writeRecord(input.id, { kind: "input", value: followUp }, thread.id, input.position);
-        this.bump(yield* this.getThreadRecord(thread.id), "input", input.id, []);
+        this.writeRecord(
+          input.id,
+          { kind: "input", value: followUp },
+          thread.id,
+          followUp.position,
+        );
+        this.bump(
+          { ...current, nextPosition: Math.max(current.nextPosition, followUp.position + 1) },
+          "input",
+          input.id,
+          [],
+        );
         return Result.ok(followUp);
       }, this),
     );
+  }
+
+  private hasStartedAfter(input: NativeInputRecord): boolean {
+    const later = this.db
+      .query<{ id: string }, [string, number]>(
+        "SELECT id FROM native_records INDEXED BY native_records_thread_position WHERE kind='input' AND thread_id=? AND position>? AND json_extract(data_json,'$.value.mode')!='steer' AND json_extract(data_json,'$.value.state') NOT IN ('uploading','queued') AND json_extract(data_json,'$.value.turnId') IS NOT NULL LIMIT 1",
+      )
+      .get(input.threadId, input.position);
+    return later !== null;
   }
 
   settleInput(
@@ -2868,6 +3122,70 @@ export class NativeStore {
     );
   }
 
+  /**
+   * Ends the delivery that an input has now, together with the run that the input began. An earlier
+   * delivery of a requeued input says nothing about the current one.
+   */
+  endInput(ended: {
+    readonly inputId: string;
+    readonly deliveryId: string;
+    readonly outcome: RequestOutcome;
+    readonly hasTranscript: boolean;
+  }): NativeStoreResult<void> {
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const input = yield* this.getInput(ended.inputId);
+        const thread = yield* this.getThreadRecord(input.threadId);
+        if (
+          input.deliveryId !== ended.deliveryId ||
+          thread.historyGeneration !== input.historyGeneration ||
+          thread.mutationPending
+        )
+          return Result.ok(undefined);
+        if (input.completedAt === undefined && input.state !== "failed")
+          yield* this.writeInputEnd(input, ended.outcome, ended.hasTranscript);
+        const current = yield* this.getThreadRecord(thread.id);
+        if (input.mode !== "steer" && current.activeRunId === input.requestId)
+          yield* this.setActiveRun(thread.id, input.historyGeneration, undefined);
+        return Result.ok(undefined);
+      }, this),
+    );
+  }
+
+  private writeInputEnd(
+    input: NativeInputRecord,
+    outcome: RequestOutcome,
+    hasTranscript: boolean,
+  ): NativeStoreResult<void> {
+    return Result.gen(function* () {
+      if (outcome === "cancelled") yield* this.settleInput(input.id, "canceled");
+      if (hasTranscript || outcome === "completed") yield* this.markInputCompleted(input.id);
+      else if (outcome === "failed" && input.state !== "canceled")
+        yield* this.settleInput(input.id, "failed");
+      // The answer can still be on its way, so its output is what completes the turn.
+      if (outcome === "completed") return Result.ok(undefined);
+      return this.correctTurnEnd(input, outcome);
+    }, this);
+  }
+
+  /** Older builds stored the end of an input and that of its run apart, so a crash left the run. */
+  releaseEndedRuns(threadId?: string): NativeStoreResult<void> {
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* () {
+        const records = yield* this.readableRows(
+          `SELECT t.* FROM native_records t WHERE t.kind='thread' ${threadId ? "AND t.id=?" : ""} AND json_extract(t.data_json,'$.value.activeRunId') IS NOT NULL
+           AND EXISTS(SELECT 1 FROM native_records i INDEXED BY native_input_request WHERE i.kind='input' AND json_extract(i.data_json,'$.value.requestId')=json_extract(t.data_json,'$.value.activeRunId')
+             AND (json_extract(i.data_json,'$.value.completedAt') IS NOT NULL OR json_extract(i.data_json,'$.value.state') NOT IN ('uploading','queued','admitted')))`,
+          threadId ? [threadId] : [],
+        );
+        for (const record of records)
+          if (record.kind === "thread")
+            this.bump({ ...record.value, activeRunId: undefined }, "run", "");
+        return Result.ok(undefined);
+      }, this),
+    );
+  }
+
   markInputCompleted(inputId: string): NativeStoreResult<void> {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
@@ -2890,16 +3208,16 @@ export class NativeStore {
     );
   }
 
+  /**
+   * Inputs run in the order of their positions. Creation times follow the clock, which can be set
+   * back, so they only decide whether a turn is recent enough.
+   */
   selectCanonicalInput(
     threadId: string,
     options: { since?: number; before?: number } = {},
   ): NativeStoreResult<NativeInputRecord | null> {
-    const index =
-      options.before === undefined ? "native_input_created" : "native_records_thread_position";
-    const order =
-      options.before === undefined
-        ? "json_extract(i.data_json,'$.value.createdAt'),i.position"
-        : "i.position DESC";
+    const index = options.since ? "native_input_created" : "native_records_thread_position";
+    const order = options.before === undefined ? "i.position" : "i.position DESC";
     return nativeStoreTransaction(this.db, () =>
       this.readRows(
         `SELECT i.* FROM native_records i INDEXED BY ${index} WHERE i.kind='input' AND i.thread_id=${THREAD_ID_PARAM} AND json_extract(i.data_json,'$.value.createdAt')>=? AND i.position<? AND ${CANONICAL_INPUT_FILTER} ORDER BY ${order} LIMIT 1`,
@@ -3173,13 +3491,19 @@ export class NativeStore {
     );
   }
 
-  cancelRun(actorId: string, threadId: string, runId?: string): NativeStoreResult<void> {
+  /** Yields the canceled inputs that were already on their way to the runner. */
+  cancelRun(
+    actorId: string,
+    threadId: string,
+    runId?: string,
+  ): NativeStoreResult<readonly NativeInputRecord[]> {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
         const thread = yield* this.authorizeThread(actorId, threadId, true);
         if (runId && thread.activeRunId !== runId)
           return Result.err(nativeFailure("stale", "Run is no longer active"));
         const targetRun = runId ?? thread.activeRunId;
+        const admitted: NativeInputRecord[] = [];
         let current = thread;
         const inputs = yield* this.readRows(
           "SELECT * FROM native_records INDEXED BY native_pending_inputs WHERE kind='input' AND thread_id=? AND json_extract(data_json,'$.value.completedAt') IS NULL AND json_extract(data_json,'$.value.state') IN ('uploading','queued','admitted')",
@@ -3202,12 +3526,13 @@ export class NativeStore {
             threadId,
             input.position,
           );
+          if (input.state === "admitted") admitted.push(input);
           const changes = yield* this.terminalInputProjection(input, "canceled");
           current = this.bump(current, "input", input.id, changes);
+          yield* this.releaseInputFiles(input);
         }
-        yield* this.cancelUnusedUploads(thread.id);
         this.bump({ ...current, activeRunId: undefined }, "cancel", targetRun ?? "pending");
-        return Result.ok(undefined);
+        return Result.ok(admitted);
       }, this),
     );
   }
@@ -3221,7 +3546,7 @@ export class NativeStore {
           return Result.err(nativeFailure("conflict", "Input has already been admitted"));
         if (input.state === "canceled") return Result.ok(undefined);
         yield* this.settleInput(inputId, "canceled");
-        yield* this.cancelUnusedUploads(input.threadId);
+        yield* this.releaseInputFiles(input);
         return Result.ok(undefined);
       }, this),
     );
@@ -3235,6 +3560,7 @@ export class NativeStore {
       mediaType: string;
       size: number;
       commandId?: string;
+      pendingOutput?: NativeUploadRecord["pendingOutput"];
     },
   ): NativeStoreResult<NativeUploadRecord> {
     return nativeStoreTransaction(this.db, () =>
@@ -3256,6 +3582,7 @@ export class NativeStore {
             attempt: 0,
             revision: 0,
             published: false,
+            pendingOutput: input.pendingOutput,
           };
           this.writeRecord(upload.id, { kind: "upload", value: upload }, thread.id);
           return Result.ok({ threadId: thread.id, uploadId: upload.id });
@@ -3370,53 +3697,9 @@ export class NativeStore {
           );
           current = this.bump(current, "upload", id, changes);
         }
-        if (current.revision === thread.revision) current = this.bump(current, "upload", id);
-        if (next.state === "ready") yield* this.queueUploadedFollowups(current, id);
+        if (current.revision === thread.revision) this.bump(current, "upload", id);
         return Result.ok(next);
       }, this),
-    );
-  }
-
-  private queueUploadedFollowups(
-    thread: NativeThreadRecord,
-    resourceId: string,
-  ): NativeStoreResult<void> {
-    return Result.gen(function* () {
-      const pending = yield* this.listPendingInputs(thread.id);
-      let current = thread;
-      for (const input of pending) {
-        if (
-          input.mode !== "followup" ||
-          input.state !== "uploading" ||
-          !input.attachmentIds.includes(resourceId)
-        )
-          continue;
-        const uploads = yield* this.findInputUploads(input);
-        if (!uploads) {
-          yield* this.settleInput(input.id, "failed");
-          current = yield* this.getThreadRecord(thread.id);
-          continue;
-        }
-        if (uploads.some((upload) => upload.state !== "ready" || !upload.resourceUri)) continue;
-        this.writeRecord(
-          input.id,
-          { kind: "input", value: { ...input, state: "queued" } },
-          thread.id,
-          input.position,
-        );
-        current = this.bump(current, "input", input.id);
-      }
-      return Result.ok(undefined);
-    }, this);
-  }
-
-  private findInputUploads(
-    input: NativeInputRecord,
-  ): NativeStoreResult<NativeUploadRecord[] | null> {
-    return Result.all(input.attachmentIds.map((id) => this.getUpload(id))).tryRecover((error) =>
-      error._tag === "NativeStoreFailure" && error.code === "not-found"
-        ? Result.ok(null)
-        : Result.err(error),
     );
   }
 
@@ -3447,29 +3730,40 @@ export class NativeStore {
           .get(turnId);
         if (owner?.thread_id !== threadId)
           return Result.err(nativeFailure("forbidden", "Turn belongs to another thread"));
-        const slot = { ...record.value, messages: [...record.value.messages, message] };
+        // A steer or a question can open the turn of a scheduled run before its first output does.
+        const opensTurn = record.value.messages.length === 0;
+        const run = opensTurn ? yield* this.getInputByRequestId(thread.activeRunId ?? "") : null;
+        const added =
+          run?.scheduledRun && run.turnId === turnId
+            ? [scheduleCardMessage(run, run.scheduledRun), message]
+            : [message];
+        const slot = { ...record.value, messages: [...record.value.messages, ...added] };
         this.writeRecord(turnId, { ...record, value: slot }, thread.id, slot.position);
-        this.bump(thread, "turn", turnId, [
-          { kind: "append-message", turnId, position: slot.position, message },
-        ]);
+        this.bump(
+          thread,
+          "turn",
+          turnId,
+          added.map((item) => ({
+            kind: "append-message" as const,
+            turnId,
+            position: slot.position,
+            message: item,
+          })),
+        );
         return Result.ok(undefined);
       }, this),
     );
   }
 
-  /**
-   * When the first discarded turn was requested, for the rewind that began this generation. The rewind
-   * commits its receipt with the new generation and keeps the canceled input, so a restart finds both.
-   */
-  getRewindCutoff(threadId: string, historyGeneration: number): NativeStoreResult<number | null> {
+  /** The requests of the turns that rewinds have deleted. A rewind keeps their canceled inputs. */
+  listDiscardedRequestIds(threadId: string): NativeStoreResult<string[]> {
     return nativeStoreTransaction(this.db, () =>
       this.readRows(
-        "SELECT i.* FROM native_records c JOIN native_records i ON i.kind='input' AND i.thread_id=c.thread_id AND json_extract(i.data_json,'$.value.turnId')=json_extract(c.data_json,'$.value.result.turnId') AND json_extract(i.data_json,'$.value.mode')!='steer' WHERE c.kind='command' AND c.thread_id=? AND json_extract(c.data_json,'$.value.result.historyGeneration')=? LIMIT 1",
-        [threadId, historyGeneration],
-      ).map((rows) => {
-        const input = rows[0];
-        return input?.kind === "input" ? input.value.createdAt : null;
-      }),
+        "SELECT i.* FROM native_records i WHERE i.kind='input' AND i.thread_id=? AND json_extract(i.data_json,'$.value.state')='canceled' AND json_extract(i.data_json,'$.value.turnId') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM native_records t WHERE t.kind='turn' AND t.thread_id=i.thread_id AND t.id=json_extract(i.data_json,'$.value.turnId'))",
+        [threadId],
+      ).map((records) =>
+        records.flatMap((record) => (record.kind === "input" ? [record.value.requestId] : [])),
+      ),
     );
   }
 
@@ -3544,9 +3838,16 @@ export class NativeStore {
           record.value.position,
         );
       }
+      const discarded = yield* this.readRows(
+        "SELECT * FROM native_records WHERE kind='turn' AND thread_id=? AND position>=? AND instr(data_json,'linkedUploads')>0",
+        [thread.id, target.value.position],
+      );
       this.db
         .query("DELETE FROM native_records WHERE kind='turn' AND thread_id=? AND position>=?")
         .run(thread.id, target.value.position);
+      for (const turn of discarded) {
+        if (turn.kind === "turn") yield* this.releaseLinkedFiles(turn.projection);
+      }
       yield* this.cancelUnusedUploads(thread.id);
       this.bump(
         {
@@ -3785,10 +4086,10 @@ export class NativeStore {
   private checkSendNowAttachments(
     input: NativeInputRecord,
     starterId: string,
-  ): NativeStoreResult<void> {
+  ): NativeStoreResult<NativeUploadRecord[]> {
     return Result.gen(function* () {
-      const uploads = yield* this.findInputUploads(input);
-      if (!uploads)
+      const uploads = yield* this.inputUploads(input);
+      if (uploads.length !== input.attachmentIds.length)
         return Result.err(nativeFailure("conflict", "A queued attachment is unavailable"));
       for (const upload of uploads) {
         yield* this.authorizeThread(input.initiatingUserId, upload.threadId);
@@ -3796,7 +4097,7 @@ export class NativeStore {
         if (upload.state !== "ready" || !upload.resourceUri)
           return Result.err(nativeFailure("conflict", "A queued attachment is unavailable"));
       }
-      return Result.ok(undefined);
+      return Result.ok(uploads);
     }, this);
   }
 
@@ -3836,17 +4137,14 @@ export class NativeStore {
           active.completedAt !== undefined
         )
           return Result.err(nativeFailure("stale", "The active run is unavailable"));
-        yield* this.checkSendNowAttachments(input, thread.starterId);
-        this.writeRecord(
-          input.id,
-          {
-            kind: "input",
-            value: { ...input, mode: "steer", runId: request.runId, state: "queued" },
-          },
-          thread.id,
-          input.position,
+        const uploads = yield* this.checkSendNowAttachments(input, thread.starterId);
+        const joined = yield* this.joinActiveTurn(
+          thread,
+          { ...input, sentFromQueue: true },
+          uploads,
         );
-        this.bump(thread, "input", input.id, []);
+        this.writeRecord(input.id, { kind: "input", value: joined }, thread.id, input.position);
+        this.bump(yield* this.getThreadRecord(thread.id), "input", input.id, []);
         return Result.ok(undefined);
       }, this),
     );
@@ -3923,6 +4221,7 @@ export class NativeStore {
     generation: number;
     attemptId: string;
     previousAttemptId?: string;
+    run: number;
   }> {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
@@ -3938,9 +4237,13 @@ export class NativeStore {
         )
           return Result.err(nativeFailure("stale", "Output attempt belongs to discarded history"));
         const attemptId = randomUUID();
+        const run = (input.outputRun ?? 0) + 1;
         this.writeRecord(
           input.id,
-          { kind: "input", value: { ...input, attemptId, previousAttemptId: input.attemptId } },
+          {
+            kind: "input",
+            value: { ...input, attemptId, previousAttemptId: input.attemptId, outputRun: run },
+          },
           thread.id,
           input.position,
         );
@@ -3950,6 +4253,7 @@ export class NativeStore {
           generation: thread.historyGeneration,
           attemptId,
           previousAttemptId: input.attemptId,
+          run,
         });
       }, this),
     );
@@ -3977,15 +4281,15 @@ export class NativeStore {
   ): NativeStoreResult<{ relink: boolean }> {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
-        const thread = yield* this.getOutputConversation(threadId);
+        const conversation = yield* this.getOutputConversation(threadId);
         const record = yield* this.readRecord("turn", turnId);
         // A rewind deletes the turns that it discards. A turn that it keeps can still have output on its way.
-        const discarded = !record && thread.historyGeneration !== historyGeneration;
-        if (thread.deleted || discarded)
+        const discarded = !record && conversation.historyGeneration !== historyGeneration;
+        if (conversation.deleted || discarded)
           return Result.err(nativeFailure("stale", "Output belongs to discarded history"));
         if (this.db.query("SELECT 1 FROM native_projection_receipts WHERE event_id=?").get(eventId))
           return Result.ok({ relink: true });
-        if (output && (yield* this.isSupersededOutput(thread, output)))
+        if (output && (yield* this.isSupersededOutput(conversation, output)))
           return Result.ok({ relink: false });
         if (record?.kind !== "turn")
           return Result.err(nativeFailure("not-found", "Output turn is unavailable"));
@@ -3996,9 +4300,32 @@ export class NativeStore {
           .get(turnId);
         if (owner?.thread_id !== threadId)
           return Result.err(nativeFailure("forbidden", "Turn belongs to another thread"));
-        const changed = yield* transform(record.value, record.projection);
-        if (changed.slot.turnId !== turnId || changed.slot.position !== record.value.position)
+        const thread = output ? yield* this.recordProjectedRun(conversation, output) : conversation;
+        const projected = yield* transform(record.value, record.projection);
+        // The request may finish first, but later output cannot overwrite the workflow's end.
+        if (
+          output &&
+          "parentThreadId" in thread &&
+          projected.slot.state !== record.value.state &&
+          this.db
+            .query("SELECT 1 FROM native_projection_receipts WHERE event_id=?")
+            .get(`agent_state_${thread.id}_${thread.state}`)
+        ) {
+          projected.slot = {
+            ...projected.slot,
+            state: record.value.state,
+            settledAt: record.value.settledAt,
+          };
+          projected.changes = projected.changes.filter((change) => change.kind !== "turn-state");
+        }
+        if (projected.slot.turnId !== turnId || projected.slot.position !== record.value.position)
           return Result.err(nativeFailure("invalid", "Projection cannot change turn identity"));
+        const opensTurn = record.value.messages.length === 0 && projected.slot.messages.length > 0;
+        const request =
+          opensTurn && output ? yield* this.getInputByRequestId(output.requestId) : null;
+        const changed = request?.scheduledRun
+          ? withScheduleCard(projected, request, request.scheduledRun)
+          : projected;
         this.writeRecord(
           turnId,
           {
@@ -4009,6 +4336,8 @@ export class NativeStore {
           threadId,
           changed.slot.position,
         );
+        if (output?.previousAttemptId)
+          yield* this.releaseLinkedFiles(record.projection, changed.projection);
         let current = thread;
         if ("parentThreadId" in thread) {
           const state =
@@ -4061,9 +4390,28 @@ export class NativeStore {
     );
   }
 
+  private recordProjectedRun(
+    conversation: OutputConversation,
+    { requestId, run }: OutputAttempt,
+  ): NativeStoreResult<OutputConversation> {
+    if (run === undefined) return Result.ok(conversation);
+    if ("parentThreadId" in conversation) return Result.ok({ ...conversation, projectedRun: run });
+    return this.getInputByRequestId(requestId).map((input) => {
+      if (!input || input.projectedRun === run) return conversation;
+      this.writeRecord(
+        input.id,
+        { kind: "input", value: { ...input, projectedRun: run } },
+        conversation.id,
+        input.position,
+      );
+      return conversation;
+    });
+  }
+
   /**
    * A crashed Core can leave output on its way to the bus, which then arrives after that of its
-   * successor. The first receipts of two attempts show which one was projected first.
+   * successor. The run number tells them apart. For events without one, the first receipts of two
+   * attempts show which one was projected first.
    */
   private isSupersededOutput(
     conversation: OutputConversation,
@@ -4075,6 +4423,7 @@ export class NativeStore {
           ? conversation
           : yield* this.getInputByRequestId(output.requestId);
       if (!current?.attemptId || current.requestId !== output.requestId) return Result.ok(false);
+      if (output.run !== undefined) return Result.ok(output.run < (current.projectedRun ?? 0));
       if (current.attemptId === output.attemptId) return Result.ok(false);
       const newest =
         this.outputStartedAt(output.requestId, current.attemptId) ??
@@ -4154,6 +4503,18 @@ export class NativeStore {
         );
         return Result.ok(undefined);
       }, this),
+    );
+  }
+
+  // Workflow settlement can precede replay. Only the ordered output consumer closes a run.
+  hasPendingOutput({
+    turnId,
+    run,
+  }: NonNullable<NativeUploadRecord["pendingOutput"]>): NativeStoreResult<boolean> {
+    return nativeStoreTransaction(this.db, () =>
+      this.readRecord("turn", turnId).map(
+        (turn) => turn?.kind === "turn" && (turn.projection?.completedRun ?? -1) < run,
+      ),
     );
   }
 
@@ -4323,16 +4684,20 @@ export class NativeStore {
     authorId = NATIVE_SERVICE_USER_ID,
     message?: DisplayMessage,
     resolvedModelRequest?: DurableResolvedModelRequest,
+    scheduledRun?: ScheduledRunCard,
+    scheduledWake?: ScheduledWake,
   ): NativeStoreResult<NativeInputReceipt> {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
         const receipt = yield* this.acceptInput(actorId, input, {
           authorId,
           resolvedModelRequest,
+          scheduledRun,
+          scheduledWake,
         });
         const accepted = yield* this.getInput(receipt.inputId);
-        // Queued inputs have no turn yet; an admitted steer keeps its input metadata below.
-        if (message && accepted.turnId)
+        // Keep the assistant attribution on relays. Schedule cards own their display.
+        if (message && !accepted.scheduledRun && accepted.turnId)
           yield* this.updateSurfaceMessage(actorId, input.threadId, receipt.messageId, {
             ...message,
             id: receipt.messageId,
@@ -4500,26 +4865,28 @@ export class NativeStore {
   }
 
   listPendingQuestions(actorId: string, threadId: string): NativeStoreResult<NativeQuestion[]> {
-    return Result.gen(function* (this: NativeStore) {
-      const thread = yield* this.authorizeThread(actorId, threadId);
-      const records = yield* this.readRows(
-        "SELECT * FROM native_records WHERE kind='turn' AND thread_id=? AND EXISTS(SELECT 1 FROM json_each(json_extract(data_json,'$.value.messages')) m, json_each(json_extract(m.value,'$.parts')) p WHERE json_extract(p.value,'$.type')='data-question' AND json_extract(p.value,'$.data.view.state')='pending') ORDER BY position",
-        [threadId],
-      );
-      const questions: NativeQuestion[] = [];
-      for (const record of records) {
-        if (record.kind !== "turn") continue;
-        for (const message of record.value.messages)
-          for (const part of message.parts)
-            if (
-              part.type === "data-question" &&
-              part.data.view.state === "pending" &&
-              part.data.historyGeneration === thread.historyGeneration
-            )
-              questions.push(part.data);
-      }
-      return Result.ok(questions);
-    }, this);
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* (this: NativeStore) {
+        const thread = yield* this.authorizeThread(actorId, threadId);
+        const records = yield* this.readRows(
+          "SELECT * FROM native_records WHERE kind='turn' AND thread_id=? AND EXISTS(SELECT 1 FROM json_each(json_extract(data_json,'$.value.messages')) m, json_each(json_extract(m.value,'$.parts')) p WHERE json_extract(p.value,'$.type')='data-question' AND json_extract(p.value,'$.data.view.state')='pending') ORDER BY position",
+          [threadId],
+        );
+        const questions: NativeQuestion[] = [];
+        for (const record of records) {
+          if (record.kind !== "turn") continue;
+          for (const message of record.value.messages)
+            for (const part of message.parts)
+              if (
+                part.type === "data-question" &&
+                part.data.view.state === "pending" &&
+                part.data.historyGeneration === thread.historyGeneration
+              )
+                questions.push(part.data);
+        }
+        return Result.ok(questions);
+      }, this),
+    );
   }
 
   authorizeQuestionReply(
@@ -4528,22 +4895,24 @@ export class NativeStore {
     historyGeneration: number,
     reply: { messageId: string; token: string },
   ): NativeStoreResult<NativeQuestion> {
-    return Result.gen(function* (this: NativeStore) {
-      const thread = yield* this.authorizeThread(actorId, threadId, true);
-      const question = yield* this.readQuestion(actorId, threadId, reply.messageId);
-      if (question.respondentId !== actorId)
-        return Result.err(nativeFailure("forbidden", "Question belongs to another respondent"));
-      if (
-        thread.mutationPending ||
-        historyGeneration !== thread.historyGeneration ||
-        question.historyGeneration !== historyGeneration ||
-        question.view.state !== "pending"
-      )
-        return Result.err(nativeFailure("stale", "Question is no longer pending"));
-      if (reply.token !== question.view.prompt.customToken)
-        return Result.err(nativeFailure("stale", "Question token is no longer valid"));
-      return Result.ok(question);
-    }, this);
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* (this: NativeStore) {
+        const thread = yield* this.authorizeThread(actorId, threadId, true);
+        const question = yield* this.readQuestion(actorId, threadId, reply.messageId);
+        if (question.respondentId !== actorId)
+          return Result.err(nativeFailure("forbidden", "Question belongs to another respondent"));
+        if (
+          thread.mutationPending ||
+          historyGeneration !== thread.historyGeneration ||
+          question.historyGeneration !== historyGeneration ||
+          question.view.state !== "pending"
+        )
+          return Result.err(nativeFailure("stale", "Question is no longer pending"));
+        if (reply.token !== question.view.prompt.customToken)
+          return Result.err(nativeFailure("stale", "Question token is no longer valid"));
+        return Result.ok(question);
+      }, this),
+    );
   }
 
   updateQuestion(
@@ -4584,19 +4953,21 @@ export class NativeStore {
     threadId: string,
     messageId: string,
   ): NativeStoreResult<PendingSecretRequest> {
-    return Result.gen(function* (this: NativeStore) {
-      const thread = yield* this.authorizeThread(actorId, threadId, true);
-      const request = yield* this.pendingSecretRequest(actorId, thread, messageId);
-      if (request.respondentId !== actorId)
-        return Result.err(
-          nativeFailure("forbidden", "Secret request belongs to another respondent"),
-        );
-      // Stopping a run cancels its input before the waiting tool call hears about it.
-      const input = yield* this.getInputByRequestId(request.requestId);
-      if (!input || input.state === "canceled")
-        return Result.err(nativeFailure("stale", "Secret request is no longer pending"));
-      return Result.ok(request);
-    }, this);
+    return nativeStoreTransaction(this.db, () =>
+      Result.gen(function* (this: NativeStore) {
+        const thread = yield* this.authorizeThread(actorId, threadId, true);
+        const request = yield* this.pendingSecretRequest(actorId, thread, messageId);
+        if (request.respondentId !== actorId)
+          return Result.err(
+            nativeFailure("forbidden", "Secret request belongs to another respondent"),
+          );
+        // Stopping a run cancels its input before the waiting tool call hears about it.
+        const input = yield* this.getInputByRequestId(request.requestId);
+        if (!input || input.state === "canceled")
+          return Result.err(nativeFailure("stale", "Secret request is no longer pending"));
+        return Result.ok(request);
+      }, this),
+    );
   }
 
   private pendingSecretRequest(
@@ -4692,13 +5063,27 @@ export class NativeStore {
     partUpdate?: "reactions" | "replace-text",
   ): NativeStoreResult<void> {
     return nativeStoreTransaction(this.db, () =>
+      this.authorizeThread(actorId, threadId, true).andThen((thread) =>
+        this.replaceMessage(actorId, thread, messageId, message, partUpdate),
+      ),
+    );
+  }
+
+  /** Core moves a message without asking whether its author may still write. */
+  private replaceMessage(
+    actorId: string,
+    thread: NativeThreadRecord,
+    messageId: string,
+    message: DisplayMessage | null,
+    partUpdate?: "reactions" | "replace-text",
+  ): NativeStoreResult<void> {
+    return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
-        const thread = yield* this.authorizeThread(actorId, threadId, true);
         if (thread.mutationPending)
           return Result.err(nativeFailure("stale", "Thread history is changing"));
         const records = yield* this.readRows(
           "SELECT * FROM native_records WHERE kind='turn' AND thread_id=? AND EXISTS(SELECT 1 FROM json_each(json_extract(data_json,'$.value.messages')) m WHERE json_extract(m.value,'$.id')=?) LIMIT 1",
-          [threadId, messageId],
+          [thread.id, messageId],
         );
         const record = records[0];
         if (record?.kind !== "turn")
@@ -4722,8 +5107,9 @@ export class NativeStore {
         const slot = { ...record.value, messages };
         const index = record.value.messages.findIndex((entry) => entry.id === messageId);
         const previous = record.value.messages[index];
-        const projection = reviseSurfaceMessageProjection(
+        const projection = updateEditedMessageProjection(
           record.projection,
+          messageId,
           previous,
           message,
           partUpdate,
@@ -4734,6 +5120,7 @@ export class NativeStore {
           thread.id,
           slot.position,
         );
+        yield* this.releaseLinkedFiles(record.projection, projection);
         const changes: LiveUpdate["changes"] = [];
         if (
           message &&
@@ -5076,11 +5463,78 @@ export class NativeStore {
         if (upload.published) return Result.ok(undefined);
         this.writeRecord(
           id,
-          { kind: "upload", value: { ...upload, published: true } },
+          { kind: "upload", value: { ...upload, published: true, pendingOutput: undefined } },
           upload.threadId,
         );
         return Result.ok(undefined);
       }, this),
+    );
+  }
+
+  private releaseLinkedFiles(
+    previous?: NativeOutputProjectionState,
+    next?: NativeOutputProjectionState,
+  ): NativeStoreResult<void> {
+    return Result.gen(function* () {
+      const retained = new Set(
+        next?.messages.flatMap((entry) => entry.linkedUploads?.map(({ id }) => id) ?? []),
+      );
+      for (const message of previous?.messages ?? []) {
+        for (const { id } of message.linkedUploads ?? []) {
+          if (retained.has(id)) continue;
+          const upload = yield* this.getUpload(id);
+          if (this.isFileUsed(upload)) continue;
+          this.writeRecord(
+            id,
+            { kind: "upload", value: { ...upload, published: false } },
+            upload.threadId,
+          );
+        }
+      }
+      return Result.ok(undefined);
+    }, this);
+  }
+
+  /**
+   * Gives up the files of an input that ended without a run. The uploads that are not complete end
+   * with it. A complete file loses its publication when nothing shows or sends it, and then expires
+   * like one that no message ever had.
+   */
+  private releaseInputFiles(input: NativeInputRecord): NativeStoreResult<void> {
+    return Result.gen(function* () {
+      const uploads = yield* this.inputUploads(input);
+      const pending = yield* this.listPendingInputs(input.threadId);
+      const awaited = new Set(pending.flatMap(({ attachmentIds }) => attachmentIds));
+      for (const upload of uploads) {
+        const isComplete = upload.state === "ready";
+        if (isComplete ? input.turnId || this.isFileUsed(upload, input.id) : awaited.has(upload.id))
+          continue;
+        const released: NativeUploadRecord = isComplete
+          ? { ...upload, published: false }
+          : { ...upload, state: "canceled", revision: upload.revision + 1 };
+        this.writeRecord(upload.id, { kind: "upload", value: released }, upload.threadId);
+      }
+      return Result.ok(undefined);
+    }, this);
+  }
+
+  /**
+   * Whether anything but this input refers to the file. In its own thread any record can, for
+   * example with a link in a text. In another thread an input or a deferred send has to bring it in,
+   * and its row comes after that of the file.
+   * Inputs that a user took out of the queue show it nowhere.
+   */
+  private isFileUsed(upload: NativeUploadRecord, exceptInputId = ""): boolean {
+    const removed =
+      "kind='input' AND json_extract(data_json,'$.value.state')='canceled' AND json_extract(data_json,'$.value.turnId') IS NULL";
+    const refers = `id!=$input AND instr(data_json,$upload)>0 AND NOT (${removed})`;
+    return (
+      this.db
+        .query<{ id: string }, { $thread: string; $input: string; $upload: string }>(
+          `SELECT id FROM native_records WHERE thread_id=$thread AND kind NOT IN ('upload','command','replay') AND ${refers}
+           UNION ALL SELECT id FROM native_records WHERE rowid>(SELECT rowid FROM native_records WHERE kind='upload' AND id=$upload) AND +kind IN ('input','send-group') AND ${refers} LIMIT 1`,
+        )
+        .get({ $thread: upload.threadId, $input: exceptInputId, $upload: upload.id }) !== null
     );
   }
 
@@ -5262,6 +5716,32 @@ export class NativeStore {
     );
   }
 
+  /** A stop and the output of the run can each have ended the turn in another way than its request. */
+  private correctTurnEnd(
+    input: NativeInputRecord,
+    outcome: RequestOutcome,
+  ): NativeStoreResult<void> {
+    return Result.gen(function* () {
+      if (input.mode === "steer" || !input.turnId) return Result.ok(undefined);
+      const record = yield* this.readRecord("turn", input.turnId);
+      if (record?.kind !== "turn") return Result.ok(undefined);
+      const { turnId, position, startedAt, settledAt } = record.value;
+      const state = TURN_ENDS[outcome];
+      if (!hasTurnEnded(record.value) || record.value.state === state) return Result.ok(undefined);
+      this.writeRecord(
+        turnId,
+        { ...record, value: { ...record.value, state } },
+        input.threadId,
+        position,
+      );
+      const thread = yield* this.getThreadRecord(input.threadId);
+      this.bump(thread, "turn", turnId, [
+        { kind: "turn-state", turnId, position, state, startedAt, settledAt },
+      ]);
+      return Result.ok(undefined);
+    }, this);
+  }
+
   private terminalInputProjection(
     input: NativeInputRecord,
     state: NativeInputRecord["state"],
@@ -5270,7 +5750,7 @@ export class NativeStore {
       if ((state !== "canceled" && state !== "failed") || input.mode === "steer" || !input.turnId)
         return Result.ok([]);
       const record = yield* this.readRecord("turn", input.turnId);
-      if (record?.kind !== "turn") return Result.ok([]);
+      if (record?.kind !== "turn" || hasTurnEnded(record.value)) return Result.ok([]);
       const settledAt = this.now();
       const changes: LiveUpdate["changes"] = [
         {
@@ -5319,17 +5799,28 @@ export class NativeStore {
     return nativeStoreTransaction(this.db, () =>
       Result.gen(function* () {
         yield* this.authorizeThread(actorId, input.threadId, true);
-        const receipt = yield* this.readRecord("command", commandKey(actorId, input.commandId));
-        if (receipt?.kind !== "command") return Result.ok(null);
-        if (receipt.value.fingerprint !== fingerprint({ operation: "input", ...input }))
-          return Result.err(
-            nativeFailure("conflict", "Command ID was already used with different content"),
-          );
-        if (!receipt.value.result.inputId)
-          return Result.err(nativeFailure("invalid", "Input receipt is incomplete"));
-        return this.getInput(receipt.value.result.inputId).map(inputReceipt);
+        return this.findInputReceipt(actorId, input);
       }, this),
     );
+  }
+
+  private findInputReceipt(
+    actorId: string,
+    input: NativeInput,
+  ): NativeStoreResult<NativeInputReceipt | null> {
+    return Result.gen(function* () {
+      const receipt = yield* this.readRecord("command", commandKey(actorId, input.commandId));
+      if (receipt?.kind !== "command") return Result.ok(null);
+      // Earlier builds counted every field of the input.
+      const known = [inputPayload(input), { operation: "input", ...input }].map(fingerprint);
+      if (!known.includes(receipt.value.fingerprint))
+        return Result.err(
+          nativeFailure("conflict", "Command ID was already used with different content"),
+        );
+      if (!receipt.value.result.inputId)
+        return Result.err(nativeFailure("invalid", "Input receipt is incomplete"));
+      return this.getInput(receipt.value.result.inputId).map(inputReceipt);
+    }, this);
   }
 
   private cleanupDeletedThread(thread: NativeThreadRecord): NativeStoreResult<NativeThreadRecord> {
@@ -5396,7 +5887,9 @@ export class NativeStore {
       for (const record of records) {
         if (record.kind !== "agent-stream" || canonical.has(record.value.parentRequestId)) continue;
         const id = record.value.id;
+        const discarded = thread.deleted ? [] : yield* this.agentStreamTurns(record.value);
         this.db.query("DELETE FROM native_records WHERE thread_id=?").run(id);
+        for (const turn of discarded) yield* this.releaseLinkedFiles(turn.projection);
         this.writeRecord(
           id,
           {
@@ -5408,6 +5901,7 @@ export class NativeStore {
               state: "canceled",
               attemptId: undefined,
               previousAttemptId: undefined,
+              projectedRun: undefined,
             },
           },
           thread.id,
@@ -5437,6 +5931,60 @@ function streamExchanges(messages: readonly DisplayMessage[]): DisplayMessage[][
     else exchanges.at(-1)?.push(message);
   }
   return exchanges;
+}
+
+function scheduleCardMessage(input: NativeInputRecord, card: ScheduledRunCard): DisplayMessage {
+  return {
+    id: input.messageId,
+    role: "system",
+    metadata: { createdAt: input.createdAt },
+    parts: [{ type: "data-schedule", id: input.messageId, data: card }],
+  };
+}
+
+/** The card waits for the first output, so that a run with nothing to say leaves no trace. */
+function withScheduleCard<
+  Projected extends { slot: ReadyTurnSlot; changes: LiveUpdate["changes"] },
+>(projected: Projected, input: NativeInputRecord, card: ScheduledRunCard): Projected {
+  const message = scheduleCardMessage(input, card);
+  const { slot } = projected;
+  return {
+    ...projected,
+    slot: { ...slot, messages: [message, ...slot.messages] },
+    changes: [
+      { kind: "append-message", turnId: slot.turnId, position: slot.position, message },
+      ...projected.changes,
+    ],
+  };
+}
+
+function updateEditedMessageProjection(
+  projection: NativeOutputProjectionState | undefined,
+  messageId: string,
+  previous: DisplayMessage | undefined,
+  next: DisplayMessage | null,
+  partUpdate?: "reactions" | "replace-text",
+): NativeOutputProjectionState | undefined {
+  if (!projection || !previous) return projection;
+  if (!next)
+    return {
+      ...projection,
+      messages: projection.messages.filter((entry) => entry.messageId !== messageId),
+    };
+  const text = messageText(next);
+  return {
+    ...projection,
+    messages: projection.messages.map((entry) => {
+      if (entry.messageId !== messageId) return entry;
+      return {
+        ...entry,
+        ...(entry.linkedUploads
+          ? { linkedUploads: entry.linkedUploads.filter(({ id }) => text.includes(id)) }
+          : {}),
+        parts: revisePartProvenance(previous, next, entry.parts, partUpdate),
+      };
+    }),
+  };
 }
 
 function messageText(message: DisplayMessage) {

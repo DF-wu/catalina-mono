@@ -1,0 +1,15 @@
+scenario: native
+cases: 500
+The answer keeps the text of an attempt that failed, before the text of the next one. `an-answer-is-stored-as-written`
+must notice.
+
+diff --git a/apps/core/src/surface/bridge/bus-agent-runner.ts b/apps/core/src/surface/bridge/bus-agent-runner.ts
+--- a/apps/core/src/surface/bridge/bus-agent-runner.ts
++++ b/apps/core/src/surface/bridge/bus-agent-runner.ts
+@@ -6857,5 +6857,5 @@
+               );
+               const textOnly = retainsCurrentTurn || undefined;
+-              nativeOutput?.reset(crypto.randomUUID(), nativeStepId(), textOnly);
++              nativeOutput?.stepEnd("error");
+               if (event.type === "messages_reset" && !retainsCurrentTurn) {
+                 stableFinalText = attemptStartFinalText;

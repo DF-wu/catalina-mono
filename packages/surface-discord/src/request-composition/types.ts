@@ -9,10 +9,14 @@ import type { DiscordRelayRaw } from "@stanley2058/lilac-discord-store/discord-r
 import type { TranscriptStore } from "@stanley2058/lilac-transcript/transcript-store";
 import type { ResourceRegistry } from "@stanley2058/lilac-transcript/resource";
 
+import type { FindRequestId } from "./checkpoint-selection";
+
 export type RequestCompositionResult = {
   messages: BusMessageV2[];
   inputHandles: readonly BlobHandleV1[];
   chainMessageIds: string[];
+  /** The messages in the chat that are certain to be in the prompt, also behind a summary. */
+  promptMessageIds: string[];
   mergedGroups: Array<{ authorId: string; messageIds: string[] }>;
   corePrimaryLineage: CorePrimaryLineageV2;
 };
@@ -37,6 +41,8 @@ export type ComposeRecentChannelMessagesOpts = RequestCompositionDependencies & 
   currentRequestId?: string;
   /** The current input missed this request, so the history includes its turn even without a post. */
   endedRequestId?: string;
+  findRequestId?: FindRequestId;
+  findMissedRequestId?: FindRequestId;
   currentMessageIds?: readonly string[];
   discordUserAliasById?: ReadonlyMap<string, string>;
   /** Force-included (mention/reply). */
@@ -67,6 +73,8 @@ export type ComposeRequestOpts = RequestCompositionDependencies & {
   currentRequestId?: string;
   /** The current input missed this request, so the history includes its turn even without a post. */
   endedRequestId?: string;
+  findRequestId?: FindRequestId;
+  findMissedRequestId?: FindRequestId;
   currentMessageIds?: readonly string[];
   discordUserAliasById?: ReadonlyMap<string, string>;
   trigger: {

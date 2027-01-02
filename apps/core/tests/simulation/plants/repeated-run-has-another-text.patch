@@ -1,0 +1,17 @@
+scenario: core
+cases: 600
+parameters: extra=schedules
+A repeated delivery of a run makes its text again, with what the note says by then. Who has taken the first
+one gets two different runs. `scheduled-run-keeps-its-text` must notice.
+
+diff --git a/packages/workflow/src/schedules/schedule-service.ts b/packages/workflow/src/schedules/schedule-service.ts
+--- a/packages/workflow/src/schedules/schedule-service.ts
++++ b/packages/workflow/src/schedules/schedule-service.ts
+@@ -733,7 +733,6 @@
+     if (port.mustWait(schedule) || (run.retry && run.retry.at > now)) return false;
+     // The note can change until now, but a repeated delivery must have the same text.
+     const text =
+-      run.text ??
+       port.formatRun?.(schedule, run, now) ??
+       formatScheduledRunText(schedule, run, now);
+     const retry = this.#reserveRetry(schedule, run, now);

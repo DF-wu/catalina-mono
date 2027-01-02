@@ -6,15 +6,78 @@ import { Result } from "better-result";
 
 import {
   DiscordRequestDeliveryFailed,
+  createDiscordRequestDelivery,
   DiscordRequestPublishAndCleanupFailed,
   publishBusRequest,
-  type DiscordRequestDeliveryPort,
+  requestFinder,
 } from "../src/discord-request-router/publish";
+import type { TestRequestDelivery } from "./helpers/request-delivery";
 import { getTestBlobStore } from "../../blob-storage/tests/helpers/blob-store";
 import type { SurfaceMessage } from "@stanley2058/lilac-surface-contracts/types";
 import { projectAuthenticatedRequest } from "@stanley2058/lilac-surface-contracts/authenticated-request";
 import { resolveAuthenticatedRequestSafetyMode } from "@stanley2058/lilac-surface-contracts/builtin-surface-protocols";
 import { lilacEventTypes } from "@stanley2058/lilac-event-bus";
+
+type Prepared = Awaited<
+  ReturnType<Parameters<typeof createDiscordRequestDelivery>[0]["coordinator"]["prepareAndPublish"]>
+>;
+
+describe("Discord request delivery", () => {
+  it.each([
+    { status: "published", owner: "request", outcome: undefined },
+    { status: "ambiguous", owner: "request", outcome: undefined },
+    { status: "already-published", owner: "request", outcome: "already-handled" },
+    { status: "ambiguous", owner: "an earlier request", outcome: "already-handled" },
+    { status: "published", owner: "an earlier request", outcome: "already-handled" },
+  ] as const)("answers $outcome when $owner is $status", async ({ status, owner, outcome }) => {
+    const prepared = Result.ok({ status, record: { requestId: owner } }) as unknown as Prepared;
+    const delivery = createDiscordRequestDelivery({
+      store: undefined as never,
+      coordinator: { prepareAndPublish: async () => prepared },
+      publisher: undefined as never,
+    });
+    const answered = await delivery.prepareAndPublish({
+      requestDeliveryId: "delivery",
+      requestId: "request",
+      envelope: undefined as never,
+      inputHandles: [],
+    });
+    expect(answered.unwrap()).toBe(outcome);
+  });
+});
+
+describe("requestFinder", () => {
+  it.each(["ended", "queued:ended"])("finds the request behind a missed %s", (missedRequestId) => {
+    const finder = requestFinder(
+      {
+        findMessage: () =>
+          Result.ok({
+            kind: "request",
+            requestDeliveryId: "delivery",
+            requestId: "asked-again",
+            hasEnded: false,
+            isUnread: false,
+            missedRequestId,
+          }),
+      },
+      "channel",
+    );
+    expect(finder.findRequestId("message")).toBe("asked-again");
+    expect(finder.findMissedRequestId("message")).toBe("ended");
+  });
+
+  it("finds no request that has a message which no run took in", () => {
+    const waiting = {
+      kind: "request",
+      requestDeliveryId: "delivery",
+      requestId: "summarized",
+      hasEnded: false,
+      isUnread: true,
+    } as const;
+    const finder = requestFinder({ findMessage: () => Result.ok(waiting) }, "channel");
+    expect(finder.findRequestId("message")).toBeNull();
+  });
+});
 
 describe("Discord prepared request publication", () => {
   it.each(["prompt", "followUp", "steer", "interrupt"] as const)(
@@ -91,7 +154,7 @@ describe("Discord prepared request publication", () => {
       objectId: "b1_0123456789abcdef0123456789abcdef",
     };
     const delivered = Promise.withResolvers<void>();
-    const requestDelivery: DiscordRequestDeliveryPort = {
+    const requestDelivery: TestRequestDelivery = {
       async prepareAndPublish(input) {
         expect(input.requestDeliveryId).toBe(requestDeliveryId);
         expect(input.requestId).toBe("request-1");
@@ -151,7 +214,7 @@ describe("Discord prepared request publication", () => {
 
   it("returns a typed failure when the prepared envelope is invalid", async () => {
     let called = false;
-    const requestDelivery: DiscordRequestDeliveryPort = {
+    const requestDelivery: TestRequestDelivery = {
       async prepareAndPublish() {
         called = true;
         return Result.ok(undefined);

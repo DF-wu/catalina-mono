@@ -331,6 +331,30 @@ function turn(
     messages: [prompt, ...messages],
   };
 }
+/** A scheduled turn opens with a card in place of a prompt. */
+function scheduledTurn(messages: DisplayMessage[], state?: ReadyTurnSlot["state"]): ReadyTurnSlot {
+  return {
+    ...turn([], state),
+    messages: [
+      {
+        id: "demo_schedule",
+        role: "system",
+        metadata: { createdAt: demoTime },
+        parts: [
+          {
+            type: "data-schedule",
+            id: "demo_schedule",
+            data: {
+              title: "Saturday forecast",
+              note: "Check Saturday's forecast every morning at 08:00.\n\n- Tell me only when the plan has to change.\n- Stop after Saturday.\n\n**Last seen:** dry until 14:00, light rain after.",
+            },
+          },
+        ],
+      },
+      ...messages,
+    ],
+  };
+}
 export const demoQuestion: Extract<DisplayPart, { type: "data-question" }>["data"] = (() => {
   const prompts = [
     {
@@ -470,6 +494,21 @@ const otherSteer = steer(
   "Let's include a café with indoor seating too.",
   55_000,
 );
+const scheduledSteer: DisplayMessage = {
+  id: "demo_scheduled_steer",
+  role: "user",
+  metadata: { inputMode: "steer", createdAt: demoTime + 25_000 },
+  parts: [
+    {
+      type: "data-schedule",
+      id: "demo_scheduled_steer",
+      data: {
+        title: "Take the bread out",
+        note: "Tell the user to take the bread out of the oven.",
+      },
+    },
+  ],
+};
 const afterSteer = [
   message("demo_steer_thought", [
     activity(
@@ -927,6 +966,21 @@ export const agentWorkStages: AgentWorkStage[] = [
         ),
         settledAt: demoTime + 120_000,
       },
+    ],
+  },
+  {
+    id: "scheduled",
+    label: "Scheduled run",
+    description: "A run that a schedule started. The card opens to the note the agent got.",
+    frames: [scheduledTurn([work]), scheduledTurn([work, final], "complete")],
+  },
+  {
+    id: "scheduled-steer",
+    label: "Scheduled run · during work",
+    description: "A schedule that came due while the agent worked joins that work.",
+    frames: [
+      turn([work, scheduledSteer, ...afterSteer]),
+      turn([work, scheduledSteer, ...afterSteer, final], "complete"),
     ],
   },
   {

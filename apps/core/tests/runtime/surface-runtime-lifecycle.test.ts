@@ -310,6 +310,7 @@ describe("surface runtime lifecycle", () => {
     await disconnectSurfaceAdapters({
       registry,
       connected: handles.connected,
+      deadlineAtMs: Date.now(),
       runCleanup: async (label, cleanup) => {
         calls.push(label);
         await cleanup?.();
@@ -326,7 +327,7 @@ describe("surface runtime lifecycle", () => {
     ]);
   });
 
-  it("stops every ingress producer before draining the runner and relays", async () => {
+  it("stops every request producer before draining the runner and relays", async () => {
     const calls: string[] = [];
     const registry = createRegistry({ calls });
     const handles = maps();
@@ -340,10 +341,6 @@ describe("surface runtime lifecycle", () => {
     });
 
     await stopIngressAndDrainSurfaces({
-      stopAdapterIngress: async () => {
-        calls.push("adapter-ingress");
-        now += 1;
-      },
       stopRouterIngress: async () => {
         calls.push("router-ingress");
         now += 1;
@@ -374,13 +371,12 @@ describe("surface runtime lifecycle", () => {
     });
 
     expect(calls).toEqual([
-      "adapter-ingress",
       "router-ingress",
       "workflow-producers",
       "request-ingress",
       "remaining-producers",
-      "runner:15",
-      "relay:14",
+      "runner:16",
+      "relay:15",
     ]);
   });
 
@@ -397,7 +393,6 @@ describe("surface runtime lifecycle", () => {
     });
 
     await stopIngressAndDrainSurfaces({
-      stopAdapterIngress: async () => undefined,
       stopRouterIngress: async () => undefined,
       stopWorkflowRequestProducers: async () => undefined,
       stopRequestIngress: async () => undefined,
@@ -468,11 +463,11 @@ describe("surface runtime lifecycle", () => {
       registry,
       handles: handles.adapterIngress,
       runCleanup,
-      graceful: false,
     });
     await disconnectSurfaceAdapters({
       registry,
       connected: handles.connected,
+      deadlineAtMs: Date.now(),
       runCleanup,
     });
 
@@ -516,7 +511,6 @@ describe("surface runtime lifecycle", () => {
       registry,
       handles: handles.adapterIngress,
       runCleanup,
-      graceful: true,
     });
     await stopSurfaceRequestIngress({
       registry,
@@ -526,7 +520,7 @@ describe("surface runtime lifecycle", () => {
     });
 
     expect(calls).toEqual([
-      "graceful.surface.discord.adapter-ingress.stop",
+      "surface.discord.adapter-ingress.stop",
       "adapter-ingress-stopped",
       "graceful.surface.github.request-ingress.stop",
       "request-ingress-stopped",

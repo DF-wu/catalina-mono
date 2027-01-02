@@ -114,8 +114,6 @@ function workflowInvocationFailure(error: CreateWorkflowInvocationError): Server
 function workflowArtifactFailure(error: WorkflowArtifactReadError): ServerToolFailure {
   if (Panic.is(error)) return preserveToolPanic(error);
   switch (error._tag) {
-    case "WorkflowArtifactAbsent":
-      return workflowFailure("not_found", error.message);
     case "WorkflowArtifactInvalidId":
     case "WorkflowArtifactFileTooLarge":
       return workflowFailure("usage", error.message);
@@ -145,6 +143,14 @@ function durableWorkflowReadResult<T>(
   return result.mapError((error) => {
     if (Panic.is(error)) return preserveToolPanic(error);
     return workflowFailure("unavailable", error.message);
+  });
+}
+
+function captureWorkflowStore<T>(run: () => Awaited<T>): ResultType<T, ServerToolFailure> {
+  return captureToolOperation<T, ServerToolFailure>({
+    run,
+    fallback: WORKFLOW_FAILURE_FALLBACK,
+    mapError: (cause) => workflowFailure("unavailable", cause.message),
   });
 }
 
@@ -421,6 +427,22 @@ function resolveScheduleTiming(
         ),
       };
   }
+}
+
+/** User IDs of different surfaces cannot be compared, so only another user of the same one is denied. */
+function validateTriggerOwner(
+  { origin }: WorkflowTrigger,
+  caller: ReturnType<typeof requestProgressTarget>,
+): ResultType<void, ServerToolFailure> {
+  const isOtherUser =
+    origin.userId !== null &&
+    caller?.userId != null &&
+    origin.client === caller.platform &&
+    origin.userId !== caller.userId;
+  if (!isOtherUser) return Result.ok(undefined);
+  return Result.err(
+    workflowFailure("denied", "Only the user who created this workflow trigger can cancel it"),
+  );
 }
 
 function validateProjectScope(input: {
@@ -885,11 +907,7 @@ export class ProgrammaticWorkflow extends DefinedServerTool {
         limits: definition.validation.limits,
         createdAt: now,
       };
-      yield* captureToolOperation({
-        run: () => store.createRevision(revision),
-        fallback: WORKFLOW_FAILURE_FALLBACK,
-        mapError: (cause) => workflowFailure("unavailable", cause.message),
-      });
+      yield* captureWorkflowStore(() => store.createRevision(revision));
       const storedRevisionResult = store.findRevisionByIdentity(revisionIdentity);
       const storedRevision = yield* durableWorkflowReadResult(storedRevisionResult);
       if (!storedRevision || storedRevision.revisionId !== revisionId) {
@@ -919,6 +937,18 @@ export class ProgrammaticWorkflow extends DefinedServerTool {
         return Result.err(
           workflowFailure("usage", `Invalid workflow trigger timestamp: ${schedule.at}`),
         );
+      }
+      if (timestampAt !== null && timestampAt <= now) {
+        // The same call can run again after its time has passed, and must return its trigger.
+        const existing = yield* durableWorkflowReadResult(store.getTrigger(triggerId));
+        if (!existing) {
+          return Result.err(
+            workflowFailure(
+              "usage",
+              `Workflow trigger timestamp is in the past: ${new Date(timestampAt).toISOString()}. It is now ${new Date(now).toISOString()}. Use workflow.run.trigger to run it now.`,
+            ),
+          );
+        }
       }
       const progressTarget = resolveWorkflowProgressTarget(
         input.progress,
@@ -1080,6 +1110,8 @@ export class ProgrammaticWorkflow extends DefinedServerTool {
         canonicalProjectId: projectScope.canonicalProjectId,
         revision,
       });
+      const context = yield* decodeTriggerContext(opts?.context);
+      yield* validateTriggerOwner(trigger, requestProgressTarget(context));
       if (trigger.state === "completed" || trigger.state === "cancelled") {
         return Result.ok({
           ok: true as const,
@@ -1087,13 +1119,16 @@ export class ProgrammaticWorkflow extends DefinedServerTool {
           changed: false,
         });
       }
-      const changed = store.transitionTrigger({
-        triggerId: trigger.triggerId,
-        from: trigger.state,
-        to: "cancelled",
-        now: this.params.now?.() ?? Date.now(),
-        nextFireAt: null,
-      });
+      const now = this.params.now?.() ?? Date.now();
+      const changed = yield* captureWorkflowStore(() =>
+        store.transitionTrigger({
+          triggerId: trigger.triggerId,
+          from: trigger.state,
+          to: "cancelled",
+          now,
+          nextFireAt: null,
+        }),
+      );
       const updatedResult = store.getTrigger(trigger.triggerId);
       const updated = yield* durableWorkflowReadResult(updatedResult);
       return Result.ok({
@@ -1449,25 +1484,26 @@ export class ProgrammaticWorkflow extends DefinedServerTool {
       const now = this.params.now?.() ?? Date.now();
       const paused =
         to === "paused"
-          ? store.pauseRunAndChildren({
-              runId: run.runId,
-              now,
-              detail: "Paused through workflow.run.pause",
-            })
+          ? yield* captureWorkflowStore(() =>
+              store.pauseRunAndChildren({
+                runId: run.runId,
+                now,
+                detail: "Paused through workflow.run.pause",
+              }),
+            )
           : null;
       const changed =
         to === "paused"
           ? paused?.state === "paused"
-          : store.transitionRun({
-              runId: run.runId,
-              from: run.state,
-              to,
-              now,
-            });
+          : yield* captureWorkflowStore(() =>
+              store.transitionRun({ runId: run.runId, from: run.state, to, now }),
+            );
       const updatedResult = paused === null ? store.getRun(run.runId) : Result.ok(paused);
       const updated = yield* durableWorkflowReadResult(updatedResult);
       if (to === "queued" && !changed) {
-        const ambiguity = store.getManualReconciliationDetail(run.runId);
+        const ambiguity = yield* durableWorkflowReadResult(
+          store.getManualReconciliationDetail(run.runId),
+        );
         if (ambiguity) return Result.err(workflowFailure("conflict", ambiguity));
       }
       if (changed && updated) {

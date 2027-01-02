@@ -1,0 +1,14 @@
+scenario: native
+cases: 600
+A rewind leaves the jobs of the discarded turns, which then wake the conversation. `a-rewind-takes-its-jobs` must notice.
+
+diff --git a/packages/surface-native/src/execution.ts b/packages/surface-native/src/execution.ts
+index 71798cb02..59c54d4b3 100644
+--- a/packages/surface-native/src/execution.ts
++++ b/packages/surface-native/src/execution.ts
+@@ -1015,5 +1015,4 @@ export function createNativeExecution(options: {
+       if (!runner) return Result.err(nativeFailure("conflict", "Native runner is unavailable"));
+       yield* Result.await(runner.cancelNativeSession(nativeSessionId(threadId)));
+-      yield* Result.await(stopDiscardedJobs(threadId));
+       yield* reconcileCanonical(threadId);
+       yield* store.finishMutation(threadId, historyGeneration);

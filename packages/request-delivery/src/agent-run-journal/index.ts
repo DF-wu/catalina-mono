@@ -52,6 +52,15 @@ const finishedReplySchema = z.strictObject({
 
 export type FinishedReply = z.output<typeof finishedReplySchema>;
 
+const runResponseSchema = z.strictObject({
+  /** Index of the first message that the run itself has added to `messages`. */
+  start: z.number().int().nonnegative(),
+  /** How often the run has put a summary in the place of its older messages. */
+  compactionCount: z.number().int().nonnegative(),
+});
+
+export type RunResponse = z.output<typeof runResponseSchema>;
+
 export const agentRunCheckpointV1Schema = z
   .strictObject({
     version: z.literal(1),
@@ -64,7 +73,9 @@ export const agentRunCheckpointV1Schema = z
     currentTurnUserId: z.string().optional(),
     anthropicThinkingRepaired: z.boolean().optional(),
     finishedReply: finishedReplySchema.optional(),
+    lastProgressAt: z.number().int().nonnegative().optional(),
     publishedText: z.string().optional(),
+    response: runResponseSchema.optional(),
     retainedRequestDeliveries: z.array(retainedDeliverySchema),
   })
   .refine(validMcpImageCheckpointReferences, {
@@ -86,7 +97,9 @@ const agentRunCheckpointDeltaSchema = z.strictObject({
   currentTurnUserId: z.string().optional(),
   anthropicThinkingRepaired: z.boolean().optional(),
   finishedReply: finishedReplySchema.optional(),
+  lastProgressAt: z.number().int().nonnegative().optional(),
   publishedText: z.string().optional(),
+  response: runResponseSchema.optional(),
   retainedRequestDeliveries: z.array(retainedDeliverySchema),
 });
 
@@ -102,6 +115,7 @@ type LatestCheckpointState = {
 };
 
 type JournalCheckpointEventRow = {
+  created_at: number;
   sequence: number;
   delta: number;
   payload_json: string;
@@ -162,6 +176,7 @@ export type AgentRunRecoveryHead = {
   readonly state: "active" | "terminal";
   readonly checkpoint?: AgentRunCheckpointV1;
   readonly previousCheckpoint?: AgentRunCheckpointV1;
+  readonly previousCheckpointAt?: number;
   readonly terminalOutcome?: RequestDeliveryTerminalOutcome;
   readonly finalReplayDeadline?: number;
   readonly createdAt: number;
@@ -199,7 +214,6 @@ export interface AgentRunJournal {
   ): ResultType<AgentRunJournalHandle, AgentRunJournalError>;
   loadRecoveryHeads(): ResultType<AgentRunJournalLoad, AgentRunJournalSqliteFailure>;
   resetRun(runId: string): ResultType<void, AgentRunJournalSqliteFailure>;
-  resetAll(): ResultType<void, AgentRunJournalSqliteFailure>;
   removeReconciled(runId: string): ResultType<void, AgentRunJournalSqliteFailure>;
 }
 
@@ -426,15 +440,7 @@ export class SqliteAgentRunJournal implements AgentRunJournal {
     this.#now = input.now ?? Date.now;
     this.#database.run("PRAGMA foreign_keys = ON");
     this.#database.run("PRAGMA journal_mode = WAL");
-    const created = Result.try({
-      try: () => this.#createTables(),
-      catch: () =>
-        new AgentRunJournalSqliteFailure({
-          code: "SQLITE_SCHEMA",
-          message: "Agent run journal schema initialization failed",
-        }),
-    });
-    if (created.isErr()) this.#resetAllTables();
+    this.#createOrReplaceTables();
     const supported = requireSupportedTable(this.#database, {
       file: "request-delivery.db",
       table: "agent_run_wal_events",
@@ -446,6 +452,22 @@ export class SqliteAgentRunJournal implements AgentRunJournal {
 
   close(): void {
     this.#database.close();
+  }
+
+  /** SQLITE_ERROR means that existing tables have another layout. The next open can read them after other failures. */
+  #createOrReplaceTables(): void {
+    const created = transaction(this.#database, "create-tables", () => {
+      this.#createTables();
+      return Result.ok(undefined);
+    });
+    created.match({
+      ok: () => undefined,
+      err: ({ code }) => {
+        if (code === "SQLITE_ERROR") return this.#resetAllTables();
+        this.#database.close();
+        adaptToolResultToHost(created);
+      },
+    });
   }
 
   #createTables(): void {
@@ -486,6 +508,12 @@ export class SqliteAgentRunJournal implements AgentRunJournal {
     `);
   }
 
+  isTerminal(runId: string): ResultType<boolean, AgentRunJournalSqliteFailure> {
+    return transaction<boolean, never>(this.#database, "is-terminal", () =>
+      Result.ok(this.#selectHead(runId)?.state === "terminal"),
+    );
+  }
+
   #selectHead(runId: string): JournalHeadStateRow | null {
     return (
       this.#database
@@ -521,6 +549,7 @@ export class SqliteAgentRunJournal implements AgentRunJournal {
     {
       readonly latest?: AgentRunCheckpointV1;
       readonly previous?: AgentRunCheckpointV1;
+      readonly previousAt?: number;
       readonly deltasSinceSnapshot: number;
     },
     AgentRunJournalCodecFailure
@@ -529,7 +558,7 @@ export class SqliteAgentRunJournal implements AgentRunJournal {
     const runId = row.request_delivery_id;
     const events = this.#database
       .query<JournalCheckpointEventRow, [string]>(
-        `SELECT sequence, delta, payload_json
+        `SELECT sequence, delta, payload_json, created_at
          FROM agent_run_wal_events
          WHERE request_delivery_id = ? AND event_kind = 'checkpoint'
          ORDER BY sequence`,
@@ -560,7 +589,7 @@ export class SqliteAgentRunJournal implements AgentRunJournal {
     }
     return Result.ok({
       ...(latest ? { latest } : {}),
-      ...(previous ? { previous } : {}),
+      ...(previous ? { previous, previousAt: events.at(-2)?.created_at } : {}),
       deltasSinceSnapshot,
     });
   }
@@ -771,15 +800,16 @@ export class SqliteAgentRunJournal implements AgentRunJournal {
             );
           }
           const sequence = handle.sequence + 1;
-          const observedNow = this.#now();
-          if (!nonnegativeSafeInteger(observedNow)) {
-            return Result.err(
-              new AgentRunJournalCodecFailure({
-                message: "Agent run journal clock returned an invalid timestamp",
-              }),
-            );
+          // Older checkpoints use their write time as the last evidence of progress.
+          const checkpointAt = chain.value.previousAt;
+          if (
+            checkpointAt === undefined ||
+            !nonnegativeSafeInteger(checkpointAt) ||
+            checkpointAt < current.created_at ||
+            checkpointAt > current.updated_at
+          ) {
+            return Result.err(invalidHead("Agent run predecessor has an invalid timestamp"));
           }
-          const now = Math.max(observedNow, current.updated_at);
           this.#database.run(
             `DELETE FROM agent_run_wal_events
              WHERE request_delivery_id = ? AND event_kind = 'checkpoint'`,
@@ -789,13 +819,13 @@ export class SqliteAgentRunJournal implements AgentRunJournal {
             `INSERT INTO agent_run_wal_events (
                request_delivery_id, sequence, event_kind, payload_json, created_at, delta
              ) VALUES (?, ?, 'checkpoint', ?, ?, 0)`,
-            [handle.runId, sequence, payload, now],
+            [handle.runId, sequence, payload, checkpointAt],
           );
           this.#database.run(
             `UPDATE agent_run_wal_heads
              SET latest_sequence = ?, checkpoint_sequence = ?, checkpoint_json = NULL, updated_at = ?
              WHERE request_delivery_id = ?`,
-            [sequence, sequence, now, handle.runId],
+            [sequence, sequence, checkpointAt, handle.runId],
           );
           this.#latestCheckpoints.set(handle.runId, {
             sequence,
@@ -897,11 +927,11 @@ export class SqliteAgentRunJournal implements AgentRunJournal {
         );
       }
       return this.#validateHeadEvents(row).andThen(() =>
-        this.#decodeCheckpointChain(row).map(({ latest, previous }) => ({
+        this.#decodeCheckpointChain(row).map(({ latest, previous, previousAt }) => ({
           handle,
           state: "active" as const,
           ...(latest ? { checkpoint: latest } : {}),
-          ...(previous ? { previousCheckpoint: previous } : {}),
+          ...(previous ? { previousCheckpoint: previous, previousCheckpointAt: previousAt } : {}),
           createdAt: row.created_at,
           updatedAt: row.updated_at,
         })),
@@ -1056,17 +1086,6 @@ export class SqliteAgentRunJournal implements AgentRunJournal {
     );
   }
 
-  resetAll(): ResultType<void, AgentRunJournalSqliteFailure> {
-    return transaction(
-      this.#database,
-      "reset-all",
-      (): ResultType<void, AgentRunJournalSqliteFailure> => {
-        this.#resetAllTables();
-        return Result.ok(undefined);
-      },
-    );
-  }
-
   removeReconciled(runId: string): ResultType<void, AgentRunJournalSqliteFailure> {
     return transaction(
       this.#database,
@@ -1105,8 +1124,10 @@ export function createAgentRunCheckpoint(input: {
   readonly currentTurnUserId?: string;
   readonly anthropicThinkingRepaired?: boolean;
   readonly finishedReply?: FinishedReply;
+  readonly lastProgressAt?: number;
   /** Reply text that the run had published when it reached this checkpoint. */
   readonly publishedText?: string;
+  readonly response?: RunResponse;
   readonly retainedRequestDeliveries?: readonly {
     readonly requestDeliveryId: string;
     readonly outcome: RequestDeliveryTerminalOutcome;
@@ -1122,7 +1143,9 @@ export function createAgentRunCheckpoint(input: {
     ...(input.questionResultIds ? { questionResultIds: [...input.questionResultIds] } : {}),
     ...(input.anthropicThinkingRepaired ? { anthropicThinkingRepaired: true } : {}),
     ...(input.finishedReply ? { finishedReply: input.finishedReply } : {}),
+    ...(input.lastProgressAt === undefined ? {} : { lastProgressAt: input.lastProgressAt }),
     ...(input.publishedText === undefined ? {} : { publishedText: input.publishedText }),
+    ...(input.response ? { response: input.response } : {}),
     ...(input.currentTurnUserId ? { currentTurnUserId: input.currentTurnUserId } : {}),
     retainedRequestDeliveries: [...(input.retainedRequestDeliveries ?? [])],
   };

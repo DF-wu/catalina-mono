@@ -5,13 +5,17 @@ import {
   ActivityType,
   ApplicationCommandType,
   ApplicationCommandOptionType,
+  ChannelType,
+  ComponentType,
   type AutocompleteInteraction,
   type ButtonInteraction,
   type CacheWithLimitsOptions,
   type CacheType,
   type Channel,
   Client,
+  DefaultRestOptions,
   EmbedBuilder,
+  type Guild,
   type GuildMember,
   type ChatInputCommandInteraction,
   GatewayIntentBits,
@@ -24,10 +28,13 @@ import {
   PermissionFlagsBits,
   Partials,
   type Presence,
+  type RESTOptions,
   type Interaction,
   type Message,
   type MessageReaction,
   type PartialMessage,
+  SnowflakeUtil,
+  type TextBasedChannel,
   type User,
 } from "discord.js";
 import { z } from "zod";
@@ -51,6 +58,7 @@ import {
   resolveDiscordTokenResult,
 } from "@stanley2058/lilac-utils";
 import { rethrowPanic } from "@stanley2058/lilac-utils/mcp-error-format";
+import { RetryBudget, retryTemporary } from "@stanley2058/lilac-utils/retry-temporary";
 import { isNetworkFailure } from "@stanley2058/lilac-utils/oauth-refresh";
 import type {
   ContentOpts,
@@ -69,6 +77,7 @@ import type {
 } from "@stanley2058/lilac-surface-contracts/types";
 import type { AdapterEvent } from "@stanley2058/lilac-surface-contracts/events";
 import {
+  isCardKeyForgotten,
   SurfaceInvalidInput,
   SurfaceMessageNotFound,
   SurfacePermissionDenied,
@@ -76,6 +85,7 @@ import {
   SurfaceRateLimited,
   SurfaceSessionMismatch,
   SurfaceUnavailable,
+  surfaceRetryAfterMs,
   type SurfaceOperation,
   type SurfaceOperationError,
   type SurfaceOperationResult,
@@ -88,7 +98,10 @@ import {
   type StartTypingOpts,
   type SurfaceAdapter,
 } from "@stanley2058/lilac-surface-contracts/adapter";
-import type { SurfaceChannelScope } from "@stanley2058/lilac-surface-contracts/adapter";
+import type {
+  FindCardOptions,
+  SurfaceChannelScope,
+} from "@stanley2058/lilac-surface-contracts/adapter";
 import {
   createDiscordEntityMapper,
   type EntityMapper,
@@ -98,11 +111,17 @@ import {
   type DbDiscordMessageRelation,
 } from "@stanley2058/lilac-discord-store/discord-surface-store";
 import { splitByDiscordWindowOldestToNewest } from "@stanley2058/lilac-discord-store/merge-window";
-import { DiscordOutputStream, sendDiscordStyledMessage } from "./output/discord-output-stream";
+import {
+  buildOutputAllowedMentions,
+  DiscordOutputStream,
+  sendDiscordStyledMessage,
+} from "./output/discord-output-stream";
+import { EarlierMessages, idBefore } from "./output/earlier-messages";
 import { DiscordTableImageRenderer } from "./output/discord-table-image-renderer";
 import { parseCancelCustomId } from "./discord-cancel";
 import { DiscordGatewayStrategy } from "./discord-gateway-strategy";
-import { compareSnowflakes } from "./discord-message-position";
+import { compareSnowflakes, requestOriginId } from "./discord-message-position";
+import { mapWithConcurrency } from "./map-with-concurrency";
 import {
   callOr,
   callSyncOr,
@@ -110,7 +129,11 @@ import {
   captureExternalCallSync,
   discordExternalCallFailure,
 } from "./discord-external-call";
-import { buildDiscordActionComponentsResult, parseDiscordActionCustomId } from "./discord-actions";
+import {
+  buildDiscordActionComponentsResult,
+  discordActionIdsOf,
+  parseDiscordActionCustomId,
+} from "./discord-actions";
 import {
   buildDiscordQuestionModal,
   DISCORD_QUESTION_CUSTOM_INPUT_ID,
@@ -118,6 +141,7 @@ import {
   parseDiscordQuestionModalCustomId,
 } from "./discord-question-interactions";
 import { discordQuestionInteractionContent } from "./discord-question-port";
+import { discordNonceOf } from "./discord-nonce";
 import type {
   SurfaceQuestionAnswer,
   SurfaceQuestionAnswerDisposition,
@@ -127,6 +151,19 @@ import type {
   SurfaceQuestionInteractionUpdate,
 } from "@stanley2058/lilac-surface-contracts/question";
 
+const INGRESS_SETTLE_LIMIT_MS = 300;
+/** What the log of the events that are left behind needs before the caller gives up. */
+const INGRESS_REPORT_MS = 10;
+const MESSAGE_RETRY_LIMIT_MS = 30_000;
+/** What Core asks Discord for when a gateway session begins. */
+const MISSED_MESSAGES = {
+  perChannel: 100,
+  concurrency: 4,
+  /** Discord does not order the messages of different channels strictly. */
+  overlapMs: 60_000,
+} as const;
+/** More than Core receives within the overlap. */
+const RECEIVED_MESSAGE_LIMIT = 5_000;
 const discordNotFoundErrorSchema = z
   .object({ code: z.union([z.literal(10_003), z.literal(10_008)]) })
   .loose();
@@ -194,6 +231,28 @@ function isDiscordConnectionFailure(error: Error): boolean {
   return error.name === "AbortError" || isNetworkFailure(error);
 }
 
+/** What the adapter reads of a new message before discord.js does. */
+type RawMessage = {
+  readonly id?: string;
+  readonly channel_id?: string;
+  readonly guild_id?: string;
+  readonly author?: { readonly id: string };
+};
+
+/**
+ * A session names no direct channel, and discord.js drops a message without a word when it does not know the
+ * channel. It creates one from the author only when it gets the type too, which it leaves out itself.
+ */
+function knowDirectChannel(client: Client, { channel_id: id, guild_id, author }: RawMessage): void {
+  if (!id || guild_id || client.channels.cache.has(id)) return;
+  client.channels["_add"]({ id, type: ChannelType.DM, recipients: author ? [author] : [] });
+}
+
+/** discord.js throws a plain error for a request on a client that was destroyed in the meantime. */
+function isDiscordClientDestroyed(error: Error): boolean {
+  return error.message.startsWith("Expected token to be set for this request");
+}
+
 class DiscordLoginFailed extends TaggedError("DiscordLoginFailed")<{
   readonly message: string;
   readonly transient: boolean;
@@ -208,6 +267,17 @@ function discordLoginFailure({ cause }: CapturedError): DiscordLoginFailed {
   });
 }
 
+const STORE_UNREADABLE = "The Discord store could not be read";
+
+function readDiscordStore<T>(
+  operation: SurfaceOperation,
+  read: () => Awaited<T>,
+): ResultType<T, SurfaceUnavailable> {
+  return readBunSqlite<T>(read).mapError(
+    () => new SurfaceUnavailable({ platform: "discord", operation, message: STORE_UNREADABLE }),
+  );
+}
+
 export function classifyDiscordSurfaceError(
   operation: SurfaceOperation,
   error: unknown,
@@ -216,12 +286,18 @@ export function classifyDiscordSurfaceError(
   if (error instanceof DiscordAdapterUnavailable) {
     return new SurfaceUnavailable({ platform: "discord", operation, message: error.message });
   }
-  if (error instanceof Error && isDiscordConnectionFailure(error)) {
+  if (
+    error instanceof Error &&
+    (isDiscordConnectionFailure(error) || isDiscordClientDestroyed(error))
+  ) {
     return new SurfaceUnavailable({
       platform: "discord",
       operation,
       message: messageOverride ?? error.message,
     });
+  }
+  if (error instanceof Error && classifyBunSqliteError(error)) {
+    return new SurfaceUnavailable({ platform: "discord", operation, message: STORE_UNREADABLE });
   }
   const parsed = discordOperationErrorSchema.safeParse(error);
   if (!parsed.success) return null;
@@ -322,12 +398,19 @@ import type { MarkdownTableRenderOptions } from "./output/markdown-table-rendere
 import type { DiscordMarkdownMathRenderOptions } from "./output/discord-markdown-math-renderer";
 import { type CustomCommandManager } from "@stanley2058/lilac-utils/custom-command-manager";
 import { adaptToolResultToHost } from "@stanley2058/lilac-utils/tool-result-adapters";
+import { classifyBunSqliteError, readBunSqlite } from "@stanley2058/lilac-utils/persistence";
 import { captureError, type CapturedError } from "@stanley2058/lilac-utils/error-capture";
+import type { DiscordCancelTarget } from "./discord-request-router";
 import { getSessionMode, resolveSessionConfigId } from "./discord-request-router/common";
+import type {
+  DiscordMessageKey,
+  DiscordRequestDeliveryFailed,
+} from "./discord-request-router/publish";
 import {
   DISCORD_RELAY_MAX_MESSAGE_CHARS,
   discordRelayBody,
   discordRelayFromRow,
+  unconfirmedDiscordSend,
   type DiscordRelayOrigin,
   type DiscordRelayPort,
   type DiscordRelayOutputRecorder,
@@ -341,6 +424,10 @@ export type DiscordAdapterOptions = {
   getConfig?: () => Promise<CoreConfig>;
   customCommands?: CustomCommandManager;
   contextReport?: DiscordContextReportProvider;
+  /** Undefined while no router runs. */
+  cancelMessage?: (
+    message: DiscordMessageKey,
+  ) => ResultType<DiscordCancelTarget, DiscordRequestDeliveryFailed> | undefined;
   reportFatalPanic: (panic: Panic) => void;
 };
 
@@ -719,6 +806,9 @@ function resolveDiscordSessionKind(
   return parentChannelId ? "thread" : "channel";
 }
 
+/** What the log of a failed callback names. */
+type DiscordCallbackSubject = { readonly channelId?: string; readonly messageId?: string };
+
 export class DiscordAdapter
   implements SurfaceAdapter, DiscordRelayPort, DiscordRelayOutputRecorder
 {
@@ -737,6 +827,21 @@ export class DiscordAdapter
     readonly activity: SurfaceQuestionActivityHandler<"discord">;
   }>();
   private sessionModelOverrides = new Map<string, string>();
+  /** The work that has not ended, and the message of which it is to tell the handlers. */
+  private readonly ingress = new Map<Promise<unknown>, string | undefined>();
+  private readonly receivedMessageIds = new Set<string>();
+  private connectStartedAt = 0;
+  /** When the newest message was written that the gateway told of. It can arrive much later. */
+  private heardUntil = 0;
+  /** The same when the newest session began, which tells of new messages before it is ready. */
+  private heardBeforeSession = 0;
+  /** The same for each guild that Discord cannot serve. Its messages do not come later. */
+  private readonly heardBeforeOutage = new Map<string, number>();
+  /** Discord can queue or repeat an individual write after the relay has stopped. */
+  private readonly writeContext = new AsyncLocalStorage<{
+    mayStillWrite?: () => boolean;
+    cardKeySince?: number;
+  }>();
   private readonly requestReadSnapshots = new AsyncLocalStorage<
     Map<string, Promise<Message | null>>
   >();
@@ -779,7 +884,17 @@ export class DiscordAdapter
 
     const dbPath = resolveDiscordDbPath(cfg);
     this.store = new DiscordSurfaceStore(dbPath);
-    this.entityMapper = createDiscordEntityMapper({ cfg, store: this.store });
+    this.connectStartedAt = Date.now();
+    this.heardUntil = this.connectStartedAt;
+    this.heardBeforeSession = this.connectStartedAt;
+    this.logger.info("connecting, older Discord messages stay unread", {
+      since: this.connectStartedAt,
+    });
+    this.entityMapper = createDiscordEntityMapper({
+      cfg,
+      store: this.store,
+      self: () => this.self,
+    });
 
     this.logger.debug("discord store initialized", { dbPath });
 
@@ -847,10 +962,25 @@ export class DiscordAdapter
       .mapError(discordLoginFailure);
   }
 
+  /** discord.js calls this for each attempt. It waits before some, and repeats one that it has not heard back from. */
+  private readonly makeRequest: RESTOptions["makeRequest"] = async (url, init) => {
+    const { mayStillWrite, cardKeySince: since } = this.writeContext.getStore() ?? {};
+    if (init.method !== "GET" && mayStillWrite?.() === false) {
+      const message = "Answer repair stopped";
+      return adaptToolResultToHost(Result.err(new DiscordAdapterUnavailable({ message })));
+    }
+    if (since !== undefined && isCardKeyForgotten(since, Date.now())) {
+      const message = "Discord may have forgotten an earlier attempt to send this card";
+      return adaptToolResultToHost(Result.err(new DiscordAdapterUnavailable({ message })));
+    }
+    return await DefaultRestOptions.makeRequest(url, init);
+  };
+
   private createGatewayClient(cfg: CoreConfig, signal: AbortSignal): Client {
     const intents = [
       GatewayIntentBits.Guilds,
       GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.DirectMessages,
       GatewayIntentBits.MessageContent,
       GatewayIntentBits.GuildMessageReactions,
     ];
@@ -874,14 +1004,17 @@ export class DiscordAdapter
       // unless it may fall back to a plain message, and the output would be lost.
       failIfNotExists: false,
       // discord.js also discovers the gateway URL through this REST origin.
-      ...(env.discord.apiBaseUrl ? { rest: { api: env.discord.apiBaseUrl } } : {}),
+      rest: {
+        ...(env.discord.apiBaseUrl ? { api: env.discord.apiBaseUrl } : {}),
+        makeRequest: this.makeRequest,
+      },
       ws: { buildStrategy: (manager) => new DiscordGatewayStrategy(manager, client, signal) },
     });
 
     client.on("clientReady", () => {
       this.superviseDiscordCallback("clientReady", async () => {
         const user = client.user;
-        if (!user) return;
+        if (!user || signal.aborted) return;
 
         const botName = cfg.surface.discord.botName;
 
@@ -949,7 +1082,7 @@ export class DiscordAdapter
       });
     });
 
-    client.on("shardReady", () => {
+    client.on("shardReady", (_shardId, unavailableGuilds) => {
       this.noteGatewayEvent("shardReady");
       this.noteGatewayRestored();
       this.healthState = {
@@ -959,6 +1092,19 @@ export class DiscordAdapter
         readyAt: this.healthState.readyAt ?? Date.now(),
       };
       this.refreshGatewayPing(client);
+      const heardUntil = this.heardBeforeSession;
+      for (const guildId of unavailableGuilds ?? []) this.noteOutage(guildId, heardUntil);
+      void this.superviseIngress("missed messages", () => this.receiveMissed(client, heardUntil));
+    });
+
+    client.on("guildUnavailable", ({ id }) => this.noteOutage(id, this.heardUntil));
+    client.on("guildAvailable", (guild) => {
+      const heardUntil = this.heardBeforeOutage.get(guild.id);
+      if (heardUntil === undefined) return;
+      this.heardBeforeOutage.delete(guild.id);
+      void this.superviseIngress("missed messages", () =>
+        this.receiveMissed(client, heardUntil, guild),
+      );
     });
 
     client.on("shardResume", () => {
@@ -1017,18 +1163,30 @@ export class DiscordAdapter
       };
     });
 
-    client.on("raw", () => {
+    client.on("raw", ({ t, d }: { readonly t?: string | null; readonly d?: RawMessage | null }) => {
+      if (t === "READY") this.heardBeforeSession = this.heardUntil;
       this.noteGatewayEvent("raw");
       this.refreshGatewayPing(client);
+      if (t !== "MESSAGE_CREATE" || !d) return;
+      knowDirectChannel(client, d);
+      const { id, channel_id } = d;
+      if (!id || !channel_id || this.receivedMessageIds.has(id)) return;
+      // discord.js caches a reply target even with cache: false. It then skips the user's
+      // create event or reuses the bot's cached message without the gateway relay nonce.
+      const channel = client.channels.cache.get(channel_id);
+      if (channel?.isTextBased()) channel.messages.cache.delete(id);
     });
 
     client.on("messageCreate", (msg) => {
       const receivedAt = Date.now();
-      this.superviseDiscordCallback("messageCreate", () => this.onMessageCreate(msg, receivedAt));
+      this.heardUntil = Math.max(this.heardUntil, msg.createdTimestamp);
+      void this.superviseIngress("messageCreate", () => this.receiveMessage(msg, receivedAt), {
+        messageId: msg.id,
+      });
     });
 
     client.on("messageUpdate", (_old, next) => {
-      this.superviseDiscordCallback("messageUpdate", async () => {
+      void this.superviseIngress("messageUpdate", async () => {
         const msg = next.partial ? await callOr(() => next.fetch(), null) : next;
         if (!msg) return;
         await this.onMessageUpdate(msg);
@@ -1036,7 +1194,7 @@ export class DiscordAdapter
     });
 
     client.on("messageDelete", (deleted) => {
-      this.superviseDiscordCallback("messageDelete", async () => {
+      void this.superviseIngress("messageDelete", async () => {
         const msg = deleted.partial ? await callOr(() => deleted.fetch(), null) : deleted;
         await this.onMessageDelete(msg, deleted.id, deleted.channelId);
       });
@@ -1069,15 +1227,13 @@ export class DiscordAdapter
     });
 
     client.on("interactionCreate", (interaction) => {
-      this.superviseDiscordCallback("interactionCreate", () =>
-        this.onInteractionCreate(interaction),
-      );
+      void this.superviseIngress("interactionCreate", () => this.onInteractionCreate(interaction));
     });
 
     return client;
   }
 
-  async disconnect(): Promise<void> {
+  async disconnect({ deadlineMs = Infinity }: { deadlineMs?: number } = {}): Promise<void> {
     this.logger.info("disconnecting");
     this.connectAbort?.abort(new Error("Discord adapter disconnected"));
     this.presence.stop();
@@ -1087,15 +1243,16 @@ export class DiscordAdapter
       this.presenceTimer = null;
     }
     const c = this.client;
+    const closing = Promise.allSettled([
+      Promise.resolve().then(() => c?.destroy()),
+      this.tableImageRenderer.close(),
+    ]);
+    await this.settleIngress(closing, deadlineMs - INGRESS_REPORT_MS);
+    const [destroyed, rendererClosed] = await closing;
     this.client = null;
     const store = this.store;
     this.store = null;
     this.entityMapper = null;
-
-    const [destroyed, rendererClosed] = await Promise.allSettled([
-      Promise.resolve().then(() => c?.destroy()),
-      this.tableImageRenderer.close(),
-    ]);
     const [closed] = await Promise.allSettled([Promise.resolve().then(() => store?.close())]);
     this.healthState = {
       ...this.healthState,
@@ -1151,8 +1308,8 @@ export class DiscordAdapter
     const storeResult = this.storeResult("list-sessions");
     if (storeResult.isErr()) return Result.err(storeResult.error);
     const store = storeResult.value;
-    const sessions = store.listSessions(opts?.limit);
-    return Result.ok(
+    const read = readDiscordStore("list-sessions", () => store.listSessions(opts?.limit));
+    return read.map((sessions) =>
       sessions.map((s) => ({
         ref: asDiscordSessionRef({
           channelId: s.channel_id,
@@ -1346,6 +1503,7 @@ export class DiscordAdapter
         client,
         sessionRef: discordRef,
         opts,
+        runWrite: (write) => this.writeContext.run({ mayStillWrite: opts?.mayStillWrite }, write),
         rewriteText: this.entityMapper?.rewriteOutgoingText,
         markdownTableRender,
         renderTableImages: this.tableImageRenderer.render,
@@ -1492,7 +1650,14 @@ export class DiscordAdapter
     const markdownTableRender = resolveMarkdownTableRenderOptions(cfg);
     const markdownMathRender = resolveMarkdownMathRenderOptions(cfg);
 
-    if (content.actions && content.actions.length > 0) {
+    const outputNotification = resolveOutputNotificationEnabled({
+      configured: cfg?.surface.discord.outputNotification,
+      silent: opts?.silent,
+    });
+
+    const { actions = [] } = content;
+    const cardKey = opts?.cardKey;
+    if (actions.length > 0 || cardKey !== undefined) {
       const fetched = await captureDiscordOperation("send-message", () =>
         client.channels.fetch(discordRef.channelId),
       );
@@ -1507,7 +1672,7 @@ export class DiscordAdapter
           }),
         );
       }
-      const components = buildDiscordActionComponentsResult(content.actions);
+      const components = buildDiscordActionComponentsResult(actions);
       if (components.isErr()) {
         return Result.err(
           new SurfaceInvalidInput({
@@ -1523,9 +1688,13 @@ export class DiscordAdapter
       if (oversized) return Result.err(oversized);
       const embed = new EmbedBuilder().setDescription(text || "*<empty_string>*");
       if (content.accentColor !== undefined) embed.setColor(content.accentColor);
-      const sent = await captureDiscordOperation("send-message", async () =>
+      const isPlain = content.style === "plain" && actions.length === 0;
+      if (opts?.mayStillWrite?.() === false)
+        return discordUnavailable("send-message", "Answer repair stopped");
+      const send = (once: { readonly nonce?: string; readonly enforceNonce?: true }) =>
         channel.send({
-          embeds: [embed],
+          ...once,
+          ...(isPlain ? { content: text } : { embeds: [embed] }),
           components: components.value,
           files: content.attachments?.map((attachment) => ({
             attachment: Buffer.from(attachment.bytes),
@@ -1535,28 +1704,41 @@ export class DiscordAdapter
             opts?.replyTo?.platform === "discord"
               ? { messageReference: opts.replyTo.messageId }
               : undefined,
-          allowedMentions: {
-            parse: [],
-            repliedUser: opts?.notifyReply === true && opts.silent !== true,
-          },
-        }),
+          allowedMentions: isPlain
+            ? buildOutputAllowedMentions({
+                notificationsEnabled: outputNotification,
+                previewMode: false,
+                isReply: true,
+                isFinalLane: true,
+              })
+            : {
+                parse: [],
+                repliedUser: opts?.notifyReply === true && opts.silent !== true,
+              },
+        });
+      const cardKeySince = cardKey === undefined ? undefined : (opts?.cardKeySince ?? Date.now());
+      const sent = await captureDiscordOperation("send-message", async () =>
+        this.writeContext.run({ cardKeySince, mayStillWrite: opts?.mayStillWrite }, () =>
+          cardKey === undefined
+            ? send({})
+            : send({ nonce: discordNonceOf(cardKey), enforceNonce: true }),
+        ),
       );
       return sent.map((message) => asDiscordMsgRef(discordRef.channelId, message.id));
     }
 
-    return await sendDiscordStyledMessage({
-      client,
-      sessionRef: discordRef,
-      content,
-      opts: opts?.replyTo ? { replyTo: opts.replyTo } : undefined,
-      rewriteText: this.entityMapper?.rewriteOutgoingText,
-      markdownTableRender,
-      markdownMathRender,
-      outputNotification: resolveOutputNotificationEnabled({
-        configured: cfg?.surface.discord.outputNotification,
-        silent: opts?.silent,
+    return await this.writeContext.run({ mayStillWrite: opts?.mayStillWrite }, () =>
+      sendDiscordStyledMessage({
+        client,
+        sessionRef: discordRef,
+        content,
+        opts: { replyTo: opts?.replyTo, mayStillWrite: opts?.mayStillWrite },
+        rewriteText: this.entityMapper?.rewriteOutgoingText,
+        markdownTableRender,
+        markdownMathRender,
+        outputNotification,
       }),
-    });
+    );
   }
 
   /**
@@ -1586,16 +1768,26 @@ export class DiscordAdapter
       );
     }
 
-    store.insertRelayMessage({
-      nonce: input.origin.nonce,
-      channelId: input.channelId,
-      sourcePlatform: input.origin.platform,
-      sourceThreadId: input.origin.threadId,
-      sourceUserId: input.origin.userId,
-      discordUserId: input.origin.discordUserId,
-      mode: input.origin.mode,
-      createdTs: Date.now(),
+    const recorded = Result.try({
+      try: () =>
+        store.insertRelayMessage({
+          nonce: input.origin.nonce,
+          channelId: input.channelId,
+          sourcePlatform: input.origin.platform,
+          sourceThreadId: input.origin.threadId,
+          sourceUserId: input.origin.userId,
+          discordUserId: input.origin.discordUserId,
+          mode: input.origin.mode,
+          createdTs: Date.now(),
+          post: { content, replyToMessageId: input.replyToMessageId },
+        }),
+      catch: captureError,
     });
+    if (recorded.isErr()) {
+      const { cause } = recorded.error;
+      rethrowPanic(cause);
+      return discordUnavailable("send-message", `Relay could not be stored: ${cause.message}`);
+    }
 
     const channel = await resolveTextSendableChannel(client, input.channelId);
     if (!channel) {
@@ -1619,7 +1811,15 @@ export class DiscordAdapter
       });
       return message.id;
     });
-    return sent.map((messageId) => {
+    const told = sent.mapError((error) => {
+      if (error._tag !== "SurfaceUnavailable") return error;
+      return new SurfaceUnavailable({
+        platform: "discord",
+        operation: "send-message",
+        message: unconfirmedDiscordSend(input.channelId),
+      });
+    });
+    return told.map((messageId) => {
       store.bindRelayMessage({
         nonce: input.origin.nonce,
         channelId: input.channelId,
@@ -1631,7 +1831,15 @@ export class DiscordAdapter
   }
 
   relaySourcesForChannel(channelId: string): readonly DiscordRelaySource[] {
-    const rows = this.store?.listRelaySourcesForChannel(channelId) ?? [];
+    const rows = readBunSqlite(() => this.store?.listRelaySourcesForChannel(channelId) ?? []).match(
+      {
+        ok: (sources) => sources,
+        err: ({ code }) => {
+          this.logger.warn("Discord relay sources could not be read", { channelId, code });
+          return [];
+        },
+      },
+    );
     return rows.flatMap((row) =>
       row.source_platform === "native"
         ? [
@@ -1727,6 +1935,39 @@ export class DiscordAdapter
       projected.push(result.value);
     }
     return Result.ok(projected);
+  }
+
+  async findCard(
+    sessionRef: SessionRef,
+    { postedAfter, requestId, isCard }: FindCardOptions,
+  ): Promise<SurfaceOperationResult<MsgRef | null>> {
+    const refResult = discordSessionRefResult("list-messages", sessionRef);
+    if (refResult.isErr()) return Result.err(refResult.error);
+    const { channelId } = refResult.value;
+    const clientResult = this.clientResult("list-messages");
+    if (clientResult.isErr()) return Result.err(clientResult.error);
+    const client = clientResult.value;
+    const after = idBefore(postedAfter);
+    const origin = requestId && requestOriginId(requestId, channelId);
+    const found = await captureDiscordOperation("list-messages", async () => {
+      const channel = await client.channels.fetch(channelId);
+      if (!channel || !("messages" in channel)) return null;
+      const messages = new EarlierMessages((options) =>
+        channel.messages.fetch({ ...options, cache: false }),
+      );
+      return await messages.find(
+        (message) =>
+          message.author.id === client.user?.id &&
+          isCard({
+            messageId: message.id,
+            text: message.embeds[0]?.description ?? message.content,
+            actionIds: discordActionIdsOf(message),
+            isDated: BigInt(message.id) > BigInt(after),
+          }),
+        origin ? [after, origin] : [after],
+      );
+    });
+    return found.map((message) => message && asDiscordMsgRef(channelId, message.id));
   }
 
   async editMsg(msgRef: MsgRef, content: ContentOpts): Promise<SurfaceOperationResult<void>> {
@@ -1837,7 +2078,10 @@ export class DiscordAdapter
     return edited.map(() => undefined);
   }
 
-  async deleteMsg(msgRef: MsgRef): Promise<SurfaceOperationResult<void>> {
+  async deleteMsg(
+    msgRef: MsgRef,
+    mayStillWrite?: () => boolean,
+  ): Promise<SurfaceOperationResult<void>> {
     const refResult = discordMsgRefResult("delete-message", msgRef);
     if (refResult.isErr()) return Result.err(refResult.error);
     const clientResult = this.clientResult("delete-message");
@@ -1860,8 +2104,10 @@ export class DiscordAdapter
       );
     }
 
+    if (mayStillWrite?.() === false)
+      return discordUnavailable("delete-message", "Answer repair stopped");
     const deleted = await captureDiscordOperation("delete-message", () =>
-      channel.messages.delete(discordRef.messageId),
+      this.writeContext.run({ mayStillWrite }, () => channel.messages.delete(discordRef.messageId)),
     );
     return deleted.map(() => undefined);
   }
@@ -1975,11 +2221,15 @@ export class DiscordAdapter
     const store = this.store;
     if (!store) return discordUnavailable("plan-merge-block");
 
-    const list = store.listMessageRelationsBeforeOrAt({
-      channelId: relation.channel_id,
-      messageId: relation.message_id,
-      limit: lookbackLimit,
-    });
+    const listed = readDiscordStore("plan-merge-block", () =>
+      store.listMessageRelationsBeforeOrAt({
+        channelId: relation.channel_id,
+        messageId: relation.message_id,
+        limit: lookbackLimit,
+      }),
+    );
+    if (listed.isErr()) return Result.err(listed.error);
+    const list = listed.value;
 
     const targetIndex = list.findIndex((m) => m.message_id === relation.message_id);
     if (targetIndex < 0) {
@@ -2253,7 +2503,11 @@ export class DiscordAdapter
     }
 
     const guildId = "guildId" in ch ? ch.guildId : null;
-    if (!this.isAllowedChannel(cfg, { channelId: discordRef.channelId, guildId, channel: ch })) {
+    const allowed = readDiscordStore("list-session-participants", () =>
+      this.isAllowedChannel(cfg, { channelId: discordRef.channelId, guildId, channel: ch }),
+    );
+    if (allowed.isErr()) return Result.err(allowed.error);
+    if (!allowed.value) {
       return Result.err(
         new SurfacePermissionDenied({
           platform: "discord",
@@ -2523,13 +2777,18 @@ export class DiscordAdapter
     const store = this.store;
     if (!store) return discordUnavailable(operation);
 
-    const existing = store.getMessageRelation(msgRef.channelId, msgRef.messageId);
-    if (existing) return Result.ok(existing);
+    const readRelation = () =>
+      readDiscordStore(operation, () =>
+        store.getMessageRelation(msgRef.channelId, msgRef.messageId),
+      );
+    const existing = readRelation();
+    if (existing.isErr()) return Result.err(existing.error);
+    if (existing.value) return Result.ok(existing.value);
 
     const read = await this.readMsg(msgRef);
     if (read.isErr()) return Result.err(read.error);
 
-    return Result.ok(store.getMessageRelation(msgRef.channelId, msgRef.messageId));
+    return readRelation();
   }
 
   private noteGatewayRestored() {
@@ -2563,7 +2822,7 @@ export class DiscordAdapter
    * A gateway event may arrive before the send returned the message id, so an unbound row is
    * matched by its nonce here.
    */
-  private relayFor(msg: Message): DiscordRelayRaw | undefined {
+  private relayFor(msg: Message, forHistory = false): DiscordRelayRaw | undefined {
     const store = this.store;
     const botUserId = this.client?.user?.id;
     if (!store || !botUserId || msg.author.id !== botUserId) return undefined;
@@ -2573,6 +2832,20 @@ export class DiscordAdapter
     };
     const bound = store.getRelayMessageByMessageId(msg.channelId, msg.id);
     if (bound) return discordRelayFromRow(bound, bot);
+    // REST omits the nonce. A matching post can explain history but cannot admit a request
+    // or grant access to its source thread. Only a nonce or a send receipt binds the row.
+    if (
+      forHistory &&
+      msg.nonce == null &&
+      getMessageEditedTs(msg) === undefined &&
+      discordRelayBody(msg.content) !== msg.content
+    ) {
+      const post = store.findPendingRelayForHistory(msg.channelId, getMessageTs(msg), {
+        content: msg.content,
+        replyToMessageId: getReplyReference(msg)?.messageId,
+      });
+      return post ? discordRelayFromRow(post, bot) : undefined;
+    }
     if (typeof msg.nonce !== "string") return undefined;
     const pending = store.getRelayMessageByNonce(msg.nonce);
     if (pending?.channel_id !== msg.channelId || pending.message_id !== null) return undefined;
@@ -2626,9 +2899,60 @@ export class DiscordAdapter
     });
   }
 
+  private trackIngress(work: Promise<unknown>, messageId?: string): void {
+    this.ingress.set(work, messageId);
+    void work.then(() => this.ingress.delete(work));
+  }
+
+  /**
+   * Discord tells no later session of an event that this one has received. Without a network the connection closes too
+   * late for a stop that has to say what it leaves behind, so the limit includes that time.
+   */
+  private async settleIngress(closing: Promise<unknown>, availableMs: number): Promise<void> {
+    // A caller with a deadline can stop waiting before even the first timer gets CPU time.
+    const reported = new Set(Number.isFinite(availableMs) ? this.ingress.keys() : []);
+    if (reported.size > 0) this.reportOpenIngress();
+    if (availableMs <= 0) return;
+    const limit = Promise.withResolvers<void>();
+    const timer = setTimeout(limit.resolve, Math.min(INGRESS_SETTLE_LIMIT_MS, availableMs));
+    const settle = async () => {
+      await closing;
+      while (this.ingress.size > 0) await Promise.all(this.ingress.keys());
+    };
+    await Promise.race([settle(), limit.promise]);
+    clearTimeout(timer);
+    if ([...this.ingress.keys()].some((work) => !reported.has(work))) this.reportOpenIngress();
+  }
+
+  private reportOpenIngress(): void {
+    if (this.ingress.size === 0) return;
+    this.logger.warn("disconnecting before every Discord event was published", {
+      openCount: this.ingress.size,
+      messageIds: [...new Set(this.ingress.values())].filter((id) => id !== undefined),
+    });
+  }
+
+  private superviseIngress(
+    operation: string,
+    callback: () => void | Promise<void>,
+    subject: DiscordCallbackSubject = {},
+  ): Promise<void> {
+    const work = this.settleDiscordCallback(operation, callback, subject);
+    this.trackIngress(work, subject.messageId);
+    return work;
+  }
+
   private superviseDiscordCallback(operation: string, callback: () => void | Promise<void>): void {
+    void this.settleDiscordCallback(operation, callback);
+  }
+
+  private settleDiscordCallback(
+    operation: string,
+    callback: () => void | Promise<void>,
+    subject: DiscordCallbackSubject = {},
+  ): Promise<void> {
     const settlement = Promise.allSettled([Promise.resolve().then(callback)]);
-    void settlement.then(([result]) => {
+    return settlement.then(([result]) => {
       if (!result || result.status === "fulfilled") return;
       if (Panic.is(result.reason)) {
         this.reportDetachedPanic(result.reason);
@@ -2637,6 +2961,7 @@ export class DiscordAdapter
       const error = captureError(result.reason).cause;
       this.logger.error("Discord callback failed", {
         operation,
+        ...subject,
         errorName: error.name,
         errorMessage: redactErrorTextForLog(error.message),
       });
@@ -2644,6 +2969,8 @@ export class DiscordAdapter
   }
 
   private emit(evt: AdapterEvent) {
+    const messageId =
+      evt.type === "adapter.message.created" ? evt.message.ref.messageId : undefined;
     for (const h of this.handlers) {
       const handled = Result.tryPromise({
         try: async () => await Promise.resolve().then(() => h(evt)),
@@ -2652,19 +2979,21 @@ export class DiscordAdapter
             ? { kind: "panic", panic: cause }
             : { kind: "ordinary", error: captureError(cause).cause },
       });
-      void handled.then((result) =>
+      const settled = handled.then((result) =>
         result.match({
           ok: () => undefined,
           err: (captured) => {
             if (captured.kind === "panic") return this.reportDetachedPanic(captured.panic);
             this.logger.error("Discord event was dropped", {
               eventType: evt.type,
+              ...(messageId === undefined ? {} : { messageId }),
               errorName: captured.error.name,
               errorMessage: redactErrorTextForLog(captured.error.message),
             });
           },
         }),
       );
+      this.trackIngress(settled, messageId);
     }
   }
 
@@ -3058,11 +3387,29 @@ export class DiscordAdapter
       return;
     }
 
+    const target = this.cancelTargetAt(channelId, interaction.targetMessage);
+    if (target.isErr()) {
+      this.logger.error("cancel target lookup failed", {
+        channelId,
+        messageId: targetMessageId,
+        ...formatTaggedErrorForLog(target.error),
+      });
+      await tryReplyEphemeral(interaction, "Could not cancel. Please try again.");
+      return;
+    }
+    if (target.value.kind !== "request") {
+      await tryReplyEphemeral(
+        interaction,
+        target.value.kind === "withdrawn" ? "Cancel requested." : "Nothing to cancel here.",
+      );
+      return;
+    }
+
     this.emit({
       type: "adapter.request.cancel",
       platform: "discord",
       ts: Date.now(),
-      requestId: formatDiscordMessageRequestId({ channelId, messageId: targetMessageId }),
+      requestId: target.value.requestId,
       sessionId: channelId,
       cancelScope: "active_or_queued",
       source: "context_menu",
@@ -3071,6 +3418,22 @@ export class DiscordAdapter
     });
 
     await tryReplyEphemeral(interaction, "Cancel requested.");
+  }
+
+  private cancelTargetAt(
+    channelId: string,
+    message: Message,
+  ): ResultType<DiscordCancelTarget, DiscordRequestDeliveryFailed> {
+    const buttonRequestId = message.components
+      .flatMap((row) => (row.type === ComponentType.ActionRow ? row.components : []))
+      .map(({ customId }) => (customId ? parseCancelCustomId(customId)?.requestId : undefined))
+      .find((requestId) => requestId !== undefined);
+    if (buttonRequestId) return Result.ok({ kind: "request", requestId: buttonRequestId });
+    const key = { channelId, messageId: message.id };
+    return (
+      this.opts?.cancelMessage?.(key) ??
+      Result.ok({ kind: "request", requestId: formatDiscordMessageRequestId(key) })
+    );
   }
 
   private refreshPresence(client: Client): void {
@@ -3775,7 +4138,10 @@ export class DiscordAdapter
     const cfg = this.cfg;
     const store = this.store;
     if (!cfg || !store) return discordUnavailable(operation);
+    return readDiscordStore(operation, () => this.recordSurfaceMessage(store, msg));
+  }
 
+  private recordSurfaceMessage(store: DiscordSurfaceStore, msg: Message): SurfaceMessage {
     const channelId = msg.channelId;
     const guildId = msg.guildId;
 
@@ -3843,10 +4209,10 @@ export class DiscordAdapter
       sessionId: channelId,
       parentChannelId,
     });
-    const relay = this.relayFor(msg);
+    const relay = this.relayFor(msg, true);
     const author = this.surfaceAuthor(msg, relay);
 
-    return Result.ok({
+    return {
       ref: asDiscordMsgRef(channelId, msg.id),
       session: sessionRef,
       userId: author.userId,
@@ -3877,14 +4243,153 @@ export class DiscordAdapter
           ...(relay ? { relay } : {}),
         },
       },
+    };
+  }
+
+  /** The outage can outlast a session, so the first value counts. */
+  private noteOutage(guildId: string, heardUntil: number): void {
+    if (!this.heardBeforeOutage.has(guildId)) this.heardBeforeOutage.set(guildId, heardUntil);
+  }
+
+  /** A new session tells nothing of what happened before it, and neither does a guild that is back. */
+  private async receiveMissed(client: Client, heardUntil: number, guild?: Guild): Promise<void> {
+    const cfg = this.cfg;
+    if (!cfg) return;
+    const since = Math.max(this.connectStartedAt, heardUntil - MISSED_MESSAGES.overlapMs);
+    if (!guild) await this.fetchDirectChannels(client, cfg);
+    const channels = this.channelsWithMessages(guild ?? client, cfg).filter(
+      ({ lastMessageId }) => lastMessageId && SnowflakeUtil.timestampFrom(lastMessageId) >= since,
+    );
+    await mapWithConcurrency({
+      items: channels,
+      concurrency: MISSED_MESSAGES.concurrency,
+      run: (channel) =>
+        this.settleDiscordCallback("missed messages", () => this.receiveMissedIn(channel, since), {
+          channelId: channel.id,
+        }),
     });
+  }
+
+  /** A session begins with every channel of a guild, but with no direct one. */
+  private async fetchDirectChannels(client: Client, cfg: CoreConfig): Promise<void> {
+    const direct = cfg.surface.discord.allowedChannelIds.filter(
+      (id) => client.channels.cache.get(id)?.isDMBased() ?? true,
+    );
+    await Promise.all(
+      direct.map((channelId) =>
+        this.settleDiscordCallback(
+          "missed messages",
+          () => this.fetchDirectChannel(client, channelId),
+          { channelId },
+        ),
+      ),
+    );
+  }
+
+  private async fetchDirectChannel(client: Client, channelId: string): Promise<void> {
+    const fetched = await retryTemporary(
+      new RetryBudget(),
+      () =>
+        captureDiscordOperation("list-messages", () =>
+          client.channels.fetch(channelId, { force: true }),
+        ),
+      surfaceRetryAfterMs,
+    );
+    fetched.match({
+      ok: () => undefined,
+      err: (error) =>
+        this.logger.warn("could not read a direct channel", {
+          channelId,
+          ...formatTaggedErrorForLog(error),
+        }),
+    });
+  }
+
+  private channelsWithMessages({ channels }: Client | Guild, cfg: CoreConfig) {
+    return [...channels.cache.values()]
+      .filter((channel) => channel.isTextBased())
+      .filter((channel) =>
+        this.isAllowedChannel(cfg, {
+          channelId: channel.id,
+          guildId: channel.isDMBased() ? null : channel.guildId,
+          channel,
+        }),
+      );
+  }
+
+  private async receiveMissedIn(channel: TextBasedChannel, since: number): Promise<void> {
+    const recent = await this.newestMessages(channel, since);
+    const missed = recent
+      .filter(({ id }) => !this.receivedMessageIds.has(id))
+      .toSorted((left, right) => compareSnowflakes(left.id, right.id));
+    if (missed.length === 0) return;
+    this.logger.warn("receives messages that no gateway session told of", {
+      channelId: channel.id,
+      count: missed.length,
+      mayHaveMore: recent.length === MISSED_MESSAGES.perChannel,
+    });
+    for (const message of missed) {
+      await this.superviseIngress(
+        "missed messages",
+        () => this.receiveMessage(message, Date.now()),
+        { channelId: channel.id, messageId: message.id },
+      );
+    }
+  }
+
+  private async newestMessages(channel: TextBasedChannel, since: number): Promise<Message[]> {
+    const listed = await retryTemporary(
+      new RetryBudget(),
+      () =>
+        captureDiscordOperation("list-messages", async () => {
+          const page = await channel.messages.fetch({
+            limit: MISSED_MESSAGES.perChannel,
+            cache: false,
+          });
+          return [...page.values()];
+        }),
+      surfaceRetryAfterMs,
+    );
+    return listed.match({
+      ok: (messages) => messages.filter(({ createdTimestamp }) => createdTimestamp >= since),
+      err: (error) => {
+        this.logger.error("could not read what no gateway session told of", {
+          channelId: channel.id,
+          ...formatTaggedErrorForLog(error),
+        });
+        return [];
+      },
+    });
+  }
+
+  private isReceivedAgain(messageId: string): boolean {
+    if (this.receivedMessageIds.has(messageId)) return true;
+    this.receivedMessageIds.add(messageId);
+    if (this.receivedMessageIds.size > RECEIVED_MESSAGE_LIMIT) {
+      const [oldest] = this.receivedMessageIds;
+      if (oldest) this.receivedMessageIds.delete(oldest);
+    }
+    return false;
+  }
+
+  /** Discord sends an event once. Its message reaches the handlers last, so another attempt repeats none. */
+  private async receiveMessage(msg: Message | PartialMessage, receivedAt: number): Promise<void> {
+    if (this.isReceivedAgain(msg.id)) return;
+    const received = await retryTemporary(
+      new RetryBudget(undefined, MESSAGE_RETRY_LIMIT_MS),
+      () =>
+        Result.tryPromise({
+          try: () => this.onMessageCreate(msg, receivedAt),
+          catch: captureError,
+        }),
+      ({ cause }) => (Panic.is(cause) ? null : 0),
+    );
+    adaptToolResultToHost(received.mapError(({ cause }) => cause));
   }
 
   private async onMessageCreate(msg: Message | PartialMessage, receivedAt: number = Date.now()) {
     if (msg.partial) {
-      const full = await callOr(() => msg.fetch(), null);
-      if (!full) return;
-      await this.onMessageCreate(full, receivedAt);
+      await this.onMessageCreate(await msg.fetch(), receivedAt);
       return;
     }
 

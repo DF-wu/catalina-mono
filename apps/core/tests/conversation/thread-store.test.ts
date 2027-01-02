@@ -43,7 +43,10 @@ import {
   ConversationThread,
   resolveConversationThreadSummarizationToolOperation,
 } from "../../src/tool-server/tools/conversation-thread";
-import { hasHeicDecoder, heicBytes } from "../test-support/heic";
+import {
+  hasHeicDecoder,
+  heicBytes,
+} from "../../../../packages/transcript/tests/resource/heic-decoder";
 
 const HOUR = 60 * 60 * 1000;
 

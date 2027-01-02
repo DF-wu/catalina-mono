@@ -1,0 +1,15 @@
+scenario: core
+cases: 300
+parameters: extra=questions
+The card of a question that nobody answered in time still offers its answers. The invariant
+ended-question-offers-nothing must notice.
+
+diff --git a/packages/request-delivery/src/question-cards.ts b/packages/request-delivery/src/question-cards.ts
+--- a/packages/request-delivery/src/question-cards.ts
++++ b/packages/request-delivery/src/question-cards.ts
+@@ -260,4 +260,5 @@
+     messageId: string,
+   ): Promise<ResultType<void, SurfaceOperationError>> {
++    if (call.state === "expired") return Result.ok(undefined);
+     const messageRef = { platform: call.platform, channelId: call.sessionId, messageId };
+     if (call.state !== "pending" && call.state !== "answered")

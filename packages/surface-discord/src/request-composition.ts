@@ -1,11 +1,20 @@
-import { discordInputKeys, withoutDiscordInput } from "./discord-input";
+import {
+  discordInputKeys,
+  discordInputMessageIds,
+  joinPromptMessageIds,
+  withoutDiscordInput,
+  withoutDiscordMessages,
+} from "./discord-input";
 import {
   compareMessagePosition,
   compareSnowflakes,
   discordMessageTs,
+  requestOriginId,
 } from "./discord-message-position";
 import { mapWithConcurrency } from "./map-with-concurrency";
-import { collectSkipReplyKeys, skipReplyKey, discordSkippedReply } from "./skip-reply";
+import { discordSkippedReply, toolCallIds } from "./skip-reply";
+import { ownTurnOfASilentWake } from "./wake-history";
+import { generatedMessageMetadata } from "@stanley2058/lilac-agent";
 import { createFreshOnlyLineage } from "@stanley2058/lilac-event-bus/run-primary-lineage";
 import { mergeProjectedSurfaceMessages } from "@stanley2058/lilac-transcript/surface-projection-messages";
 import { isDeepStrictEqual } from "node:util";
@@ -61,7 +70,17 @@ import {
   prepareStoredMessagesForBus,
   type DiscordStoredBlobPreparationError,
 } from "@stanley2058/lilac-request-delivery/prepare-bus-messages";
-import { selectNewestReachableCheckpoint } from "./request-composition/checkpoint-selection";
+import {
+  holdsEarlierConversation,
+  holdsSummary,
+  lastCoveredMessageId,
+  ownTurnOfACompactedRun,
+  resolveSurfaceSnapshots,
+  selectNewestReachableCheckpoint,
+  type FindRequestId,
+  type SurfaceSnapshots,
+} from "./request-composition/checkpoint-selection";
+import { inPromptOrder, type PromptEvidence } from "./request-composition/turn-order";
 import {
   buildAssistantOnlyMessageFromTranscript,
   formatDiscordAttributionHeader,
@@ -271,23 +290,6 @@ function createLayeredDiscordMessageResolver(input: {
     return projection;
   };
 
-  const getLinkedTranscript = (messageId: string): TranscriptSnapshot | null => {
-    if (linkedTranscripts.has(messageId)) return linkedTranscripts.get(messageId) ?? null;
-    const stored = input.transcriptStore?.getTranscriptBySurfaceMessage({
-      platform: "discord",
-      channelId: input.sessionId,
-      messageId,
-    });
-    const snapshot =
-      stored?.match({
-        ok: (value) =>
-          value?.requestClient === "discord" && value.sessionId === input.sessionId ? value : null,
-        err: () => null,
-      }) ?? null;
-    linkedTranscripts.set(messageId, snapshot);
-    return snapshot;
-  };
-
   const resolveMessagesByRefs: ResolveDiscordMessagesByRefs = async (refs) => {
     const resolvedByMessageId = new Map<string, SurfaceMessage>();
     const refsToFetch: MsgRef[] = [];
@@ -312,9 +314,17 @@ function createLayeredDiscordMessageResolver(input: {
         continue;
       }
 
-      const snapshot = currentMessageIds.has(ref.messageId)
-        ? null
-        : getLinkedTranscript(ref.messageId);
+      if (!currentMessageIds.has(ref.messageId) && !linkedTranscripts.has(ref.messageId)) {
+        const read = resolveSurfaceSnapshots({
+          platform: "discord",
+          channelId: input.sessionId,
+          transcriptStore: input.transcriptStore,
+          messageIds: [ref.messageId],
+        });
+        if (read.isErr()) return Result.err(read.error);
+        linkedTranscripts.set(ref.messageId, read.value.get(ref.messageId) ?? null);
+      }
+      const snapshot = linkedTranscripts.get(ref.messageId);
       const linked = snapshot
         ? surfaceMessageFromLinkedTranscript({
             snapshot,
@@ -553,21 +563,127 @@ function formatLeftOutNotice(messageIds: readonly string[]): string {
   return `System notice: ${which} If you have the surface.messages.list tool, you can read what was left out with it.`;
 }
 
+type MessagePosition = { ts: number; messageId: string };
+
+/** Finds the newest session divider before one message, but not beyond another. */
+type FindDivider = (range: {
+  before: MessagePosition;
+  stopAt: MessagePosition;
+}) => Promise<MessagePosition | null>;
+
+function dividerFinder(input: {
+  adapter: SurfaceAdapter;
+  messageCache?: DiscordMessageCacheAccess;
+  channelId: string;
+  botUserId: string;
+}): FindDivider {
+  return async ({ before, stopAt }) => {
+    const found = await findLastDiscordSessionDividerBefore({
+      ...input,
+      beforeMessageId: before.messageId,
+      beforeTs: before.ts,
+      stopAt,
+    });
+    return found.unwrapOr(null);
+  };
+}
+
+/** The ID of a batch names no message, so the oldest one that joined its run counts. */
+function turnOrigin({
+  requestId,
+  sessionId,
+  messages,
+}: TranscriptSnapshot): MessagePosition | null {
+  const messageId =
+    requestOriginId(requestId, sessionId) ??
+    [...discordInputMessageIds(messages)].toSorted(compareSnowflakes)[0];
+  const ts = messageId === undefined ? undefined : discordMessageTs(messageId);
+  return messageId === undefined || ts === undefined ? null : { ts, messageId };
+}
+
+/** The requests that began before a divider which stands above `before`. */
+async function findDividedRequests(input: {
+  turns: readonly TranscriptSnapshot[];
+  before: ReplyChainMessage | undefined;
+  findDivider: FindDivider;
+}): Promise<ReadonlySet<string>> {
+  const { before } = input;
+  if (!before) return new Set();
+  const origins = new Map(
+    input.turns.flatMap((turn) => {
+      const origin = turnOrigin(turn);
+      if (!origin || compareMessagePosition(origin, before) >= 0) return [];
+      return [[turn.requestId, origin] as const];
+    }),
+  );
+  const [stopAt] = [...origins.values()].toSorted(compareMessagePosition);
+  const divider = stopAt ? await input.findDivider({ before, stopAt }) : null;
+  if (!divider) return new Set();
+  return new Set(
+    [...origins].flatMap(([requestId, origin]) =>
+      compareMessagePosition(origin, divider) < 0 ? [requestId] : [],
+    ),
+  );
+}
+
+/** Only its own turn of a silent wake, because the chain shows the history that the wake had. */
+function readEndedTurn(store: TranscriptStore, requestId: string): TranscriptSnapshot | null {
+  const row = store.getRequestTranscript?.({ requestId }).unwrapOr(null) ?? null;
+  return row && { ...row, messages: ownTurnOfASilentWake(row) ?? row.messages };
+}
+
+/** The row of the request that the current input missed, unless the chain shows its turn itself. */
+async function resolveEndedTurn(input: {
+  endedRequestId: string | undefined;
+  sessionId: string;
+  chain: readonly ReplyChainMessage[];
+  snapshots: SurfaceSnapshots;
+  currentMessageIds: ReadonlySet<string>;
+  transcriptStore?: TranscriptStore;
+  findDivider: FindDivider;
+}): Promise<TranscriptSnapshot | null> {
+  const { endedRequestId, transcriptStore, currentMessageIds } = input;
+  if (!endedRequestId || !transcriptStore) return null;
+  const isShown = input.chain.some(({ messageId }) => {
+    const snapshot = input.snapshots.get(messageId);
+    if (snapshot) return snapshot.requestId === endedRequestId && snapshot.messages.length > 0;
+    if (currentMessageIds.has(messageId)) return false;
+    return (
+      discordSkippedReply(transcriptStore, input.sessionId, messageId)?.requestId === endedRequestId
+    );
+  });
+  if (isShown) return null;
+  const endedTurn = readEndedTurn(transcriptStore, endedRequestId);
+  if (!endedTurn?.messages.length) return null;
+  const divided = await findDividedRequests({
+    turns: [endedTurn],
+    before: input.chain.find(({ messageId }) => currentMessageIds.has(messageId)),
+    findDivider: input.findDivider,
+  });
+  return divided.has(endedRequestId) ? null : endedTurn;
+}
+
 async function composeSelectedDiscordChain(input: {
   adapter: SurfaceAdapter;
   sessionId: string;
   botUserId: string;
   botMentionNames: readonly string[];
   chain: readonly ReplyChainMessage[];
-  checkpointSelection: ReturnType<typeof selectNewestReachableCheckpoint<ReplyChainMessage>>;
+  currentRequestId?: string;
+  findDivider: FindDivider;
+  /** Somebody replied to these messages, so the turns behind them count on both sides of a divider. */
+  crossesDividers?: boolean;
   currentMessageIds: readonly string[];
   transcriptStore?: TranscriptStore;
   discordUserAliasById?: ReadonlyMap<string, string>;
   blobStore?: BlobStore;
   resourceRegistry?: ResourceRegistry;
   resolvedProjections?: ReadonlyMap<string, CoreSurfaceProjection | null>;
+  resolvedSnapshots?: SurfaceSnapshots;
   leftOutMessageIds?: readonly string[];
   endedRequestId?: string;
+  findRequestId?: FindRequestId;
+  findMissedRequestId?: FindRequestId;
 }): Promise<
   ResultType<
     {
@@ -575,6 +691,7 @@ async function composeSelectedDiscordChain(input: {
       inputHandles: RequestCompositionResult["inputHandles"];
       mergedGroups: Array<{ authorId: string; messageIds: string[] }>;
       corePrimaryLineage: CorePrimaryLineageV2;
+      promptMessageIds: string[];
     },
     RequestCompositionError
   >
@@ -583,9 +700,60 @@ async function composeSelectedDiscordChain(input: {
     ? input.transcriptStore
     : undefined;
   const inputHandles: BlobHandleV1[] = [];
+  const currentMessageIds = new Set(input.currentMessageIds);
+  const readSnapshots = resolveSurfaceSnapshots({
+    messageIds: input.chain.flatMap(({ authorId, messageId }) =>
+      authorId === input.botUserId ? [messageId] : [],
+    ),
+    platform: "discord",
+    channelId: input.sessionId,
+    transcriptStore: input.transcriptStore,
+    known: input.resolvedSnapshots,
+  });
+  if (readSnapshots.isErr()) return Result.err(readSnapshots.error);
+  const snapshots = readSnapshots.value;
+  const divided = await findDividedRequests({
+    turns: input.crossesDividers
+      ? []
+      : [...snapshots.values()].flatMap((snapshot) => snapshot ?? []),
+    before: input.chain[0],
+    findDivider: input.findDivider,
+  });
+  // The answer stays as chat text, because it stands below the divider.
+  for (const [messageId, snapshot] of snapshots)
+    if (snapshot && divided.has(snapshot.requestId)) snapshots.set(messageId, null);
+  const endedTurn = await resolveEndedTurn({
+    endedRequestId: input.endedRequestId,
+    sessionId: input.sessionId,
+    chain: input.chain,
+    snapshots,
+    currentMessageIds,
+    transcriptStore: input.transcriptStore,
+    findDivider: input.findDivider,
+  });
+  const promptEvidence: PromptEvidence = {
+    findMissedRequestId: input.findMissedRequestId,
+    listPosts: (requestId, linkedAt) =>
+      input.transcriptStore
+        ?.listSurfaceMessagesForRequest?.({ requestId, linkedAt })
+        .map(({ messageId }) => messageId) ?? [],
+  };
+  const { checkpoint, descendants } = selectNewestReachableCheckpoint({
+    chainOldestToNewest: inPromptOrder(input.chain, snapshots, promptEvidence),
+    promptEvidence,
+    snapshots,
+    currentRequestId: input.currentRequestId,
+    currentMessageIds,
+    endedTurn,
+    findRequestId: (messageId) =>
+      discordSkippedReply(input.transcriptStore, input.sessionId, messageId)?.requestId ??
+      input.findRequestId?.(messageId),
+    getMessageId: (message) => message.messageId,
+  });
+  const lastTurn = endedTurn && !holdsEarlierConversation(endedTurn) ? endedTurn : null;
   const outcome = await (async () => {
     const projections = new Map<string, CoreSurfaceProjection | null>();
-    for (const message of input.chain) {
+    for (const message of descendants) {
       if (input.resolvedProjections?.has(message.messageId)) {
         projections.set(
           message.messageId,
@@ -601,7 +769,7 @@ async function composeSelectedDiscordChain(input: {
         stored?.match({ ok: (value) => value, err: () => null }) ?? null,
       );
     }
-    const immutableChain = input.chain.map((message) => {
+    const immutableChain = descendants.map((message) => {
       const projection = projections.get(message.messageId) ?? null;
       if (!projection) return message;
       return {
@@ -619,7 +787,6 @@ async function composeSelectedDiscordChain(input: {
       projections,
       transcriptStore: input.transcriptStore,
     });
-    const currentMessageIds = new Set(input.currentMessageIds);
     const firstCurrentMessage = immutableChain.find((message) =>
       currentMessageIds.has(message.messageId),
     );
@@ -659,20 +826,19 @@ async function composeSelectedDiscordChain(input: {
           if (skipped) skipsByMessageId.set(message.messageId, skipped);
           continue;
         }
-        const snapshot = resolveTranscriptSnapshot({
-          platform: "discord",
-          channelId: input.sessionId,
-          messageId: message.messageId,
-          transcriptStore: input.transcriptStore,
-          resolvedSnapshotsBySurfaceMessageId:
-            input.checkpointSelection.resolvedSnapshotsBySurfaceMessageId,
-        });
+        const snapshot = snapshots.get(message.messageId);
         if (!snapshot) continue;
         if (snapshot.requestClient !== "discord" || snapshot.sessionId !== input.sessionId) {
           lineageComplete = false;
           continue;
         }
-        transcriptSnapshotByMessageId.set(message.messageId, snapshot);
+        // Only one row can stand for the conversation before it.
+        const isCompacted = holdsEarlierConversation(snapshot);
+        if (isCompacted) lineageComplete = false;
+        transcriptSnapshotByMessageId.set(
+          message.messageId,
+          isCompacted ? { ...snapshot, messages: ownTurnOfACompactedRun(snapshot) } : snapshot,
+        );
         const aliases = aliasMessageIdsByRequestId.get(snapshot.requestId) ?? [];
         aliases.push(message.messageId);
         aliasMessageIdsByRequestId.set(snapshot.requestId, aliases);
@@ -771,9 +937,34 @@ async function composeSelectedDiscordChain(input: {
       }
     }
 
+    const shownCurrentIds = new Set(
+      immutableChain.flatMap(({ messageId }) =>
+        currentMessageIds.has(messageId) ? [messageId] : [],
+      ),
+    );
+    const heldInput = new Set<string>();
+    const heldGenerated = new Set<string>();
+    /** Runs can overlap, so a row can have what an earlier row or the current input has. */
+    const admitRow = (messages: readonly StoredMessageV1[]): StoredMessageV1[] => {
+      const admitted = withoutDiscordInput(
+        withoutDiscordMessages(messages, shownCurrentIds),
+        heldInput,
+        input.botMentionNames,
+      ).filter((message) => {
+        const generated = generatedMessageMetadata(message);
+        if (!generated) return true;
+        const key = `${generated.kind}:${generated.id}`;
+        if (heldGenerated.has(key)) return false;
+        heldGenerated.add(key);
+        return true;
+      });
+      for (const key of discordInputKeys(admitted)) heldInput.add(key);
+      if (!isDeepStrictEqual(admitted, messages)) lineageComplete = false;
+      return admitted;
+    };
+
     const segmentInputs: StoredLineageSegmentInputV2[] = [];
-    if (input.checkpointSelection.checkpoint) {
-      const checkpoint = input.checkpointSelection.checkpoint;
+    if (checkpoint) {
       const checkpointDigest = checkpoint.transcriptDigest
         ? Result.ok(checkpoint.transcriptDigest)
         : hashCanonicalStoredMessagesV2(checkpoint.messages).map((value) => value.hash);
@@ -792,39 +983,17 @@ async function composeSelectedDiscordChain(input: {
             transcriptDigest: digest,
           },
         ],
-        canonicalMessages: checkpoint.messages,
+        canonicalMessages: admitRow(checkpoint.messages),
       });
+      if (checkpoint === endedTurn || !checkpoint.contextMeta) lineageComplete = false;
     }
 
-    const seenRequestIds = new Set<string>(
-      input.checkpointSelection.checkpoint ? [input.checkpointSelection.checkpoint.requestId] : [],
+    const seenRequestIds = new Set<string>(checkpoint ? [checkpoint.requestId] : []);
+    const rowMessages = [...transcriptSnapshotByMessageId.values(), checkpoint, lastTurn].flatMap(
+      (snapshot) => snapshot?.messages ?? [],
     );
-    const includedSkips = new Set(
-      skipsByMessageId.size
-        ? [...transcriptSnapshotByMessageId.values(), input.checkpointSelection.checkpoint].flatMap(
-            (snapshot) => collectSkipReplyKeys(snapshot?.messages ?? []),
-          )
-        : [],
-    );
-    const { endedRequestId } = input;
-    const showsEndedRequest =
-      !endedRequestId ||
-      [...transcriptSnapshotByMessageId.values(), input.checkpointSelection.checkpoint].some(
-        (snapshot) => snapshot?.requestId === endedRequestId && snapshot.messages.length > 0,
-      ) ||
-      [...skipsByMessageId.values()].some((skipped) => skipped.requestId === endedRequestId);
-    const endedTurn = showsEndedRequest
-      ? null
-      : (input.transcriptStore
-          ?.getRequestTranscript?.({ requestId: endedRequestId })
-          .unwrapOr(null) ?? null);
-    const joinedInput = discordInputKeys(
-      [
-        ...transcriptSnapshotByMessageId.values(),
-        input.checkpointSelection.checkpoint,
-        endedTurn,
-      ].flatMap((snapshot) => snapshot?.messages ?? []),
-    );
+    const includedCalls = new Set(toolCallIds(rowMessages));
+    const joinedInput = discordInputKeys(rowMessages);
     const joinedIncludedRequest = (messageId: string): boolean => {
       const projected = projectedByMessageId.get(messageId) ?? [];
       if (currentMessageIds.has(messageId) || projected.length === 0) return false;
@@ -855,9 +1024,9 @@ async function composeSelectedDiscordChain(input: {
       const appendSurfaceMessage = (messageId: string) => {
         if (!joinedIncludedRequest(messageId)) pendingSurfaceIds.push(messageId);
         const skipped = skipsByMessageId.get(messageId);
-        if (!skipped || includedSkips.has(skipReplyKey(skipped))) return;
+        if (!skipped || includedCalls.has(skipped.toolCallId)) return;
         flushSurface();
-        segmentInputs.push({ atoms: [], canonicalMessages: skipped.messages });
+        segmentInputs.push({ atoms: [], canonicalMessages: admitRow(skipped.messages) });
         lineageComplete = false;
       };
       for (const messageId of chunk.messageIds) {
@@ -912,9 +1081,11 @@ async function composeSelectedDiscordChain(input: {
             messageId: aliasMessageId,
           }),
         );
+        const canonicalMessages = admitRow(snapshot.messages);
+        if (canonicalMessages.length === 0) continue;
         segmentInputs.push({
           atoms: [requestAtom],
-          canonicalMessages: snapshot.messages,
+          canonicalMessages,
           requestSource: { aliases },
         });
       }
@@ -927,10 +1098,10 @@ async function composeSelectedDiscordChain(input: {
       ),
     );
     if (currentSegmentIndex < 0) lineageComplete = false;
-    if (endedTurn?.messages.length && currentSegmentIndex >= 0) {
+    if (lastTurn && currentSegmentIndex >= 0) {
       segmentInputs.splice(currentSegmentIndex, 0, {
         atoms: [],
-        canonicalMessages: endedTurn.messages,
+        canonicalMessages: admitRow(lastTurn.messages),
       });
       currentSegmentIndex += 1;
       lineageComplete = false;
@@ -981,6 +1152,10 @@ async function composeSelectedDiscordChain(input: {
       }
       corePrimaryLineage = createFreshOnlyLineage(reason, currentCanonicalStart);
     }
+    const summaries = [
+      ...(checkpoint ? [checkpoint] : []),
+      ...transcriptSnapshotByMessageId.values(),
+    ].filter(holdsSummary);
     const preparedMessages: BusMessageV2[] = [];
     for (const segment of segmentInputs) {
       const prepared = await prepareStoredMessagesForBus({
@@ -1006,6 +1181,11 @@ async function composeSelectedDiscordChain(input: {
           messageIds: [...chunk.messageIds],
         })),
         corePrimaryLineage,
+        promptMessageIds: joinPromptMessageIds(
+          input.chain.map(({ messageId }) => messageId),
+          discordInputMessageIds(messages),
+          ...summaries.map(({ promptMessageIds }) => promptMessageIds),
+        ),
       }),
     } as const;
   })();
@@ -1015,6 +1195,7 @@ async function composeSelectedDiscordChain(input: {
       inputHandles: RequestCompositionResult["inputHandles"];
       mergedGroups: Array<{ authorId: string; messageIds: string[] }>;
       corePrimaryLineage: CorePrimaryLineageV2;
+      promptMessageIds: string[];
     },
     RequestCompositionPrimaryError
   > = outcome.value;
@@ -1033,25 +1214,6 @@ async function composeSelectedDiscordChain(input: {
     return Result.err(error);
   }
   return Result.ok(compositionResult.value);
-}
-
-function resolveTranscriptSnapshot(input: {
-  messageId: string;
-  platform: "discord";
-  channelId: string;
-  transcriptStore: TranscriptStore;
-  resolvedSnapshotsBySurfaceMessageId: ReadonlyMap<string, TranscriptSnapshot | null>;
-}): TranscriptSnapshot | null {
-  if (input.resolvedSnapshotsBySurfaceMessageId.has(input.messageId)) {
-    return input.resolvedSnapshotsBySurfaceMessageId.get(input.messageId) ?? null;
-  }
-
-  const transcript = input.transcriptStore.getTranscriptBySurfaceMessage({
-    platform: input.platform,
-    channelId: input.channelId,
-    messageId: input.messageId,
-  });
-  return transcript.unwrapOr(null);
 }
 
 function shouldIncludeInModelContext(msg: SurfaceMessage): boolean {
@@ -1165,7 +1327,7 @@ async function listRecentMessagesEndingAt(params: {
     collected: readonly SurfaceMessage[];
     exhausted: boolean;
     fetchedPreviousMessages: number;
-  }) => boolean;
+  }) => SurfaceOperationResult<boolean>;
 }): Promise<SurfaceOperationResult<SurfaceMessage[]>> {
   const sessionRef = {
     platform: "discord",
@@ -1258,16 +1420,14 @@ async function listRecentMessagesEndingAt(params: {
       cursor = oldestInPage.ref.messageId;
     }
 
-    if (
-      params.shouldContinue &&
-      !params.shouldContinue({
+    const more =
+      params.shouldContinue?.({
         collected: getSortedCollected(),
         exhausted,
         fetchedPreviousMessages,
-      })
-    ) {
-      return Result.ok(getSortedCollected());
-    }
+      }) ?? Result.ok(true);
+    if (more.isErr()) return Result.err(more.error);
+    if (!more.value) return Result.ok(getSortedCollected());
 
     if (exhausted || remaining <= 0) break;
   }
@@ -1413,6 +1573,35 @@ function selectActiveBurstMessages(input: {
     hasVisibleContinue,
     unresolvedContinue,
   };
+}
+
+/**
+ * A compacted conversation comes into the prompt whole, but can end before the first selected message. What was written
+ * between the two belongs to the prompt too.
+ */
+function reachBackTo(input: {
+  selection: ActiveBurstSelection;
+  contextList: readonly SurfaceMessage[];
+  activeAnchor: SurfaceMessage;
+  botUserId: string;
+  coveredMessageId: string | undefined;
+}): SurfaceMessage[] {
+  const { coveredMessageId } = input;
+  const { selected } = input.selection;
+  const [oldest] = selected;
+  if (!oldest || coveredMessageId === undefined) return selected;
+  const between = applyDiscordSessionDividerCutoff({
+    listOldestToNewest: filterMessagesUpToAnchor({
+      list: input.contextList,
+      anchor: input.activeAnchor,
+    }),
+    botUserId: input.botUserId,
+  }).filter(
+    ({ ref }) =>
+      compareSnowflakes(ref.messageId, coveredMessageId) > 0 &&
+      compareSnowflakes(ref.messageId, oldest.ref.messageId) < 0,
+  );
+  return [...between, ...selected];
 }
 
 function shouldContinueLoadingActiveBurstHistory(input: {
@@ -1648,6 +1837,7 @@ export async function composeRequestMessages(
       chainMessageIds: [],
       mergedGroups: [],
       corePrimaryLineage: createFreshOnlyLineage("empty-selection"),
+      promptMessageIds: [],
     });
   }
 
@@ -1698,24 +1888,20 @@ export async function composeRequestMessages(
   // user who replies to (or mentions within) an assistant message after a divider explicitly
   // re-opens that thread. Divider markers are still always excluded from model context.
 
-  const checkpointSelection = selectNewestReachableCheckpoint({
-    chainOldestToNewest: transformedChain,
-    botUserId: opts.botUserId,
-    platform: opts.platform,
-    channelId: opts.trigger.msgRef.channelId,
-    transcriptStore: opts.transcriptStore,
-    currentRequestId: opts.currentRequestId,
-    getAuthorId: (message) => message.authorId,
-    getMessageId: (message) => message.messageId,
-  });
-
   const composed = await composeSelectedDiscordChain({
     adapter,
     sessionId: opts.trigger.msgRef.channelId,
     botUserId: opts.botUserId,
     botMentionNames: opts.botMentionNames ?? [opts.botName],
-    chain: checkpointSelection.descendants,
-    checkpointSelection,
+    chain: transformedChain,
+    currentRequestId: opts.currentRequestId,
+    crossesDividers: true,
+    findDivider: dividerFinder({
+      adapter,
+      messageCache: opts.messageCache,
+      channelId: opts.trigger.msgRef.channelId,
+      botUserId: opts.botUserId,
+    }),
     currentMessageIds: opts.currentMessageIds ?? [opts.trigger.msgRef.messageId],
     transcriptStore: opts.transcriptStore,
     discordUserAliasById: opts.discordUserAliasById,
@@ -1723,6 +1909,8 @@ export async function composeRequestMessages(
     resourceRegistry: opts.resourceRegistry,
     resolvedProjections: layered.projections,
     endedRequestId: opts.endedRequestId,
+    findRequestId: opts.findRequestId,
+    findMissedRequestId: opts.findMissedRequestId,
   });
   return composed.map((value) => ({
     messages: value.messages,
@@ -1730,6 +1918,7 @@ export async function composeRequestMessages(
     chainMessageIds: transformedChain.map((m) => m.messageId),
     mergedGroups: value.mergedGroups,
     corePrimaryLineage: value.corePrimaryLineage,
+    promptMessageIds: value.promptMessageIds,
   }));
 }
 
@@ -1836,23 +2025,19 @@ export async function composeRecentChannelMessages(
           });
         });
 
-        const checkpointSelection = selectNewestReachableCheckpoint({
-          chainOldestToNewest: transformedAnchored,
-          botUserId: opts.botUserId,
-          platform: opts.platform,
-          channelId: opts.sessionId,
-          transcriptStore: opts.transcriptStore,
-          currentRequestId: opts.currentRequestId,
-          getAuthorId: (message) => message.authorId,
-          getMessageId: (message) => message.messageId,
-        });
         const composed = await composeSelectedDiscordChain({
           adapter,
           sessionId: opts.sessionId,
           botUserId: opts.botUserId,
           botMentionNames: opts.botMentionNames ?? [opts.botName],
-          chain: checkpointSelection.descendants,
-          checkpointSelection,
+          chain: transformedAnchored,
+          currentRequestId: opts.currentRequestId,
+          findDivider: dividerFinder({
+            adapter,
+            messageCache: opts.messageCache,
+            channelId: opts.sessionId,
+            botUserId: opts.botUserId,
+          }),
           currentMessageIds: opts.currentMessageIds ?? [triggerMsg.ref.messageId],
           transcriptStore: opts.transcriptStore,
           discordUserAliasById: opts.discordUserAliasById,
@@ -1861,6 +2046,8 @@ export async function composeRecentChannelMessages(
           resolvedProjections: layered.projections,
           leftOutMessageIds: findLeftOutMessageIds(opts.currentMessageIds, transformedAnchored),
           endedRequestId: opts.endedRequestId,
+          findRequestId: opts.findRequestId,
+          findMissedRequestId: opts.findMissedRequestId,
         });
         return composed.map((value) => ({
           messages: value.messages,
@@ -1868,6 +2055,7 @@ export async function composeRecentChannelMessages(
           chainMessageIds: transformedAnchored.map((m) => m.messageId),
           mergedGroups: value.mergedGroups,
           corePrimaryLineage: value.corePrimaryLineage,
+          promptMessageIds: value.promptMessageIds,
         }));
       }
     }
@@ -1882,6 +2070,34 @@ export async function composeRecentChannelMessages(
   // Fresh @mentions that are not replies count too. The rules prevent stale context when a channel
   // has been idle.
   const shouldApplyActiveBurstRules = Boolean(opts.triggerMsgRef && opts.triggerType !== "reply");
+
+  let resolvedSnapshots: SurfaceSnapshots = new Map();
+  const findCoveredMessageId = (
+    selected: readonly SurfaceMessage[],
+  ): SurfaceOperationResult<string | undefined> => {
+    const messageIds = selected.flatMap(({ ref, userId }) =>
+      userId === opts.botUserId ? [ref.messageId] : [],
+    );
+    const read = resolveSurfaceSnapshots({
+      messageIds,
+      platform: "discord",
+      channelId: opts.sessionId,
+      transcriptStore: opts.transcriptStore,
+      known: resolvedSnapshots,
+    });
+    if (read.isErr()) return Result.err(read.error);
+    resolvedSnapshots = read.value;
+    return Result.ok(
+      lastCoveredMessageId({
+        messageIds,
+        snapshots: resolvedSnapshots,
+        endedTurn:
+          opts.endedRequestId && opts.transcriptStore
+            ? readEndedTurn(opts.transcriptStore, opts.endedRequestId)
+            : null,
+      }),
+    );
+  };
 
   let orderedList: SurfaceMessage[];
 
@@ -1910,19 +2126,23 @@ export async function composeRecentChannelMessages(
               ? activeContextList[activeContextList.length - 1]!
               : null);
 
-          if (!activeAnchor) return !exhausted;
+          if (!activeAnchor) return Result.ok(!exhausted);
 
-          return shouldContinueLoadingActiveBurstHistory({
-            selection: selectActiveBurstMessages({
-              contextList: activeContextList,
-              activeAnchor,
-              limit: opts.limit,
-              botUserId: opts.botUserId,
-              botMentionNames: continueDirectiveBotNames,
-            }),
-            exhausted,
+          const selection = selectActiveBurstMessages({
+            contextList: activeContextList,
+            activeAnchor,
             limit: opts.limit,
+            botUserId: opts.botUserId,
+            botMentionNames: continueDirectiveBotNames,
           });
+          if (shouldContinueLoadingActiveBurstHistory({ selection, exhausted, limit: opts.limit }))
+            return Result.ok(true);
+          if (exhausted || selection.dividerBoundaryReached) return Result.ok(false);
+          return findCoveredMessageId(selection.selected).map(
+            (coveredMessageId) =>
+              coveredMessageId !== undefined &&
+              compareSnowflakes(activeContextList[0]!.ref.messageId, coveredMessageId) > 0,
+          );
         },
       });
       if (recent.isErr()) return Result.err(recent.error);
@@ -1984,13 +2204,22 @@ export async function composeRecentChannelMessages(
   let selected: SurfaceMessage[];
 
   if (shouldApplyActiveBurstRules && activeAnchor) {
-    selected = selectActiveBurstMessages({
+    const selection = selectActiveBurstMessages({
       contextList,
       activeAnchor,
       limit: opts.limit,
       botUserId: opts.botUserId,
       botMentionNames: continueDirectiveBotNames,
-    }).selected;
+    });
+    const covered = findCoveredMessageId(selection.selected);
+    if (covered.isErr()) return Result.err(covered.error);
+    selected = reachBackTo({
+      selection,
+      contextList,
+      activeAnchor,
+      botUserId: opts.botUserId,
+      coveredMessageId: covered.value,
+    });
   } else {
     selected = dividerCutContextList.slice(Math.max(0, dividerCutContextList.length - opts.limit));
   }
@@ -2017,16 +2246,6 @@ export async function composeRecentChannelMessages(
     });
   });
 
-  const checkpointSelection = selectNewestReachableCheckpoint({
-    chainOldestToNewest: chain,
-    botUserId: opts.botUserId,
-    platform: opts.platform,
-    channelId: opts.sessionId,
-    transcriptStore: opts.transcriptStore,
-    currentRequestId: opts.currentRequestId,
-    getAuthorId: (message) => message.authorId,
-    getMessageId: (message) => message.messageId,
-  });
   let currentMessageIds = opts.currentMessageIds;
   if (currentMessageIds === undefined) {
     if (opts.triggerMsgRef) {
@@ -2042,16 +2261,25 @@ export async function composeRecentChannelMessages(
     sessionId: opts.sessionId,
     botUserId: opts.botUserId,
     botMentionNames: opts.botMentionNames ?? [opts.botName],
-    chain: checkpointSelection.descendants,
-    checkpointSelection,
+    chain,
+    currentRequestId: opts.currentRequestId,
+    findDivider: dividerFinder({
+      adapter,
+      messageCache: opts.messageCache,
+      channelId: opts.sessionId,
+      botUserId: opts.botUserId,
+    }),
     currentMessageIds,
     transcriptStore: opts.transcriptStore,
     discordUserAliasById: opts.discordUserAliasById,
     blobStore: opts.blobStore,
     resourceRegistry: opts.resourceRegistry,
     resolvedProjections: layered.projections,
+    resolvedSnapshots,
     leftOutMessageIds: findLeftOutMessageIds(opts.currentMessageIds, chain),
     endedRequestId: opts.endedRequestId,
+    findRequestId: opts.findRequestId,
+    findMissedRequestId: opts.findMissedRequestId,
   });
   return composed.map((value) => ({
     messages: value.messages,
@@ -2059,6 +2287,7 @@ export async function composeRecentChannelMessages(
     chainMessageIds: chain.map((m) => m.messageId),
     mergedGroups: value.mergedGroups,
     corePrimaryLineage: value.corePrimaryLineage,
+    promptMessageIds: value.promptMessageIds,
   }));
 }
 
@@ -2109,22 +2338,18 @@ export async function composeSingleMessageWithLineage(
       authorNameFallback: `user_${message.userId}`,
     }),
   ];
-  const checkpointSelection = selectNewestReachableCheckpoint({
-    chainOldestToNewest: chain,
-    botUserId: opts.botUserId,
-    platform: "discord",
-    channelId: opts.msgRef.channelId,
-    transcriptStore: opts.transcriptStore,
-    getAuthorId: (message) => message.authorId,
-    getMessageId: (message) => message.messageId,
-  });
   const composed = await composeSelectedDiscordChain({
     adapter,
     sessionId: opts.msgRef.channelId,
     botUserId: opts.botUserId,
     botMentionNames: opts.botMentionNames ?? [opts.botName],
-    chain: checkpointSelection.descendants,
-    checkpointSelection,
+    chain,
+    findDivider: dividerFinder({
+      adapter,
+      messageCache: opts.messageCache,
+      channelId: opts.msgRef.channelId,
+      botUserId: opts.botUserId,
+    }),
     currentMessageIds: opts.currentMessageIds ?? [message.ref.messageId],
     transcriptStore: opts.transcriptStore,
     discordUserAliasById: opts.discordUserAliasById,
@@ -2138,6 +2363,7 @@ export async function composeSingleMessageWithLineage(
     chainMessageIds: [message.ref.messageId],
     mergedGroups: value.mergedGroups,
     corePrimaryLineage: value.corePrimaryLineage,
+    promptMessageIds: value.promptMessageIds,
   }));
 }
 
@@ -2206,22 +2432,30 @@ export async function composeDiscordThreadSegments(
     (message) => (message.isChat ?? true) && !isDiscordSessionDividerText(message.text),
   );
 
-  const selection = selectNewestReachableCheckpoint({
-    chainOldestToNewest: chain,
-    botUserId: opts.botUserId,
+  const readSnapshots = resolveSurfaceSnapshots({
+    messageIds: chain.flatMap(({ authorId, messageId }) =>
+      authorId === opts.botUserId ? [messageId] : [],
+    ),
     platform: "discord",
     channelId: sessionId,
     transcriptStore: opts.transcriptStore,
-    getAuthorId: (message) => message.authorId,
+  });
+  if (readSnapshots.isErr()) return Result.err(readSnapshots.error);
+  const snapshots = readSnapshots.value;
+  const selection = selectNewestReachableCheckpoint({
+    chainOldestToNewest: chain,
+    snapshots,
     getMessageId: (message) => message.messageId,
   });
   const segments: DiscordThreadSegment[] = [];
   const requestAnchorIds = new Set(
     chain.flatMap(({ authorId, messageId }) => (authorId === opts.botUserId ? [messageId] : [])),
   );
-  const checkpointAnchor = chain[selection.discardedSurfaceCount - 1]?.messageId;
-  if (selection.checkpoint && checkpointAnchor) {
-    segments.push({ anchorMessageId: checkpointAnchor, messages: selection.checkpointMessages });
+  if (selection.checkpointAnchor) {
+    segments.push({
+      anchorMessageId: selection.checkpointAnchor.messageId,
+      messages: selection.checkpointMessages,
+    });
   }
   const seenRequestIds = new Set(selection.checkpoint ? [selection.checkpoint.requestId] : []);
   for (const message of selection.descendants) {
@@ -2229,8 +2463,7 @@ export async function composeDiscordThreadSegments(
       message,
       sessionId,
       botUserId: opts.botUserId,
-      transcriptStore: opts.transcriptStore,
-      resolvedSnapshots: selection.resolvedSnapshotsBySurfaceMessageId,
+      resolvedSnapshots: snapshots,
       projection: layered.projections.get(message.messageId) ?? null,
       discordUserAliasById: opts.discordUserAliasById,
       seenRequestIds,
@@ -2255,8 +2488,7 @@ function threadSegmentFor(input: {
   readonly message: ReplyChainMessage;
   readonly sessionId: string;
   readonly botUserId: string;
-  readonly transcriptStore?: TranscriptStore;
-  readonly resolvedSnapshots: ReadonlyMap<string, TranscriptSnapshot | null>;
+  readonly resolvedSnapshots: SurfaceSnapshots;
   readonly projection: CoreSurfaceProjection | null;
   readonly discordUserAliasById?: ReadonlyMap<string, string>;
   readonly seenRequestIds: Set<string>;
@@ -2266,15 +2498,7 @@ function threadSegmentFor(input: {
   if (input.projection) return { anchorMessageId, messages: input.projection.canonicalMessages };
   if (message.authorId !== input.botUserId)
     return userThreadSegment(message, input.discordUserAliasById);
-  const snapshot = input.transcriptStore
-    ? resolveTranscriptSnapshot({
-        messageId: message.messageId,
-        platform: "discord",
-        channelId: input.sessionId,
-        transcriptStore: input.transcriptStore,
-        resolvedSnapshotsBySurfaceMessageId: input.resolvedSnapshots,
-      })
-    : null;
+  const snapshot = input.resolvedSnapshots.get(message.messageId);
   const linked =
     snapshot?.requestClient === "discord" && snapshot.sessionId === input.sessionId
       ? snapshot

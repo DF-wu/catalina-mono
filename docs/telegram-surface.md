@@ -517,7 +517,7 @@ docker/telegram-dev-cleanup.sh --all       # the above plus the ~2.8GB local ima
 
 The container, volume and image are matched by exact name — never by a wildcard
 or a `docker prune` — and the running stack's container names (`lilac-mono-catalina`,
-`lilac-mono-claudia`) are refused outright, so the script cannot take the
+`example-core`) are refused outright, so the script cannot take the
 deployment down with the scratch environment.
 
 Two targets cannot be matched by exact name and are not. The inject proxy is

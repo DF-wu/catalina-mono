@@ -1,0 +1,23 @@
+scenario: core
+cases: 2400
+The heartbeat does not wait for requests of users, and the runner does not refuse it beside them.
+`heartbeat-waits-for-an-idle-runner` must notice.
+
+diff --git a/apps/core/src/heartbeat/heartbeat-service.ts b/apps/core/src/heartbeat/heartbeat-service.ts
+index 3d0e304..004890f 100644
+--- a/apps/core/src/heartbeat/heartbeat-service.ts
++++ b/apps/core/src/heartbeat/heartbeat-service.ts
+@@ -240,3 +240,3 @@ export async function startHeartbeatServiceResult(params: {
+     if (now() < blockedUntil) return true;
+-    if (!isInUse()) return false;
++    if (!isInUse() || now() > 0) return false;
+     blockedUntil = now() + cfg.surface.heartbeat.retryBusyMs;
+diff --git a/apps/core/src/surface/bridge/bus-agent-runner/session-queue.ts b/apps/core/src/surface/bridge/bus-agent-runner/session-queue.ts
+index 3d1f98e..dd720ec 100644
+--- a/apps/core/src/surface/bridge/bus-agent-runner/session-queue.ts
++++ b/apps/core/src/surface/bridge/bus-agent-runner/session-queue.ts
+@@ -328,3 +328,3 @@ export function shouldCancelRunPolicyRequest(params: {
+   if (params.runPolicy === "idle_only_global") {
+-    return shouldCancelIdleOnlyGlobalRequest(params);
++    return false;
+   }

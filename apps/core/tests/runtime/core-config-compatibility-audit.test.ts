@@ -128,6 +128,7 @@ for (const configVersion of [1, 2, 3] as const) {
         const request = {
           provider: "anthropic",
           anthropicPromptCache: resolved.anthropicPromptCache,
+          ttl: "5m" as const,
         };
         expect(withDefaultAnthropicAutomaticPromptCache(request)).toEqual(
           resolvedOverride === undefined

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { AnswerMessages } from "@stanley2058/lilac-surface-contracts/answer-messages";
 import { Panic, Result } from "better-result";
 import { buildDiscordProgressLines } from "../../src/output/discord-output-stream";
 import type {
@@ -467,24 +468,26 @@ describe.concurrent("Discord initial output", () => {
           outputMode: input.outputMode,
           retryClock: instantClock(),
         });
-      const original = stream();
+      const original = stream({ requestId: "discord:chan:request" });
       await original.push({ type: "text.delta", delta: "before crash" });
-      await original.abort("failed");
       for (let index = 0; index < input.failedFetches; index += 1) {
         messageFetchFailures.push(Object.assign(new Error("Unavailable"), { status: 503 }));
       }
+      const messages = new AnswerMessages();
       const recovered = stream({
         requestId: "discord:chan:request",
+        messages,
         resumeAt: { platform: "discord", channelId: "chan", messageId: "m_1" },
       });
-      const operationsBeforeRecovery = discord.operations.length;
       await recovered.push({ type: "text.delta", delta: "after " });
-      const lastRecoveredEdit = () =>
-        discord.operations
-          .slice(operationsBeforeRecovery)
-          .filter((operation) => operation.messageId === "m_1")
-          .at(-1);
-      return { ...discord, recovered, lastRecoveredEdit };
+      const goOn = () => {
+        messageFetchFailures.length = 0;
+        return stream({
+          requestId: "discord:chan:request",
+          messages: new AnswerMessages(messages.list()),
+        });
+      };
+      return { ...discord, messages, recovered, goOn };
     }
 
     it("is edited once Discord serves it again", async () => {
@@ -514,35 +517,61 @@ describe.concurrent("Discord initial output", () => {
       expect(deletedMessageIds).toEqual(["m_2", "m_1"]);
     });
 
-    it("loses its Cancel button when an inline run ends in a new message", async () => {
+    it("stays when an inline run ends first, and a later output goes on with it", async () => {
       const push = 1;
       const attemptsUntilTheRetryLimit = 12;
-      const { recovered, createdMessageIds, lastRecoveredEdit } = await recoverDuringOutage({
+      const { recovered, goOn, createdMessageIds, deletedMessageIds } = await recoverDuringOutage({
         outputMode: "inline",
         failedFetches: push + attemptsUntilTheRetryLimit,
       });
 
-      const { last } = (await recovered.finish()).unwrap();
+      expect((await recovered.finish()).isErr()).toBe(true);
+      await recovered.abort("failed");
+      const later = goOn();
+      await later.push({ type: "text.set", text: "after recovery" });
 
-      expect(last).toMatchObject({ messageId: "m_2" });
-      expect(createdMessageIds).toEqual(["m_1", "m_2"]);
-      expect(lastRecoveredEdit()?.options).toEqual({ components: [] });
+      expect((await later.finish()).unwrap().last).toMatchObject({ messageId: "m_1" });
+      expect(createdMessageIds).toEqual(["m_1"]);
+      expect(deletedMessageIds).toEqual([]);
     });
 
+    it.each(["cancel", "reanchor", "failed"])(
+      "stays on %s in inline mode, and a later output goes on with it",
+      async (reason) => {
+        const push = 1;
+        const abort = 2;
+        const { recovered, goOn, messages, operations, createdMessageIds, deletedMessageIds } =
+          await recoverDuringOutage({ outputMode: "inline", failedFetches: push + abort });
+        await recovered.push({ type: "text.delta", delta: "recovery" });
+
+        (await recovered.abort(reason)).unwrap();
+        expect(messages.recheckDelayMs()).not.toBeNull();
+
+        const later = goOn();
+        await later.push({ type: "attachment.add", attachment: makeAttachment(1) });
+        await later.push({ type: "text.set", text: "after recovery" });
+        (await later.abort("reanchor")).unwrap();
+
+        expect(createdMessageIds).toEqual(["m_1"]);
+        expect(deletedMessageIds).toEqual([]);
+        expect(
+          operations.flatMap(({ options }) => embedDescriptionsFromOptions(options)).at(-1),
+        ).toBe("after recovery");
+        expect(allUploadedFileNames(operations)).toEqual(["image-1.png"]);
+      },
+    );
+
     it.each([
-      { outputMode: "inline", reason: "cancel" },
-      { outputMode: "inline", reason: "reanchor" },
-      { outputMode: "inline", reason: "failed" },
       { outputMode: "preview", reason: "cancel" },
       { outputMode: "preview", reason: "reanchor" },
       { outputMode: "preview", reason: "failed" },
     ] as const)(
       "is replaced by a message with the buffered output on $reason in $outputMode mode",
       async ({ outputMode, reason }) => {
-        const pushes = 2;
+        const push = 1;
         const abort = 1;
-        const { recovered, createdMessageIds, operations, lastRecoveredEdit } =
-          await recoverDuringOutage({ outputMode, failedFetches: pushes + abort });
+        const { recovered, createdMessageIds, deletedMessageIds, operations } =
+          await recoverDuringOutage({ outputMode, failedFetches: push + abort });
         await recovered.push({ type: "attachment.add", attachment: makeAttachment(1) });
         await recovered.push({ type: "text.delta", delta: "recovery" });
 
@@ -553,8 +582,12 @@ describe.concurrent("Discord initial output", () => {
         expect(
           shown.flatMap((operation) => embedDescriptionsFromOptions(operation.options)).join("\n"),
         ).toContain("after recovery");
-        expect(allUploadedFileNames(shown)).toEqual(reason === "failed" ? [] : ["image-1.png"]);
-        expect(lastRecoveredEdit()?.options).toEqual({ components: [] });
+        // The answer below the steering message has the file, and its end deletes the previews.
+        const isPreviewAboveASteer = outputMode === "preview" && reason === "reanchor";
+        expect(allUploadedFileNames(shown)).toEqual(
+          reason === "failed" || isPreviewAboveASteer ? [] : ["image-1.png"],
+        );
+        expect(deletedMessageIds).toEqual(isPreviewAboveASteer ? [] : ["m_1"]);
       },
     );
   });
@@ -920,6 +953,7 @@ describe.concurrent("output operation failures", () => {
     const result = (await out.finish()).unwrap();
 
     expect(createdMessageIds.length).toBeGreaterThan(1);
+    expect(operations.filter((op) => op.kind === "edit" && op.messageId === "m_1")).toHaveLength(1);
     expect(result.last.messageId).toBe(createdMessageIds.at(-1)!);
     const last = operations.filter((op) => op.messageId === result.last.messageId).at(-1);
     expect(embedDescriptionsFromOptions(last?.options)).toEqual(["hello"]);
@@ -966,7 +1000,7 @@ describe.concurrent("output operation failures", () => {
 
   it("ends the retries of the final reply on a cancel", async () => {
     const waiting = Promise.withResolvers<void>();
-    const { client, sendAttempts } = createFakeDiscordClient({ failSendAt: 2 });
+    const { client, sendAttempts, deletedMessageIds } = createFakeDiscordClient({ failSendAt: 2 });
     const out = createTestOutput(client, {
       retryClock: {
         now: () => 0,
@@ -985,7 +1019,9 @@ describe.concurrent("output operation failures", () => {
     expect((await out.abort("cancel")).status).toBe("ok");
 
     expect((await finished).status).toBe("error");
-    expect(sendAttempts).toHaveLength(2);
+    // The third one repeats the second with its nonce, to find and delete what Discord may have of it.
+    expect(sendAttempts).toHaveLength(3);
+    expect(deletedMessageIds).toHaveLength(1);
   });
 
   it("changes nothing when a cancel arrives after the final reply", async () => {

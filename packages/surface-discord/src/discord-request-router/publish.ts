@@ -7,6 +7,7 @@ import {
   type CorePrimaryLineageV2,
   type RequestQueueMode,
 } from "@stanley2058/lilac-event-bus";
+import { createFreshOnlyLineage } from "@stanley2058/lilac-event-bus/run-primary-lineage";
 import type { BlobHandleV1, BlobStore } from "@stanley2058/lilac-blob-storage";
 import type { CoreConfig } from "@stanley2058/lilac-utils";
 import type { Logger } from "@stanley2058/simple-module-logger";
@@ -21,9 +22,19 @@ import {
   collectCoreRequestInputHandles,
   corePreparedEnvelopeFromCommand,
   RequestDeliveryConflict,
+  type CoreAcceptedRequestWork,
   type CorePreparedRequestEnvelope,
+  type CoreRequestOutputMetadata,
+  type RequestDeliveryCoordinator,
+  type RequestDeliveryInputMessage,
+  type RequestDeliveryPublisher,
   type RequestDeliveryTakeover,
+  type SqliteRequestDeliveryStore,
 } from "@stanley2058/lilac-request-delivery";
+import {
+  formatDiscordMessageRequestId,
+  parseRequestId,
+} from "@stanley2058/lilac-surface-contracts/request-ids";
 import { discordInputMessageIds } from "../discord-input";
 import {
   composeRecentChannelMessages,
@@ -32,6 +43,7 @@ import {
   type RequestCompositionError,
   type RequestCompositionResult,
 } from "../request-composition";
+import type { FindRequestId } from "../request-composition/checkpoint-selection";
 import {
   buildDiscordUserAliasById,
   previewText,
@@ -42,6 +54,19 @@ import {
   deleteRequestBlobHandles,
   type DiscordRequestBlobCleanupFailed,
 } from "@stanley2058/lilac-request-delivery/request-blob-handles";
+
+const RECENT_CHANNEL_MESSAGES = 8;
+
+type CoreRequestDeliveryStore = SqliteRequestDeliveryStore<
+  CorePreparedRequestEnvelope,
+  CoreAcceptedRequestWork,
+  CoreRequestOutputMetadata
+>;
+type CoreRequestDeliveryCoordinator = RequestDeliveryCoordinator<
+  CorePreparedRequestEnvelope,
+  CoreAcceptedRequestWork,
+  CoreRequestOutputMetadata
+>;
 
 export type PublishBusRequestInput = {
   requestDeliveryId: string;
@@ -56,6 +81,8 @@ export type PublishBusRequestInput = {
   modelOverride?: string;
   messages: BusMessageV2[];
   inputHandles: readonly BlobHandleV1[];
+  /** The messages that the request answers. The others in it are context. */
+  inputMessageIds?: readonly string[];
   corePrimaryLineage: CorePrimaryLineageV2;
   originMessage: SurfaceMessage | null;
   raw: unknown;
@@ -75,14 +102,59 @@ export class DiscordRequestPublishAndCleanupFailed extends TaggedError(
 }> {}
 
 export type DiscordRequestDeliveryPort = {
+  /** The request that answers the message, or that the user withdrew the message before it had one. */
+  findMessage(
+    message: DiscordMessageKey,
+  ): ResultType<RequestDeliveryInputMessage | null, DiscordRequestDeliveryFailed>;
+  /** The message gets no request from now on. */
+  withdrawMessage(message: DiscordMessageKey): ResultType<void, DiscordRequestDeliveryFailed>;
+  hasUnfinishedRequest(requestId: string): ResultType<boolean, DiscordRequestDeliveryFailed>;
   prepareAndPublish(input: {
     readonly requestDeliveryId: string;
     readonly requestId: string;
     readonly envelope: CorePreparedRequestEnvelope;
     readonly inputHandles: readonly BlobHandleV1[];
     readonly takesOver?: RequestDeliveryTakeover;
+    readonly inputMessageKeys?: readonly string[];
   }): Promise<ResultType<"already-handled" | undefined, DiscordRequestDeliveryFailed>>;
 };
+
+export type DiscordMessageKey = { readonly channelId: string; readonly messageId: string };
+
+export function createDiscordRequestDelivery(input: {
+  readonly store: Pick<
+    CoreRequestDeliveryStore,
+    "findInputMessage" | "withdrawInputMessage" | "hasUnfinishedRequest"
+  >;
+  readonly coordinator: Pick<CoreRequestDeliveryCoordinator, "prepareAndPublish">;
+  readonly publisher: RequestDeliveryPublisher<CorePreparedRequestEnvelope>;
+}): DiscordRequestDeliveryPort {
+  const failed = (cause: Error) =>
+    new DiscordRequestDeliveryFailed({ cause, message: cause.message });
+  return {
+    findMessage: (message) =>
+      input.store.findInputMessage(formatDiscordMessageRequestId(message)).mapError(failed),
+    withdrawMessage: (message) =>
+      input.store
+        .withdrawInputMessage({
+          messageKey: formatDiscordMessageRequestId(message),
+          withdrawnAt: Date.now(),
+        })
+        .mapError(failed),
+    hasUnfinishedRequest: (requestId) =>
+      input.store.hasUnfinishedRequest(requestId).mapError(failed),
+    async prepareAndPublish(request) {
+      const published = await input.coordinator.prepareAndPublish(request, input.publisher);
+      return published
+        .map(({ status, record }) => {
+          // The record can be that of an earlier request, also when Redis did not say whether it has it.
+          const isEarlier = record.requestId !== request.requestId;
+          return status === "already-published" || isEarlier ? "already-handled" : undefined;
+        })
+        .mapError(failed);
+    },
+  };
+}
 
 export type DiscordRequestPublication = {
   /** An earlier request has this delivery ID, so nothing was published. */
@@ -99,8 +171,34 @@ type DiscordRequestCompositionDependencies = {
   readonly blobStore: BlobStore;
   readonly resourceRegistry: ResourceRegistry;
   readonly messageCache?: DiscordMessageCacheAccess;
-  readonly requestDelivery: DiscordRequestDeliveryPort;
+  readonly requestDelivery: Pick<DiscordRequestDeliveryPort, "prepareAndPublish" | "findMessage">;
 };
+
+type RequestOfMessage = Extract<RequestDeliveryInputMessage, { kind: "request" }>;
+
+export function requestFinder(
+  requestDelivery: Pick<DiscordRequestDeliveryPort, "findMessage">,
+  channelId: string,
+): { findRequestId: FindRequestId; findMissedRequestId: FindRequestId } {
+  const find = (
+    messageId: string,
+    read: (request: RequestOfMessage) => string | undefined,
+  ): string | null | undefined =>
+    requestDelivery.findMessage({ channelId, messageId }).match({
+      ok: (found) => (found?.kind === "request" ? (read(found) ?? null) : null),
+      err: () => undefined,
+    });
+  return {
+    // The summary of a run lacks a message that waited for the run and never reached it.
+    findRequestId: (messageId) =>
+      find(messageId, ({ requestId, isUnread }) => (isUnread ? undefined : requestId)),
+    findMissedRequestId: (messageId) =>
+      find(messageId, ({ missedRequestId }) => {
+        const parsed = missedRequestId === undefined ? null : parseRequestId(missedRequestId);
+        return parsed?.kind === "queued" ? parsed.requestId : missedRequestId;
+      }),
+  };
+}
 
 type DiscordRequestPublishParams<Input> = {
   adapter: SurfaceAdapter;
@@ -186,7 +284,7 @@ async function failDiscordRequestAfterHandleCleanup<
 export async function publishBusRequest(params: {
   logger: Logger;
   blobStore: Pick<BlobStore, "delete">;
-  requestDelivery: DiscordRequestDeliveryPort;
+  requestDelivery: Pick<DiscordRequestDeliveryPort, "prepareAndPublish">;
   input: PublishBusRequestInput;
 }): Promise<
   ResultType<
@@ -249,6 +347,9 @@ export async function publishBusRequest(params: {
     envelope: envelope.value,
     inputHandles: collectCoreRequestInputHandles(envelope.value),
     ...(params.input.takesOver ? { takesOver: params.input.takesOver } : {}),
+    inputMessageKeys: params.input.inputMessageIds?.map((messageId) =>
+      formatDiscordMessageRequestId({ channelId: params.input.sessionId, messageId }),
+    ),
   });
   // The history of a message that is handled again can differ from the first time.
   return published.tryRecover((error) =>
@@ -262,7 +363,10 @@ async function publishComposition(
   params: DiscordRequestPublishParams<unknown>,
   composition: RequestCompositionResult,
   origin: ResultType<SurfaceMessage | null, RequestCompositionError>,
-  request: Pick<PublishBusRequestInput, "queue" | "triggerType"> & { raw: object },
+  request: Pick<PublishBusRequestInput, "queue" | "triggerType"> & {
+    raw: object;
+    inputMessageIds: readonly string[];
+  },
 ): Promise<ResultType<DiscordRequestPublication, DiscordRequestPublishError>> {
   if (origin.isErr()) {
     return failDiscordRequestAfterHandleCleanup({
@@ -271,6 +375,7 @@ async function publishComposition(
       primary: origin.error,
     });
   }
+  const messageIds = discordInputMessageIds(composition.messages);
   const published = await publishBusRequest({
     logger: params.logger,
     blobStore: params.blobStore,
@@ -288,6 +393,7 @@ async function publishComposition(
       modelOverride: params.input.modelOverride,
       messages: composition.messages,
       inputHandles: composition.inputHandles,
+      inputMessageIds: [...new Set(request.inputMessageIds)].filter((id) => messageIds.has(id)),
       corePrimaryLineage: composition.corePrimaryLineage,
       originMessage: origin.value,
       raw: request.raw,
@@ -295,7 +401,7 @@ async function publishComposition(
   });
   return published.map((outcome) => ({
     alreadyHandled: outcome === "already-handled",
-    messageIds: [...discordInputMessageIds(composition.messages)],
+    messageIds: [...messageIds],
   }));
 }
 
@@ -307,6 +413,7 @@ function compositionRaw(
   return {
     triggerType,
     chainMessageIds: composition.chainMessageIds,
+    promptMessageIds: composition.promptMessageIds,
     mergedGroups: composition.mergedGroups,
     participantUserIds: uniqueNonEmptyStrings(
       composition.mergedGroups.map((group) => group.authorId),
@@ -325,10 +432,13 @@ export async function publishComposedRequest(
     transformTriggerUserText?: (text: string) => string;
     transformUserTextForMessageId?: string;
     endedRequestId?: string;
+    /** Messages that need no request of their own if the prompt has them. */
+    waitingMessageIds?: readonly string[];
   }>,
 ): Promise<ResultType<DiscordRequestPublication, DiscordRequestPublishError>> {
   const self = await params.adapter.getSelf();
   const discordUserAliasById = buildDiscordUserAliasById(params.cfg);
+  const currentMessageIds = params.input.currentMessageIds ?? [params.input.msgRef.messageId];
 
   const composed = await composeRequestMessages(params.adapter, {
     platform: "discord",
@@ -342,7 +452,8 @@ export async function publishComposedRequest(
     ingressMessages: params.input.ingressMessages,
     currentRequestId: params.input.requestId,
     endedRequestId: params.input.endedRequestId,
-    currentMessageIds: params.input.currentMessageIds ?? [params.input.msgRef.messageId],
+    ...requestFinder(params.requestDelivery, params.input.sessionId),
+    currentMessageIds,
     discordUserAliasById,
     transformUserText: params.input.transformTriggerUserText,
     transformUserTextForMessageId: params.input.transformUserTextForMessageId,
@@ -361,6 +472,7 @@ export async function publishComposedRequest(
     queue: params.input.queue,
     triggerType: params.input.triggerType,
     raw: compositionRaw(composed.value, self.userId, params.input.triggerType),
+    inputMessageIds: [...currentMessageIds, ...(params.input.waitingMessageIds ?? [])],
   });
 }
 
@@ -374,6 +486,8 @@ export async function publishActiveChannelPrompt(
     transformTriggerUserText?: (text: string) => string;
     transformUserTextForMessageId?: string;
     endedRequestId?: string;
+    /** Messages that need no request of their own if the prompt has them. */
+    waitingMessageIds?: readonly string[];
   }>,
 ): Promise<ResultType<DiscordRequestPublication, DiscordRequestPublishError>> {
   const { triggerMsgRef, triggerType } = params.input;
@@ -386,6 +500,8 @@ export async function publishActiveChannelPrompt(
 
   const self = await params.adapter.getSelf();
   const discordUserAliasById = buildDiscordUserAliasById(params.cfg);
+  const currentMessageIds =
+    params.input.currentMessageIds ?? (triggerMsgRef ? [triggerMsgRef.messageId] : []);
 
   const composed = await composeRecentChannelMessages(params.adapter, {
     platform: "discord",
@@ -393,7 +509,7 @@ export async function publishActiveChannelPrompt(
     botUserId: self.userId,
     botName: params.cfg.surface.discord.botName,
     botMentionNames: params.input.botMentionNames,
-    limit: 8,
+    limit: Math.max(RECENT_CHANNEL_MESSAGES, currentMessageIds.length),
     transcriptStore: params.transcriptStore,
     blobStore: params.blobStore,
     resourceRegistry: params.resourceRegistry,
@@ -401,8 +517,8 @@ export async function publishActiveChannelPrompt(
     ingressMessages: params.input.ingressMessages,
     currentRequestId: params.input.requestId,
     endedRequestId: params.input.endedRequestId,
-    currentMessageIds:
-      params.input.currentMessageIds ?? (triggerMsgRef ? [triggerMsgRef.messageId] : []),
+    ...requestFinder(params.requestDelivery, params.input.sessionId),
+    currentMessageIds,
     discordUserAliasById,
     transformUserText: params.input.transformTriggerUserText,
     transformUserTextForMessageId: params.input.transformUserTextForMessageId,
@@ -422,6 +538,7 @@ export async function publishActiveChannelPrompt(
     queue: "prompt",
     triggerType: triggerType ?? "active",
     raw: compositionRaw(composed.value, self.userId, triggerType ?? "active"),
+    inputMessageIds: [...currentMessageIds, ...(params.input.waitingMessageIds ?? [])],
   });
 }
 
@@ -431,6 +548,7 @@ export async function publishSingleMessage(
     msgRef: MsgRef;
     ingressMessage?: SurfaceMessage;
     transformUserText?: (text: string) => string;
+    contextNotice?: string;
     raw?: Record<string, unknown>;
   }>,
 ): Promise<ResultType<DiscordRequestPublication, DiscordRequestPublishError>> {
@@ -457,19 +575,31 @@ export async function publishSingleMessage(
     transformUserText: params.input.transformUserText,
   });
   if (composed.isErr()) return Result.err(composed.error);
-  const composition = composed.value;
-  if (!composition) return Result.ok({ alreadyHandled: false, messageIds: [] });
+  if (!composed.value) return Result.ok({ alreadyHandled: false, messageIds: [] });
+  // A saved projection holds only the user's text. This notice belongs to the fallback prompt.
+  const composition: RequestCompositionResult = params.input.contextNotice
+    ? {
+        ...composed.value,
+        messages: [
+          { role: "user", content: params.input.contextNotice },
+          ...composed.value.messages,
+        ],
+        corePrimaryLineage: createFreshOnlyLineage("missing-channel-context"),
+      }
+    : composed.value;
   const surfaceMessageResult = ingressMessage
     ? Result.ok(ingressMessage)
     : await params.adapter.readMsg(params.input.msgRef);
   return publishComposition(params, composition, surfaceMessageResult, {
     queue: params.input.queue,
     triggerType: "active",
+    inputMessageIds: [params.input.msgRef.messageId],
     raw: {
       triggerType: "active",
       ...(params.input.queue === "prompt"
         ? { chainMessageIds: [params.input.msgRef.messageId] }
         : {}),
+      promptMessageIds: composition.promptMessageIds,
       participantUserIds: uniqueNonEmptyStrings([surfaceMessageResult.unwrapOr(null)?.userId], {
         exclude: self.userId,
       }),

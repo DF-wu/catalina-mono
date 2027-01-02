@@ -19,6 +19,7 @@ import {
   createConfiguredGithubSurfaceRuntimeDescriptor,
   createGithubRelayPolicy,
 } from "@stanley2058/lilac-surface-github/github-runtime-descriptor";
+import type { SqliteAnswerStore } from "@stanley2058/lilac-request-delivery/answer-store";
 import { subagentMessages } from "@stanley2058/lilac-surface-native/subagents";
 import {
   SurfaceRuntimeRegistry,
@@ -57,6 +58,7 @@ export type ComposeBuiltinSurfaceRuntimesInput = {
   readonly githubAppCredentialsAvailable: boolean;
   readonly hasPublishedRequest: GithubPublishedRequestLookup;
   readonly getTranscriptStore: () => TranscriptStore | undefined;
+  readonly answers?: SqliteAnswerStore;
   readonly getConfig: () => Promise<CoreConfig>;
   readonly logger: BuiltinSurfaceRuntimeLogger;
   readonly reportFatalError: (error: Error) => void;
@@ -108,6 +110,7 @@ export function composeBuiltinSurfaceRuntimes(input: ComposeBuiltinSurfaceRuntim
                       policy,
                       subscriptionId: id,
                       transcriptStore: input.getTranscriptStore(),
+                      answers: input.answers,
                       reportFatalError: input.reportFatalError,
                     });
                     input.logger.debug("bridgeBusToAdapter started", {
@@ -151,6 +154,7 @@ export function composeBuiltinSurfaceRuntimes(input: ComposeBuiltinSurfaceRuntim
                 policy,
                 subscriptionId: id,
                 transcriptStore: input.getTranscriptStore(),
+                answers: input.answers,
                 reportFatalError: input.reportFatalError,
               });
               input.logger.debug("GitHub output relay started", {

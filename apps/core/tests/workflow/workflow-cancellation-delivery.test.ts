@@ -341,6 +341,13 @@ it.concurrent("delivers persisted cancellation intents through Redis and dedupli
       "cmd.request",
       { mode: "fanout", subscriptionId: "workflow-cancellations" },
       async (message) => {
+        if (message.type !== lilacEventTypes.CmdRequestMessage) return Result.ok(undefined);
+        // As the runner does. The bus removes the entry soon, and an open request without one is published again.
+        const taken = await f.coordinator.handleDelivery(
+          message.data.requestDeliveryId,
+          message.id,
+        );
+        expect(taken.disposition).toBe("accepted");
         messages.push(message);
         if (messages.length === 2) received.resolve();
         return Result.ok(undefined);
@@ -451,7 +458,9 @@ for (const historicalVersion of [26, 27]) {
       const previousWait = store.getWait("run-1", "sleep").unwrap();
       store.close();
       // Remove exactly the additive migrations after the supported blob baseline.
-      db.run(`DROP INDEX idx_workflow_runs_origin_user;
+      db.run(`DROP TRIGGER workflow_run_card_due;
+        DELETE FROM workflow_schema_migrations WHERE version = 30;
+        DROP INDEX idx_workflow_runs_origin_user;
         DELETE FROM workflow_schema_migrations WHERE version = 29;
         DROP TRIGGER workflow_operation_cancellation_intent;
         DROP TABLE workflow_cancellation_outbox;
@@ -470,7 +479,7 @@ for (const historicalVersion of [26, 27]) {
           .get()?.version;
       expect(schemaVersion()).toBe(historicalVersion);
       store = new DurableWorkflowStore(file);
-      expect(schemaVersion()).toBe(29);
+      expect(schemaVersion()).toBe(30);
       expect(store.getRun("run-1").unwrap()).toEqual(previousRun);
       expect(store.getWait("run-1", "sleep").unwrap()).toEqual(previousWait);
       resolver = new WorkflowWaitResolver({

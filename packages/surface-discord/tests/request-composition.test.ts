@@ -1614,6 +1614,7 @@ describe("request-composition active channel burst rules", () => {
         updatedTs: 0,
         messages: [{ role: "user", content: "PERSISTED_CHECKPOINT" }],
         contextMeta: { type: "compaction", formatVersion: 1 },
+        promptMessageIds: ["old-user"],
       };
     });
 
@@ -2241,6 +2242,27 @@ describe("request-composition of answers and the messages that joined them", () 
       expect(occurrences(text, "EARLY")).toBe(1);
     },
   );
+
+  it.each([
+    ["got a reaction", early, ["🎉"]],
+    ["got a user with another name", { ...early, userName: "renamed" }, []],
+  ])("has a message once that joined and then %s", async (_, now, reactions) => {
+    const joined = { role: "user" as const, content: await composeUserText(early) };
+    const adapter = new ChannelAdapter([question, slowAnswer, now, unrelated]);
+    spyOn(adapter, "listReactions").mockImplementation(async ({ messageId }) =>
+      Result.ok(messageId === early.ref.messageId ? reactions : []),
+    );
+    const out = await composeChannel(adapter, {
+      limit: 8,
+      transcriptStore: transcriptStoreFor(({ messageId }) =>
+        messageId === slowAnswer.ref.messageId
+          ? { ...slowTranscript, messages: [said("SLOW"), joined] }
+          : null,
+      ),
+      triggerMsgRef: unrelated.ref,
+    });
+    expect(occurrences(combinedText(out.messages), "EARLY")).toBe(1);
+  });
 
   it("has a message once when it calls the bot by its second alias", async () => {
     const routed = await composeUserText({ ...early, text: "<@helper> EARLY" });

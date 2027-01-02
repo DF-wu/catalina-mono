@@ -153,8 +153,11 @@ accept the candidate as the answer. A different `resultRun` on a matching wait i
 | `job` stop | Detaches and suppresses the wake. T3 work continues. |
 
 [Normal job limits](../../../PROJECT.md#background-jobs)
-apply. Busy sessions receive events at a turn boundary. Idle wakes are at least once, subject to
-the wake budget and continued access to the native thread or Discord origin message.
+apply. Busy sessions receive events at a turn boundary. Service completions can wake an idle session beyond
+ten consecutive deliveries. Stop holds wakes until a person writes again. Core records acceptance
+and checks for an unfinished wake before starting another one. A missing Discord origin message
+can leave a wake without a reply target. Verify the current thread and permissions after recovery.
+Workflow watches use `await` and do not start an idle wake.
 
 The Native integration test needs an isolated Redis database in `REDIS_URL`. The tests use a
 scripted model and a fake MCP transport. No T3 server or provider access is needed.

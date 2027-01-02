@@ -3,6 +3,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { generatedMessageMetadata } from "@stanley2058/lilac-agent/generated-message";
 import { Result } from "better-result";
 import { z } from "zod";
 import {
@@ -20,9 +21,7 @@ import {
 } from "../../event-bus/tests/helpers/result-raw-bus";
 import { DurableWorkflowStore } from "../src/durable-workflow-store";
 import { WorkflowEngine } from "../src/workflow-engine";
-import { sendPendingCancellations } from "../src/workflow-run-cancel";
 import { canonicalJsonSha256 } from "../src/workflow-definition";
-import { WORKFLOW_MANUAL_RECONCILIATION_DETAIL } from "../src/workflow-domain";
 import { readWorkflowValueArtifact } from "../src/workflow-artifact-store";
 import { openWorkflowHarness } from "./helpers/workflow-harness";
 import { operation } from "./helpers/workflow-records";
@@ -44,6 +43,8 @@ import {
   firstOperationId,
 } from "./workflow-engine-fixtures";
 import { waitFor } from "./helpers/workflow-wait";
+
+type EngineOptions = ConstructorParameters<typeof WorkflowEngine>[0];
 
 describe("WorkflowEngine", () => {
   it("creates a reply wait in the initiating Telegram topic", async () => {
@@ -141,61 +142,52 @@ describe("WorkflowEngine", () => {
       ...store.listPendingLiveParentCompletions("parent-replacement", 100, true).unwrap(),
     ]).toMatchObject([{ runId: "run-1", result: "replacement receipt result" }]);
   });
-  for (const raceWindow of ["handoff", "authorization"] as const) {
-    it(`adopts a receipt committed during the ${raceWindow} dispatch window`, async () => {
-      await using harness = openWorkflowHarness({ Store: HandoffInterceptStore });
-      const { store } = harness;
-      createApprovedRun(store);
-      let captured: ReturnType<typeof claimDispatch> | undefined;
-      const first = harness.engine({
-        subscriptionId: `${raceWindow}-receipt-first`,
-        now: () => 10,
-        dispatchAgentRequest: async (request) => {
-          captured = claimDispatch(store, request, "handoff-runner", 10);
-          return cancelledOnAbort(request.signal, "stopped");
-        },
-      });
-      let replacementDispatches = 0;
-      const commitReceipt = () => {
-        if (!captured) throw new Error("Missing captured dispatch");
-        expect(
-          store.recordWorkflowRequestTerminal({
-            ...captured,
-            ownerId: "handoff-runner",
-            state: "resolved",
-            output: `${raceWindow} receipt result`,
-            now: 70000,
-          }),
-        ).toBe(true);
-      };
-      const replacement = harness.engine({
-        subscriptionId: `${raceWindow}-receipt-second`,
-        now: () => 70000,
-        createDispatchEpoch:
-          raceWindow === "authorization"
-            ? () => {
-                commitReceipt();
-                return "replacement-dispatch-epoch";
-              }
-            : undefined,
-        dispatchAgentRequest: async () => {
-          replacementDispatches += 1;
-          throw new Error("Replacement must adopt the raced receipt");
-        },
-      });
-      await first.start();
-      await waitFor(() => captured !== undefined);
-      await first.stop();
-      if (raceWindow === "handoff") store.beforeHandoff = commitReceipt;
-      await replacement.start();
-      await waitFor(() =>
-        ["succeeded", "failed"].includes(store.getRun("run-1").unwrap()?.state ?? ""),
-      );
-      expect(store.getRun("run-1").unwrap()?.state).toBe("succeeded");
-      expect(replacementDispatches).toBe(0);
-      expect(store.getRun("run-1").unwrap()?.result).toBe(`${raceWindow} receipt result`);
+  it("adopts a receipt committed just before the engine looks for the request", async () => {
+    await using harness = openWorkflowHarness({ Store: HandoffInterceptStore });
+    const { store } = harness;
+    createApprovedRun(store);
+    let captured: ReturnType<typeof claimDispatch> | undefined;
+    const first = harness.engine({
+      subscriptionId: "handoff-receipt-first",
+      now: () => 10,
+      dispatchAgentRequest: async (request) => {
+        captured = claimDispatch(store, request, "handoff-runner", 10);
+        return cancelledOnAbort(request.signal, "stopped");
+      },
     });
-  }
+    let replacementDispatches = 0;
+    const commitReceipt = () => {
+      if (!captured) throw new Error("Missing captured dispatch");
+      expect(
+        store.recordWorkflowRequestTerminal({
+          ...captured,
+          ownerId: "handoff-runner",
+          state: "resolved",
+          output: "raced receipt result",
+          now: 70000,
+        }),
+      ).toBe(true);
+    };
+    const replacement = harness.engine({
+      subscriptionId: "handoff-receipt-second",
+      now: () => 70000,
+      dispatchAgentRequest: async () => {
+        replacementDispatches += 1;
+        throw new Error("Replacement must adopt the raced receipt");
+      },
+    });
+    await first.start();
+    await waitFor(() => captured !== undefined);
+    await first.stop();
+    store.beforeHandoff = commitReceipt;
+    await replacement.start();
+    await waitFor(() =>
+      ["succeeded", "failed"].includes(store.getRun("run-1").unwrap()?.state ?? ""),
+    );
+    expect(store.getRun("run-1").unwrap()?.state).toBe("succeeded");
+    expect(replacementDispatches).toBe(0);
+    expect(store.getRun("run-1").unwrap()?.result).toBe("raced receipt result");
+  });
   it.each([
     ["shows an adopted request as running when its live owner started it earlier", false],
     ["adopts a request that ends just before the engine listens for it", true],
@@ -273,6 +265,42 @@ describe("WorkflowEngine", () => {
       expect.objectContaining({ queue: "prompt" }),
     );
   });
+  it("stops an agent whose run is paused just before the engine looks for its request", async () => {
+    await using harness = openWorkflowHarness({
+      Store: HandoffInterceptStore,
+      raw: new LiveCapturingRawBus(),
+    });
+    const { store } = harness;
+    createApprovedRun(store);
+    let dispatches = 0;
+    const dispatchAgentRequest: EngineOptions["dispatchAgentRequest"] = async (request) => {
+      dispatches += 1;
+      claimDispatch(store, request, "runner", 10);
+      return cancelledOnAbort(request.signal, "stopped");
+    };
+    const first = harness.engine({ subscriptionId: "pause-first", dispatchAgentRequest });
+    await first.start();
+    await waitFor(() => dispatches === 1);
+    await first.stop();
+    store.releaseClaimsOfEndedProcess();
+    const fatalErrors: Error[] = [];
+    let paused = false;
+    store.beforeHandoff = () => {
+      store.pauseRunAndChildren({ runId: "run-1", now: 20, detail: "Paused" });
+      paused = true;
+    };
+    const second = harness.engine({
+      subscriptionId: "pause-second",
+      dispatchAgentRequest,
+      reportFatalError: (error) => fatalErrors.push(error),
+    });
+    await second.start();
+    await waitFor(() => paused);
+    await second.stop();
+    expect(fatalErrors).toEqual([]);
+    expect(store.getRun("run-1").unwrap()?.state).toBe("paused");
+    expect(dispatches).toBe(1);
+  });
   it("keeps the exact dispatch alive when its receipt commits immediately after pause", async () => {
     await using harness = openWorkflowHarness();
     const { store } = harness;
@@ -326,49 +354,166 @@ describe("WorkflowEngine", () => {
       output: "receipt survived pause",
       usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 },
     });
-    createApprovedRun(store, "run-cancelled-receipt");
-    await waitFor(() => capturedByRun.has("run-cancelled-receipt"));
-    now += 1;
+  });
+  it("starts an agent again that a pause has stopped, with a new request", async () => {
+    await using harness = openWorkflowHarness();
+    const { store } = harness;
+    createApprovedRun(store);
+    const claimed: ReturnType<typeof claimDispatch>[] = [];
+    const engine = harness.engine({
+      subscriptionId: "pause-stops-agent",
+      dispatchAgentRequest: async (request) => {
+        claimed.push(claimDispatch(store, request, "runner", 10));
+        if (claimed.length === 1) return cancelledOnAbort(request.signal, "paused");
+        return { state: "resolved", output: "second start", detail: null, usage: null };
+      },
+    });
+    await engine.start();
+    await waitFor(() => claimed.length === 1);
+    store.pauseRunAndChildren({ runId: "run-1", now: 11, detail: "Paused" });
+    const receipt = { ...claimed[0]!, ownerId: "runner", now: 12 };
     expect(
-      store.pauseRunAndChildren({
-        runId: "run-cancelled-receipt",
-        now,
-        detail: "pause after side effect",
-      })?.state,
-    ).toBe("paused");
-    const cancelledCapture = capturedByRun.get("run-cancelled-receipt");
-    if (!cancelledCapture) throw new Error("Missing cancelled pause dispatch");
-    expect(
-      store.recordWorkflowRequestTerminal({
-        ...cancelledCapture,
-        ownerId: "pause-runner",
-        state: "cancelled",
-        detail: "interrupt raced completed side effect",
-        now,
-      }),
+      store.recordWorkflowRequestTerminal({ ...receipt, state: "cancelled", detail: "stopped" }),
     ).toBe(true);
-    now += 1;
-    expect(
-      store.transitionRun({
-        runId: "run-cancelled-receipt",
-        from: "paused",
-        to: "queued",
-        now,
-      }),
-    ).toBe(false);
-    expect(store.getRun("run-cancelled-receipt").unwrap()).toMatchObject({
-      state: "paused",
-      terminalDetail: WORKFLOW_MANUAL_RECONCILIATION_DETAIL,
+    expect(store.transitionRun({ runId: "run-1", from: "paused", to: "queued", now: 13 })).toBe(
+      true,
+    );
+    await waitFor(() => store.getRun("run-1").unwrap()?.state === "succeeded");
+    expect(store.getRun("run-1").unwrap()?.result).toBe("second start");
+    expect(claimed).toHaveLength(2);
+    expect(claimed[1]?.requestId).not.toBe(claimed[0]?.requestId);
+    expect(store.listOperations("run-1").unwrap()[0]).toMatchObject({
+      attempt: 1,
+      requestId: claimed[1]?.requestId,
     });
-    expect(store.listOperations("run-cancelled-receipt").unwrap()[0]).toMatchObject({
-      state: "blocked",
-      attempt: 0,
-      requestId: cancelledCapture.requestId,
-      error: WORKFLOW_MANUAL_RECONCILIATION_DETAIL,
+  });
+  it("keeps waiting for an agent whose runner has not shown life for long", async () => {
+    await using harness = openWorkflowHarness({ raw: new LiveCapturingRawBus() });
+    const { store } = harness;
+    createApprovedRun(store);
+    let now = 10;
+    const claimed: ReturnType<typeof claimDispatch>[] = [];
+    const first = harness.engine({
+      subscriptionId: "silent-runner-first",
+      now: () => now,
+      dispatchAgentRequest: async (request) => {
+        claimed.push(claimDispatch(store, request, "runner", now));
+        return cancelledOnAbort(request.signal, "stopped");
+      },
     });
-    // test-wait-justification: crosses several engine poll intervals to prove terminal receipts prevent redispatch
-    await Bun.sleep(25);
-    expect(dispatches).toBe(2);
+    await first.start();
+    await waitFor(() => claimed.length === 1);
+    await first.stop();
+    now += 60 * 60_000;
+    const adopted: { publishRequest: boolean; dispatchEpoch: string }[] = [];
+    const second = harness.engine({
+      subscriptionId: "silent-runner-second",
+      now: () => now,
+      dispatchAgentRequest: async ({ publishRequest, dispatchEpoch }) => {
+        adopted.push({ publishRequest, dispatchEpoch });
+        return { state: "resolved", output: "done", detail: null, usage: null };
+      },
+    });
+    await second.start();
+    await waitFor(() => store.getRun("run-1").unwrap()?.state === "succeeded");
+    expect(adopted).toEqual([{ publishRequest: false, dispatchEpoch: claimed[0]!.dispatchEpoch }]);
+  });
+  it("keeps the model of an agent whose runner gave its request up when the default has changed", async () => {
+    await using harness = openWorkflowHarness({ raw: new LiveCapturingRawBus() });
+    const { store } = harness;
+    createApprovedRun(store);
+    const select = (model: string) => () => ({
+      model,
+      reasoning: null,
+      request: {
+        spec: model,
+        provider: "provider",
+        modelId: model,
+        reasoningDisplay: "simple" as const,
+      },
+    });
+    let request: ReturnType<typeof claimDispatch> | undefined;
+    const first = harness.engine({
+      subscriptionId: "changed-model-first",
+      validateAgentSelection: select("provider/model-a"),
+      dispatchAgentRequest: async (input) => {
+        request = claimDispatch(store, input, "runner", 10);
+        return cancelledOnAbort(input.signal, "stopped");
+      },
+    });
+    await first.start();
+    await waitFor(() => request !== undefined);
+    await first.stop();
+    expect(store.expireWorkflowRequest(request!.requestId, 11)).toBe(true);
+    store.releaseClaimsOfEndedProcess();
+    const models: string[] = [];
+    const second = harness.engine({
+      subscriptionId: "changed-model-second",
+      validateAgentSelection: select("provider/model-b"),
+      dispatchAgentRequest: async ({ policy }) => {
+        models.push(policy.resolvedModelRequest.spec);
+        return { state: "resolved", output: "done", detail: null, usage: null };
+      },
+    });
+    await second.start();
+    await waitFor(() => ["succeeded", "failed"].includes(store.getRun("run-1").unwrap()!.state));
+    expect(store.getRun("run-1").unwrap()?.state).toBe("succeeded");
+    expect(models).toEqual(["provider/model-a"]);
+  });
+  it("cancels the agents of a run that is paused from its card", async () => {
+    await using harness = openWorkflowHarness({ raw: new LiveCapturingRawBus() });
+    const { store } = harness;
+    const target = { platform: "discord", channelId: "channel-1", replyToMessageId: null } as const;
+    createApprovedRun(store, "run-1", { progressTarget: target });
+    let request: ReturnType<typeof claimDispatch> | undefined;
+    const engine = harness.engine({
+      subscriptionId: "pause-from-card",
+      dispatchAgentRequest: async (input) => {
+        request = claimDispatch(store, input, "runner", 10);
+        return cancelledOnAbort(input.signal, "paused");
+      },
+    });
+    await engine.start();
+    await waitFor(() => request !== undefined);
+    await engine.stop();
+    const tokenSha256 = "e".repeat(64);
+    const messageRef = { platform: "discord", channelId: "channel-1", messageId: "card" } as const;
+    store.upsertSurfaceBinding({
+      runId: "run-1",
+      target,
+      messageRef,
+      lastRenderedSha256: null,
+      lastError: null,
+      retryCount: 0,
+      nextAttemptAt: null,
+      permanentFailure: null,
+      createdAt: 10,
+      updatedAt: 10,
+    });
+    store.createSurfaceAction({
+      actionId: "action-1",
+      tokenSha256,
+      runId: "run-1",
+      kind: "pause",
+      expectedPlatform: "discord",
+      expectedUserId: "user-1",
+      expectedMessageRef: messageRef,
+      expiresAt: 100,
+      consumedAt: null,
+      consumedByPlatform: null,
+      consumedByUserId: null,
+      createdAt: 10,
+    });
+    const applied = store.applySurfaceAction({
+      tokenSha256,
+      platform: "discord",
+      userId: "user-1",
+      messageRef,
+      now: 20,
+    });
+    expect(applied.unwrap().status).toBe("applied");
+    expect(store.pendingCancellations()).toMatchObject([{ requestId: request!.requestId }]);
+    expect(store.getRun("run-1").unwrap()).toMatchObject({ state: "paused", claimedBy: null });
   });
   it("stops only the local sandbox after lease loss without interrupting successor requests", async () => {
     const raw = new CapturingRawBus();
@@ -726,6 +871,59 @@ describe("WorkflowEngine", () => {
     expect(store.getRun("run-1").unwrap()?.result).toBe("continued");
   });
 
+  it("gives the agents that already run their places before it starts others", async () => {
+    await using harness = openWorkflowHarness();
+    const { store } = harness;
+    createApprovedRun(store, "run-1", { maxTotalAgents: 5, maxOutputBytes: 200_000 });
+    const source = workflowSource(
+      "agent",
+      `const options = { profile: "explore" };
+    await Promise.all([
+      agent("a", options).then(() => agent("waits", options)),
+      agent("b", options).then(() => agent("runs 1", options)),
+      agent("runs 2", options),
+    ]);
+    return "done";`,
+    );
+    const loadSnapshot = async () => source;
+    const dispatched = (): string[] =>
+      store
+        .listOperations("run-1")
+        .unwrap()
+        .filter(({ state }) => state === "dispatched")
+        .map(({ input }) => (input as { prompt: string }).prompt)
+        .toSorted();
+    const first = harness.engine({
+      subscriptionId: "places-first",
+      loadSnapshot,
+      dispatchAgentRequest: async ({ prompt, signal }) => {
+        if (prompt.startsWith("runs")) return await cancelledOnAbort(signal, "stopped");
+        // The chain of "b" goes on first, so its next agent is in front of the one that waits.
+        if (prompt === "a") await waitFor(() => dispatched().includes("runs 2"));
+        // To load a large answer takes longer, so the replay asks for "waits" before it asks for "runs 1".
+        const output = prompt === "b" ? "b".repeat(150_000) : prompt;
+        return { state: "resolved", output, detail: null, usage: null };
+      },
+    });
+    await first.start();
+    await waitFor(() => dispatched().join() === "runs 1,runs 2");
+    await first.stop();
+    store.releaseClaimsOfEndedProcess();
+
+    const started: string[] = [];
+    const second = harness.engine({
+      subscriptionId: "places-second",
+      loadSnapshot,
+      dispatchAgentRequest: async ({ prompt }) => {
+        started.push(prompt);
+        if (prompt.startsWith("runs")) await waitFor(() => started.length >= 2);
+        return { state: "resolved", output: prompt, detail: null, usage: null };
+      },
+    });
+    await second.start();
+    await waitFor(() => store.getRun("run-1").unwrap()?.state === "succeeded");
+    expect(started.at(-1)).toBe("waits");
+  });
   it("fails operations that exceed configured output limits", async () => {
     await using harness = openWorkflowHarness();
     const { store } = harness;
@@ -807,40 +1005,6 @@ describe("WorkflowEngine", () => {
     });
     expect(runArtifact.status).toBe("ok");
     if (runArtifact.status === "ok") expect(runArtifact.value).toBe(largeOutput);
-  });
-  it("sends no cancel for a run that resumed while an earlier one was sent", async () => {
-    const intents = ["first", "second", "third"].map((name) => ({
-      requestId: name,
-      sessionId: "session",
-      deliveryId: name,
-      dispatchEpoch: null,
-    }));
-    const outbox = new Set(intents.map(({ deliveryId }) => deliveryId));
-    const sent: (string | undefined)[] = [];
-    const failures = await sendPendingCancellations(
-      {
-        pendingCancellations: () => intents,
-        hasPendingCancellation: (id) => outbox.has(id),
-        completeCancellation: (id) => void outbox.delete(id),
-      },
-      {
-        ...createLilacBus(new CapturingRawBus()),
-        publish: async (type, _data, options) => {
-          sent.push(options?.headers?.["request_id"]);
-          outbox.delete("second");
-          return Result.err(
-            new EventPublishTransportFailed({
-              cause: new Error("Connection is closed."),
-              eventType: type,
-              message: "Event publish failed",
-            }),
-          );
-        },
-      },
-    );
-    expect(sent).toEqual(["first", "third"]);
-    expect([...outbox]).toEqual(["first", "third"]);
-    expect(failures).toHaveLength(2);
   });
   it("sends one cancel for each agent that a cancelled run still has", async () => {
     const dbPath = join(tmpdir(), `workflow-engine-cancel-${crypto.randomUUID()}.sqlite`);
@@ -938,10 +1102,16 @@ describe("WorkflowEngine", () => {
     };
     const prompts = () =>
       raw.messages.flatMap(({ type, data, headers }) => {
-        const message = data as { queue?: string; requestDeliveryId: string };
+        const message = data as {
+          queue?: string;
+          requestDeliveryId: string;
+          messages: Parameters<typeof generatedMessageMetadata>[0][];
+        };
         if (type !== lilacEventTypes.CmdRequestMessage || message.queue !== "prompt") return [];
         const epoch = headers?.["workflow_dispatch_epoch"];
-        return [{ deliveryId: message.requestDeliveryId, epoch, request: headers?.["request_id"] }];
+        const request = headers?.["request_id"];
+        const notices = message.messages.slice(1).map(generatedMessageMetadata);
+        return [{ deliveryId: message.requestDeliveryId, epoch, request, notices }];
       });
     const cancelled = () =>
       raw.messages.flatMap(({ type, data, headers }) =>
@@ -965,23 +1135,24 @@ describe("WorkflowEngine", () => {
 
       await engine.stop();
       pause();
-      expect(store.pendingCancellations()).toHaveLength(1);
       resume();
-      expect(store.pendingCancellations()).toEqual([]);
+      expect(store.pendingCancellations()).toHaveLength(1);
       engine = await start();
       await waitFor(() => prompts().length === 3);
-      expect(cancelled()).toEqual([]);
+      expect(cancelled()).toEqual([prompts()[0]?.request]);
 
       pause();
-      await waitFor(() => store.pendingCancellations().length === 0);
-      expect(cancelled()).toEqual([prompts()[0]?.request]);
       resume();
       await waitFor(() => prompts().length === 4);
-      // Each pause can have cancelled the request that no runner had yet.
       const [first, , second, third] = prompts();
-      expect(new Set([first?.request, second?.request, third?.request]).size).toBe(1);
-      expect(new Set([first?.epoch, second?.epoch, third?.epoch]).size).toBe(3);
+      expect(cancelled()).toEqual([first?.request, second?.request]);
+      expect(new Set([first?.request, second?.request, third?.request]).size).toBe(3);
       expect(new Set([first?.deliveryId, second?.deliveryId, third?.deliveryId]).size).toBe(3);
+      expect(first?.notices).toEqual([]);
+      expect(second?.notices).toEqual([
+        { version: 1, kind: "restart_notice", id: second?.request },
+      ]);
+      expect(third?.notices).toEqual([{ version: 1, kind: "restart_notice", id: third?.request }]);
     } finally {
       await engine.stop();
       await bus.close();
@@ -1018,7 +1189,6 @@ describe("WorkflowEngine", () => {
     await waitFor(
       () => store.listOperations("run-1", { state: "dispatched" }).unwrap().length === 1,
     );
-    expect(store.listOperations("run-1").unwrap()[0]?.attempt).toBe(0);
     expect(store.transitionRun({ runId: "run-1", from: "paused", to: "queued", now: 11 })).toBe(
       true,
     );
@@ -1104,8 +1274,6 @@ describe("WorkflowEngine", () => {
       expect(store.claimWorkflowRequest({ ...runner, now: Date.now() })).toBe(true);
 
       raw.goAway();
-      const failedSubscriptions = raw.failedOutputSubscriptions;
-      await waitFor(() => raw.failedOutputSubscriptions > failedSubscriptions);
       idleTimers.at(-1)!();
       expect(
         store.recordWorkflowRequestTerminal({
@@ -1124,7 +1292,7 @@ describe("WorkflowEngine", () => {
       await waitFor(() =>
         raw.messages.some(({ type }) => type === lilacEventTypes.EvtWorkflowResultReady),
       );
-      expect(raw.outputSubscriptions).toBeGreaterThan(1);
+      expect(raw.outputSubscriptions).toBe(1);
       const commands = raw.messages.filter(
         ({ type }) => type === lilacEventTypes.CmdRequestMessage,
       );
@@ -1303,8 +1471,8 @@ describe("WorkflowEngine", () => {
             if (!operation) throw new Error("Missing idle operation");
             const dispatch = store.getWorkflowRequestDispatchHandoff({
               requestId,
-              now: Date.now(),
-              staleAfterMs: 60000,
+              runId: operation.runId,
+              operationId: operation.operationId,
             });
             if (dispatch.status !== "live") throw new Error("Missing live idle dispatch");
             const recorded = store.recordWorkflowRequestTerminal({

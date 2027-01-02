@@ -1,0 +1,15 @@
+scenario: native
+cases: 300
+A user stops a run. The store ends its message, but the runner goes on. `stopped-turn-stays-stopped` must notice.
+
+diff --git a/packages/surface-native/src/execution.ts b/packages/surface-native/src/execution.ts
+index 71798cb02..799b99ddc 100644
+--- a/packages/surface-native/src/execution.ts
++++ b/packages/surface-native/src/execution.ts
+@@ -997,5 +997,5 @@ export function createNativeExecution(options: {
+       options.jobs?.holdWakes(nativeSessionId(threadId));
+       cancelingThreads.set(threadId, (cancelingThreads.get(threadId) ?? 0) + 1);
+-      const canceled = await runner.cancelNativeSession(nativeSessionId(threadId), stopped);
++      const canceled: ResultType<void, Error> = Result.ok(undefined);
+       const remaining = (cancelingThreads.get(threadId) ?? 1) - 1;
+       if (remaining) cancelingThreads.set(threadId, remaining);

@@ -1,11 +1,20 @@
 import type { NativeClerkAuthenticator } from "./auth-clerk";
 import type { NativeAuthError } from "./auth";
 import { agentIdentity, nativeUserDisplay } from "@stanley2058/lilac-native-store/identity";
-import { readPreviewPrefix, textPreview } from "./resource-preview";
+import { previewErrorStatus, readPreviewPrefix, textPreview } from "./resource-preview";
 import { isHeic } from "@stanley2058/lilac-transcript/resource/heic";
 import { classifyResourcePrefix } from "@stanley2058/lilac-transcript/resource/resource-mime";
 import type { PersistedDataError } from "@stanley2058/lilac-utils";
-import { materializeBlobRead, type BlobStore } from "@stanley2058/lilac-blob-storage";
+import {
+  BlobAdapterFailure,
+  BlobReadSourceFailure,
+  BlobResolveTimeout,
+  materializeBlobRead,
+  type BlobReadError,
+  type BlobReadTerminalError,
+  type BlobResolveError,
+  type BlobStore,
+} from "@stanley2058/lilac-blob-storage";
 import type { ExternalFile } from "./search-external";
 import { Result, TaggedError, type Result as ResultType } from "better-result";
 
@@ -19,6 +28,7 @@ import {
 } from "@stanley2058/lilac-transcript/resource/contracts";
 import {
   ResourceNotFound,
+  type ResourceAccessError,
   type ResourceStoreFailure,
 } from "@stanley2058/lilac-transcript/resource/errors";
 import {
@@ -91,6 +101,9 @@ export interface NativeUploadStore {
     threadId: string,
     edit?: boolean,
   ): NativeStateResult<NativeThreadRecord>;
+  hasPendingOutput(
+    output: NonNullable<NativeUploadRecord["pendingOutput"]>,
+  ): NativeStateResult<boolean>;
   reserveUpload(
     actorId: string,
     input: {
@@ -99,6 +112,7 @@ export interface NativeUploadStore {
       mediaType: string;
       size: number;
       commandId?: string;
+      pendingOutput?: NativeUploadRecord["pendingOutput"];
     },
   ): NativeStateResult<NativeUploadRecord>;
   getUpload(uploadId: string): NativeStateResult<NativeUploadRecord>;
@@ -128,7 +142,12 @@ export interface NativeResourceReferences {
   >;
 }
 
+const NOTHING_SENT = { furthest: 0, total: 0 };
+const REPEATED_FILES = 2;
+
 export class NativeResourceService {
+  /** What the tries of each unfinished upload have sent since Core started. */
+  readonly #sent = new Map<string, { readonly furthest: number; readonly total: number }>();
   readonly #active = new Map<
     string,
     { controller: AbortController; completion: Promise<NativeResult<NativeUploadRecord>> }
@@ -162,6 +181,7 @@ export class NativeResourceService {
       mediaType: string;
       size: number;
       commandId?: string;
+      pendingOutput?: NativeUploadRecord["pendingOutput"];
     },
   ): NativeResult<NativeUploadRecord> {
     if (this.#stopped) return Result.err(nativeFailure("stale", "Uploads are shutting down"));
@@ -186,13 +206,19 @@ export class NativeResourceService {
   async ingest(
     actorId: string,
     threadId: string,
-    input: { filename: string; mediaType: string; bytes: Uint8Array },
+    input: {
+      filename: string;
+      mediaType: string;
+      bytes: Uint8Array;
+      pendingOutput?: NativeUploadRecord["pendingOutput"];
+    },
   ): Promise<NativeResult<NativeUploadRecord>> {
     const reservation = this.reserve(actorId, {
       threadId,
       filename: input.filename,
       mediaType: input.mediaType,
       size: input.bytes.byteLength,
+      pendingOutput: input.pendingOutput,
     });
     const upload = reservation.unwrapOr(null);
     if (!upload) return reservation;
@@ -355,34 +381,6 @@ export class NativeResourceService {
           resourceId: record.resourceId,
         })
         .mapError(() => nativeFailure("sqlite", "File ownership could not be stored"));
-      const adopted = yield* Result.await(
-        this.dependencies.blobs
-          .adopt(transfer.handle)
-          .then((result) =>
-            result.mapError(() => nativeFailure("invalid", "Uploaded bytes are unavailable")),
-          ),
-      );
-      const attachment = this.dependencies.resources.compareAndSwapCache({
-        resourceId: record.resourceId,
-        ...(record.cache ? { expected: record.cache } : {}),
-        next: { blob: adopted, cachedAt: this.#now() },
-      });
-      const attached = attachment.match({
-        ok: (value) => value.kind === "attached",
-        err: () => false,
-      });
-      if (!attached) {
-        yield* Result.await(
-          this.dependencies.blobs
-            .delete(adopted)
-            .then((result) =>
-              result.mapError(() =>
-                nativeFailure("sqlite", "Discarded upload bytes could not be released"),
-              ),
-            ),
-        );
-        return Result.err(nativeFailure("stale", "File was removed while uploading"));
-      }
       if (record.cache && record.cache.blob.objectId !== blob.objectId)
         yield* Result.await(
           this.dependencies.blobs
@@ -393,6 +391,26 @@ export class NativeResourceService {
               ),
             ),
         );
+      const attachment = this.dependencies.resources.compareAndSwapCache({
+        resourceId: record.resourceId,
+        ...(record.cache ? { expected: record.cache } : {}),
+        next: { blob, cachedAt: this.#now() },
+      });
+      const attached = attachment.match({
+        ok: (value) => value.kind === "attached",
+        err: () => false,
+      });
+      // The bytes are still staged and expire on their own.
+      if (!attached) return Result.err(nativeFailure("stale", "File was removed while uploading"));
+      // Only bytes that the record names are kept, so a lost answer cannot leave some behind.
+      yield* Result.await(
+        this.dependencies.blobs
+          .adopt(transfer.handle)
+          .then((result) =>
+            result.mapError(() => nativeFailure("invalid", "Uploaded bytes are unavailable")),
+          ),
+      );
+      this.#sent.delete(upload.id);
       return this.dependencies.native.settleUpload(upload.id, {
         attempt: upload.attempt,
         historyGeneration: upload.historyGeneration,
@@ -400,6 +418,22 @@ export class NativeResourceService {
         resourceUri: formatResourceUri(record.resourceId),
       });
     }, this);
+  }
+
+  /**
+   * Grows while an upload makes progress. A later try repeats bytes of an earlier one, which counts
+   * for two files' worth of them. Past that only a try that comes further counts, so that an upload
+   * which always breaks off ends.
+   */
+  uploadProgress(uploadId: string): number {
+    return this.dependencies.native.getUpload(uploadId).match({
+      ok: ({ state, size }) => {
+        if (state === "ready") return (1 + REPEATED_FILES) * size;
+        const { furthest, total } = this.#sent.get(uploadId) ?? NOTHING_SENT;
+        return furthest + Math.min(total, REPEATED_FILES * size);
+      },
+      err: () => 0,
+    });
   }
 
   #uploadStream(
@@ -410,7 +444,7 @@ export class NativeResourceService {
     let transferred = 0;
     return source.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
+        transform: (chunk, controller) => {
           if (signal?.aborted) {
             signalNativeResourceStreamFailure(
               controller,
@@ -426,6 +460,11 @@ export class NativeResourceService {
             );
             return;
           }
+          const { furthest, total } = this.#sent.get(upload.id) ?? NOTHING_SENT;
+          this.#sent.set(upload.id, {
+            furthest: Math.max(furthest, transferred),
+            total: total + chunk.byteLength,
+          });
           controller.enqueue(chunk);
         },
       }),
@@ -472,7 +511,11 @@ export class NativeResourceService {
         expected: "any",
         ...(signal ? { signal } : {}),
       })
-    ).mapError(() => nativeFailure("not-found", "File bytes are unavailable"));
+    ).mapError((error) =>
+      isTemporaryAccessFailure(error)
+        ? nativeFailure("sqlite", "File bytes cannot be read now")
+        : nativeFailure("not-found", "File bytes are unavailable"),
+    );
   }
 
   async readBytes(
@@ -704,24 +747,16 @@ export class NativeResourceService {
           ? yield* Result.await(
               this.dependencies.blobs
                 .resolve(file.blob, { timeoutMs: 0 })
-                .then((result) =>
-                  result.mapError(() => nativeFailure("not-found", "File bytes are unavailable")),
-                ),
+                .then((result) => result.mapError(blobFailure)),
             )
           : file.blob;
       if (blob.byteLength > RESOURCE_MAX_BYTES)
         return Result.err(nativeFailure("invalid", "File exceeds preview limit"));
       const opened = yield* Result.await(
-        this.dependencies.blobs
-          .open(blob)
-          .then((result) =>
-            result.mapError(() => nativeFailure("not-found", "File bytes are unavailable")),
-          ),
+        this.dependencies.blobs.open(blob).then((result) => result.mapError(blobFailure)),
       );
       const bytes = yield* Result.await(
-        materializeBlobRead(opened).then((result) =>
-          result.mapError(() => nativeFailure("not-found", "File bytes are unavailable")),
-        ),
+        materializeBlobRead(opened).then((result) => result.mapError(blobFailure)),
       );
       const classification = yield* Result.await(
         Result.tryPromise({
@@ -763,7 +798,11 @@ export class NativeResourceService {
         completion: read.completion.then((result) =>
           result
             .map(() => undefined)
-            .mapError(() => nativeFailure("invalid", "File integrity verification failed")),
+            .mapError((error) =>
+              isTemporaryAccessFailure(error)
+                ? nativeFailure("sqlite", "File bytes cannot be read now")
+                : nativeFailure("invalid", "File integrity verification failed"),
+            ),
         ),
         stream: read.stream,
         sha256: read.blob.sha256,
@@ -868,6 +907,8 @@ export class NativeResourceService {
     const uploadId = /^\/api\/uploads\/([^/]+)$/u.exec(url.pathname)?.[1];
     if (uploadId !== undefined && request.method === "PUT") {
       if (!request.body) return Response.json({ error: "Missing upload bytes" }, { status: 400 });
+      if (this.#stopped)
+        return Response.json({ error: "Uploads are shutting down" }, { status: 503 });
       const result = await this.upload(actorId, uploadId, request.body, request.signal);
       return result.match({
         ok: (upload) => Response.json({ id: upload.id, state: upload.state }),
@@ -892,7 +933,7 @@ export class NativeResourceService {
     if (result.isErr()) return resourceFailureResponse(result.error);
     const read = result.value;
     if (resourceMatch?.[2] === "/preview") {
-      const preview = await readPreviewPrefix(read.stream);
+      const preview = await readPreviewPrefix(read.stream, read.completion);
       return preview
         .andThen((bytes) => textPreview(bytes, read.size))
         .match({
@@ -906,10 +947,7 @@ export class NativeResourceService {
           err: (error) =>
             Response.json(
               { error: error.message },
-              {
-                status: error.code === "invalid" ? 422 : 404,
-                headers: { "Cache-Control": "no-store" },
-              },
+              { status: previewErrorStatus(error), headers: { "Cache-Control": "no-store" } },
             ),
         });
     }
@@ -1012,6 +1050,13 @@ export class NativeResourceService {
             (upload.state === "pending" && sameGeneration && withinStagingLifetime))
         )
           continue;
+        if (
+          active &&
+          upload.state === "ready" &&
+          upload.pendingOutput &&
+          (yield* this.dependencies.native.hasPendingOutput(upload.pendingOutput))
+        )
+          continue;
         yield* this.dependencies.resources
           .releaseNativeResource(reference.uploadId)
           .mapError(() => nativeFailure("sqlite", "File ownership could not be released"));
@@ -1034,6 +1079,22 @@ function requestAborted(signal: AbortSignal): Promise<undefined> {
 function matchesEntityTag(header: string | null, etag: string): boolean {
   if (header?.trim() === "*") return true;
   return header?.split(",").some((tag) => tag.trim().replace(/^W\//u, "") === etag) ?? false;
+}
+
+function isTemporaryAccessFailure(error: ResourceAccessError): boolean {
+  return "retryable" in error && error.retryable;
+}
+
+function blobFailure(
+  error: BlobResolveError | BlobReadError | BlobReadTerminalError,
+): NativeStoreFailure {
+  const isTemporary =
+    error instanceof BlobAdapterFailure ||
+    error instanceof BlobReadSourceFailure ||
+    error instanceof BlobResolveTimeout;
+  return isTemporary
+    ? nativeFailure("sqlite", "File bytes cannot be read now")
+    : nativeFailure("not-found", "File bytes are unavailable");
 }
 
 function resourceFailureResponse(error: NativeResourceError): Response {

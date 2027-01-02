@@ -1,0 +1,16 @@
+scenario: tools
+cases: 200
+parameters: kit=web, safety=trusted, settings=fixed
+A fetch goes on when the command of the agent has ended.
+`request-ends-with-its-call` must notice.
+
+diff --git a/packages/web-tools/src/web/direct-http-page-acquisition.ts b/packages/web-tools/src/web/direct-http-page-acquisition.ts
+--- a/packages/web-tools/src/web/direct-http-page-acquisition.ts
++++ b/packages/web-tools/src/web/direct-http-page-acquisition.ts
+@@ -242,5 +242,5 @@
+       const requestSignal = opts?.signal;
+       const timeoutSignal = AbortSignal.timeout(timeout);
+-      const signal = AbortSignal.any([timeoutSignal, ...(requestSignal ? [requestSignal] : [])]);
++      const signal = timeoutSignal;
+       const fetched = opts?.publicOnly
+         ? (await fetchPublic(url, { accept: acceptHeader(format), signal })).mapError(

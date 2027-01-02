@@ -16,6 +16,7 @@ import {
   migrateWebConfigValue,
   routerSchema,
   statsForNerdsSchema,
+  subagentMaxDepthSchema,
   telemetryConfigSchema,
   webFetchModeSchema,
 } from "./v1";
@@ -373,7 +374,9 @@ const modelCapabilityOverrideSchemaV2 = z
           .unwrap()
           .partial()
           .optional()
-          .describe("Partial pricing overrides merged onto the over-200k context tier."),
+          .describe(
+            "Partial pricing overrides merged onto the first long-context tier. They apply above that tier's own threshold, or above 200k when the model has no tier.",
+          ),
       })
       .optional()
       .describe(
@@ -426,15 +429,7 @@ const modelCapabilitySchemaV2 = z
 
 const subagentsSchemaV2 = z.object({
   enabled: z.boolean().default(true).describe("Enable delegated child agents. Defaults to true."),
-  maxDepth: z
-    .number()
-    .int()
-    .min(0)
-    .max(2)
-    .default(2)
-    .describe(
-      "Maximum delegation depth, with the primary agent at 0. Allowed range: 0 to 2. Children also need `delegation: true` in their permission profile.\n\nDefault: `2`.",
-    ),
+  maxDepth: subagentMaxDepthSchema,
   delegatePromptOverlay: z
     .string()
     .trim()

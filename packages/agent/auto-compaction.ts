@@ -877,6 +877,7 @@ type ResolvedContextWindow =
       known: true;
       spec: ModelSpecifier;
       contextLimit: number;
+      defaultContext?: number;
       outputLimit: number;
     }
   | {
@@ -943,12 +944,19 @@ function reconcilePendingCompactionReason(params: {
 
 export function computeInputCompactionBudget(params: {
   contextLimit: number;
+  /** Compact as if the window were this size. Output still uses the room up to `contextLimit`. */
+  defaultContext?: number;
   outputLimit: number;
   thresholdFraction?: number;
+  thresholdTokens?: number;
 }): CompactionBudget {
   const contextLimit = Math.max(1, Math.floor(params.contextLimit));
   const boundedThreshold = normalizeThresholdFraction(params.thresholdFraction);
-  const earlyInputBudget = Math.max(1, Math.floor(contextLimit * boundedThreshold));
+  const compactedWindow = Math.min(contextLimit, params.defaultContext ?? Infinity);
+  const earlyInputBudget = Math.max(
+    1,
+    Math.floor(Math.min(compactedWindow * boundedThreshold, params.thresholdTokens ?? Infinity)),
+  );
 
   const reservedOutputFallback = Math.max(
     DEFAULT_RESERVED_OUTPUT_MIN_TOKENS,
@@ -1076,7 +1084,10 @@ function buildCompactionSummaryMessage(summary: string): ModelMessage {
   };
 }
 
-function isCompactionSummaryMessage(message: ModelMessage): boolean {
+export function isCompactionSummaryMessage(message: {
+  readonly role: string;
+  readonly content: string | readonly object[];
+}): boolean {
   return (
     message.role === "user" &&
     typeof message.content === "string" &&
@@ -1155,8 +1166,11 @@ export type AutoCompactionOptions = {
   /** Tail token ceiling; also capped at 25% of the post-compaction input budget (default: 20k). */
   keepRecentTokens?: number;
 
-  /** Compact at this fraction of the context window, clamped to 0.05-0.95 (default: 0.8). */
+  /** Compact at this fraction of the default context window, clamped to 0.05-0.95 (default: 0.8). */
   thresholdFraction?: number;
+
+  /** Compact at this many input tokens when that is less than `thresholdFraction` gives. */
+  thresholdTokens?: number;
 
   /**
    * Agentic providers whose usage is cumulative across internal steps must use
@@ -1236,23 +1250,24 @@ export type AutoCompactionOptions = {
   onActivity?: () => void;
 };
 
-function splitThresholdContinueTrailer(messages: readonly ModelMessage[]): {
+function splitContinueTrailer(messages: readonly ModelMessage[]): {
   messages: readonly ModelMessage[];
-  trailer: ModelMessage[];
+  trailer: readonly ModelMessage[];
 } {
-  if (!messages.some(isAutoContinueMessage)) return { messages, trailer: [] };
+  const last = messages.at(-1);
+  if (!last || !isAutoContinueMessage(last)) return { messages, trailer: [] };
+  return { messages: messages.slice(0, -1), trailer: [last] };
+}
 
-  const retained: ModelMessage[] = [];
-  let trailer: ModelMessage[] = [];
-  for (const [index, message] of messages.entries()) {
-    if (!isAutoContinueMessage(message)) {
-      retained.push(cloneMessage(message));
-      continue;
-    }
-    if (index === messages.length - 1) trailer = [cloneMessage(message)];
-    else if (messages[index + 1]?.role === "assistant") retained.push(cloneMessage(message));
-  }
-  return { messages: retained, trailer };
+/**
+ * A newer input takes the place of a "continue" message that got no answer. Only the model view leaves it out, because
+ * the owner of the stored history counts its messages.
+ */
+function withoutSupersededContinues(messages: readonly ModelMessage[]): ModelMessage[] {
+  return messages.filter((message, index) => {
+    const next = messages[index + 1];
+    return !isAutoContinueMessage(message) || !next || next.role === "assistant";
+  });
 }
 
 type CompactRepairedMessagesOptions = {
@@ -1448,6 +1463,7 @@ async function resolveContextLimit(params: {
     known: true,
     spec,
     contextLimit: limit.context,
+    defaultContext: limit.default,
     outputLimit: limit.output ?? 0,
   };
 }
@@ -1793,6 +1809,7 @@ export async function attachAutoCompaction(
   let lastOverflowError: OpaqueAgentValue;
   let lengthCompactionScheduled = false;
   let lastTurnInputTokens: number | null = null;
+  let lastTurnOutputTokens = 0;
   let lastModelInputEstimate: number | null = null;
 
   const seenUnknownCapabilitySpecs = new Set<string>();
@@ -1850,8 +1867,10 @@ export async function attachAutoCompaction(
     if (!currentCapability.known) return null;
     return computeInputCompactionBudget({
       contextLimit: currentCapability.contextLimit,
+      defaultContext: currentCapability.defaultContext,
       outputLimit: currentCapability.outputLimit,
       thresholdFraction,
+      thresholdTokens: options.thresholdTokens,
     });
   };
 
@@ -1863,8 +1882,10 @@ export async function attachAutoCompaction(
     if (params.capability.known) {
       const budget = computeInputCompactionBudget({
         contextLimit: params.capability.contextLimit,
+        defaultContext: params.capability.defaultContext,
         outputLimit: params.capability.outputLimit,
         thresholdFraction,
+        thresholdTokens: options.thresholdTokens,
       });
       if (params.reason !== "overflow" || overflowRecoveryAttempts <= 1) return budget;
 
@@ -1962,6 +1983,7 @@ export async function attachAutoCompaction(
     }
 
     lastTurnInputTokens = inputTokens;
+    lastTurnOutputTokens = event.usage.outputTokens ?? 0;
 
     const budget = resolveKnownInputBudget();
     if (!budget) return;
@@ -1972,8 +1994,12 @@ export async function attachAutoCompaction(
     scheduleCompaction("threshold");
   });
 
-  const prepareBase: PrepareFullModelView = options.prepareFullModelView ?? cloneMessages;
-  const prepareBudgetBase: PrepareFullBudgetView = options.prepareFullBudgetView ?? prepareBase;
+  const prepareFullModelView = options.prepareFullModelView ?? cloneMessages;
+  const prepareFullBudgetView = options.prepareFullBudgetView ?? prepareFullModelView;
+  const prepareBase: PrepareFullModelView = async (messages, context) =>
+    withoutSupersededContinues(await prepareFullModelView(messages, context));
+  const prepareBudgetBase: PrepareFullBudgetView = async (messages, context) =>
+    withoutSupersededContinues(await prepareFullBudgetView(messages, context));
   let nativeCompactionView:
     | {
         canonicalPrefix: ModelMessage[];
@@ -2060,17 +2086,10 @@ export async function attachAutoCompaction(
     return Result.ok({ ordinary, floor, effective: Math.max(ordinary, floor) });
   };
 
-  const canonicalModelCallPreflight: CanonicalModelCallPreflight = async (messages, context) => {
-    const canonicalSeparated = splitThresholdContinueTrailer(messages);
-    const canonicalMessages = [...canonicalSeparated.messages, ...canonicalSeparated.trailer];
-    if (canonicalMessages.length !== messages.length) {
-      const replaced = agent.replaceMessages(canonicalMessages, {
-        reason: "replace",
-        preserveRecoveryCheckpoint: true,
-      });
-      if (replaced.isErr()) return signalAutoCompactionHost(autoCompactionFailure(replaced.error));
-    }
-
+  const canonicalModelCallPreflight: CanonicalModelCallPreflight = async (
+    canonicalMessages,
+    context,
+  ) => {
     const canonicalReference = agent.state.messages;
     const maybeTransformed = await preparePreparedModelView(canonicalMessages, context);
     // Provider rejection recovery may intentionally repair canonical server-compaction artifacts.
@@ -2088,11 +2107,13 @@ export async function attachAutoCompaction(
     const inputEstimate = inputEstimateResult.value;
     const modelInputEstimate = inputEstimate.effective;
     lastModelInputEstimate = modelInputEstimate;
-    // The usage describes the last request, so what came after its answer is not in it.
+    // The usage describes the last request and its answer, so what came after the answer is not in it.
     const lastAnswer = maybeTransformed.findLastIndex((message) => message.role === "assistant");
     const providerInputTokens =
       thresholdInputSource === "usage" && lastTurnInputTokens !== null
-        ? lastTurnInputTokens + estimateMessagesTokens(maybeTransformed.slice(lastAnswer + 1))
+        ? lastTurnInputTokens +
+          lastTurnOutputTokens +
+          estimateMessagesTokens(maybeTransformed.slice(lastAnswer + 1))
         : null;
     let observedInputTokens = modelInputEstimate;
     if (providerInputTokens !== null) {
@@ -2116,8 +2137,10 @@ export async function attachAutoCompaction(
     if (latestCapability.known) {
       const latestBudget = computeInputCompactionBudget({
         contextLimit: latestCapability.contextLimit,
+        defaultContext: latestCapability.defaultContext,
         outputLimit: latestCapability.outputLimit,
         thresholdFraction,
+        thresholdTokens: options.thresholdTokens,
       });
       if (
         pendingCompactionReason === "threshold" &&
@@ -2143,7 +2166,7 @@ export async function attachAutoCompaction(
     // Be conservative: compact only when context ends with user/tool.
     if (lastMessage?.role === "assistant") return;
 
-    const separated = canonicalSeparated;
+    const separated = splitContinueTrailer(canonicalMessages);
     const compactableMessages = separated.messages;
     if (compactableMessages.length === 0) return;
 

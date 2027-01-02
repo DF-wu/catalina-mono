@@ -42,6 +42,7 @@ type RequestToPublish<TEnvelope> = {
   readonly envelope: TEnvelope;
   readonly inputHandles: readonly BlobHandleV1[];
   readonly takesOver?: RequestDeliveryTakeover;
+  readonly inputMessageKeys?: readonly string[];
 };
 
 type PublicationRecoveryOptions = {
@@ -633,6 +634,24 @@ export class RequestDeliveryCoordinator<
       .map((record) => (record.state === "accepted" ? record : null));
   }
 
+  unfinishedPeers(
+    requestDeliveryId: string,
+    direction: "before" | "after",
+  ): ResultType<readonly RequestDeliveryRecord<TEnvelope, TWork>[], RequestDeliveryStoreError> {
+    return this.#store.unfinishedPeers(requestDeliveryId, direction);
+  }
+
+  hasRequestOutcome(
+    requestId: string,
+    code: string,
+  ): ResultType<boolean, RequestDeliveryStoreError> {
+    return this.#store.hasRequestOutcome(requestId, code);
+  }
+
+  hasEnded(requestDeliveryId: string): ResultType<boolean, RequestDeliveryStoreError> {
+    return this.#store.state(requestDeliveryId).map(({ state }) => state === "terminal");
+  }
+
   observeTransportCommit(
     requestDeliveryId: string,
     streamId?: string,
@@ -659,16 +678,8 @@ export class RequestDeliveryCoordinator<
         ? {}
         : { finalReplayDeadline: input.finalReplayDeadline }),
     });
-    return terminalized.match<
-      () => Promise<ResultType<RequestDeliveryTerminalizeResult, RequestDeliveryStoreError>>
-    >({
-      err: (error) => async () => Result.err(error),
-      ok: (value) => async () => {
-        this.#activity?.requestSettled(input.requestDeliveryId);
-        await this.#deleteInputTargets(value.record);
-        return Result.ok(value);
-      },
-    })();
+    // maintain() deletes the input files, so that storage which does not answer cannot hold up the session.
+    return terminalized.tap(() => this.#activity?.requestSettled(input.requestDeliveryId));
   }
 
   recoverPreparedPublications(
@@ -785,6 +796,8 @@ export class RequestDeliveryCoordinator<
     resume: (record: AcceptedRequestDelivery<TWork>) => Promise<ResultType<void, Error>>,
     input?: {
       readonly limit?: number;
+      /** Leaves the other accepted requests alone. */
+      readonly only?: ReadonlySet<string>;
       readonly prepareTerminalRecovery?: (
         record: AcceptedRequestDelivery<TWork>,
       ) => Promise<ResultType<void, Error>>;
@@ -818,6 +831,7 @@ export class RequestDeliveryCoordinator<
       });
       if (page.kind === "error") return Result.err(page.error);
       for (const row of page.rows) {
+        if (input?.only && !input.only.has(row.requestDeliveryId)) continue;
         const decoded = row.record.match<
           | { readonly kind: "record"; readonly record: AcceptedRequestDelivery<TWork> }
           | { readonly kind: "error"; readonly error: Error }
@@ -868,6 +882,8 @@ export class RequestDeliveryCoordinator<
   async maintain(input?: {
     readonly now?: number;
     readonly limit?: number;
+    /** Keeps records and receipts that have expired, while events from before a pause can still come. */
+    readonly keepExpired?: boolean;
   }): Promise<ResultType<RequestDeliveryMaintenanceSummary, RequestDeliveryStoreError>> {
     const now = input?.now ?? this.#now();
     const limit = input?.limit;
@@ -904,6 +920,15 @@ export class RequestDeliveryCoordinator<
       outputObjectsDeleted += 1;
     }
 
+    if (input?.keepExpired) {
+      return Result.ok({
+        inputObjectsDeleted,
+        outputObjectsDeleted,
+        tombstonesDeleted: 0,
+        receiptsDeleted: 0,
+        failures,
+      });
+    }
     const deletedTombstones =
       this.#runningPublications === 0
         ? this.#store.deleteEligibleTombstones({
@@ -911,11 +936,12 @@ export class RequestDeliveryCoordinator<
             limit,
           })
         : Result.ok(0);
+    const expiredBefore = now - REQUEST_DELIVERY_RECEIPT_RETENTION_MS;
+    const deletedAnswers = this.#store.answers.deleteExpired({ startedBefore: expiredBefore });
+    if (deletedAnswers.isErr()) return Result.err(deletedAnswers.error);
     return deletedTombstones.andThen((tombstonesDeleted) =>
       this.#store
-        .deleteExpiredReceipts({
-          publishedBefore: now - REQUEST_DELIVERY_RECEIPT_RETENTION_MS,
-        })
+        .deleteExpiredReceipts({ publishedBefore: expiredBefore })
         .map((receiptsDeleted) => ({
           inputObjectsDeleted,
           outputObjectsDeleted,

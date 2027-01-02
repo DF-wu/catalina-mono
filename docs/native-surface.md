@@ -433,6 +433,11 @@ later ordinary turns wait behind that entry. The old delivery cannot steer a rep
 On restart the same admission path checks durable delivery state. A completed, failed or
 explicitly canceled delivery is terminal. Avoid repeating a message until you check the thread.
 
+The selected message appears in the active turn while delivery is pending. If the turn's
+transcript expires, Core includes that message in reconstructed model history only when its
+own delivery completed. A later prompt cannot inherit an unread instruction or its attachments
+from the display alone.
+
 If an attachment is deleted before a queued follow-up runs, Send Now becomes unavailable for
 that entry. Core marks the affected follow-up failed at admission and continues processing the
 queue. A separate upload can still complete when another attachment in the follow-up disappears.

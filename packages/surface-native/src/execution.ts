@@ -264,6 +264,14 @@ export function createNativeExecution(options: {
         if (message === opening) continue;
         if (message.metadata?.inputId) {
           const steer = yield* store.getInput(message.metadata.inputId);
+          // Send Now displays the claim before publication. An earlier follow-up can rebuild
+          // this turn before Native has reconciled the steer's own delivery.
+          if (
+            steer.sentFromQueue &&
+            steer.completedAt === undefined &&
+            (steer.state !== "admitted" || (yield* storedEnd(steer.deliveryId)) !== "completed")
+          )
+            continue;
           messages.push(yield* visibleInputMessage(steer, message));
           continue;
         }
@@ -1018,8 +1026,11 @@ export function createNativeExecution(options: {
       const outcome = (yield* storedEnd(deliveryId)) ?? fallback;
       const requestId = input.mode === "steer" ? input.runId : input.requestId;
       // A completed run counts without its transcript, which a short retention age can delete first.
+      // A transcript for the target run alone cannot confirm a queued steer's delivery.
       const transcript =
-        requestId && outcome !== "completed" ? yield* readTranscript(requestId) : null;
+        !input.sentFromQueue && requestId && outcome !== "completed"
+          ? yield* readTranscript(requestId)
+          : null;
       return store.endInput({
         inputId: input.id,
         deliveryId,

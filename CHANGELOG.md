@@ -13,7 +13,8 @@ When a PR is available, replace the temporary source-commit reference with its P
 
 - **Changed — Upstream architecture sync.** Integrated Lilac `27f4706a` with durable answer recovery,
   schedules, persistent local sessions and uncapped service wakes. Native Send Now steers the active
-  run from the existing queue. Review [cutover and rollback](MIGRATIONS.md#upstream-sync-189),
+  run from the existing queue. After transcript expiry, [Send Now](docs/native-surface.md#send-now)
+  keeps unread messages out of later model prompts. Review [cutover and rollback](MIGRATIONS.md#upstream-sync-189),
   [fork differences](docs/fork-differences.md#upstream-sync-189) and
   [model overrides](docs/core-config.md#model-capability-overrides).
   [#189](https://github.com/DF-wu/catalina-mono/pull/189).

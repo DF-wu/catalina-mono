@@ -7,6 +7,7 @@ import {
   lilacEventTypes,
   type NativeOutputEvent,
 } from "@stanley2058/lilac-event-bus";
+import type { NativeStore } from "@stanley2058/lilac-native-store/store";
 import { NativeStoreFailure } from "@stanley2058/lilac-native-store/errors";
 import { createNativeBusOutputSink } from "@stanley2058/lilac-surface-native/output";
 import { projectNativeOutput } from "@stanley2058/lilac-surface-native/output-projection";
@@ -924,6 +925,30 @@ describe("native runtime integration", () => {
   });
 });
 
+function publishedAttachment(store: NativeStore) {
+  const origin = store
+    .createThread("owner", { commandId: crypto.randomUUID(), title: "Attachment source" })
+    .unwrap();
+  const upload = store
+    .reserveUpload("owner", {
+      threadId: origin.id,
+      filename: "notes.txt",
+      mediaType: "text/plain",
+      size: 1,
+    })
+    .unwrap();
+  store
+    .settleUpload(upload.id, {
+      attempt: upload.attempt,
+      historyGeneration: 0,
+      state: "ready",
+      resourceUri: "resource://notes",
+    })
+    .unwrap();
+  store.publishUpload("owner", upload.id).unwrap();
+  return upload;
+}
+
 test("a deleted published attachment only fails its queued follow-up", async () => {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -940,27 +965,8 @@ test("a deleted published attachment only fails its queued follow-up", async () 
   });
   try {
     const { client } = fixture.connect();
-    const create = (title: string) =>
-      client.threads.create({ commandId: crypto.randomUUID(), title });
-    const origin = await create("Attachment source");
-    const thread = await create("Queue");
-    const upload = fixture.store
-      .reserveUpload("owner", {
-        threadId: origin.id,
-        filename: "notes.txt",
-        mediaType: "text/plain",
-        size: 1,
-      })
-      .unwrap();
-    fixture.store
-      .settleUpload(upload.id, {
-        attempt: upload.attempt,
-        historyGeneration: 0,
-        state: "ready",
-        resourceUri: "resource://notes",
-      })
-      .unwrap();
-    fixture.store.publishUpload("owner", upload.id).unwrap();
+    const upload = publishedAttachment(fixture.store);
+    const thread = await client.threads.create({ commandId: crypto.randomUUID(), title: "Queue" });
     const initial = await client.inputs.submit(nativePrompt(thread.id, "Begin"));
     await started.promise;
     const affected = await client.inputs.submit({
@@ -974,7 +980,7 @@ test("a deleted published attachment only fails its queued follow-up", async () 
       true,
     );
     await client.threads.delete({
-      threadId: origin.id,
+      threadId: upload.threadId,
       historyGeneration: 0,
       commandId: crypto.randomUUID(),
     });
@@ -1007,11 +1013,13 @@ test("two sockets deliver only the selected follow-up to the active run", async 
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const prompts: string[] = [];
+  const histories: string[] = [];
   const fixture = await createNativeIntegrationFixture({
     realBus: true,
     model: new MockLanguageModelV4({
       doStream: async ({ prompt }) => {
         prompts.push(JSON.stringify(prompt.at(-1)));
+        histories.push(JSON.stringify(prompt));
         if (prompts.length === 2) {
           received.resolve();
           await finish.promise;
@@ -1116,6 +1124,12 @@ test("two sockets deliver only the selected follow-up to the active run", async 
       expect.stringContaining("Earlier"),
       expect.stringContaining("Later"),
     ]);
+    await withBusDeadline(completed(fixture.store, selected.inputId), "steer completion");
+    fixture.transcript.applyRetention(Date.now() + 365 * 86_400_000);
+    expect(fixture.transcript.getRequestTranscript({ requestId: runId }).unwrap()).toBeNull();
+    const next = await first.inputs.submit(nativePrompt(thread.id, "After retention"));
+    await withBusDeadline(completed(fixture.store, next.inputId), "reconstructed history");
+    expect(histories.at(-1)!.split("Keep the tail.")).toHaveLength(2);
     expect(fixture.fatalErrors).toEqual([]);
   } finally {
     finish.resolve();
@@ -1500,12 +1514,39 @@ test.each([
   }
 });
 
-test.each(["queued", "admitted"] as const)(
-  "Native startup restores an unpublished Send Now claim in state %s",
-  async (state) => {
+test.each([
+  ["queued", "retained", "first"],
+  ["admitted", "retained", "first"],
+  ["queued", "retained", "fourth"],
+  ["admitted", "retained", "fourth"],
+  ["queued", "expired", "fourth"],
+  ["admitted", "expired", "fourth"],
+  ["queued", "retained", "revoked"],
+  ["admitted", "retained", "revoked"],
+  ["queued", "expired", "revoked"],
+  ["admitted", "expired", "revoked"],
+  ["queued", "expired", "attachment removed"],
+  ["admitted", "expired", "attachment removed"],
+] as const)(
+  "Native startup reconciles unpublished Send Now (%s, transcript %s, %s)",
+  async (state, retention, scenario) => {
+    const revoked = scenario === "revoked";
+    const author = revoked ? "editor" : "owner";
+    const rejected = revoked || scenario === "attachment removed";
+    const text = "Recover this follow-up";
     let selected!: { inputId: string; deliveryId: string };
+    let lastEarlierId: string | undefined;
+    const counts: number[] = [];
+    const prompts: string[] = [];
     const fixture = await createNativeIntegrationFixture({
       realBus: true,
+      model: new MockLanguageModelV4({
+        doStream: async ({ prompt }) => {
+          counts.push(JSON.stringify(prompt).split(text).length - 1);
+          prompts.push(JSON.stringify(prompt.at(-1)));
+          return nativeFixtureTextResponse("Done.");
+        },
+      }),
       seed: (store, transcript) => {
         const thread = store
           .createThread("owner", {
@@ -1513,35 +1554,72 @@ test.each(["queued", "admitted"] as const)(
             title: "Restarted queue",
           })
           .unwrap();
-        const accept = (text: string, mode: "prompt" | "followup") =>
+        const access = { threadId: thread.id, userId: author };
+        if (revoked) {
           store
-            .acceptInput("owner", nativePrompt(thread.id, text, mode), {
-              resolvedModelRequest: {
-                alias: "main",
-                spec: "openai/native-fixture",
-                provider: "openai",
-                modelId: "native-fixture",
-                reasoningDisplay: "simple",
-              },
+            .upsertUser({
+              id: author,
+              providerId: author,
+              displayName: "Guest",
+              role: "participant",
+              toolMode: "full",
             })
+            .unwrap();
+          store.shareThread("owner", { ...access, grant: "edit" }).unwrap();
+        }
+        const accept = (
+          text: string,
+          mode: "prompt" | "followup",
+          actor = "owner",
+          attachmentIds: string[] = [],
+        ) =>
+          store
+            .acceptInput(
+              actor,
+              { ...nativePrompt(thread.id, text, mode), attachmentIds },
+              {
+                resolvedModelRequest: {
+                  alias: "main",
+                  spec: "openai/native-fixture",
+                  provider: "openai",
+                  modelId: "native-fixture",
+                  reasoningDisplay: "simple",
+                },
+              },
+            )
             .unwrap();
         const initial = accept("Finished prompt", "prompt");
         const active = store.prepareInput(initial.inputId).unwrap()!;
         store.settleInput(initial.inputId, "admitted").unwrap();
         store.setActiveRun(thread.id, 0, active.requestId).unwrap();
-        const receipt = accept("Recover this follow-up", "followup");
+        if (scenario !== "first") {
+          accept("B-marker", "followup");
+          lastEarlierId = accept("C-marker", "followup").inputId;
+        }
+        const origin = scenario === "attachment removed" ? publishedAttachment(store) : undefined;
+        const receipt = accept(text, "followup", author, origin ? [origin.id] : []);
         store
-          .sendQueuedNow("owner", {
+          .sendQueuedNow(author, {
             threadId: thread.id,
             historyGeneration: 0,
             inputId: receipt.inputId,
             runId: active.requestId,
           })
           .unwrap();
-        const prepared = store.prepareInput(receipt.inputId).unwrap()!;
-        expect(prepared.turnId).toBe(active.turnId);
+        if (state === "admitted" || scenario === "first") {
+          const prepared = store.prepareInput(receipt.inputId).unwrap()!;
+          expect(prepared.turnId).toBe(active.turnId);
+        }
         if (state === "admitted") store.settleInput(receipt.inputId, state).unwrap();
-        selected = { inputId: receipt.inputId, deliveryId: prepared.deliveryId };
+        selected = {
+          inputId: receipt.inputId,
+          deliveryId: store.getInput(receipt.inputId).unwrap().deliveryId,
+        };
+        if (revoked) store.shareThread("owner", { ...access, grant: null }).unwrap();
+        if (origin)
+          store
+            .deleteThread("owner", { threadId: origin.threadId, commandId: crypto.randomUUID() })
+            .unwrap();
         transcript
           .saveRequestTranscript({
             requestId: active.requestId,
@@ -1555,15 +1633,32 @@ test.each(["queued", "admitted"] as const)(
           .unwrap();
         store.markInputCompleted(initial.inputId).unwrap();
         store.setActiveRun(thread.id, 0, undefined).unwrap();
+        const expired = retention === "expired";
+        if (expired) transcript.applyRetention(Date.now() + 365 * 86_400_000);
+        expect(
+          transcript.getRequestTranscript({ requestId: active.requestId }).unwrap() === null,
+        ).toBe(expired);
       },
     });
     try {
-      await withBusDeadline(completed(fixture.store, selected.inputId), "startup recovery");
+      if (lastEarlierId)
+        await withBusDeadline(completed(fixture.store, lastEarlierId), "earlier follow-ups");
+      const ended = rejected
+        ? waitForStore(
+            fixture.store,
+            () => fixture.store.getInput(selected.inputId).unwrap().state === "failed",
+          )
+        : completed(fixture.store, selected.inputId);
+      await withBusDeadline(ended, "startup recovery");
       const recovered = fixture.store.getInput(selected.inputId).unwrap();
       expect(recovered.mode).toBe("followup");
       expect(recovered.deliveryId).not.toBe(selected.deliveryId);
       expect(fixture.realBus!.store.hasReceipt(selected.deliveryId).unwrap()).toBeFalse();
       expect(fixture.fatalErrors).toEqual([]);
+      const before = lastEarlierId ? ["B-marker", "C-marker"] : [];
+      const order = rejected ? before : [...before, text];
+      expect(prompts).toEqual(order.map((message) => expect.stringContaining(message)));
+      expect(counts).toEqual(order.map((message) => (message === text ? 1 : 0)));
     } finally {
       await fixture.close();
     }

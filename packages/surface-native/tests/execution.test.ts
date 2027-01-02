@@ -874,6 +874,10 @@ describe("native execution admission", () => {
         expect(recovered.requestDeliveryId).not.toBe(steer.requestDeliveryId);
         expect(f.published.at(-1)?.data.queue).toBe("prompt");
         expect(f.execution.runnerLifecycle.validate(steer).isErr()).toBeTrue();
+        (await f.execution.runnerLifecycle.settled(steer, "completed")).unwrap();
+        (await f.execution.runnerLifecycle.rejected(steer.requestDeliveryId)).unwrap();
+        expect(f.store.getInput(selected.inputId).unwrap().completedAt).toBeUndefined();
+        expect(f.store.getThreadRecord(f.thread.id).unwrap().activeRunId).toBe(recovered.requestId);
         (await f.execution.runnerLifecycle.settled(recovered, "completed")).unwrap();
         (await f.execution.kick()).unwrap();
         expect(publishedInputs(f)).toEqual([
@@ -963,6 +967,10 @@ describe("native execution admission", () => {
           expired = original.deliveryId;
           (await f.execution.runnerLifecycle.rejected(expired)).unwrap();
         }
+        const stale = f.request();
+        expect(f.execution.runnerLifecycle.validate(stale).isErr()).toBeTrue();
+        (await f.execution.runnerLifecycle.settled(stale, "completed")).unwrap();
+        (await f.execution.runnerLifecycle.rejected(original.deliveryId)).unwrap();
         const restored = f.store.getInput(selected.inputId).unwrap();
         expect(restored).toMatchObject({
           mode: "followup",
@@ -981,6 +989,59 @@ describe("native execution admission", () => {
             .map((item) => item.inputId),
         ).toEqual([earlier.inputId, selected.inputId, later.inputId]);
         expect(f.store.getThreadRecord(f.thread.id).unwrap().activeRunId).toBe(run.requestId);
+      } finally {
+        f.close();
+      }
+    },
+  );
+
+  test.each(["completed", "owned", "failed", "cancelled"] as const)(
+    "expired history checks the queued steer's own delivery before reconciliation (%s)",
+    async (outcome) => {
+      let delivery: string | undefined;
+      const f = fixture(undefined, false, (id) => Result.ok(id === delivery ? outcome : "owned"));
+      try {
+        f.submit("opening");
+        (await f.execution.kick(f.thread.id)).unwrap();
+        const run = f.request();
+        f.submit("earlier", "followup");
+        const selected = sendNow(f);
+        (await f.execution.kick(f.thread.id)).unwrap();
+        delivery = f.store.getInput(selected.inputId).unwrap().deliveryId;
+        (await f.execution.runnerLifecycle.settled(run, "completed")).unwrap();
+        const history = JSON.stringify(f.sent());
+        expect(history).toContain("opening");
+        expect(history).toContain("earlier");
+        expect(history.includes("selected")).toBe(outcome === "completed");
+      } finally {
+        f.close();
+      }
+    },
+  );
+
+  test.each(["failed", "cancelled"] as const)(
+    "the target transcript cannot confirm a %s Send Now delivery",
+    async (outcome) => {
+      let delivery: string | undefined;
+      const f = fixture(undefined, false, (id) => Result.ok(id === delivery ? outcome : "owned"));
+      try {
+        f.submit("first");
+        (await f.execution.kick(f.thread.id)).unwrap();
+        const run = f.request();
+        const selected = sendNow(f);
+        (await f.execution.kick(f.thread.id)).unwrap();
+        delivery = f.store.getInput(selected.inputId).unwrap().deliveryId;
+        (await finishFirstRun(f, run)).unwrap();
+        f.transcripts.applyRetention(Date.now() + 365 * 86_400_000);
+        expect(
+          f.transcripts.getRequestTranscript({ requestId: run.requestId }).unwrap(),
+        ).toBeNull();
+        f.submit("after expiry");
+        (await f.execution.kick(f.thread.id)).unwrap();
+        const history = JSON.stringify(f.sent());
+        expect(history).toContain("first");
+        expect(history).toContain("after expiry");
+        expect(history).not.toContain("selected");
       } finally {
         f.close();
       }
